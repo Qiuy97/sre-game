@@ -38,6 +38,7 @@ const state = {
   gloss: true,
   blind: false,
   scaffold: true,
+  comms: null,
   comboBest: 0,
 };
 
@@ -547,6 +548,7 @@ function showScreen(name) {
   });
   window.scrollTo(0, 0);
   renderNavLevel();
+  const br = $('btnRestart'); if (br) br.hidden = name !== 'play';
 }
 
 function elapsedSec() {
@@ -693,6 +695,7 @@ function renderQueue() {
   }
   renderInboxPanel();
   renderReviewQueue();
+  renderInbox();
 }
 
 function renderInboxPanel() {
@@ -822,6 +825,7 @@ function initTension() {
   state.playAccum = 0;
   state.resumeAt = Date.now();
   state.actionLog = [];
+  resetComms(state.brief);
   state.run = { rep: 100, mult: 1, combo: 0, half: false, breached: false, escal: 0 };
   state.comboBest = 0;
   $('repChip').textContent = '100';
@@ -1192,6 +1196,7 @@ setInterval(() => {
     state.loss += state.lossRate.perSec * (state.run ? state.run.mult : 1);
     renderLoss();
   }
+  pushDueComms(false);
   const r = state.run;
   if (r && !state.stopped) {
     const limit = (inc.sla_deadline_minutes || 30) * 60;
@@ -1417,6 +1422,126 @@ $('btnSound').addEventListener('click', () => {
   $('btnSound').textContent = state.sound ? '音效 开' : '音效 关';
   try { localStorage.setItem('kq-sound', state.sound ? '1' : '0'); } catch (e) { /* 忽略 */ }
   if (state.sound) beep(660, 0.08);
+});
+
+/* ---------------- 真实值班入口：告警推送 + war-room IM ---------------- */
+
+function buildComms(level) {
+  const inc = (level && level.incident) || {};
+  const declared = (level && level.comms) || null;
+  if (declared && declared.length) return declared.map((m) => ({ ...m }));
+  const orders = ((inc.impact || '').match(/每分钟约?\s*([\d.]+)\s*笔/) || [])[1] || '340';
+  const title = inc.title || (level && level.title) || '事故';
+  return [
+    { at: 0, who: '告警平台', sys: true, text: '【' + sevOf(level || {}).toUpperCase() + '】' + title + ' · 已拉群，值班请接手' },
+    { at: 25, who: '客服-小满', text: '工单涌入：用户反馈下单失败，已积压 ' + Math.round(orders * 0.6) + ' 张，还在涨' },
+    { at: 80, who: '业务-大促PM', text: '进度同步一下？峰值还有 20 分钟，要不要先降级保核心链路？' },
+    { at: 160, who: '研发-checkout owner', text: '最近一次变更是今早的发布，配置模板可能被流水线覆盖，要不要先回滚止血？' },
+    { at: 260, who: '客服-小满', text: '工单继续涨，开始出现重复扣款投诉，口径给一下' },
+    { at: 380, who: '业务-大促PM', text: '管理层问恢复 ETA，给个预计时间' },
+  ];
+}
+function resetComms(level) {
+  state.comms = { script: buildComms(level), pushed: 0, msgs: [], lastReply: -1 };
+  pushDueComms(true);
+}
+function pushDueComms(force) {
+  const c = state.comms;
+  if (!c || !state.session) return;
+  const e = elapsedSec();
+  while (c.pushed < c.script.length && (force ? c.pushed === 0 : c.script[c.pushed].at <= e)) {
+    const m = c.script[c.pushed];
+    c.msgs.push({ ...m, t: m.at });
+    c.pushed += 1;
+    if (force) break;
+  }
+  renderIm();
+}
+function renderIm() {
+  const c = state.comms;
+  const streams = [$('imStream'), $('imDrawerStream')];
+  const title = $('imTitle');
+  if (title) title.textContent = state.session ? ('war-room · ' + state.session.level_id) : 'war-room · 未接入事故';
+  const cnt = $('imCount');
+  if (cnt) cnt.textContent = c ? (c.msgs.length + ' 条') : '';
+  for (const box of streams) {
+    if (!box) continue;
+    box.innerHTML = '';
+    if (!c) { box.appendChild(el('div', 'ds-msg', '接入一单事故后，群消息会按时间到达。')); continue; }
+    for (const m of c.msgs) {
+      const row = el('div', 'ds-msg' + (m.me ? ' me' : (m.sys ? ' sys' : '')));
+      row.appendChild(el('span', 'av', (m.who || '你').slice(0, 1)));
+      const bd = el('div', 'bd');
+      const who = el('div', 'who');
+      who.appendChild(el('b', null, m.who || '你'));
+      who.appendChild(document.createTextNode(' · ' + mmss(m.t || 0)));
+      bd.appendChild(who);
+      bd.appendChild(el('div', null, m.text));
+      row.appendChild(bd);
+      box.appendChild(row);
+    }
+    box.scrollTop = box.scrollHeight;
+  }
+}
+function sendIm() {
+  const input = $('imInput');
+  const text = (input.value || '').trim();
+  if (!text || !state.comms) return;
+  input.value = '';
+  state.comms.msgs.push({ who: '你', me: true, text, t: elapsedSec() });
+  if (/进度|恢复|预计|ETA|口径|通报/.test(text)) state.comms.lastReply = elapsedSec();
+  renderIm();
+}
+function renderInbox() {
+  const box = $('dsAlerts');
+  if (!box) return;
+  box.innerHTML = '';
+  const open = state.levels.filter((l) => !state.career.levels[l.id] && actUnlocked(Number(l.act)));
+  const focal = state.levels.find((l) => l.id === state.career.daily.levelId) || open[0] || state.levels[0];
+  if (focal) {
+    const card = el('div', 'ds-focal');
+    card.appendChild(el('span', 'sev ' + sevOf(focal), sevOf(focal).toUpperCase()));
+    card.appendChild(el('div', 't', focal.title));
+    card.appendChild(el('div', 'imp', impactExcerpt(focal)));
+    const meta = el('div', 'meta');
+    meta.appendChild(el('span', null, 'SLA ' + (focal.sla_minutes || 30) + ' 分'));
+    meta.appendChild(el('span', null, '步数 ' + focal.steps));
+    meta.appendChild(el('span', null, state.career.levels[focal.id] ? '已通关' : '未掌握'));
+    card.appendChild(meta);
+    const b = el('button', 'primary-btn', '认领处置 →');
+    b.addEventListener('click', () => { setBlind(); openBrief(focal.id).then(() => startPlay()).catch((e) => toast(e.message)); });
+    card.appendChild(b);
+    box.appendChild(card);
+  }
+  for (const l of open.slice(0, 8)) {
+    if (focal && l.id === focal.id) continue;
+    const row = el('div', 'ds-alert');
+    row.appendChild(el('span', 'tm', '23:' + pad2(10 + (Number(l.act) * 7) % 49)));
+    row.appendChild(el('span', 'sv ' + sevOf(l), sevOf(l).toUpperCase()));
+    row.appendChild(el('span', 'tt', l.title));
+    row.appendChild(el('span', 'st', state.career.levels[l.id] ? '已复盘' : '待认领'));
+    row.addEventListener('click', () => { setBlind(); openBrief(l.id).then(() => startPlay()).catch((e) => toast(e.message)); });
+    box.appendChild(row);
+  }
+  const blindN = loadReview().filter((c) => c.blindPass).length;
+  const dueN = loadReview().filter((c) => c.due <= Date.now()).length;
+  const sb = $('stripBlind'); if (sb) sb.textContent = blindN;
+  const ss = $('stripScaff'); if (ss) ss.textContent = Object.keys(state.career.levels).length;
+  const sd = $('stripDue'); if (sd) sd.textContent = dueN;
+  const sh = $('stripShift'); if (sh) sh.textContent = '大促夜 20:00–02:00 · 第 ' + (Object.keys(state.career.levels).length + 1) + ' 单 / ' + state.levels.length;
+}
+
+$('btnImSend').addEventListener('click', sendIm);
+$('imInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') sendIm(); });
+$('btnAllQueue').addEventListener('click', () => {
+  const f = $('queueFrame');
+  f.hidden = !f.hidden;
+  if (!f.hidden) renderQueue();
+});
+$('btnIm').addEventListener('click', () => {
+  const d = $('imDrawer');
+  d.hidden = !d.hidden;
+  if (!d.hidden) renderIm();
 });
 
 /* ---------------- 实战训练台：自由命令 / 盲诊 / 间隔提取 ---------------- */

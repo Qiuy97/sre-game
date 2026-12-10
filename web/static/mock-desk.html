@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>值班 ON CALL · 重设计 mockup</title>
+<link rel="stylesheet" href="/static/style.css">
+<style>
+:root {
+  --paper: #F4F1E8; --desk: #E9E4D8; --ink: #1B1813; --muted: #6E675C;
+  --hair: #D9D2C2; --verm: #C8321E; --slate: #4E5A66; --ok: #2E7D5B;
+  --term: #201D18; --term-ink: #E8E2D4;
+}
+body { background: var(--desk); color: var(--ink); font-family: var(--sans); }
+.mk-band { display: flex; align-items: baseline; gap: 18px; padding: 20px 48px; border-bottom: 1px solid var(--hair); background: var(--paper); }
+.mk-word { font-family: var(--serif); font-size: 22px; font-weight: 600; letter-spacing: 3px; }
+.mk-word small { font-family: var(--disp); font-size: 11px; letter-spacing: 2px; color: var(--muted); margin-left: 8px; }
+.mk-shift { margin-left: auto; font-family: var(--mono); font-size: 12px; color: var(--muted); }
+.mk-links { display: flex; gap: 18px; font-size: 13px; color: var(--slate); }
+.mk-main { display: grid; grid-template-columns: minmax(0,1fr) 340px; gap: 48px; padding: 48px; max-width: 1400px; margin: 0 auto; }
+.mk-focal { background: var(--paper); padding: 44px 48px; box-shadow: 0 1px 0 rgba(27,24,19,.08), 0 18px 44px rgba(27,24,19,.10); }
+.mk-sev { display: inline-flex; width: 30px; height: 30px; align-items: center; justify-content: center; background: var(--verm); color: var(--paper); font-family: var(--mono); font-weight: 600; font-size: 13px; }
+.mk-title { font-family: var(--serif); font-size: 34px; line-height: 1.35; font-weight: 600; margin: 18px 0 12px; }
+.mk-impact { font-size: 15px; line-height: 1.9; color: var(--muted); max-width: 640px; }
+.mk-meta { display: flex; gap: 26px; font-family: var(--mono); font-size: 12px; color: var(--muted); margin: 22px 0 28px; }
+.mk-meta b { color: var(--ink); font-weight: 600; }
+.mk-claim { display: inline-block; background: var(--verm); color: var(--paper); font-size: 16px; font-weight: 700; padding: 14px 34px; border: 0; cursor: pointer; letter-spacing: 1px; }
+.mk-why { margin-top: 16px; font-size: 12px; color: var(--muted); }
+.mk-prev { margin-top: 26px; font-size: 13px; color: var(--muted); border-top: 1px solid var(--hair); padding-top: 14px; }
+.mk-side { display: flex; flex-direction: column; gap: 28px; }
+.mk-side h3 { font-size: 12px; letter-spacing: 2px; color: var(--muted); font-weight: 700; margin: 0 0 12px; }
+.mk-tl { list-style: none; margin: 0; padding: 0; }
+.mk-tl li { display: flex; gap: 12px; align-items: baseline; padding: 7px 0; border-bottom: 1px dashed var(--hair); font-size: 13px; }
+.mk-tl .t { font-family: var(--mono); font-size: 11px; color: var(--muted); flex: 0 0 84px; }
+.mk-tl .dot { width: 7px; height: 7px; flex: 0 0 7px; background: var(--hair); }
+.mk-tl li.done .dot { background: var(--ink); }
+.mk-tl li.now .dot { background: var(--verm); }
+.mk-tl li.now { color: var(--verm); font-weight: 700; }
+.mk-tl li.lock { color: var(--muted); opacity: .55; }
+.mk-ledger { background: var(--paper); padding: 20px 22px; box-shadow: 0 1px 0 rgba(27,24,19,.08); }
+.mk-ledger .row { display: flex; justify-content: space-between; align-items: baseline; padding: 6px 0; font-size: 13px; color: var(--muted); }
+.mk-ledger .n { font-family: var(--disp); font-size: 26px; font-weight: 700; color: var(--ink); }
+.mk-ledger .n.gap { color: var(--verm); }
+.mk-foot { padding: 0 48px 40px; max-width: 1400px; margin: 0 auto; display: flex; gap: 26px; font-size: 13px; color: var(--slate); }
+.mk-play { max-width: 1400px; margin: 0 auto; padding: 0 48px 64px; }
+.mk-status { display: flex; gap: 28px; align-items: baseline; font-family: var(--mono); font-size: 12px; color: var(--muted); padding: 14px 0; border-top: 1px solid var(--hair); border-bottom: 1px solid var(--hair); }
+.mk-status .loss { margin-left: auto; color: var(--verm); font-family: var(--disp); font-size: 22px; font-weight: 700; }
+.mk-playgrid { display: grid; grid-template-columns: minmax(0,1fr) 380px; gap: 32px; padding-top: 28px; }
+.mk-term { background: var(--term); color: var(--term-ink); font-family: var(--mono); font-size: 13px; line-height: 1.85; padding: 26px 30px; min-height: 380px; box-shadow: 0 18px 44px rgba(27,24,19,.18); white-space: pre; overflow-x: auto; margin: 0; }
+.mk-term .cmd { color: #8FBF9F; }
+.mk-term .bad { color: #E4674F; }
+.mk-term .dim { color: #8A8474; }
+.mk-next h3 { font-size: 12px; letter-spacing: 2px; color: var(--muted); margin: 0 0 12px; }
+.mk-act { display: block; width: 100%; text-align: left; background: var(--paper); border: 0; border-bottom: 1px solid var(--hair); padding: 14px 16px; cursor: pointer; }
+.mk-act .c { font-family: var(--mono); font-size: 13px; color: var(--ink); }
+.mk-act .m { font-size: 12px; color: var(--muted); margin-top: 4px; line-height: 1.7; }
+.mk-act:hover { background: #FBF8F0; }
+.mk-input { margin-top: 16px; display: flex; gap: 8px; }
+.mk-input input { flex: 1; font-family: var(--mono); font-size: 13px; background: var(--paper); border: 1px solid var(--hair); padding: 10px 12px; color: var(--ink); }
+.mk-input button { background: var(--ink); color: var(--paper); border: 0; padding: 10px 18px; font-weight: 700; cursor: pointer; }
+.mk-mech { margin-top: 12px; font-size: 12px; color: var(--slate); }
+.mk-note { max-width: 1400px; margin: 0 auto; padding: 0 48px 48px; font-size: 12px; color: var(--muted); line-height: 1.9; }
+</style>
+</head>
+<body>
+
+<div class="mk-band">
+  <span class="mk-word">值班<small>ON CALL</small></span>
+  <span class="mk-links"><span>知识库</span><span>全部事故 97</span><span>间隔提取 3</span></span>
+  <span class="mk-shift">大促夜 20:00–02:00 · 第 4 单 / 97</span>
+</div>
+
+<div class="mk-main">
+  <div>
+    <div class="mk-focal">
+      <span class="mk-sev">P0</span>
+      <h1 class="mk-title">读懂 CrashLoopBackOff：为什么 checkout-service 集体躺平</h1>
+      <p class="mk-impact">订单提交成功率跌至 0，履约侧每分钟约 340 笔订单无法提交；按客单价估算，30 分钟内直接损失约 24 万元。集群其余 17 个服务正常——故障是"一堆绿里那个红的"。</p>
+      <div class="mk-meta"><span>SLA <b>30 分</b></span><span>影响 <b>8 服务</b></span><span>盲诊 <b>未掌握</b></span><span>步数 <b>5</b></span></div>
+      <button class="mk-claim">认领处置 →</button>
+      <div class="mk-why">为什么是这一单：最久未练 + 今日种子。不是目录第一行。</div>
+    </div>
+    <div class="mk-prev">上一单：L03 服务 selector 写错一个字符 · 已盲诊掌握 · 2 天前 · 间隔 4 天后再提取</div>
+  </div>
+  <div class="mk-side">
+    <div>
+      <h3>今夜班次</h3>
+      <ul class="mk-tl">
+        <li class="done"><span class="t">20:00</span><span class="dot"></span>基础观察 · 3/3</li>
+        <li class="done"><span class="t">21:00</span><span class="dot"></span>网络与配置 · 3/3</li>
+        <li class="done"><span class="t">22:00</span><span class="dot"></span>调度与资源 · 3/3</li>
+        <li class="now"><span class="t">23:00</span><span class="dot"></span>可靠性与恢复 · 1/10</li>
+        <li class="lock"><span class="t">00:00</span><span class="dot"></span>主机与系统 · 峰值幕</li>
+        <li class="lock"><span class="t">01:00</span><span class="dot"></span>云平台 · 收尾</li>
+      </ul>
+    </div>
+    <div class="mk-ledger">
+      <h3 style="font-size:12px;letter-spacing:2px;color:var(--muted);margin:0 0 8px">掌握账本</h3>
+      <div class="row"><span>盲诊掌握</span><span class="n">12</span></div>
+      <div class="row"><span>脚手架通关</span><span class="n">34</span></div>
+      <div class="row"><span>今日待提取</span><span class="n gap">3</span></div>
+    </div>
+  </div>
+</div>
+
+<div class="mk-foot"><span>全部事故 97 →</span><span>知识库 156 →</span><span>能力缺口：22 类故障还不能盲诊 →</span></div>
+
+<div class="mk-play">
+  <div class="mk-status">
+    <span>P0 · checkout-service</span><span>SLA 已用 04:12 / 30:00</span><span>声誉 92</span>
+    <span class="loss">¥ 96,800</span>
+  </div>
+  <div class="mk-playgrid">
+    <pre class="mk-term">
+<span class="cmd">$ kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod</span>
+<span class="dim">└ 只读：看单对象详情，对象是 Pod「checkout-service-7c9d4f6b8-m9z7q」</span>
+Name:         checkout-service-7c9d4f6b8-m9z7q
+Namespace:    ecommerce-prod
+Status:       Running
+Containers:
+  checkout-service:
+    State:          Waiting
+      Reason:       <span class="bad">CrashLoopBackOff</span>
+    Last State:     Terminated
+      Reason:       Error
+      Exit Code:    <span class="bad">1</span>
+    Restart Count:  <span class="bad">7</span>
+    Environment:
+      PAYMENT_GATEWAY_URL:  &lt;set to the key 'payment-gateway-url'&gt;
+      JAVA_OPTS:            -Xms512m -Xmx1024m
+      <span class="dim"># DATABASE_URL 不在这里——缺了什么？</span>
+Events:
+  Type     Reason     Age   Message
+  ----     ------     ----  -------
+  Warning  BackOff    2m    Back-off restarting failed container
+  Warning  Failed     4m    Error: application exited with exit code 1
+    </pre>
+    <div class="mk-next">
+      <h3>下一步（自己选，或自己敲）</h3>
+      <button class="mk-act"><span class="c">kubectl get configmap checkout-service-config -o yaml</span><span class="m">对照配置源：database-url 这个 key 在不在</span></button>
+      <button class="mk-act"><span class="c">kubectl logs … --previous</span><span class="m">上一个已死实例的日志：启动期读配置失败的原话</span></button>
+      <button class="mk-act"><span class="c">kubectl get events -n ecommerce-prod</span><span class="m">排除拉镜像/调度方向：没有 ErrImagePull/FailedScheduling</span></button>
+      <div class="mk-input"><input placeholder="自己敲命令…"><button>执行</button></div>
+      <div class="mk-mech">机制与判据（按需读）· 结算 · 辅助选项 开</div>
+    </div>
+  </div>
+</div>
+
+<div class="mk-note">
+  设计说明：首屏只有一单焦点事故 + 一个认领按钮，97 关全列表退到二级；右侧班次时间线给"今夜走到哪"的叙事，掌握账本给能力缺口钩子。
+  处置页唯一深色块是终端——对比制造氛围与焦点，其余保持纸面安静。层级：焦点 34px 宋体标题 &gt; 15px 正文 &gt; 12px 元信息；留白代替边框分区。
+</div>
+
+</body>
+</html>

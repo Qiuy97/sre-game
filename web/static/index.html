@@ -37,13 +37,28 @@
   <!-- ==================== 事故队列 ==================== -->
   <section class="screen" id="screen-list">
     <div class="review-queue" id="reviewQueue"></div>
-    <div class="queue-duty">
+    <div class="ds-main">
+      <div class="ds-alerts" id="dsAlerts"></div>
+      <div class="ds-im">
+        <div class="ds-im-head"><span id="imTitle">war-room · 未接入事故</span><span class="n" id="imCount"></span></div>
+        <div class="ds-im-stream" id="imStream"></div>
+        <div class="ds-im-input"><input id="imInput" placeholder="回复群裡：通报进度 / 给口径 / 要线索…"><button id="btnImSend">发送</button></div>
+      </div>
+    </div>
+    <div class="ds-strip">
+      <span>盲诊掌握 <span class="n" id="stripBlind">0</span></span>
+      <span>脚手架通关 <span class="n" id="stripScaff">0</span></span>
+      <span>今日待提取 <span class="n gap" id="stripDue">0</span></span>
+      <span id="stripShift"></span>
+      <span style="margin-left:auto"><button class="ghost-btn" id="btnAllQueue" style="padding:4px 12px;font-size:12px">全部事故 97</button></span>
+    </div>
+    <div class="queue-duty" hidden>
       <span id="dutyCallsign">值班人-07</span>
       <span class="rank-wrap"><span class="rank-badge" id="dutyRank">见习值班</span><span class="rank-bar"><i id="dutyRankBar" style="width:0%"></i></span></span>
       <span class="streak" id="dutyStreak"></span>
       <button class="inbox-btn" id="btnInbox">通报<span class="inbox-dot" id="inboxDot" hidden></span></button>
     </div>
-    <div class="queue-frame">
+    <div class="queue-frame" id="queueFrame" hidden>
       <div class="inbox-panel" id="inboxPanel" hidden></div>
       <div class="filters" id="queueFilters"></div>
       <div id="queueList"></div>
@@ -115,6 +130,12 @@
             <button class="ghost-btn" id="btnSolve" style="padding:8px 14px">结算</button>
             <button class="ghost-btn" id="btnScaffold" style="padding:8px 14px">辅助选项 开</button>
             <button class="ghost-btn" id="btnMech" style="padding:8px 14px">机制与判据</button>
+          </div>
+          <div class="cmd-bar" style="margin-top:0">
+            <button class="ghost-btn" id="btnIm" style="padding:8px 14px">war-room 群聊</button>
+          </div>
+          <div class="im-drawer" id="imDrawer" hidden>
+            <div class="ds-im-stream" id="imDrawerStream"></div>
           </div>
           <div class="correction-box" id="correctionBox" hidden></div>
           <div class="mech-drawer" id="mechDrawer" hidden></div>

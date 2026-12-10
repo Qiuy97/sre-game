@@ -38,6 +38,7 @@
 }
 
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 
 html, body {
   margin: 0;
@@ -479,3 +480,40 @@ body.no-gloss .means, body.no-gloss .cmd-means { display: none; }
 .rq-card:last-child { border-bottom: 0; }
 .rq-gap { font-size: 12px; color: var(--dim); margin-top: 6px; }
 body.blind #choices, body.blind #btnHint, body.blind #btnMech, body.blind #btnScaffold, body.blind .focus-box { display: none; }
+
+/* ---------------- 值班 inbox：告警推送 + war-room IM ---------------- */
+.ds-band { display: flex; align-items: baseline; gap: 18px; padding: 16px 28px; border-bottom: 1px solid var(--line); background: var(--panel); }
+.ds-main { display: grid; grid-template-columns: minmax(0,1fr) 400px; gap: 28px; padding: 28px; max-width: 1500px; margin: 0 auto; }
+.ds-alerts { display: flex; flex-direction: column; gap: 14px; }
+.ds-focal { background: var(--panel); padding: 30px 34px; box-shadow: 0 1px 0 rgba(27,24,19,.08), 0 14px 36px rgba(27,24,19,.10); border-left: 3px solid var(--p0); }
+.ds-focal .t { font-family: var(--serif); font-size: 26px; line-height: 1.4; font-weight: 600; margin: 12px 0 10px; }
+.ds-focal .imp { font-size: 14px; line-height: 1.85; color: var(--dim); }
+.ds-focal .meta { display: flex; gap: 22px; font-family: var(--mono); font-size: 12px; color: var(--dim); margin: 16px 0 18px; }
+.ds-focal .meta b { color: var(--text); }
+.ds-alert { display: flex; gap: 12px; align-items: baseline; background: var(--panel); border: 1px solid var(--line); padding: 10px 14px; cursor: pointer; font-size: 13px; }
+.ds-alert:hover { background: var(--raised); }
+.ds-alert .tm { font-family: var(--mono); font-size: 11px; color: var(--faint); flex: 0 0 52px; }
+.ds-alert .sv { font-family: var(--mono); font-size: 10px; font-weight: 600; padding: 1px 6px; color: var(--panel); background: var(--p1); flex: 0 0 auto; }
+.ds-alert .sv.p0 { background: var(--p0); }
+.ds-alert .tt { flex: 1; }
+.ds-alert .st { font-size: 11px; color: var(--faint); }
+.ds-im { background: var(--panel); border: 1px solid var(--line); display: flex; flex-direction: column; height: 560px; }
+.ds-im-head { padding: 10px 14px; border-bottom: 1px solid var(--line); font-size: 13px; font-weight: 700; display: flex; gap: 10px; align-items: baseline; }
+.ds-im-head .n { font-size: 11px; color: var(--faint); font-weight: 400; }
+.ds-im-stream { flex: 1; overflow-y: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+.ds-msg { display: flex; gap: 10px; font-size: 13px; line-height: 1.7; }
+.ds-msg .av { flex: 0 0 26px; height: 26px; display: flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 700; color: var(--panel); background: var(--slate, #4E5A66); }
+.ds-msg.me .av { background: var(--p2); }
+.ds-msg.sys .av { background: var(--p0); }
+.ds-msg .bd { flex: 1; }
+.ds-msg .who { font-size: 11px; color: var(--faint); margin-bottom: 2px; }
+.ds-msg .who b { color: var(--dim); font-weight: 600; }
+.ds-im-input { display: flex; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--line); }
+.ds-im-input input { flex: 1; font-size: 13px; background: var(--raised); border: 1px solid var(--line); padding: 8px 10px; color: var(--text); }
+.ds-im-input button { background: var(--p2); color: var(--panel); border: 0; padding: 8px 14px; font-weight: 700; cursor: pointer; }
+.ds-strip { display: flex; gap: 26px; align-items: baseline; padding: 12px 28px; border-top: 1px solid var(--line); font-size: 12px; color: var(--dim); max-width: 1500px; margin: 0 auto; }
+.ds-strip .n { font-family: var(--disp); font-size: 20px; font-weight: 700; color: var(--text); }
+.ds-strip .gap { color: var(--p0); }
+.im-drawer { border: 1px solid var(--line); background: var(--panel); margin-bottom: 12px; height: 300px; display: flex; flex-direction: column; }
+.im-drawer .ds-im-stream { height: auto; }
+@media (max-width: 1100px) { .ds-main { grid-template-columns: 1fr; } .ds-im { height: 420px; } }
