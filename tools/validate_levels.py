@@ -41,6 +41,21 @@ REQUIRED_BRIEFING = ["theory", "mental_model", "tools_intro", "success_criteria"
 REQUIRED_LAB = ["namespace", "manifests", "injected_faults", "initial_state"]
 REQUIRED_SOLUTION = ["fix_command", "explanation"]
 
+# 非 k8s 技术栈的关卡（stack: linux / mysql / redis / kafka / jvm / net）。
+#
+# 它们的现场在 tools/sim 的模拟世界里，不是 Kubernetes 资源，
+# 所以校验规则不一样：
+#   - lab.namespace 与 lab.manifests 不适用（没有命名空间、没有清单）；
+#   - 必须声明 stack 与 environment（模拟环境长什么样）；
+#   - fault.type 必须是该技术栈注册过的类型。
+REQUIRED_SIM_LAB = ["injected_faults", "initial_state"]
+
+# 幕的编号范围。k8s 四幕 + 新增六个技术栈幕 = 1-10。
+MAX_ACT = 10
+
+# 各技术栈允许的 fault 类型由 tools/sim/faults.py 的注册表决定，
+# 这里不写死——新增一个技术栈不必改校验器。
+
 VALID_EXPECT_PREFIXES = (
     "contains:",
     "not_contains:",
@@ -73,6 +88,25 @@ def _get(container, key, default=None):
     return default
 
 
+def _known_sim_fault(fault_type: str) -> bool:
+    """这个故障类型是不是某个技术栈注册过的。
+
+    类型清单来自 tools/sim/faults.py 的注册表，
+    新增技术栈时不必改这个校验器。
+    """
+    if not fault_type:
+        return False
+    try:
+        sys.path.insert(0, str(ROOT / "tools"))
+        import sim
+    except Exception:
+        return False
+    try:
+        return fault_type in sim.known_fault_types()
+    except Exception:
+        return False
+
+
 def _require(level_id: str, data: dict, key: str, path: str, issues: list) -> object:
     value = data.get(key)
     if value is None:
@@ -95,15 +129,28 @@ def _require_list(level_id: str, data: dict, key: str, path: str, issues: list) 
 def validate_level(data: dict, issues: list) -> None:
     """Validate one parsed level document, appending every issue found."""
     level_id = str(_get(data, "id", "<no-id>"))
+    stack = str(data.get("stack") or "k8s").strip().lower()
+    is_sim = stack != "k8s"
 
     for key in REQUIRED_TOP:
         if key not in data:
             issues.append(Issue(level_id, key, f"缺少必填字段 '{key}'"))
 
+    # 非 k8s 关卡必须声明 stack 与 environment
+    if is_sim:
+        if "environment" not in data:
+            issues.append(Issue(level_id, "environment",
+                                "非 k8s 关卡必须声明 environment（模拟环境）"))
+        fault_type = str((data.get("fault") or {}).get("type") or "")
+        if fault_type and not _known_sim_fault(fault_type):
+            issues.append(Issue(level_id, "fault.type",
+                                f"故障类型 {fault_type!r} 不是 {stack} 技术栈注册过的类型"))
+
     # act / difficulty ranges
     act = data.get("act")
-    if act is not None and not (isinstance(act, int) and 1 <= act <= 4):
-        issues.append(Issue(level_id, "act", f"act 必须是 1-4 的整数，实际是 {act!r}"))
+    if act is not None and not (isinstance(act, int) and 1 <= act <= MAX_ACT):
+        issues.append(Issue(level_id, "act",
+                            f"act 必须是 1-{MAX_ACT} 的整数，实际是 {act!r}"))
 
     difficulty = data.get("difficulty")
     if difficulty is not None and not (
@@ -157,7 +204,9 @@ def validate_level(data: dict, issues: list) -> None:
     # lab block
     lab = _require(level_id, data, "lab", "lab", issues)
     if isinstance(lab, dict):
-        for key in REQUIRED_LAB:
+        # 非 k8s 关卡没有命名空间与 k8s 清单，只要求故障声明与初始画面
+        required_lab = REQUIRED_SIM_LAB if is_sim else REQUIRED_LAB
+        for key in required_lab:
             if key not in lab:
                 issues.append(Issue(level_id, f"lab.{key}", f"缺少必填字段 '{key}'"))
         manifests = lab.get("manifests")

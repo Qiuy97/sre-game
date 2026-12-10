@@ -136,7 +136,9 @@ class GameSession:
         for path in paths:
             manifests.extend(fakek8s.load_manifests_from_paths([path]))
 
-        cluster = fakek8s.build_cluster(manifests, self.level.fault)
+        cluster = fakek8s.build_cluster(
+            manifests,
+            {"type": "none"} if engine.is_sim_level(self.level) else self.level.fault)
         inline = self.level.raw.get("objects")
         if isinstance(inline, list):
             extra = fakek8s.build_cluster(inline, self.level.fault)
@@ -158,6 +160,13 @@ class GameSession:
         fakek8s.enable_memory_state(self.state_dir)
         fakek8s.use_state_dir(self.state_dir)
         fakek8s.write_cluster(cluster)
+        # 非 k8s 关卡的模拟世界（Linux 主机、数据库实例……）
+        # 与集群状态落在同一个会话目录里，所以隔离是同一套机制。
+        try:
+            import sim.state
+            sim.state.reset_world(self.level)
+        except Exception:  # pragma: no cover - 世界构建失败不该让关卡打不开
+            pass
         self.history = []
         self.step_index = 0
         self.wrong_choices = []
@@ -339,13 +348,15 @@ class Handler(BaseHTTPRequestHandler):
     # 关掉 Nagle 算法。
     #
     # BaseHTTPRequestHandler 的 wbufsize=0，响应头和响应体是**两次 write**，
-    # 也就是两个 TCP 段。开着 Nagle 时，第二个段要等第一个段的 ACK 才发，
-    # 而客户端的 delayed ACK 最长可以等 40ms——于是一次请求凭空多出
-    # 一个 RTT。线上实测：req→响应头要 25ms，而一个 RTT 只有 13ms，
-    # 多出来的 12ms 就是白等的。
+    # 也就是两个 TCP 段。开着 Nagle 时第二个段可能要多等一会儿才发出去。
     #
-    # 关掉之后两个段立刻发出去，一次请求省一个 RTT。
-    # 一关要发 15 个请求，省下来的是 180ms。
+    # 实测说明：这里**不是**瓶颈。线上一次请求的 req→响应头 是 25ms，
+    # 而一个 RTT 是 13ms——这 25ms 其实是两个 RTT：
+    # 请求过去 13ms，响应回来 13ms。请求/响应本来就要两个来回，
+    # 不是白等的。关掉 Nagle 后实测没有变化。
+    #
+    # 但仍然关掉：HTTP 服务器这么干是标准做法，
+    # 避免小包被 Nagle 攒着，在响应体较小或链路拥塞时少一点不确定性。
     disable_nagle_algorithm = True
 
     def log_message(self, fmt: str, *args: Any) -> None:

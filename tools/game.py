@@ -128,13 +128,16 @@ def build_fake_cluster(level: engine.Level) -> str:
     state_dir = engine.reset_state(level.id)
     os.environ[fakek8s.STATE_DIR_ENV] = state_dir
 
-    cluster = fakek8s.build_cluster(manifests, level.fault)
+    # 非 k8s 的关卡没有 Kubernetes 集群，也没有 k8s 故障——
+    # 它的现场在模拟世界里，k8s 那部分保持"一切正常"。
+    fault = {"type": "none"} if engine.is_sim_level(level) else level.fault
+    cluster = fakek8s.build_cluster(manifests, fault)
     fakek8s.write_cluster(cluster)
 
     # 关卡若直接内联了 manifest（level.raw["objects"]），也一并应用
     inline = level.raw.get("objects")
     if isinstance(inline, list):
-        extra = fakek8s.build_cluster(inline, level.fault)
+        extra = fakek8s.build_cluster(inline, fault)
         merged_ns = extra.get("namespaces", {})
         for ns, ns_data in merged_ns.items():
             target = cluster["namespaces"].setdefault(ns, {"namespace": ns, "resources": {}})
@@ -142,7 +145,25 @@ def build_fake_cluster(level: engine.Level) -> str:
                 target.setdefault("resources", {}).setdefault(kind, {}).update(bucket)
         cluster["meta"]["namespaces"] = list(cluster["namespaces"].keys())
         fakek8s.write_cluster(cluster)
+
+    _build_sim_world(level)
     return state_dir
+
+
+def _build_sim_world(level: engine.Level) -> None:
+    """按关卡声明重建模拟世界（非 k8s 关卡才有内容）。
+
+    k8s 关卡调用它是安全的：environment 段不存在，构建出来的是空世界，
+    不影响任何行为。
+    """
+    try:
+        import sim.state
+    except ImportError:  # pragma: no cover - sim 包缺失
+        return
+    try:
+        sim.state.reset_world(level)
+    except Exception:  # pragma: no cover - 世界构建失败不该让关卡打不开
+        pass
 
 
 class ClusterRunner:
@@ -171,16 +192,27 @@ class ClusterRunner:
         return self.run_fake(command, timeout=timeout)
 
     def run_fake(self, command: str, timeout: float = 30.0) -> engine.CommandResult:
-        """在模拟集群里执行命令：走 fakek8s 的 main()，捕获输出。"""
+        """在模拟环境里执行命令。
+
+        路由顺序：**先问非 k8s 的技术栈（tools/sim），没人管才走 k8s**。
+        kubectl 命令永远由 k8s 那条路处理，所以现有 19 关的行为一字不变。
+        """
         import io
 
         stdout_buf = io.StringIO()
         stderr_buf = io.StringIO()
-        cli = fakek8s.FakeK8s(stdout=stdout_buf, stderr=stderr_buf)
         start = time.time()
+        code = 0
         try:
             argv = _split_command(command)
-            code = _dispatch_fake(cli, argv)
+            sim_result = _dispatch_sim(argv)
+            if sim_result is not None:
+                out, err, code = sim_result
+                stdout_buf.write(out)
+                stderr_buf.write(err)
+            else:
+                cli = fakek8s.FakeK8s(stdout=stdout_buf, stderr=stderr_buf)
+                code = _dispatch_fake(cli, argv)
         except EngineError as exc:
             code = 1
             stderr_buf.write("错误：%s\n" % exc)
@@ -337,6 +369,26 @@ def _split_command(command: str) -> List[str]:
     if cur:
         out.append("".join(cur))
     return out
+
+
+def _dispatch_sim(argv: List[str]):
+    """把命令交给非 k8s 的技术栈（tools/sim）。
+
+    返回 None 表示"没有技术栈管这条命令"，调用方应该走 k8s 那条路。
+
+    kubectl 永远不走这里——k8s 那条路的解析器（要认 -n/-l/-o 这些 flag）
+    与技术栈命令的解析方式不同，混在一起会让两边都变复杂。
+    """
+    if not argv or argv[0] == "kubectl":
+        return None
+    try:
+        import sim
+    except ImportError:  # pragma: no cover - sim 包缺失时退回纯 k8s
+        return None
+    try:
+        return sim.route(argv)
+    except Exception:  # pragma: no cover - 单个技术栈出错不该毁掉整局
+        return None
 
 
 def _dispatch_fake(cli: fakek8s.FakeK8s, argv: List[str]) -> int:

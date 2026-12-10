@@ -176,6 +176,17 @@ run_level L19 \
   'kubectl get deployment checkout-service -n ecommerce-prod -o yaml' \
   "kubectl patch deployment/checkout-service -n ecommerce-prod -p '{\"spec\":{\"template\":{\"spec\":{\"terminationGracePeriodSeconds\":90,\"containers\":[{\"name\":\"checkout-service\",\"lifecycle\":{\"preStop\":{\"exec\":{\"command\":[\"sh\",\"-c\",\"sleep\",\"15\"]}}}}]}}}}'"
 
+run_level L20 \
+  'cat /proc/sys/fs/file-nr' \
+  'ls /proc/3871/fd | wc -l' \
+  'free -m' \
+  'df -h' \
+  'top -bn1' \
+  'cat /var/log/app/order-service.log' \
+  'ulimit -n' \
+  'curl -s http://127.0.0.1:8080/health' \
+  'systemctl restart order-service'
+
 echo "----------------------------------------------------------------"
 printf '通过 %d 关，失败 %d 关\n' "$pass" "$fail"
 [ "$fail" -eq 0 ] || exit 1

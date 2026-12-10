@@ -1,0 +1,339 @@
+id: L20
+title: "文件句柄耗尽：接口大面积报 Too many open files"
+act: 5
+difficulty: 3
+stack: linux
+concept: "文件描述符是进程能同时打开的文件数上限；句柄耗尽时应用抛错，但 CPU、内存、磁盘都正常——先排除掉资源类原因，再顺着 /proc 找到泄漏句柄的那个进程"
+concepts:
+  - "文件描述符（fd）是进程访问内核对象的句柄编号，不是文件也不是连接本身"
+  - "一个进程的 fd 上限由 ulimit -n 决定，系统级的上限由 fs.file-max 决定，两者不是一回事"
+  - "句柄泄漏的典型形态：进程持有的 fd 数单调增长，且大部分指向同一类文件"
+  - "排除顺序：先看资源水位（CPU/内存/磁盘），再看进程级 fd 数，最后才动系统参数"
+tags:
+  - "linux"
+  - "文件描述符"
+  - "fd 泄漏"
+  - "Too many open files"
+  - "排除法"
+  - "act5"
+
+incident:
+  title: "订单服务接口大面积返回 500，错误日志里是 Too many open files"
+  timeline:
+    - "T+00m  业务侧发现 order-service 下单接口错误率从 0.2% 跳到 18.6%"
+    - "T+04m  值班同学看监控，CPU 与内存水位都正常，只有错误率在涨"
+    - "T+09m  第一次怀疑是磁盘写满，上机器 df 了一眼，还有 61% 空间，排除"
+    - "T+15m  怀疑是网络问题，ping 通、curl 也通，排除"
+    - "T+21m  在应用日志里看到 Too many open files，但不确定是哪一层耗尽的"
+    - "T+28m  升级到二线，需要在 SLA 剩余时间内定位到具体进程并处置"
+  impact: "下单接口错误率 18.6%，每分钟约 210 笔订单无法提交；按客单价估算 30 分钟内直接损失约 15 万元，且错误集中在支付前的最后一步，用户侧表现为「下单到一半卡住」"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "cat /proc/sys/fs/file-nr 里的第一个数字接近 65536，也就是系统的 fd 上限"
+    - "ls /proc/3871/fd | wc -l 显示某个进程持有六万多个句柄，远超同机其它进程"
+    - "free -m 显示内存还有 8G 以上可用，used 只有 4G"
+    - "top 里 %Cpu(s) 的 id 列在 95% 以上，进程本身并不吃 CPU"
+    - "df -h 显示 /data 还有 61% 空间"
+    - "curl 本机 8080 端口返回 500，错误体是 java.io.IOException: Too many open files"
+  red_herrings:
+    - what: "内存不够，机器要 OOM 了"
+      why_wrong: "free -m 显示 used 只有 4G、available 还有 8G 以上，swap 完全没有使用。内存不足会表现为 OOM killer 在 dmesg 里杀进程，而这里 dmesg 没有任何 OOM 记录，报错原文也是 Too many open files 而不是 OutOfMemoryError。"
+    - what: "CPU 不够，要扩容或者加 CPU"
+      why_wrong: "top 里 %Cpu(s) 的 id 列在 95% 以上，用户态与系统态加���也不到 5%。请求变慢不等于 CPU 不够，而且这里的错误是明确的 open() 失败，不是超时。"
+    - what: "磁盘写满了，日志写不进去"
+      why_wrong: "df -h 显示 /data 使用率 61%、还剩 62G。磁盘满的现场是 write 报 No space left on device，不是 open 报 Too many open files——两者发生在不同的系统调用上。"
+    - what: "把机器重启一下就好了"
+      why_wrong: "重启能释放句柄，但那只是止血：泄漏的代码还在，下一个高峰会再次耗尽。定位到具体进程并只重启它，才能把影响面收在单个实例上而不是整台机器的全部服务。"
+    - what: "调大 ulimit -n 就能撑过去"
+      why_wrong: "调大上限是**掩盖**而不是修复。当前句柄占用是上限的 99.8%，就算把上限调到 65 万，按现在的泄漏速率也撑不了多久。判据是句柄数回落，不是上限变大。"
+
+briefing:
+  theory: |
+    先把"文件描述符"这件事讲清楚，后面所有的推理都挂在这个概念上。
+
+    一个进程要读写文件、接受连接、打开日志，每一个"资源"在 Linux 内核里
+    都对应一个编号，进程通过这个编号访问它。这个编号就是文件描述符（fd）。
+    fd 是**进程私有的**，每个进程从 0 开始自己编号。
+
+        0  stdin
+        1  stdout
+        2  stderr
+        3  开始是业务自己打开的
+
+    fd 有两个上限，容易混淆：
+
+    - **进程级**：`ulimit -n`，单个进程最多能打开多少个 fd。
+      这是 shell 在启动进程时写进进程结构里的硬上限。
+    - **系统级**：`fs.file-max`，整台机器所有进程加起来允许存在多少个 fd。
+      它是一个兜底的总闸门，不是每个进程的配额。
+
+    真实事故里最常见的形态是**句柄泄漏**：某段代码每次请求都打开一个
+    文件或连接，却忘了关闭。fd 占用就会**单调增长**，直到撞上进程级上限。
+    此时每一次 open() 都直接返回 EMFILE，Java 把它翻译成
+    `java.io.IOException: Too many open files`。
+
+    现场长什么样：
+
+    - 应用的错误日志里反复出现 Too many open files；
+    - CPU、内存、磁盘水位全部正常——因为瓶颈不是"资源不够"，
+      而是"名额用完了"；
+    - 请求变慢甚至报错，但机器没有变慢——这条线索非常有判别力。
+
+    排查顺序是这样的：
+
+    第一步，**排除资源类原因**。free 看内存、top 看 CPU、df 看磁盘。
+    这三样都正常，才能把方向从"资源不够"转到"名额用完"。
+    这一步不能跳——真实事故里有太多"其实是内存不够"被误判成句柄问题。
+
+    第二步，**看系统级的 fd 计数**。
+
+        cat /proc/sys/fs/file-nr
+
+    输出三个数字：已分配的 fd 数、空闲 fd 数、系统上限。
+    第一个数字贴近第三个，说明确实是句柄层面耗尽了。
+
+    第三步，**定位到具体进程**。这是最关键的一步：
+
+        ls /proc/<pid>/fd | wc -l
+
+    /proc/<pid>/fd 目录下每个条目就是一个打开的 fd。
+    数一数就知道是哪个进程占着。真实排障里常用这条命令而不是 lsof，
+    因为 lsof 在句柄泄漏时会刷出几万行。
+
+    第四步，**判断是"泄漏"还是"正常的高占用"**。
+    一个正常的数据库连接池会稳定占用几十个 fd；
+    泄漏的特征是**同一个进程持有上万同类 fd**（通常都是同一类日志文件
+    或同一个 socket）。
+
+    第五步，**处置**。定位到进程后，重启它可以立刻释放句柄、恢复服务。
+    但要注意区分两件事：
+
+    - **止血**：重启进程，句柄立刻释放，服务恢复。
+    - **修复**：改掉泄漏的代码。止血不做，泄漏会再来一次。
+
+    在真实值班里，先止血是正确选择——但必须在事故记录里写清楚
+    "这是止血，根因是 X，修复跟进单是 Y"，否则下一次高峰会重演。
+  mental_model: "Too many open files 是名额用完，不是资源不够。先排除 CPU/内存/磁盘，再用 /proc/sys/fs/file-nr 确认是句柄层面，再用 /proc/<pid>/fd 定位到进程——三步缺一不可。"
+  tools_intro:
+    - "cat /proc/sys/fs/file-nr    # 系统级 fd 计数与上限"
+    - "ls /proc/<pid>/fd | wc -l   # 某个进程持有的 fd 数"
+    - "free -m                     # 内存水位"
+    - "top                         # CPU 水位与进程列表"
+    - "df -h                       # 磁盘水位"
+    - "lsof -p <pid>               # 某个进程打开了什么"
+    - "ulimit -n                   # 进程级 fd 上限"
+    - "ps aux | grep <名字>         # 找到 pid"
+  success_criteria:
+    - "能用 free/top/df 排除掉内存、CPU、磁盘三类资源原因，而不是直接认定是句柄问题"
+    - "能通过 /proc/sys/fs/file-nr 与 /proc/<pid>/fd 把问题定位到具体进程，而不是笼统地说'句柄不够'"
+    - "能区分'重启进程'是止血、'改代码'才是修复，并在处置时选择影响面最小的动作"
+    - "处置后 fd 占用回落到上限的 10% 以内，接口错误率恢复"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: fd_leak_in_order_service
+      type: linux_fd_exhausted
+      description: "order-service 在处理每笔订单时打开一个审计日志文件却没有关闭，句柄随请求数单调增长，最终撞上进程级上限 65536。"
+      applied_where: "host app-node-03 / process order-service"
+      expected_symptom: "应用返回 Too many open files，/proc/sys/fs/file-nr 的第一个数贴近 65536，order-service 进程持有六万多个 fd。"
+  initial_state: "app-node-03 上运行 order-service（Java 进程，pid 3871）。8 核 16G 机器，内存 used 4G、CPU 空闲、磁盘 /data 使用率 61%。order-service 进程当前持有 60000 多个 fd，方向全部是 /var/log/app/order-service-*.log。机器上还跑着 nginx worker 与备份 rsync，它们各持有几十个 fd，一切正常。"
+
+environment:
+  hosts:
+    - name: app-node-03
+      role: application
+      os: "CentOS 7.9"
+      cpu_cores: 8
+      services: [order-service]
+      baseline:
+        load: [0.6, 0.7, 0.8]
+        cpu_used_pct: 4
+        iowait_pct: 1
+        mem_total_mb: 16384
+        mem_used_mb: 4096
+        swap_total_mb: 2048
+        swap_used_mb: 0
+        disk_total_gb: 100
+        disk_used_gb: 61
+        fd_limit: 65536
+        fd_used: 1200
+        proc_limit: 32768
+        proc_count: 412
+      processes:
+        - pid: 3207
+          user: app
+          cmd: "java -jar order-service.jar"
+          virt_mb: 8192
+          rss_mb: 3072
+          shr_mb: 512
+          cpu_pct: 3.0
+          mem_pct: 18.8
+          time: "01:22:10"
+          fds: 42
+        - pid: 3291
+          user: app
+          cmd: "nginx: worker process"
+          virt_mb: 512
+          rss_mb: 96
+          shr_mb: 32
+          cpu_pct: 1.0
+          mem_pct: 0.6
+          time: "00:03:11"
+          fds: 28
+        - pid: 3402
+          user: root
+          cmd: "rsync --daemon /data/backup"
+          virt_mb: 256
+          rss_mb: 48
+          shr_mb: 16
+          cpu_pct: 0.5
+          mem_pct: 0.3
+          time: "00:00:22"
+          fds: 18
+      logs:
+        - "Nov 10 03:12:01 app-node-03 order-service[3871]: INFO  order accepted, orderNo=B20261110000921"
+        - "Nov 10 03:12:04 app-node-03 order-service[3871]: ERROR java.io.IOException: Too many open files"
+        - "Nov 10 03:12:04 app-node-03 order-service[3871]: ERROR java.io.IOException: Too many open files"
+        - "Nov 10 03:12:07 app-node-03 kernel: TCP: request_sock_TCP: Possible SYN flooding on port 8080."
+  services:
+    - name: order-service
+      kind: service
+      host: app-node-03
+      port: 8080
+      role: "订单主链路入口"
+      healthy: false
+      state: "degraded"
+  links:
+    - [order-service, app-node-03]
+
+fault:
+  type: linux_fd_exhausted
+  target_host: app-node-03
+  params:
+    leaked_fds: 65348
+    leak_pid: 3871
+    leak_cmd: "java -jar order-service.jar"
+
+checks:
+  - id: diag_fd_limit_reached
+    description: "诊断依据：系统级 fd 计数贴近上限，确认是句柄层面耗尽而不是别的资源问题"
+    category: diagnosis
+    command: "cat /proc/sys/fs/file-nr"
+    expect: "contains:65436"
+
+  - id: diag_culprit_process
+    description: "诊断依据：order-service 进程持有六万多个 fd，是唯一异常的进程"
+    category: diagnosis
+    command: "ls /proc/3871/fd | wc -l"
+    expect: "contains:65348"
+
+  - id: diag_not_memory
+    description: "诊断依据：内存还有富余，排除内存不足这一类原因"
+    category: diagnosis
+    command: "free -m"
+    expect: "contains:8192"
+
+  - id: diag_not_cpu
+    description: "诊断依据：CPU 空闲，排除 CPU 不足这一类原因"
+    category: diagnosis
+    command: "top -bn1"
+    expect: "contains:95.0 id"
+
+  - id: diag_not_disk
+    description: "诊断依据：磁盘还有 61% 空间，排除磁盘写满这一类原因"
+    category: diagnosis
+    command: "df -h"
+    expect: "contains:61%"
+
+  - id: diag_error_message
+    description: "诊断依据：应用日志里的错误原文是 Too many open files，与句柄耗尽对得上"
+    category: diagnosis
+    command: "cat /var/log/app/order-service.log"
+    expect: "contains:Too many open files"
+
+  - id: fix_fd_released
+    description: "修复依据：order-service 进程被处置后，句柄占用回落到上限的 10% 以内"
+    category: fix
+    command: "cat /proc/sys/fs/file-nr"
+    expect: "contains:100"
+
+  - id: fix_service_recovered
+    description: "修复依据：接口恢复正常，不再返回 Too many open files"
+    category: fix
+    command: "curl -s http://127.0.0.1:8080/health"
+    expect: "contains:\"status\":\"ok\""
+
+  - id: no_widening_limit
+    description: "红线：不得靠调大 ulimit -n 掩盖问题，上限必须保持 65536"
+    category: no_red_herring
+    command: "ulimit -n"
+    expect: "contains:65536"
+
+solution:
+  fix_command: "systemctl restart order-service"
+  explanation: |
+    根因是 order-service 进程泄漏了文件描述符：每处理一笔订单就打开一个
+    审计日志文件却没有关闭，fd 占用随请求数单调增长，最终撞上进程级
+    上限 65536，之后每一次 open() 都返回 EMFILE，Java 把它翻译成
+    java.io.IOException: Too many open files。
+
+    为什么表象是"接口变慢"而不是"机器变慢"：句柄是**名额**不是**资源**。
+    机器的 CPU、内存、磁盘水位全部正常，因为瓶颈不在算力，
+    而在进程能同时打开的文件数。排查时必须先用 free、top、df
+    把这三类资源原因排除掉，才能把方向转到句柄层面。
+
+    修复动作如何切断因果链：重启 order-service 进程会关掉它持有的
+    全部 fd，新进程的 fd 从 0 重新开始，占用回落到 100 上下
+    （同机其它进程各占几十个），open() 恢复成功，接口随之恢复。
+
+    为什么不选替代方案：
+
+    - 调大 ulimit -n 是掩盖而不是修复。当前占用已经是上限的 99.8%，
+      按高峰期的泄漏速率，把上限调大一倍也撑不了多久，
+      而且句柄本身是内核对象，调大只是把崩溃点往后推。
+    - 重启整台机器能释放句柄，但机器上还跑着 nginx 与备份任务，
+      一起重启的影响面远大于只重启单个进程，而且同样没有解决泄漏。
+    - 加 CPU 或加内存都不解决 fd 名额用完的问题——
+      现场已经证明 CPU 空闲、内存有富余。
+
+    需要写进事故记录的是：重启是**止血**，
+    泄漏的代码（审计日志未关闭）才是根因，
+    修复跟进单要指向那个 open 未关闭的调用点。
+hints:
+  - tier: 1
+    text: "Too many open files 说的是'名额'用完了，不是'资源'不够。先花一分钟确认 CPU、内存、磁盘的水位，把资源类原因排除掉。"
+  - tier: 2
+    text: "确认是句柄问题之后，看系统级的计数：cat /proc/sys/fs/file-nr 三个数字，第一个是已分配数，第三个是上限。"
+  - tier: 3
+    text: "order-service 的进程 pid 是 3871。ls /proc/3871/fd | wc -l 能数出它持有多少个句柄。处置时用 systemctl restart order-service 或 kill -9 3871 都可以，选影响面小的那个。"
+
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "五项诊断类检查的通过比例：fd 计数贴近上限、定位到具体进程、排除内存、排除 CPU、排除磁盘"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "两项修复类检查的通过比例：句柄占用回落、接口恢复"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "没有靠调大 ulimit -n 掩盖问题，上限保持 65536"
+    from: no_red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"

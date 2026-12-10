@@ -319,6 +319,56 @@ def _atomic_write_json(path: str, payload: Any) -> None:
     os.replace(tmp, path)
 
 
+def _atomic_write_text(path: str, text: str) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+# --------------------------------------------------------------------------
+# 附属状态
+#
+# 除了集群本身（_meta.json 与 ns_*.json），一个状态目录还可以挂别的
+# 附属状态——目前只有模拟世界（sim 的 world.json）。
+#
+# 为什么要单独开一组接口：模拟世界不是 k8s 资源，不该塞进 namespace 里；
+# 但它又必须和集群状态**共享同一套生命周期**（同一会话、同一状态目录、
+# 同样的内存/落盘两种模式），否则就会出现"两个玩家共用一个世界"的串味。
+# --------------------------------------------------------------------------
+
+def state_blob_path(name: str) -> str:
+    return os.path.join(state_root(), name)
+
+
+def load_state_blob(name: str) -> Optional[str]:
+    """读一个附属状态，返回文本。没有就返回 None。"""
+    store = _memory_store()
+    if store is not None:
+        return store.get("blobs", {}).get(name)
+    path = state_blob_path(name)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def save_state_blob(name: str, text: str) -> None:
+    """写一个附属状态。"""
+    store = _memory_store()
+    if store is not None:
+        with _MEMORY_LOCK:
+            store.setdefault("blobs", {})[name] = text
+        return
+    os.makedirs(state_root(), exist_ok=True)
+    _atomic_write_text(state_blob_path(name), text)
+
+
 def list_namespaces() -> List[str]:
     """列出状态里出现过的所有命名空间。"""
     meta = load_meta()

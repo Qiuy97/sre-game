@@ -1047,6 +1047,37 @@ def _as_str_list(value: Any) -> List[str]:
     raise EngineError("期望字符串列表，实际得到：%r" % (value,))
 
 
+def is_sim_level(level: Any) -> bool:
+    """这一关是不是非 k8s 技术栈的关卡。
+
+    非 k8s 的关卡（stack: linux / mysql / redis / kafka / jvm / net）
+    没有 Kubernetes 集群，模拟世界在 tools/sim 里。
+    判定依据是关卡 YAML 顶层��� stack 字段，不填就是 k8s 关卡。
+    """
+    raw = getattr(level, "raw", {}) or {}
+    return str(raw.get("stack") or "k8s").strip().lower() != "k8s"
+
+
+def _is_sim_fault_type(fault_type: str) -> bool:
+    """这个故障类型是不是非 k8s 技术栈自己注册的。
+
+    非 k8s 的故障类型（linux_io_wait、mysql_lock_wait……）由
+    tools/sim/faults.py 的注册表管理，不在 engine 的静态列表里。
+    这里按需导入 sim 包查询——查不到就当不是，
+    这样 engine 仍然不硬依赖 sim。
+    """
+    if not fault_type:
+        return False
+    try:
+        import sim
+    except Exception:
+        return False
+    try:
+        return fault_type in sim.known_fault_types()
+    except Exception:  # pragma: no cover - sim 包有问题时不该挡住 k8s 关卡
+        return False
+
+
 def _known_fault_types() -> Tuple[str, ...]:
     """返回模拟器支持的故障类型集合。
 
@@ -1163,7 +1194,7 @@ def _parse_level_uncached(path: str) -> Level:
         raise EngineError("关卡 %s 的 fault.type 不能为空" % level_id)
     # 故障类型必须是模拟器认识的类型，否则关卡加载了也跑不出正确现象
     known_types = _known_fault_types()
-    if fault_type not in known_types:
+    if fault_type not in known_types and not _is_sim_fault_type(fault_type):
         raise EngineError(
             "关卡 %s 的 fault.type=%r 不是已知故障类型。可用类型：%s"
             % (level_id, fault_type, "、".join(sorted(known_types)))
