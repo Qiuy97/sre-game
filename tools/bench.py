@@ -105,8 +105,19 @@ def collect_server(n: int) -> Dict[str, Any]:
     import deep_content
     import cluster_view
     import fakek8s
-    import cache
     import server
+
+    # 缓存层是后加的。为了让**同一份基准脚本**能跑优化前与优化后两个版本
+    # （这样前后对比是同口径的），这里按"服务端有没有缓存层"来分支。
+    # 判据用服务端自己的接口是否存在——不能用"cache 模块能不能 import"，
+    # 因为优化前的工作区里可能残留着新模块，那样会量到错的路径。
+    optimized = hasattr(server, "_level_fingerprint")
+    try:
+        import cache
+    except ImportError:  # pragma: no cover - 优化前的版本没有这个模块
+        cache = None
+    if not optimized:
+        cache = None
 
     results: Dict[str, Dict[str, Any]] = {}
     print("主指标：服务端处理耗时（不含网络）")
@@ -121,9 +132,13 @@ def collect_server(n: int) -> Dict[str, Any]:
 
     def level_case(level: Any):
         def fn() -> None:
-            cache.json_bytes("level:%s" % level.id,
-                             server._level_fingerprint(level),
-                             lambda: deep_content.deep_briefing(level))
+            if optimized:
+                cache.json_bytes("level:%s" % level.id,
+                                 server._level_fingerprint(level),
+                                 lambda: deep_content.deep_briefing(level))
+            else:
+                # 优化前：每次都重新解析关卡、重新构造深度内容
+                deep_content.deep_briefing(level)
         return fn
 
     measure("GET /api/level?id=L01", level_case(lv01), n, results)
@@ -131,15 +146,23 @@ def collect_server(n: int) -> Dict[str, Any]:
 
     # ---- 关卡列表 ----
     def levels_payload() -> None:
-        cache.json_bytes("levels", server._levels_fingerprint(),
-                         lambda: {"levels": server._level_list()})
+        if optimized:
+            cache.json_bytes("levels", server._levels_fingerprint(),
+                             lambda: {"levels": server._level_list()})
+        else:
+            json.dumps({"levels": server._level_list()}, ensure_ascii=False)
 
     measure("GET /api/levels", levels_payload, n, results)
 
     # ---- 静态资源：查缓存（命中时零读盘零压缩） ----
     static_path = os.path.join(ROOT, "web", "static", "app.js")
-    measure("static /static/app.js",
-            lambda: cache.file_entry(static_path), n, results)
+    if optimized:
+        measure("static /static/app.js",
+                lambda: cache.file_entry(static_path), n, results)
+    else:
+        import gzip
+        measure("static /static/app.js",
+                lambda: gzip.compress(open(static_path, "rb").read()), n, results)
 
     # ---- 会话：搭集群 ----
     #
@@ -157,7 +180,8 @@ def collect_server(n: int) -> Dict[str, Any]:
 
     # 留下一个会话，用来量"执行动作"与"集群总览"
     live = server.GameSession("L01")
-    fakek8s.use_state_dir(live.state_dir)
+    if hasattr(fakek8s, "use_state_dir"):
+        fakek8s.use_state_dir(live.state_dir)
 
     # ---- 执行一条命令 ----
     runner = game_runner()
