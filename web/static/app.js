@@ -35,6 +35,7 @@ const state = {
   lastLevel: '',
   run: null,
   sound: false,
+  gloss: true,
   comboBest: 0,
 };
 
@@ -291,6 +292,151 @@ function startDutyClock() {
   };
   tick();
   setInterval(tick, 1000);
+}
+
+
+/* ---------------- 命令释义：把咒语翻译成人话 ---------------- */
+
+const K8S_VERB = {
+  get: ['列表查看', '只读'], describe: ['看单对象详情', '只读'], logs: ['看容器日志', '只读'],
+  top: ['看资源用量', '只读'], exec: ['进容器里执行命令', '会改'], apply: ['提交声明式清单', '会改'],
+  set: ['改对象局部字段', '会改'], patch: ['给对象打补丁', '会改'], scale: ['改副本数', '会改'],
+  rollout: ['推进或回退发布', '会改'], delete: ['删除对象', '会改'], edit: ['打开编辑', '会改'],
+};
+const K8S_OBJ = {
+  pod: 'Pod（最小调度单位）', pods: 'Pod（最小调度单位）',
+  deployment: 'Deployment（管副本数与版本）', deploy: 'Deployment（管副本数与版本）',
+  service: 'Service（稳定访问入口）', svc: 'Service（稳定访问入口）',
+  endpoints: 'endpoints（Service 选中的后端地址）', ep: 'endpoints（Service 选中的后端地址）',
+  events: 'events（集群动作记录）', event: 'events（集群动作记录）',
+  node: '节点（执行机器）', nodes: '节点（执行机器）',
+  configmap: 'ConfigMap（配置对象）', cm: 'ConfigMap（配置对象）',
+  secret: 'Secret（敏感配置）', quota: 'ResourceQuota（命名空间配额）',
+  resourcequota: 'ResourceQuota（命名空间配额）', pvc: 'PVC（存储声明）',
+  ingress: 'Ingress（外部入口）', networkpolicy: 'NetworkPolicy（网络策略）',
+  hpa: 'HPA（自动扩缩）', pdb: 'PDB（驱逐预算）', lease: 'Lease（选主租约）',
+  rs: 'ReplicaSet（副本集）', replicaset: 'ReplicaSet（副本集）',
+  statefulset: 'StatefulSet（有状态副本）', sts: 'StatefulSet（有状态副本）',
+  daemonset: 'DaemonSet（每节点一份）', ds: 'DaemonSet（每节点一份）',
+  job: 'Job（一次性任务）', cronjob: 'CronJob（定时任务）',
+};
+const K8S_FLAG = {
+  '-n': '指定命名空间（对象住的房间）', '--namespace': '指定命名空间（对象住的房间）',
+  '-l': '按标签筛选', '--selector': '按标签筛选', '-o': '指定输出格式',
+  '--show-labels': '把标签列显示出来', '--previous': '看上一个已死实例',
+  '--tail': '只看最后 N 行', '-A': '所有命名空间', '--all-namespaces': '所有命名空间',
+  '--sort-by': '按字段排序', '-w': '持续观察变化', '--no-headers': '不要表头',
+};
+const ALIYUN_PRODUCT = {
+  ecs: '云服务器 ECS', vpc: '专有网络 VPC', slb: '负载均衡 SLB', rds: '云数据库 RDS',
+  ess: '弹性伸缩 ESS', oss: '对象存储 OSS', cs: '容器服务 ACK', cdn: '内容分发 CDN',
+  bssopenapi: '账单 BSS', bss: '账单 BSS',
+};
+const LINUX_CMD = {
+  top: ['看整体负载与 CPU', '只读'], free: ['看内存水位', '只读'], df: ['看文件系统水位', '只读'],
+  du: ['看目录占用', '只读'], vmstat: ['看运行队列与 IO 等待', '只读'], iostat: ['看磁盘 IO 饱和', '只读'],
+  mpstat: ['看各核 CPU', '只读'], ss: ['看连接与监听', '只读'], netstat: ['看连接与监听', '只读'],
+  ps: ['看进程', '只读'], dmesg: ['看内核记录', '只读'], journalctl: ['看服务日志', '只读'],
+  cat: ['看文件内容', '只读'], ls: ['列目录', '只读'], grep: ['搜匹配行', '只读'],
+  curl: ['发 HTTP 请求', '只读'], ping: ['测连通与丢包', '只读'], dig: ['查 DNS 解析', '只读'],
+  nslookup: ['查 DNS 解析', '只读'], openssl: ['看证书与握手', '只读'], lsof: ['看进程打开的文件', '只读'],
+  systemctl: ['服务电源与自启', '会改'], kill: ['杀进程', '会改'], rm: ['删文件', '会改'],
+  truncate: ['清空文件', '会改'], sysctl: ['改内核参数', '会改'], ulimit: ['看/改进程上限', '会改'],
+};
+
+function explainCommand(cmd) {
+  const c = String(cmd || '').trim();
+  const parts = c.split(/\s+/);
+  const tokens = [];
+  let summary = '';
+  if (parts[0] === 'kubectl' || parts[0] === 'k') {
+    const verb = parts[1] || '';
+    const v = K8S_VERB[verb];
+    const SUB = { 'set env': '改环境变量', 'set image': '改镜像', 'set resources': '改资源声明',
+                  'rollout undo': '回滚到上一版本', 'rollout status': '看发布推进', 'rollout restart': '滚动重启' };
+    const subkey = verb + ' ' + (parts[2] || '');
+    const obj = SUB[subkey] ? (parts[3] || '') : (parts[2] || '');
+    const o = K8S_OBJ[obj.toLowerCase()];
+    const name = (parts[3] && !parts[3].startsWith('-')) ? parts[3] : '';
+    const ns = (c.match(/-n\s+(\S+)/) || [])[1] || '';
+    if (v) {
+      const act = SUB[subkey] || v[0];
+      const name2 = SUB[subkey] ? (parts[4] && !parts[4].startsWith('-') ? parts[4] : '') : name;
+      summary = v[1] + '：' + act + (o ? '，对象是 ' + o : '') + (name2 ? '「' + name2 + '」' : '') +
+        (ns ? '；-n ' + ns + ' 指定命名空间' : '');
+      tokens.push([parts[0], '客户端命令'], [SUB[subkey] ? subkey : verb, act + '（' + v[1] + '）']);
+      if (obj) tokens.push([obj, o || '对象类型']);
+      if (name2) tokens.push([name2, '对象名字']);
+    } else {
+      summary = 'kubectl 命令：' + verb;
+      tokens.push([parts[0], '客户端命令'], [verb, '子命令']);
+    }
+    for (const m of c.matchAll(/(-{1,2}[a-zA-Z-]+)/g)) {
+      const f = K8S_FLAG[m[1]];
+      if (f) tokens.push([m[1], f]);
+    }
+  } else if (parts[0] === 'aliyun') {
+    const prod = parts[1] || '';
+    const action = parts[2] || '';
+    const pname = ALIYUN_PRODUCT[prod] || prod;
+    let kind = '会改';
+    let act = action;
+    if (/^Describe/.test(action)) { kind = '只读'; act = '查看'; }
+    else if (/^(Create|Run)/.test(action)) { act = '创建（花钱）'; }
+    else if (/^(Modify|Set|Associate)/.test(action)) { act = '修改'; }
+    else if (/^Authorize/.test(action)) { act = '加放行规则'; }
+    else if (/^Revoke/.test(action)) { act = '回收规则'; }
+    else if (/^Add/.test(action)) { act = '添加'; }
+    else if (/^Remove/.test(action)) { act = '移除'; }
+    else if (/^(Start|Stop|Reboot)/.test(action)) { act = '实例电源操作'; }
+    summary = kind + '：' + pname + ' 的 ' + act + ' 操作（' + action + '）';
+    tokens.push([parts[0], '阿里云 CLI'], [prod, pname], [action, act + '（' + kind + '）']);
+    for (const m of c.matchAll(/--([A-Za-z.]+)/g)) tokens.push(['--' + m[1], '参数']);
+  } else if (LINUX_CMD[parts[0]]) {
+    const v = LINUX_CMD[parts[0]];
+    summary = v[1] + '：' + v[0];
+    tokens.push([parts[0], v[0] + '（' + v[1] + '）']);
+    if (parts[0] === 'systemctl' && parts[1]) tokens.push([parts[1], '服务操作'], [parts[2] || '', '服务名']);
+    if (parts[0] === 'df' && c.includes('-i')) tokens.push(['-i', '看 inode 而非块']);
+    if (parts[0] === 'du') tokens.push([parts.slice(1).join(' '), '目标路径']);
+  } else if (parts[0] === 'mysql') {
+    const inner = c.replace(/^mysql\s*(-e\s*)?['"]?/, '').replace(/['"]$/, '');
+    const up = inner.toUpperCase();
+    if (up.includes('PROCESSLIST')) summary = '只读：看当前连接与事务（Time 列是排队秒数）';
+    else if (up.includes('INNODB STATUS')) summary = '只读：看锁等待与事务详情';
+    else if (up.includes('GLOBAL STATUS')) summary = '只读：看累计计数器';
+    else if (up.includes('VARIABLES')) summary = '只读：看配置项';
+    else if (up.startsWith('KILL')) summary = '会改：断开指定连接';
+    else if (up.startsWith('EXPLAIN')) summary = '只读：看 SQL 执行计划';
+    else summary = 'SQL：' + inner.slice(0, 40);
+    tokens.push(['mysql', '数据库客户端'], [inner.slice(0, 30), 'SQL 语句']);
+  } else {
+    summary = c.slice(0, 60);
+    tokens.push([parts[0], '命令']);
+  }
+  return { summary: summary, tokens: tokens };
+}
+
+function glossLine(cmd, cls) {
+  const g = explainCommand(cmd);
+  const wrap = el('span', cls || 'means');
+  const head = el('span', 'means-head', '释义：' + g.summary);
+  wrap.appendChild(head);
+  const tok = el('span', 'tokens');
+  tok.hidden = true;
+  for (const [t, m] of g.tokens) {
+    if (!t) continue;
+    const chip = el('span', 'tok');
+    chip.appendChild(el('b', null, t));
+    chip.appendChild(document.createTextNode(' ' + m));
+    tok.appendChild(chip);
+  }
+  wrap.appendChild(tok);
+  head.addEventListener('click', (e) => {
+    e.stopPropagation();
+    tok.hidden = !tok.hidden;
+  });
+  return wrap;
 }
 
 /* ---------------- 游戏层：代价与手感（判定引擎之外） ---------------- */
@@ -720,6 +866,7 @@ function renderStep() {
     const btn = el('button', 'choice');
     btn.appendChild(el('span', 'choice-mark'));
     btn.appendChild(el('span', 'choice-cmd', c.label || c.command));
+    btn.appendChild(glossLine(c.command));
     btn.addEventListener('click', () => doAction(btn, c.command, cur));
     box.appendChild(btn);
   }
@@ -954,6 +1101,9 @@ function appendTerminal(command, out) {
   const cmd = el('div', 'cmd-line');
   cmd.textContent = '$ ' + command;
   pre.appendChild(cmd);
+  const gm = el('div', 'cmd-means');
+  gm.textContent = '└ ' + explainCommand(command).summary;
+  pre.appendChild(gm);
   const body = (out.stdout || '') + (out.stderr || '');
   if (!body.trim()) {
     pre.appendChild(el('div', 'empty', '（无输出）'));
@@ -1209,6 +1359,16 @@ $('btnInbox').addEventListener('click', () => {
 
 try { state.sound = localStorage.getItem('kq-sound') === '1'; } catch (e) { state.sound = false; }
 $('btnSound').textContent = state.sound ? '音效 开' : '音效 关';
+try { state.gloss = localStorage.getItem('kq-gloss') !== '0'; } catch (e) { state.gloss = true; }
+document.body.classList.toggle('no-gloss', !state.gloss);
+$('btnGloss').textContent = state.gloss ? '释义 开' : '释义 关';
+$('btnGloss').addEventListener('click', () => {
+  state.gloss = !state.gloss;
+  document.body.classList.toggle('no-gloss', !state.gloss);
+  $('btnGloss').textContent = state.gloss ? '释义 开' : '释义 关';
+  try { localStorage.setItem('kq-gloss', state.gloss ? '1' : '0'); } catch (e) { /* 忽略 */ }
+});
+
 $('btnSound').addEventListener('click', () => {
   state.sound = !state.sound;
   $('btnSound').textContent = state.sound ? '音效 开' : '音效 关';

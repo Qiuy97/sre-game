@@ -4224,3 +4224,29 @@ topics:
     answer: 先分清空间与性能：df -h 看 guest 空间，DescribeDisks 看 PL 与 IOPS 上限。空间不满而 IOPS 触顶（guest iostat %util 高、await
       高）是 PL 性能上限问题，ModifyDiskSpec 在线提 PL 即可，无需换机；空间满则清理或扩容，扩容后 guest 内 growpart+resize2fs 扩文件系统。任何破坏性操作前先打快照。PL
       决定性能、容量决定空间，两者判据与处置都不同。
+- id: zero-command-grammar
+  group: 零基础入门
+  title: 命令怎么读：动词 + 对象 + 名字 + 房间
+  levels:
+  - Z01
+  - Z02
+  - L01
+  what: kubectl 命令是四段式：动词（get/describe/logs/apply/patch…）决定做什么与只读还是会改；对象类型（pod/deployment/service/endpoints…）决定看哪类资源；名字决定看哪一个；-n
+    命名空间决定在哪个房间找。例如 kubectl describe deployment checkout-service -n ecommerce-prod 读作：只读地查看 ecommerce-prod
+    房间里名为 checkout-service 的 Deployment 的详情。aliyun 命令是三段式：产品（ecs/vpc/slb/rds…）+ 动作（Describe 查看/Create
+    创建/Modify 修改）+ 参数；Linux 命令则是一个动词加目标路径或参数。
+  why: 把命令拆成四段后，陌生命令也能读出意图：先认动词定只读/会改（决定敢不敢敲），再认对象定看哪一层（Pod 层/控制器层/入口层/周边），名字与房间只是定位。排查时选候选动作本质是选「动词+对象」的组合：get
+    pods 看现象、describe pod 看死因、get endpoints 看流量路径、get events 看集群动作。认得组合就认得排查路径，不需要背整条命令。
+  failure_signs:
+  - 把 describe 当修改命令不敢敲，或把 apply 当只读命令乱敲
+  - 对象类型认错：查 Service 无流量却去 describe pod
+  - 漏 -n 命名空间在 default 房间找对象报 NotFound
+  diagnostics:
+  - kubectl explain <对象>.<字段>：逐层查字段语义
+  - kubectl api-resources：看集群有哪些对象类型与缩写
+  - 游戏内候选动作下的「释义」行与逐段拆解：动词/对象/名字/房间对照
+  interview:
+  - question: kubectl get pods 和 kubectl describe pod 的区别？什么时候用哪个？
+    answer: get 是列表动词，输出多个对象的表格摘要（READY/STATUS/RESTARTS 等固定列），用于快速定大类与比较；describe 是详情动词，输出单对象的 spec 与
+      status 翻译字段加 Events，用于定成因（退出码、探针、环境变量、事件）。排查顺序是先 get 定大类再 describe 定死因；表格没有的字段只在 describe 或 -o yaml
+      里，get 看不到不等于不存在。两者都只读，会改的是 apply/patch/set/scale/delete。
