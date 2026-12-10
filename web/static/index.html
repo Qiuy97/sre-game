@@ -12,6 +12,7 @@
 <header class="topbar">
   <span class="wordmark">值班<span class="wm-en">ON CALL</span></span>
   <span class="topbar-sub">SRE 故障排查实战训练</span>
+  <span class="nav-level" id="navLevel">未认领事故</span>
   <nav class="steps-nav" id="stepsNav">
     <span class="nav-step" data-nav="knowledge">知识库</span>
     <span class="nav-arrow">›</span>
@@ -60,16 +61,18 @@
         <div class="incident-card" id="incidentCard"></div>
         <div class="panel pager-panel" id="pagerPanel"></div>
         <div class="panel theory-panel">
-          <h2 class="panel-title">这次要搞懂的原理</h2>
-          <div class="concept-line" id="conceptLine"></div>
-          <div class="rich" id="theoryText"></div>
+          <div class="theory-main">
+            <h2 class="panel-title">这次要搞懂的原理</h2>
+            <div class="concept-line" id="conceptLine"></div>
+            <div class="rich" id="theoryText"></div>
+          </div>
+          <div class="theory-side" id="toolsPanel"></div>
         </div>
         <div class="panel" id="archPanel"></div>
         <div class="panel" id="conceptPanel"></div>
         <div class="panel" id="criteriaTablePanel"></div>
         <div class="panel" id="exclusionPanel"></div>
         <div class="panel" id="evidencePanel"></div>
-        <div class="panel" id="toolsPanel"></div>
       </div>
       <aside class="brief-side">
         <div class="panel side-panel" id="impactPanel"></div>

@@ -206,7 +206,7 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .impact { font-size: 13px; line-height: 1.8; color: var(--text); background: var(--raised); border: 1px solid var(--line); padding: 8px 12px; }
 .concept-line { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
 .concept-tag { font-size: 11px; color: var(--p2); border: 1px solid var(--line); background: var(--raised); padding: 1px 8px; }
-.rich { max-width: 860px; font-size: 15px; line-height: 1.85; }
+.rich { max-width: none; font-size: 16px; line-height: 1.9; }
 .rich p { margin: 0 0 14px; }
 .rich ul { margin: 0 0 14px; padding-left: 22px; }
 .rich li { margin-bottom: 6px; }
@@ -369,7 +369,12 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .know-card-meta { font-size: 11px; color: var(--faint); margin-top: 3px; }
 .know-note { font-size: 13px; color: var(--dim); padding: 12px 0; }
 .topic { max-width: 1000px; }
-.topic-wrap { display: grid; grid-template-columns: minmax(0,1fr) 360px; gap: 14px; align-items: start; max-width: 1500px; }
+.topic-wrap { display: grid; grid-template-columns: minmax(0,1fr) 360px; gap: 14px; align-items: start; }
+.topic-left { padding: 22px 26px; }
+.theory-panel { display: grid; grid-template-columns: minmax(0,1fr) 320px; gap: 18px; }
+.theory-side { border-left: 1px solid var(--line); padding-left: 18px; }
+.theory-side .tool-list { padding-left: 18px; }
+@media (max-width: 1100px) { .theory-panel { grid-template-columns: 1fr; } .theory-side { border-left: 0; padding-left: 0; border-top: 1px solid var(--line); padding-top: 12px; } }
 .topic-side { display: flex; flex-direction: column; gap: 0; }
 .topic-side .topic-qa { background: var(--raised); }
 @media (max-width: 1100px) { .topic-wrap { grid-template-columns: 1fr; } }
@@ -449,3 +454,13 @@ body.no-gloss .means, body.no-gloss .cmd-means { display: none; }
 
 .nav-level { font-family: var(--mono); font-size: 12px; color: var(--p2); border: 1px solid var(--line); background: var(--raised); padding: 2px 9px; white-space: nowrap; }
 .nav-level.idle { color: var(--faint); }
+
+/* 宽屏双栏排版：吃满宽度的同时保持单列阅读行宽舒适 */
+@media (min-width: 1600px) {
+  .topic { max-width: none; columns: 2; column-gap: 36px; }
+  .topic-title, .topic-group { column-span: all; }
+  .topic-sec { break-inside: avoid; }
+  .rich { columns: 2; column-gap: 36px; }
+  .rich h3 { column-span: all; }
+  .rich p, .rich ul { break-inside: avoid; }
+}

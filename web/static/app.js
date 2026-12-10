@@ -762,7 +762,7 @@ async function openBrief(levelId) {
 
   const tp = $('toolsPanel');
   tp.innerHTML = '';
-  tp.appendChild(el('h2', 'panel-title', '这一关你会用到的命令'));
+  tp.appendChild(el('h3', 'side-title', '这一关你会用到的命令'));
   const tl = el('ul', 'tool-list');
   for (const t of (b.tools_intro || [])) tl.appendChild(el('li', null, t));
   tp.appendChild(tl);
@@ -1781,7 +1781,9 @@ async function openTopic(topicId) {
   }
   // 双栏：左栏阅读（舒适行宽），右栏短内容（面试问法/相关关卡），吃满宽屏
   const wrap = el('div', 'topic-wrap');
-  wrap.appendChild(art);
+  const leftPanel = el('div', 'panel topic-left');
+  leftPanel.appendChild(art);
+  wrap.appendChild(leftPanel);
   const side = el('div', 'topic-side');
   if (t.interview && t.interview.length) {
     const panel = el('div', 'panel side-panel');
