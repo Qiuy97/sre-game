@@ -1779,30 +1779,41 @@ async function openTopic(topicId) {
     sec.appendChild(ul);
     art.appendChild(sec);
   }
+  // 双栏：左栏阅读（舒适行宽），右栏短内容（面试问法/相关关卡），吃满宽屏
+  const wrap = el('div', 'topic-wrap');
+  wrap.appendChild(art);
+  const side = el('div', 'topic-side');
   if (t.interview && t.interview.length) {
-    const sec = el('section', 'topic-sec');
-    sec.appendChild(el('h2', 'topic-sec-title', '面试怎么问'));
+    const panel = el('div', 'panel side-panel');
+    panel.appendChild(el('h3', 'side-title', '面试怎么问'));
     for (const qa of t.interview) {
       const box = el('div', 'topic-qa');
       box.appendChild(el('div', 'topic-q', qa.question || ''));
       if (qa.answer) box.appendChild(el('div', 'topic-a', qa.answer));
-      sec.appendChild(box);
+      panel.appendChild(box);
     }
-    art.appendChild(sec);
+    side.appendChild(panel);
   }
   if (t.levels && t.levels.length) {
-    const sec = el('section', 'topic-sec');
-    sec.appendChild(el('h2', 'topic-sec-title', '相关关卡'));
+    const panel = el('div', 'panel side-panel');
+    panel.appendChild(el('h3', 'side-title', '相关关卡'));
     const links = el('div', 'topic-levels');
     for (const lid of t.levels) {
       const b = el('button', 'topic-level', lid);
       b.addEventListener('click', () => openBrief(lid));
       links.appendChild(b);
     }
-    sec.appendChild(links);
-    art.appendChild(sec);
+    panel.appendChild(links);
+    side.appendChild(panel);
   }
-  body.appendChild(art);
+  const diagPanel = el('div', 'panel side-panel');
+  diagPanel.appendChild(el('h3', 'side-title', '排查判据速览'));
+  const dul = el('ul', 'criteria-list');
+  for (const dline of (t.diagnostics || [])) dul.appendChild(el('li', null, dline));
+  diagPanel.appendChild(dul);
+  side.appendChild(diagPanel);
+  wrap.appendChild(side);
+  body.appendChild(wrap);
 }
 
 $('knowSearch').addEventListener('input', async (ev) => {
