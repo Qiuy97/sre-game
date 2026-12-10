@@ -1,0 +1,386 @@
+id: L21
+title: "load average 17.8 但 CPU 只有 9%：磁盘被写爆了"
+act: 5
+difficulty: 3
+stack: linux
+concept: "load average 高只说明有任务在排队，不说明 CPU 不够；排队到底是在等算力还是在等磁盘，要用 vmstat 与 mpstat 里 us 和 wa 这两个数对照着看"
+concepts:
+  - "load average 统计的是可运行任务加上不可中断任务的队列长度，它不区分是在等 CPU 还是等 IO"
+  - "vmstat 与 mpstat 里的 us+sy 是算力消耗，wa 是等待 IO 的时间；两者一起看才敢下结论"
+  - "iostat 的 %util 接近 100 且 await 很大，是磁盘饱和的判据，它和磁盘写满是两回事"
+  - "top 只显示 CPU 谁在用，不显示谁在写盘；指认写盘的元凶要靠 iotop"
+tags:
+  - "linux"
+  - "IO wait"
+  - "load average"
+  - "iostat"
+  - "排除法"
+  - "act5"
+
+red_herring_commands:
+  - "systemctl restart search-service"
+  - "kill -9 2103"
+  - "sysctl -w vm.swappiness=10"
+
+incident:
+  title: "搜索服务接口大面积超时，机器的 load average 却涨到了 17.8"
+  timeline:
+    - "T+00m  业务侧发现 search-service 的查询接口 P99 从 60ms 涨到 9s，超时率 12%"
+    - "T+05m  值班同学看监控，CPU 使用率只有 9%，判断不是算力问题，先按网络排查"
+    - "T+12m  ping 与 curl 都通，但接口仍然超时，怀疑是下游慢"
+    - "T+18m  监控上看到 load average 涨到 17.8，一度准备申请扩容 CPU"
+    - "T+24m  上机器看了一眼 top，CPU 确实很闲，但 load 一直下不来"
+    - "T+29m  SLA 剩余时间不多，需要在扩容之前先说清楚瓶颈到底在哪"
+  impact: "搜索接口超时率 12%，按每分钟 3400 次查询估算，30 分钟内约 12 万次查询失败；用户侧表现为「搜索结果一直转圈」，同时下单链路的商品检索依赖该接口，间接影响约 7.4% 的加购请求"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "uptime 显示 load average: 17.80, 16.40, 14.20，而 mpstat 里 %idle 高达 23%"
+    - "vmstat 里 us 只有 4、sy 只有 2，wa 却有 68，r 与 b 两列都不小"
+    - "iostat 里 sda 的 %util 是 99，await 高达 412.0 毫秒"
+    - "iotop 显示 python3 /opt/report/exporter.py 这个进程的 DISK WRITE 是 38.90 M/s，IO> 99.9%"
+    - "df -h 显示 /data 使用率 88%，还有 22G 空间，并不是磁盘写满"
+    - "应用日志里大量 upstream timed out，没有任何异常堆栈"
+  red_herrings:
+    - what: "CPU 不够，要扩容或者加 CPU"
+      why_wrong: "mpstat 里 %usr 只有 7.2、%sys 1.8，加起来不到 10%，%idle 还有 23%。load 高恰恰是因为任务在排队等磁盘，不是在等算力——加 CPU 只会让更多写请求一起挤在这块已经饱和的磁盘上，队列更长。"
+    - what: "内存不够，先清缓存"
+      why_wrong: "free -m 显示内存还有一万多兆可用，swap 完全没有使用。这一关的等待时间是 wa（等 IO），不是内存回收造成的。"
+    - what: "磁盘快满了，把日志清一清"
+      why_wrong: "df -h 显示 /data 使用率 88%，还剩 22G，写文件并没有报 No space left on device。磁盘写满的现场是写失败，这里是写变慢——iostat 的 %util 99 与 await 412ms 指向的是磁盘被打满，不是磁盘被写满。"
+    - what: "重启一下服务就好了"
+      why_wrong: "重启业务进程不改变磁盘的写入压力，写盘的导数任务还在跑，重启完几十秒又会回到现在的样子。真正的止血是停掉那个写盘的进程。"
+    - what: "调内核参数试试"
+      why_wrong: "vm.swappiness 控制的是内存与 swap 的取舍，与磁盘写入压力无关；调它不会让 %util 从 99 下来。这台机器的问题在写盘这一侧，不在内存这一侧。"
+
+briefing:
+  theory: |
+    这一关要拆掉一个几乎所有人都有的直觉：**load average 高 = CPU 不够**。
+
+    load average 统计的是"可运行任务数"加上"不可中断任务数"，
+    按 1 分钟、5 分钟、15 分钟三个窗口平均。它描述的是**队列长度**，
+    不是"CPU 有多忙"。任务在队列里排队，可能是在等 CPU，
+    也可能是在等磁盘——load 把这两种等待混在一起报。
+
+    所以第一个动作不是看 load，而是**看 load 是被什么撑起来的**。
+
+        vmstat 1 1
+
+    vmstat 的 CPU 段有五个数，判读这一关只需要其中两个：
+
+        us   用户态占用的时间
+        sy   内核态占用的时间
+        id   空闲时间
+        wa   等待 IO 的时间（iowait）
+
+    这一关的现场是：us 只有 4，sy 只有 2，wa 高达 68。
+    也就是说，七成的时间花在"等磁盘"上，CPU 大部分时间在发呆。
+    这就是 IO wait 的标准形态：**load 高 + CPU 空闲**。
+
+    mpstat 给的是同一件事的另一种看法，它把每一列都标了名字，
+    新手更容易读：
+
+        CPU    %usr   %nice   %sys %iowait    %irq %soft  %steal  %guest  %gnice   %idle
+        all     7.2     0.0    1.8    68.0     0.0   0.0     0.0     0.0     0.0    23.0
+
+    注意 %idle 只有 23，而不是 90 以上——这不矛盾：
+    空闲的百分比被 iowait 吃掉了。**%idle 低不等于 CPU 不够用**，
+    必须看它是被谁吃掉的。
+
+    确认了是 IO 等待之后，下一步是确认"哪块盘、是不是真的饱和"：
+
+        iostat -x 1 1
+
+    判读两列：
+
+        %util   设备繁忙时间占比，接近 100 就是饱和
+        await   一次 IO 请求的平均等待时间，毫秒
+
+    这一关的现场是 %util 99、await 412ms。await 这么大意味着
+    请求发出之后要排四百多毫秒才被磁盘处理——磁盘不是"忙"，
+    是"堵死了"。iostat 还能对照一眼：如果 %util 很高但 await 很小，
+    那磁盘是"忙但不堵"（比如顺序写大文件），处理方式不一样。
+
+    再往前一步：**谁在写盘**。top 只显示 CPU，磁盘写入不在里面。
+    这一关的元凶要用 iotop 才看得见：
+
+        iotop -b -n 1 -o
+
+    输出里每个进程的 DISK WRITE 和 IO> 两列就是答案。
+    这一关里一个 python 导数任务以接近 40M/s 的速度写盘，
+    IO> 99.9%——它一个人把整块盘的 IO 队列占满了。
+
+    最后要排除掉"磁盘写满"这个误判。df 显示使用率 88%，
+    还剩 22G，写文件并不会失败。磁盘写满的现场是 write 返回
+    ENOSPC（No space left on device），磁盘饱和的现场是
+    write 变慢但成功。两个症状完全不同，不要混。
+
+    这一关的判读链条是：
+
+        load 高 → us 低而 wa 高 → iostat %util 接近 100 且 await 很大
+        → iotop 指出写盘的那个进程 → 停掉它
+
+    五步缺一不可。只看 load 就扩容 CPU，是这一类故障里最贵的错误：
+    钱花了，故障一点没缓解。
+  mental_model: "load 高先问排在等什么：vmstat/mpstat 里 us 低而 wa 高就是等磁盘，接着用 iostat 确认 %util 接近 100 且 await 很大，最后用 iotop 找出写盘的那个进程，别用扩容 CPU 来处理 IO 等待。"
+  tools_intro:
+    - "uptime                        # load average"
+    - "vmstat                        # us/sy/id/wa 与运行队列"
+    - "mpstat                        # 带列名的 CPU 占比"
+    - "iostat                        # %util 与 await"
+    - "iotop                         # 谁在读写盘"
+    - "df -h                         # 磁盘水位（排除写满）"
+    - "free -m                       # 内存水位（排除内存）"
+    - "ps aux                        # 进程与 pid"
+  success_criteria:
+    - "能用 vmstat 或 mpstat 指出排队原因是 IO 等待而不是 CPU 不足，并说明 us 与 wa 各自的含义"
+    - "能用 iostat 的 %util 与 await 证明磁盘是饱和而不是写满，并用 df 排除写满"
+    - "能用 iotop 定位到具体是哪个进程在写盘，而不是笼统地说磁盘有问题"
+    - "处置时停掉的是写盘的进程，而不是重启业务进程或扩容 CPU"
+    - "处置后 load 与 iowait 回落到正常区间，接口超时消失"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: export_job_saturates_disk_io
+      type: linux_io_wait_saturation
+      description: "每晚的报表导数任务 python3 /opt/report/exporter.py 把整批结果拆成小文件写到 /data/reports，写盘速度接近 39M/s，把 sda 的 IO 队列占满；导数任务本身几乎不耗 CPU。"
+      applied_where: "host app-node-05 / process 4470"
+      expected_symptom: "load average 17.8 但 mpstat 的 %idle 还有 23%、us 只有 7.2；vmstat 的 wa 68；iostat 的 %util 99、await 412ms；iotop 里 4470 号进程的 DISK WRITE 38.90 M/s。"
+  initial_state: "app-node-05 是 16 核 32G 的应用节点，跑着 search-service（Java，pid 2103，监听 8081）与 nginx worker、node_exporter。导数任务 python3 /opt/report/exporter.py --batch 2026-11（pid 4470）在往 /data/reports 写小文件，磁盘使用率 88%、还剩 22G。机器 CPU 只用了 9%，但 load average 已经到 17.8。"
+
+environment:
+  hosts:
+    - name: app-node-05
+      role: application
+      os: "CentOS 7.9"
+      cpu_cores: 16
+      services: [search-service]
+      baseline:
+        load: [17.8, 16.4, 14.2]
+        cpu_used_pct: 9
+        iowait_pct: 68
+        mem_total_mb: 32768
+        mem_used_mb: 12288
+        swap_total_mb: 4096
+        swap_used_mb: 0
+        disk_total_gb: 200
+        disk_used_gb: 176
+        fd_limit: 65536
+        fd_used: 316
+        proc_limit: 32768
+        proc_count: 1180
+      processes:
+        - pid: 2103
+          user: app
+          cmd: "java -jar search-service.jar"
+          virt_mb: 8192
+          rss_mb: 4096
+          shr_mb: 512
+          cpu_pct: 6.0
+          mem_pct: 12.5
+          time: "02:41:03"
+          fds: 180
+          threads: 32
+        - pid: 3290
+          user: app
+          cmd: "nginx: worker process"
+          virt_mb: 512
+          rss_mb: 96
+          shr_mb: 32
+          cpu_pct: 1.0
+          mem_pct: 0.3
+          time: "00:03:11"
+          fds: 28
+          threads: 1
+        - pid: 3888
+          user: root
+          cmd: "node_exporter"
+          virt_mb: 256
+          rss_mb: 48
+          shr_mb: 16
+          cpu_pct: 0.5
+          mem_pct: 0.1
+          time: "00:00:22"
+          fds: 12
+          threads: 1
+      logs:
+        - "Dec  8 03:41:02 app-node-05 search-service[2103]: INFO  index rebuilt, segments=412"
+        - "Dec  8 03:41:38 app-node-05 search-service[2103]: WARN  upstream timed out after 3000ms, queryId=q82f1"
+        - "Dec  8 03:41:52 app-node-05 search-service[2103]: WARN  upstream timed out after 3000ms, queryId=q82f7"
+        - "Dec  8 03:42:10 app-node-05 search-service[2103]: WARN  upstream timed out after 3000ms, queryId=q82fb"
+  services:
+    - name: search-service
+      kind: service
+      host: app-node-05
+      port: 8081
+      role: "商品搜索入口"
+      healthy: false
+      state: "degraded"
+  links:
+    - [search-service, app-node-05]
+
+fault:
+  type: linux_io_wait_saturation
+  target_host: app-node-05
+  params:
+    writer_pid: 4470
+    writer_cmd: "python3 /opt/report/exporter.py --batch 2026-11"
+    writer_rate_mb: 38.9
+    iowait_pct: 68
+    cpu_used_pct: 9
+    io_util_pct: 99
+    await_ms: 412
+    load: [17.8, 16.4, 14.2]
+
+checks:
+  - id: diag_load_high
+    description: "诊断依据：load average 已经到 17.8，说明有任务在排队"
+    category: diagnosis
+    command: "uptime"
+    expect: "contains:17.80"
+
+  - id: diag_cpu_not_saturated
+    description: "诊断依据：%usr 只有 7.2、%sys 1.8，CPU 不是瓶颈——排除算力不足"
+    category: diagnosis
+    command: "mpstat"
+    expect: 'regex:all\s+7\.2\s+0\.0\s+1\.8\s+68\.0'
+
+  - id: diag_iowait_high
+    description: "诊断依据：vmstat 里 us 4、sy 2 而 wa 68，排队的原因是等 IO"
+    category: diagnosis
+    command: "vmstat"
+    expect: 'regex:\s4\s+2\s+23\s+68'
+
+  - id: diag_disk_saturated
+    description: "诊断依据：iostat 显示 %util 99、await 412ms，磁盘被打满"
+    category: diagnosis
+    command: "iostat"
+    expect:
+      - "contains:412.0"
+      - "contains:99"
+
+  - id: diag_writer_process
+    description: "诊断依据：iotop 指认出真正在写盘的是 4470 号导数任务"
+    category: diagnosis
+    command: "iotop"
+    expect: "contains:4470"
+
+  - id: diag_disk_not_full
+    description: "诊断依据：磁盘还有 22G 空间、不是写满，问题是 IO 饱和"
+    category: diagnosis
+    command: "df -h"
+    expect: "contains:88%"
+
+  - id: diag_app_timeout
+    description: "诊断依据：应用日志里是超时，不是异常堆栈，符合等待 IO 的表现"
+    category: diagnosis
+    command: "cat /var/log/app/search-service.log"
+    expect: "contains:upstream timed out"
+
+  - id: fix_writer_stopped
+    description: "修复依据：写盘的进程已经不在了，写入压力消失"
+    category: fix
+    command: "iotop"
+    expect: "not_contains:4470"
+
+  - id: fix_iowait_gone
+    description: "修复依据：iowait 回落到 2，等待队列排空"
+    category: fix
+    command: "vmstat"
+    expect: 'regex:\s3\s+1\s+92\s+2'
+
+  - id: fix_load_recovered
+    description: "修复依据：load average 回落到 1 以下的水平"
+    category: fix
+    command: "uptime"
+    expect: "contains:0.85"
+
+  - id: fix_service_recovered
+    description: "修复依据：接口恢复正常，不再超时"
+    category: fix
+    command: "curl -s http://127.0.0.1:8081/health"
+    expect: "contains:\"status\":\"ok\""
+
+  - id: no_restart_app
+    description: "红线：不得靠重启业务进程来掩盖 IO 等待，search-service 的进程必须还是原来那个"
+    category: no_red_herring
+    command: "ps"
+    expect: "contains:2103"
+
+  - id: no_sysctl_tuning
+    description: "红线：不得靠调内核参数掩盖，vm.swappiness 必须保持 60"
+    category: no_red_herring
+    command: "sysctl vm.swappiness"
+    expect: "contains:vm.swappiness = 60"
+
+solution:
+  fix_command: "kill -9 4470"
+  explanation: |
+    根因是每晚的报表导数任务 python3 /opt/report/exporter.py（pid 4470）。
+    它把整批导数结果拆成海量小文件写到 /data/reports，写入速度接近 39M/s，
+    把 sda 的 IO 队列占满。磁盘本身还有 22G 空间——问题不是磁盘被写满，
+    是磁盘被写**忙**了。
+
+    为什么表象是 load 高而 CPU 空闲：load average 统计的是排队任务数，
+    排队原因可以是等 CPU，也可以是等磁盘。这一关里 mpstat 显示
+    %usr 只有 7.2、%sys 1.8，vmstat 显示 wa 高达 68，
+    说明七成的时间在等磁盘。CPU 算力充足，任务却拿不到数据，
+    于是排队——load 就涨上去了。
+
+    修复动作如何切断因果链：停掉导数进程，写入压力消失，
+    iostat 的 %util 从 99 落回 7、await 从 412ms 落回 1ms，
+    iowait 从 68 降到 2，load average 随之回落到 0.85，
+    等待队列排空，接口随之恢复。
+
+    为什么不选替代方案：
+
+    - 扩容 CPU 对 IO 等待无效。现场已经证明 CPU 只用了 9%，
+      多加的算力只会让更多写请求一起挤在这块已经饱和的磁盘上。
+    - 重启 search-service 不改变磁盘的写入压力。导数任务还在跑，
+      重启完几十秒又会回到现在的样子，而且白白丢掉正在处理的请求。
+    - 清缓存与内存无关：free 显示还有一万多兆可用，swap 完全没动。
+    - 调 vm.swappiness 只影响内存与 swap 的取舍，与写入压力无关。
+
+    需要写进事故记录的是：停掉导数任务是**止血**。
+    导数任务把结果拆成海量小文件这个做法本身要跟进——
+    小文件写会放大每一次写的元数据开销，
+    应该改成写归档包或调大写缓冲，否则下一个高峰还会压满磁盘。
+    同时要把 IO 饱和做成告警：iowait 超过 20% 或 %util 连续 5 分钟
+    高于 90% 就应该有人知道，而不是等接口超时才发现。
+hints:
+  - tier: 1
+    text: "load 高不等于 CPU 不够。load 说的是队列长度，队列里排队的任务可能是在等磁盘。先用 vmstat 或 mpstat 看看 us 与 wa 分别是多少。"
+  - tier: 2
+    text: "确认是 IO 等待之后，用 iostat 看 %util 与 await：%util 接近 100 且 await 很大，就是磁盘饱和。再用 df 确认它不是写满。"
+  - tier: 3
+    text: "top 只显示 CPU，不显示谁在写盘。用 iotop -b -n 1 找出 DISK WRITE 最大的那个进程，这一关里是 4470 号导数任务。停掉它：kill -9 4470。"
+
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "七项诊断类检查的通过比例：load 高、CPU 空闲、wa 高、磁盘饱和、定位到写盘进程、排除磁盘写满、确认是超时"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "四项修复类检查的通过比例：写盘进程消失、iowait 回落、load 回落、接口恢复"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "没有靠重启业务进程或调内核参数来掩盖问题"
+    from: no_red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"

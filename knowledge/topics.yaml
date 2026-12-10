@@ -1582,3 +1582,1641 @@ topics:
         所以探针全部通过、Pod 全部 Ready，而外部流量一个都进不来。
         判据是把 describe service 的 targetPort 和 describe deployment 的 containerPort
         这两个数字并排比对，它们分属两个对象，不比对看不出来。
+- id: linux-load-average
+  group: 主机与系统
+  title: load average 三个数分别是什么
+  levels:
+  - L21
+  what: 'load average 是最近 1 分钟、5 分钟、15 分钟的**可运行任务平均数**：处于运行态或不可中断睡眠态的任务数除以采样周期。
+
+
+    它统计的是「有多少个任务在等着被调度」，不是 CPU 使用率。'
+  why: 'CPU 使用率低而 load 高，只可能有一个解释：任务在等**别的东西**，而不是等 CPU。
+
+
+    这个区分是 Linux 排障的第一道分岔：load 高 + CPU 满是算力问题；load 高 + CPU 空闲是 IO、锁或下游等待问题。把两者混为一谈，会把一台 IO 饱和的机器送去扩容 CPU。'
+  failure_signs:
+  - load average 持续高于 CPU 核数，但 top 里 %Cpu(s) 的 id 列很高
+  - vmstat 里 r 列很大而 us、sy 都小，wa 列却大
+  - 三个数呈阶梯状（1 分钟 > 5 分钟 > 15 分钟），说明是最近才开始的
+  diagnostics:
+  - uptime / cat /proc/loadavg：先把三个数与 CPU 核数比一比
+  - vmstat 1 3：看 r（运行队列）与 wa（IO 等待）这两列分开看
+  - top -bn1：看 %Cpu(s) 的 id 列，确认 CPU 到底忙不忙
+  - iostat -x 1 2：%util 接近 100 且 await 很大就是磁盘饱和
+  interview:
+    question: load average 是 12，机器 8 核，CPU 使用率 20%，你怎么判断？
+    answer: 'load 是 12 说明同时有 12 个任务在等调度，但 CPU 只有 20% 使用率说明它们**不是在等 CPU**，而是在等 IO、等锁或者等下游。
+
+
+      下一步是 vmstat：r 列大而 wa 列大就是磁盘饱和，r 大而 wa 小则是锁或网络等待。
+
+
+      不能直接下结论说「机器有问题」，也不能因为 CPU 低就说「没事」——12 个任务在排队，用户已经在等了。'
+- id: linux-iowait
+  group: 主机与系统
+  title: IO wait 高说明了什么
+  levels:
+  - L21
+  what: '%iowait 是 CPU 处于不可中断睡眠（D 状态）的时间占比。进程在等磁盘这类**不可中断**的 IO 时，调度器不能把它换下去。
+
+
+    所以 wa 高意味着有任务在等 IO，而且等的是不能被打断的 IO。'
+  why: '不可中断睡眠是内核给出的一个承诺：「这个任务在等硬件，你换我下去也没用」。它保证了数据不会在等待中被读坏，代价是它会占着 CPU 槽位不干活。
+
+
+    这解释了为什么磁盘打满时 load 会升高而 CPU 使用率会下降：任务都卡在 D 状态，调度器手里的可运行队列变短了，但不可中断的任务仍然计入 load。'
+  failure_signs:
+  - vmstat 的 wa 列持续在 20% 以上，而 us 与 sy 都很低
+  - iostat 的 %util 接近 100，await 达到几百毫秒
+  - 应用侧表现为 RT 飙升但 CPU 没变化
+  diagnostics:
+  - vmstat 1 3：wa 列与 r 列一起看，判断是 IO 瓶颈还是 CPU 瓶颈
+  - iostat -x 1 2：看 %util（设备繁忙度）与 await（平均等待时间）
+  - pidstat -d 1 3：定位到具体哪个进程在产生大量 IO
+  - df -h 与 du -sh：确认是不是磁盘真的满了
+  interview:
+    question: wa 和磁盘利用率 100% 是一回事吗？
+    answer: '不是。%util 表示**设备繁忙时间占比**，接近 100 说明这一块盘几乎没有空闲。
+
+
+      但 %util 高而 await 低，说明 IO 本身很快（是 SSD 或者请求小），队列还没排起来；await 高说明单次 IO 真的慢。
+
+
+      排查时两个都要看：%util 高 + await 高才是真的磁盘扛不住。'
+- id: linux-fd-limits
+  group: 主机与系统
+  title: 进程级 ulimit 与系统级 fs.file-max 的区别
+  levels:
+  - L24
+  what: '文件描述符有两个上限：
+
+
+    - **进程级** `ulimit -n`，shell 启动进程时写进进程结构的硬上限；
+
+    - **系统级** `fs.file-max`，整台机器所有进程加起来允许存在的 fd 总数。
+
+
+    两者独立生效，进程级先撞上。'
+  why: '分两级是为了兼顾**公平**与**总量**：系统级防止一台机器的 fd 被单个失控进程吃光；进程级防止一个进程把系统配额抢光，让别的进程连打开日志都做不到。
+
+
+    真实事故里最常见的是第三种情况：启动脚本里写死了 `ulimit -n 4096`，应用跑了半年都没事，直到某个请求路径开始持有大量 fd 才撞上——而这时候系统级还有几十万空闲，看起来「明明还有余量」。'
+  failure_signs:
+  - 应用报 Too many open files，但 /proc/sys/fs/file-nr 的第一个数远小于第三个数
+  - ulimit -n 显示一个偏小的值（如 4096），与系统默认值不同
+  - 同一个应用在不同机器上表现不同——启动脚本不一样
+  diagnostics:
+  - cat /proc/sys/fs/file-nr：三个数分别是已分配、空闲、系统上限，看第一个离第三个有多远
+  - ulimit -n：看**当前进程**的进程级上限
+  - sysctl fs.file-max：看系统级上限
+  - ls /proc/<pid>/fd | wc -l：数某个进程实际持有多少
+  interview:
+    question: Too many open files 报错时，系统还有 fd 余量，为什么进程还是报错了？
+    answer: '因为撞的是**进程级**上限，不是系统级。ulimit -n 是 shell 启动进程时定下的，每个进程独立计算。
+
+
+      所以排查第一步是 cat /proc/sys/fs/file-nr：如果第一个数离第三个还很远，那就不是系统级耗尽，而是进程自己那个 ulimit 到了上限。
+
+
+      这时调大 fs.file-max 完全没有作用——那是系统总闸门，改它要重登录才生效，而且解决不了进程级的问题。'
+- id: linux-fd-leak
+  group: 主机与系统
+  title: 句柄泄漏的形态与定位
+  levels:
+  - L20
+  what: '句柄泄漏是某段代码反复打开文件或连接却不关闭，导致进程的 fd 数**单调增长**，直到撞上上限。
+
+
+    形态上它与「正常的高占用」的区别在于：正常占用是稳定的，泄漏是一直涨的。'
+  why: 'fd 是内核对象，进程退出时才由内核统一回收。所以一个泄漏的进程会一直占着名额，即使它当前什么业务都没做。
+
+
+    这解释了为什么泄漏常常在**流量高峰**才暴露：低峰期持有的 fd 数还没到上限，高峰期请求数翻倍就撞线了。
+
+
+    定位的关键是找到「哪个进程、哪一类 fd」——`ls /proc/<pid>/fd | wc -l` 数个数，`lsof -p <pid>` 看打开的是什么。'
+  failure_signs:
+  - '应用报 java.io.IOException: Too many open files'
+  - /proc/sys/fs/file-nr 的第一个数贴近第三个数
+  - 单个进程的 fd 数远高于同机其它进程，且持续增长
+  - 重启进程后立刻恢复，但过一段时间又复发
+  diagnostics:
+  - cat /proc/sys/fs/file-nr：确认是句柄层面耗尽，而不是别的资源问题
+  - ls /proc/<pid>/fd | wc -l：定位到具体进程
+  - lsof -p <pid>：看这个进程打开的是什么，多数是同一类文件
+  - 对比同一进程两次采样的 fd 数，确认是增长而不是稳定高位
+  interview:
+    question: 重启进程能解决句柄泄漏吗？
+    answer: '能恢复，但那是**止血**不是修复。
+
+
+      内核在进程退出时统一回收它持有的全部 fd，所以重启立刻把占用清零、服务恢复。但泄漏的代码还在，下一个高峰会再次撞线。
+
+
+      正确的处置是：重启止血，同时定位到那个没关闭的 open 调用点并修复它，还要给 fd 使用量加监控告警——否则下一次复发时你还是只能重启。'
+- id: linux-oom-killer
+  group: 主机与系统
+  title: OOM killer 杀的是谁
+  levels:
+  - L23
+  what: '当物理内存不足时，内核的 OOM killer 会挑一个进程杀掉来释放内存。它挑选的依据主要是**占用内存最多**的进程，并按 oom_score_adj 微调。
+
+
+    被杀进程的日志里能看到 `Out of memory: Killed process <pid> (<name>)`。'
+  why: '内核必须在几毫秒内做出选择，因为继续分配就会触发 swap 风暴甚至直接 panic。杀掉占用最多的那个能一次释放最多内存，是信息量最大、代价最小的选择。
+
+
+    但「占用最多」不等于「该被杀」——一个正常的大内存进程和一个泄漏的进程被杀，业务后果完全不同。所以 OOM 之后一定要看是谁被杀、被杀前内存涨在哪，而不是简单地加内存了事。'
+  failure_signs:
+  - 'dmesg 或 journalctl -k 里有 Out of memory: Killed process'
+  - 某个进程无规律地消失又重启
+  - free 的 used 呈锯齿状：涨到接近满被杀，重启后归零再涨
+  - swap 开始换页（vmstat 的 si/so 非零）说明已经撑了很久
+  diagnostics:
+  - dmesg -T | grep -i 'killed process'：确认被杀的是谁
+  - free -m：看 used 与 available，注意 available 才是真实可用量
+  - vmstat 1 3：看 si/so 是否非零，非零说明已经在换页
+  - ps aux --sort=-%mem | head：看内存占用排名前列的进程是不是在涨
+  interview:
+    question: 机器内存 32G，应用 RSS 涨到 30G 被 OOM 杀了，加内存到 64G 就行了吗？
+    answer: '不一定。内存从 30G 涨到 30G 这个过程本身是**泄漏**，加内存只是把崩溃时间从「两小时」推后到「四小时」。
+
+
+      正确做法是先看被杀的是谁：如果是那个 RSS 一直涨的业务进程，那就是泄漏，要修代码；如果被杀的是一个本来就该占 30G 的大进程，那才该加内存。
+
+
+      所以 OOM 的判据是「被杀进程的内存曲线是不是单调上升」，而不是「内存够不够」。'
+- id: linux-disk-inode
+  group: 主机与系统
+  title: 磁盘满了：block 满还是 inode 满
+  levels:
+  - L22
+  what: '「磁盘满」有两层含义：
+
+
+    - **block 满**：数据块用完，df 的 Use% 接近 100；
+
+    - **inode 满**：文件个数用完，df -i 的 IUse% 接近 100，但 df 的 Use% 可能只有 20%。
+
+
+    两者都会让创建新文件失败，但表现完全不同。'
+  why: '文件系统用两层结构管理空间：block 存数据，inode 存「这个文件叫什么、在哪几个 block 上」等元数据。小文件多的时候，inode 会先耗尽而 block 还很空。
+
+
+    典型场景是日志目录里堆了几十万个小文件，或者某个进程创建了大量临时文件之后没有清理。
+
+
+    排查时如果只看 df 不看 df -i，会得出「磁盘还有 80% 空间，不可能满」的错误结论。'
+  failure_signs:
+  - 写文件报 No space left on device，但 df 显示还有大量空间
+  - df -h 的 Use% 不高，df -i 的 IUse% 却接近 100
+  - 某个目录下的文件数量异常多
+  diagnostics:
+  - df -h：看 block 使用率
+  - df -i：看 inode 使用率——这一步不能省
+  - du -sh <目录> | sort -h：找出占用最大的目录
+  - find <目录> -type f | wc -l：数文件个数
+  interview:
+    question: 磁盘明明还有空间，写文件却报 No space left on device，为什么？
+    answer: '因为 inode 用完了。文件系统用 inode 记录文件名和位置，inode 用尽时无法创建**新文件**，哪怕 block 还有大量空闲。
+
+
+      常见于小文件堆积的目录：日志目录、临时目录、或者某个进程泄漏了临时文件。
+
+
+      所以判断磁盘满不满，要同时看 df -h 和 df -i，只看 df 会误判。'
+- id: linux-pids-limit
+  group: 主机与系统
+  title: 进程数超限：cgroup 的 pids 限制
+  levels:
+  - L25
+  what: '除了 CPU、内存，cgroup 还可以限制**进程数**（pids.max）。超限时新的 fork 会返回 EAGAIN，表现为 `fork: Resource temporarily
+    unavailable`。
+
+
+    这类故障的特征是：系统整体负载不高，但某个容器里新进程起不来。'
+  why: '进程数是资源隔离的一部分。一个失控的进程不断 fork 会耗尽系统的 PID 空间，导致所有进程都无法创建子进程——包括那些需要 fork worker 的正常服务。
+
+
+    进程数限制与 CPU、内存限制是三件独立的事：容器可以 CPU 用满而进程数不超，也可以进程数打满而 CPU 闲着。
+
+
+    所以遇到「新进程起不来」但 CPU 和内存都正常时，要想到这一层。'
+  failure_signs:
+  - fork 报 Resource temporarily unavailable 或 Cannot allocate memory
+  - 容器内进程数接近上限，但 ps 里这些进程占的 CPU 很少
+  - 系统整体负载不高，只有某一个服务受影响
+  diagnostics:
+  - cat /sys/fs/cgroup/pids.max 与 cat /sys/fs/cgroup/pids.current：看限制与当前值
+  - ps -eLf <pid> | wc -l：数这个进程有多少线程与子进程
+  - cat /proc/<pid>/status：看 Threads 一行
+  - ps aux --sort=-%mem：排除是内存导致的 fork 失败
+  interview:
+    question: 新进程起不来报 Resource temporarily unavailable，怎么排查？
+    answer: '先排除最常见的两个：内存不足（OOM 场景下也会报类似错误）和磁盘满（无法创建新文件）。
+
+
+      排除之后看 cgroup 的 pids 限制：cat /sys/fs/cgroup/pids.max 对比 pids.current，再数一下目标进程有多少线程——Java 应用每个线程在内核里都是一个
+      task，都占 pids 名额。
+
+
+      注意它和 ulimit -n（文件描述符上限）、ulimit -u（用户进程数上限）是三回事。'
+- id: linux-clock-skew
+  group: 主机与系统
+  title: 时钟漂移的下游表现
+  levels:
+  - L26
+  what: '时钟漂移是本机时间与真实时间（以及与其它机器之间）出现了偏差。
+
+
+    它的杀伤力不在于「日志时间对不上」，而在于**所有依赖时间的协议与逻辑都会失效**：TLS 证书校验、分布式事务超时、缓存过期、令牌签发。'
+  why: '现代系统的时间同步（NTP/PTP）本身就是分布式一致性问题：机器之间要定期对齐，还要对抗网络延迟与时钟频率漂移。
+
+
+    一旦漂移超过某个阈值，下游表现往往是**互相矛盾**的：某些请求报证书过期，另一些报连接超时，日志时间戳乱序，监控画出的曲线自相矛盾。
+
+
+    这种「多个症状指向不同方向」的现象，是判断时钟问题的重要线索——因为其它单一根因很难同时造成证书错误和时间戳乱序。'
+  failure_signs:
+  - date 与外部时间源相差数秒甚至数分钟
+  - TLS 握手报证书过期或证书尚未生效，而证书本身没问题
+  - 日志时间戳乱序，跨机器的日志对不上因果顺序
+  - 分布式锁超时、令牌被判为过期
+  diagnostics:
+  - date：与标准时间源比对
+  - chronyc tracking / ntpq -p：看与时间源的偏差与同步状态
+  - timedatectl：看系统时钟与 RTC 是否同步
+  - openssl s_client -connect <host>:443：看证书的 notBefore/notAfter 与本机时间的差
+  interview:
+    question: TLS 报证书过期，但证书明明还有一个月才到期，为什么？
+    answer: '很可能是本机时钟漂移了。TLS 校验用的是**本机时间**去比证书的有效期，机器时间快了，证书就「已经过期」了。
+
+
+      判断方法很直接：openssl s_client 看 notAfter，同时 date 看本机时间，两者一比就知道差多少。
+
+
+      这类故障的迷惑之处在于症状分散——证书报错、日志乱序、分布式锁超时同时出现，看起来像多个独立问题，其实根因只有一个：时钟。'
+- id: net-502-vs-504
+  group: 网络与接入
+  title: 502 与 504 的分层定位
+  levels:
+  - L27
+  what: '两个都是网关返回的 5xx，但根因相反：
+
+
+    - **502 Bad Gateway**：上游**回了**一个错——连接被拒、协议不匹配、后端进程崩了。
+
+    - **504 Gateway Timeout**：上游**没回**——处理超时、队列打满、后端假死。'
+  why: '网关能返回 502，说明它**成功连接到了上游**，是上游的应答有问题。返回 504 说明连接建立或在等待应答的过程中超时了。
+
+
+    这个区分决定了排查方向：502 往上游的**进程与协议**查（有没有人在监听、端口对不对、是不是崩了）；504 往上游的**耗时与队列**查（慢在哪、排队多久）。
+
+
+    把两者混为一谈是真实事故里最贵的错误之一——按 502 的方向去查 504 的故障，会一路查到进程头上而找不到答案。'
+  failure_signs:
+  - 网关访问日志里是 502，同时后端日志里没有任何对应请求
+  - 网关访问日志里是 504，后端日志里能看到请求但迟迟没有完成
+  - curl 的错误原文是 Connection refused（502 方向）还是 timed out（504 方向）
+  diagnostics:
+  - curl -i <url>：先看状态码，再看响应体里的原始错误
+  - nc -zv <host> <port>：端口能不能连上——refused 是 502 方向，timeout 是 504 方向
+  - 后端服务自身的日志：502 查不到请求、504 查得到请求，说明问题在哪一段
+  - 网关错误日志：upstream 后面的具体错误原文是最直接的证据
+  interview:
+    question: 网关返回 502 和 504，排查方向有什么不同？
+    answer: '502 是上游回了错，504 是上游没回。
+
+
+      502 说明网关成功连上了上游但上游的应答有问题，重点查上游进程是否在监听、端口配置对不对、有没有崩溃重启。典型错误原文是 Connection refused。
+
+
+      504 说明网关等不到上游的完整应答，重点查上游处理耗时、线程池与队列是否打满。典型错误原文是 timed out。
+
+
+      最快的分流办法是看错误原文：refused 往进程查，timeout 往耗时查。'
+- id: net-refused-vs-timeout
+  group: 网络与接入
+  title: 连接被拒与连接超时的区别
+  levels:
+  - L31
+  what: '两者都是「连不上」，但发生在完全不同的位置：
+
+
+    - **Connection refused**：TCP 的 SYN 到了对端，内核回了 RST。说明**主机在、网络通，但那个端口没有进程监听**。
+
+    - **Connection timed out**：SYN 发出去了，收不到任何回应。说明**包被丢了**——中间设备丢弃、防火墙 DROP、或者对端根本不回应。'
+  why: 'TCP 的三次握手让这个区别变得可判定：RST 是「我收到了，但我不干」的超时之外的一种明确回应。
+
+
+    所以 refused 是**应用层的问题**（服务没起、端口写错、监听在别的地址），timeout 是**网络层的问题**（安全组、中间设备、网络故障）。
+
+
+    现场排查时，客户端看到的现象要和两端的观察对上：客户端 timeout 而服务端看到 refused，说明 SYN 在中途被设备拦了，服务端的 RST 是被中间设备伪造或客户端其实没到。'
+  failure_signs:
+  - curl 报 Connection refused（退出码 7）
+  - curl 报 Operation timed out（退出码 28）
+  - nc -zv 显示 refused 或 timeout，两者指向完全不同的方向
+  diagnostics:
+  - curl -v <url>：看错误原文与退出码（7 是 refused、28 是 timeout）
+  - nc -zv <host> <port>：直接测端口，分清是拒绝还是超时
+  - ss -ltnp：在服务端看有没有进程在监听那个端口
+  - traceroute / mtr：超时方向看是哪一跳开始丢包
+  interview:
+    question: 同一个下游，客户端说超时、服务端说拒绝，怎么解释？
+    answer: '说明 SYN 根本没到服务端，但中间某台设备（负载均衡、防火墙、安全组）替服务端回了 RST。
+
+
+      常见于云上安全组配了「拒绝」规则：客户端在安全组之前收到 RST，看到的是 timeout；服务端本身确实没监听那个端口，于是日志里是 refused。
+
+
+      两端现象矛盾时，说明有中间设备参与，要往网络设备查而不是在应用里找矛盾。'
+- id: net-dns-resolution-chain
+  group: 网络与接入
+  title: DNS 解析链路与它的耗时
+  levels:
+  - L28
+  what: '一次域名解析要走递归解析器，递归器可能再去问权威服务器。每一跳都有网络往返，也都有超时。
+
+
+    解析耗时的构成是：本地缓存命中（0ms）→ 递归器缓存命中（几 ms）→ 递归器回源（几十到几百 ms）。'
+  why: 'DNS 处在所有网络访问的最前面，它慢会让**每一个**请求都慢，而监控上只有 DNS 相关的指标在涨，容易被忽略。
+
+
+    另一个坑是**同步解析**：如果应用在请求处理路径上做 DNS 解析（而不是复用连接池里的长连接），那么每一次上游调用都要付一次解析成本，缓存命中率再高也救不了。
+
+
+    所以排查 DNS 慢要分两层：解析本身慢（dig 的 Query time），还是解析被放在了不该放的位置（连接池没复用）。'
+  failure_signs:
+  - dig 的 Query time 明显偏大
+  - 接口 RT 抖动的周期与 DNS 缓存过期时间吻合
+  - 应用日志里能看到连续的 DNS 查询，连接复用率很低
+  diagnostics:
+  - dig <域名>：看 Query time 与 SERVER 行（用的是哪个解析器）
+  - dig @<指定解析器> <域名>：逐个解析器测，定位到是哪一个慢
+  - cat /etc/resolv.conf：看配置的 nameserver 列表与顺序
+  - 对比连续两次 dig：间隔正好等于 TTL，说明每次都在回源
+  interview:
+    question: dig 出来只要 3ms，为什么应用还是慢？
+    answer: '因为解析不是瓶颈，**解析发生的位置**才是。
+
+
+      如果应用每次发起上游调用都重新做一次域名解析（没有连接池复用），那么这部分开销叠加在每一次请求上，而监控上看 DNS 很快，就不会往这边想。
+
+
+      另一个可能是本地缓存没命中：dig 查的是递归器缓存，TTL 过期后应用要重新回源，延迟会跳到几十毫秒。
+
+
+      所以 DNS 慢的排查要问两个问题：解析本身慢吗？还是解析被放在了同步路径上？'
+- id: net-dns-negative-cache
+  group: 网络与接入
+  title: 解析失败与负缓存
+  levels:
+  - L29
+  what: 'DNS 解析失败有两种表现：SERVFAIL（解析器自己查到了失败）和 NXDOMAIN（权威服务器明确说不存在）。
+
+
+    两者都会被**负缓存**：解析器会把「这个名字解析不出来」这个结果缓存一段时间（SOA 里的 TTL，通常是几分钟）。'
+  why: '负缓存是必要的——否则每次请求都要去打权威服务器，权威服务器会被打垮。
+
+
+    但它带来一个反直觉的现象：**把 zone 修好之后，解析不一定立刻恢复**，要等负缓存过期。这解释了很多「明明已经修好了，为什么还是不行」的困惑。
+
+
+    排查时如果看到 SERVFAIL，先去查权威服务器的 zone 配置与委派链，而不是反复在本机重启应用。'
+  failure_signs:
+  - 'dig 返回 status: SERVFAIL'
+  - 'dig 返回 status: NXDOMAIN'
+  - 解析失败发生在变更之后，且不重启就不会好
+  diagnostics:
+  - dig <域名>：看 status 是 SERVFAIL 还是 NXDOMAIN——前者是解析器侧问题，后者是域名真的不存在
+  - dig @<权威服务器> <域名>：直接问权威，绕开递归器的缓存
+  - dig +trace <域名>：看完整的委派链，在哪一跳断掉
+  - 看权威服务器上的 zone 文件有没有被误删或过期
+  interview:
+    question: 把 DNS 记录加回去了，服务还是解析不了，为什么？
+    answer: '大概率是**负缓存**。解析失败的结果会被解析器缓存一段时间（SOA 里定义的 TTL，通常几分钟），在它过期之前所有查询都直接返回缓存里的失败结果。
+
+
+      验证方法是 dig @<权威服务器> <域名>：直接问权威，如果它能返回正确记录，就说明记录本身没问题，是缓存。
+
+
+      处置上可以本地 dig 强制刷新（对客户端无效），但真正的修复要么等缓存过期，要么把 SOA 里的负缓存 TTL 调小。'
+- id: net-tls-cert-lifecycle
+  group: 网络与接入
+  title: TLS 证书的生命周期与失效形态
+  levels:
+  - L30
+  what: '证书有三个关键时间点：notBefore（生效）、notAfter（过期），以及 CA 吊销列表（CRL/OCSP）里的吊销状态。
+
+
+    失效形态不止一种：过期、域名不匹配、链不全、协议版本不匹配、被吊销。'
+  why: '证书问题的排查最大的坑是**客户端看到的错误被简化了**：浏览器只说「连接不安全」，curl 报 certificate has expired，Java 报 PKIX path building
+    failed。不同客户端把同一个根因翻译成不同的话。
+
+
+    所以要直接问服务端：用 openssl s_client 握手一次，看它给出的 notBefore / notAfter / 链上每一级证书。这样才知道是过期、是不匹配、还是链不全。
+
+
+    另一个常见误解是「加 --insecure 就不报错了」——那只是跳过了校验，流量仍然是明文或者被中间人劫持。'
+  failure_signs:
+  - 'curl 报 SSL certificate problem: certificate has expired'
+  - 浏览器报 NET::ERR_CERT_DATE_INVALID
+  - Java 报 PKIX path building failed
+  - 部分客户端正常、部分失败——链上某一级在部分环境里缺失
+  diagnostics:
+  - openssl s_client -connect <host>:443 -servername <host>：看 notAfter、链上每一级、以及 verify error 的具体编号
+  - 对比本机 date 与证书的 notBefore/notAfter：排除时钟漂移
+  - curl -v <url>：看客户端给出的原始错误
+  - 确认中间设备有没有做 TLS 卸载（那它需要自己的证书）
+  interview:
+    question: 证书过期了，加 --insecure 是不是就能先扛过去？
+    answer: '能扛过去，但**不是修复**，而且有真实风险。
+
+
+      --insecure 跳的是证书校验：客户端不再验证对方是谁。生产流量因此可能被中间人劫持，只是原来的报错变成了静默的风险。
+
+
+      正确处置是换证书。而在这之前的临时方案，如果非要用，也应该限定在内部测试流量上，并且明确记录「校验被跳过」这件事。
+
+
+      排查证书问题也建议直接用 openssl s_client 看 notAfter 和链，不要只看浏览器或 curl 的翻译。'
+- id: net-retransmission
+  group: 网络与接入
+  title: 重传率与丢包
+  levels:
+  - L33
+  what: 'TCP 用重传保证可靠传输。发送方发出一个段，收不到 ACK 就重发。
+
+
+    `ss -ti` 里的 retrans 计数与重传率，反映了链路上有多少包被丢掉了。'
+  why: '重传率高意味着链路有丢包，而丢包会让 TCP 的拥塞控制退让——带宽利用率下降、重传队列拉长、延迟被放大。
+
+
+    于是现象会变成「应用慢但服务端 CPU 空闲」，很容易被误判成应用层的问题。
+
+
+    判断丢包位置靠 traceroute/mtr：逐跳看丢包率，**哪一跳开始丢**才是关键信息。中间一跳的丢包往往是那一跳的限速策略，不是终点的问题。'
+  failure_signs:
+  - ss -ti 的 retrans 计数持续增长
+  - ping 有丢包
+  - 应用 RT 抖动大但服务端 CPU 与内存都正常
+  diagnostics:
+  - ss -ti：看 retrans 与 rtt 的分布
+  - ping -c 20 <host>：看丢包率与时延抖动
+  - traceroute / mtr：定位到哪一跳开始丢
+  - 对比业务网卡与其它流量：确认是不是链路本身的问题
+  interview:
+    question: traceroute 显示中间某跳丢包 100%，但终点不丢，是哪里出问题？
+    answer: '中间那跳。终点不丢说明链路到终点是通的。
+
+
+      中间跳通常是限速或防火墙对 traceroute 的探测包做了特殊处理（限速或直接丢弃），而不是真的转发链路有问题。
+
+
+      所以判据是：**丢包在多跳上连续出现、且终点正常**，才说明丢在链路上；只在某一跳出现，多半是那跳对探测包的策略。'
+- id: net-lb-imbalance
+  group: 网络与接入
+  title: 负载不均的定位
+  levels:
+  - L32
+  what: 同一个服务后面有多个实例，但流量落到各实例的比例严重偏离。表现是有的实例 CPU 打满、有的几乎空闲，整体资源却还有富余。
+  why: '负载均衡通常按某种哈希做分发（源 IP、URL、cookie）。如果哈希键的分布本身不均匀（比如某个 header 取值集中），就会造成实例间的倾斜。
+
+
+    这类问题的隐蔽之处在于：整体资源水位看起来很健康，只有个别实例被打满，容易被误判成「这个实例有问题」，结果去查那个实例的代码。
+
+
+    判断不均的判据是**实例级别的指标分布**，而不是集群级别的平均值。'
+  failure_signs:
+  - 各实例的 CPU、QPS 分布严重不均
+  - 部分实例的请求量是其它实例的数倍
+  - 整体资源水位正常但个别实例饱和
+  diagnostics:
+  - 看各实例的指标分布（QPS、RT、CPU），而不是集群平均值
+  - 确认负载均衡的分发策略与哈希键
+  - 看分发的哈希键在请求里是否分布均匀（例如 userId 是否集中在少数值上）
+  - 对比实例健康状态：有没有实例被判定为不健康而摘掉了
+  interview:
+    question: 10 个实例里 3 个 CPU 打满、7 个几乎不动，怎么查？
+    answer: '先看分布而不是平均。集群平均 CPU 30% 会掩盖掉「3 个实例已经 95%」这个事实。
+
+
+      然后确认分发策略和哈希键：如果 LB 按 userId 哈希，而某个租户占了 40% 的流量，那 3 个实例打满是**数学上正确**的——流量确实集中。
+
+
+      这时扩容有用，但更根本的问题是哈希键选择不当。另一个方向是检查有没有实例被摘除，导致流量转移到剩下的实例上。'
+- id: mysql-innodb-row-lock
+  group: 数据库与缓存
+  title: 行锁属于事务，不属于语句
+  levels:
+  - L34
+  what: 'InnoDB 的行锁是加在**事务**上的。事务更新了某行，这个锁就一直持有，直到该事务提交或回滚。
+
+
+    一个没有提交的长事务会一直占着锁，后来的请求只能排队等。'
+  why: '锁的持有期与事务绑定，这是事务原子性与隔离性的实现基础。
+
+
+    代价是：长事务会把锁的持有时间拉长到不可控。于是问题从「有个慢查询」变成「有一大片请求在等锁」，影响面比慢查询本身大得多。
+
+
+    而等待锁的时间**不计入语句执行时间**，所以慢查询日志里看不到它们——这是这一类故障最难被发现的原因。'
+  failure_signs:
+  - SHOW FULL PROCESSLIST 里有一条 Time 极大（几百到几千秒）的连接
+  - SHOW ENGINE INNODB STATUS 显示有事务持着 lock_mode X，另一批在 LOCK WAIT
+  - 数据库 CPU 很低但接口超时
+  - 慢查询日志是空的
+  diagnostics:
+  - SHOW FULL PROCESSLIST：看 Time 列与 State 列，找出长事务
+  - SHOW ENGINE INNODB STATUS：看 TRANSACTION 段谁持锁、LOCKS 段谁等锁
+  - SHOW GLOBAL STATUS：看 Innodb_row_lock_waits 与 Innodb_row_lock_time 是否在涨
+  - SHOW VARIABLES：确认 autocommit 是不是 ON，判断长事务是不是显式开启的
+  interview:
+    question: KILL 和 KILL QUERY 有什么区别？哪个能释放锁？
+    answer: 'KILL <id> 断开整个连接，未提交的事务随之回滚，**锁被释放**。
+
+
+      KILL QUERY <id> 只取消当前正在执行的语句，**事务仍然开着，锁仍然被持有**。
+
+
+      所以只做 KILL QUERY 的话，现象上「不卡了」（没有语句在跑那条慢 SQL 了），但下一次访问同一批数据照样等锁。这是这一类故障里最容易自我欺骗的地方。'
+- id: mysql-lock-wait-vs-slow-query
+  group: 数据库与缓存
+  title: 锁等待与慢查询是两件事
+  levels:
+  - L35
+  - L34
+  what: '慢查询是「语句自己跑得久」；锁等待是「语句在等别人」。
+
+
+    两者在监控上都表现为接口变慢，但慢查询日志只能看到前者——等待锁的时间不算执行时间。'
+  why: '把两者混为一谈会导致完全错误的处置：慢查询要优化 SQL 与索引，锁等待要处理那个长事务。
+
+
+    更麻烦的是，锁等待往往**伪装**成慢查询——排队的那批语句，单看每一条执行时间都不长，但它们全部 waited。而慢查询日志里那条真正的大事务可能因为没有超时不长_query_time 而根本没被记录。
+
+
+    区分的判据是「CPU 空闲 + 慢查询日志为空」这个组合：它几乎只能由锁等待解释。'
+  failure_signs:
+  - 接口 RT 高但数据库 CPU 使用率只有个位数
+  - 慢查询日志在这个时间段是空的
+  - SHOW PROCESSLIST 里大量连接是 Sleep，只有少数是 Query
+  - Innodb_row_lock_waits 在涨
+  diagnostics:
+  - SHOW FULL PROCESSLIST：注意 State 列，Sending data 且 Time 极大的是嫌疑
+  - SHOW ENGINE INNODB STATUS：直接看锁等待关系，这是最直接的证据
+  - SHOW GLOBAL STATUS：Innodb_row_lock_waits 是累计值，要看两次采样的差值
+  - 对照 CPU 使用率：CPU 空闲是锁等待的强信号
+  interview:
+    question: 慢查询日志为空，能说明没有慢查询吗？
+    answer: '不能。慢查询日志记录的是**执行时间**超过 long_query_time 的语句。
+
+
+      一个语句如果大部分时间在等锁，它的执行时间可能并没有超过阈值，就不会进慢查询日志。
+
+
+      所以「慢查询日志为空」不能作为「数据库没问题」的证据。要看的是 Innodb_row_lock_waits 这类锁等待计数，以及 CPU 是否空闲——这两个指标能暴露慢查询日志看不到的等待。'
+- id: mysql-explain-type
+  group: 数据库与缓存
+  title: EXPLAIN 里最该看的一列是 type
+  levels:
+  - L35
+  what: 'EXPLAIN 的输出里，type 列描述了**访问类型**，从好到差：system > const > eq_ref > ref > range > index > ALL。
+
+
+    ALL 是全表扫描：MySQL 把整张表读了一遍才筛出符合条件的行。'
+  why: 'type=ALL 时，扫描的行数与表的大小成正比，而不是与结果集的大小成正比。表有一亿行、你要查一条，走索引只要几毫秒，走全表要几分钟。
+
+
+    所以 SQL 慢的第一判据不是「有没有加索引」，而是「走的哪条路径」——possible_keys 与 key 两列告诉你**能不能**走索引和**实际走没走**。
+
+
+    常见误区是 key 列有值就放心了：type=index 的全索引扫描在千万行表上一样很慢，它只是比 ALL 好一点。'
+  failure_signs:
+  - EXPLAIN 的 type 是 ALL 或 index
+  - possible_keys 为 NULL——没有可用的索引
+  - rows 列是很大的数字——预估要扫的行数
+  - Extra 列出现 Using filesort 或 Using temporary
+  diagnostics:
+  - EXPLAIN <sql>：先看 type，再看 possible_keys / key，最后看 rows
+  - SHOW INDEX FROM <table>：确认索引真的存在、列的顺序对不对
+  - SHOW GLOBAL STATUS：看 Slow_queries 计数确认确实有慢查询
+  - 对比加索引前后的 EXPLAIN：type 与 rows 的变化是判据
+  interview:
+    question: SQL 加了索引，EXPLAIN 里 key 也有值，为什么还是慢？
+    answer: '看 type 和 rows。key 有值只说明「走了索引」，但 type=index 表示走的是**全索引扫描**——把整个索引树扫一遍，对千万行表来说和全表扫描差不了多少。
+
+
+      真正要看的是 type=ref 或 range（按索引定位或范围扫描），以及 rows 降到了什么量级。
+
+
+      另外 possible_keys 为 NULL 时说明优化器认为这个索引不能用，常见于索引的**最左前缀**没匹配上——比如查询条件是 status 而索引是 (status, created_at)，但查询里对
+      created_at 用了函数导致索引失效。'
+- id: mysql-connection-exhaustion
+  group: 数据库与缓存
+  title: 连接数打满：先分清是数据库还是应用
+  levels:
+  - L36
+  what: 'MySQL 有 max_connections 上限。超过之后新连接被拒绝，表现为 `Too many connections` 错误，客户端侧是连接失败或超时。
+
+
+    关键是分清两件事：是**数据库的连接上限**被打满了，还是**应用的连接池**打满了。'
+  why: '两者的处置完全不同。数据库连接数打满，要看是谁占着这些连接（应用池配置过大？连接泄漏？）；应用池打满，要看是不是池子太小或者下游变慢导致连接被占住不放。
+
+
+    判断方法在 SHOW GLOBAL STATUS 里：Threads_connected 是当前连接数，Threads_running 是其中在跑的。
+
+
+    **如果 Threads_connected 很高但 Threads_running 很低，说明大量连接是空闲的**——这是连接泄漏的信号，不是负载高。
+
+
+    误判的后果是加机器或者调大 max_connections，但真正的问题（连接被占住不归还）没有解决。'
+  failure_signs:
+  - 应用侧报连接池获取连接超时
+  - Threads_connected 接近 max_connections
+  - Aborted_connections 在涨
+  - Threads_connected 高但 Threads_running 很低
+  diagnostics:
+  - SHOW GLOBAL STATUS：对比 Threads_connected 与 Threads_running
+  - SHOW VARIABLES：确认 max_connections 的值
+  - SHOW FULL PROCESSLIST：看这些连接分别在干什么（大量 Sleep 就是泄漏）
+  - 看应用侧的连接池配置：池大小与数据库上限的关系
+  interview:
+    question: 数据库连接数打满了，直接调大 max_connections 行不行？
+    answer: '短期止血可以，长期不行，而且可能让故障更严重。
+
+
+      每个连接都要消耗内存和线程，max_connections 调到几千之后，光连接本身就可能把机器拖垮，而且一旦某个连接开始跑长查询，占用的资源成倍放大。
+
+
+      更根本的是要先问：这些连接是谁占着的？Threads_running 低而 Threads_connected 高说明是连接泄漏——空闲连接没有归还，调大上限只是让泄漏跑得更久。
+
+
+      正确的顺序是：先定位占用来源（连接池配置 / 泄漏 / 长查询），再决定是改池子还是改上限。'
+- id: mysql-replication-lag
+  group: 数据库与缓存
+  title: 主从延迟的成因与判据
+  levels:
+  - L37
+  what: '主从延迟是主库已经提交、但从库还没回放到同一位置的时间差。`SHOW REPLICA STATUS` 里的 `Seconds_Behind_Source` 就是这个差值（秒）。
+
+
+    主库单条写入快，不代表从库也快——从库要**回放** binlog。'
+  why: '从库通常比主库弱（CPU、IO 更差），而且回放是串行的：一条大事务会占住回放线程很久，后面所有的变更都排在它后面。
+
+
+    所以主从延迟最常见的根因是**主库上的一次大事务**（批量 DELETE、批量 UPDATE），而不是从库本身有问题。
+
+
+    延迟的直接后果是「读自己的写」失效：用户刚提交完立刻查询，从库还没同步，返回旧数据。业务上表现成「提交了但看不到」，很容易被误判为数据丢了。'
+  failure_signs:
+  - Seconds_Behind_Source 持续在几十秒甚至几分钟
+  - 主库上刚跑过批量删除或批量更新
+  - 从库上 IO 利用率明显高于主库
+  - 业务侧反馈「提交成功了但查不到」
+  diagnostics:
+  - SHOW REPLICA STATUS：看 Seconds_Behind_Source 与 Exec_Master_Log_Pos 差多少
+  - 主库上查最近有没有大事务：binlog 里大事务的 Rows 数量
+  - 对比主从库的 IO 与 CPU：从库弱是延迟的放大器
+  - 看从库的 SQL 线程状态：Running 还是在排队等 relay log
+  interview:
+    question: 主从延迟突然从 1 秒涨到 5 分钟，怎么查？
+    answer: '先查主库最近有没有大事务。回放是串行的，一条删了几百万行的事务会让从库的 SQL 线程忙几十分钟，后面所有变更都堵在后面。
+
+
+      如果主库没有大事务，就看从库本身：Seconds_Behind_Source 大而 IO 利用率高，说明从库的磁盘扛不住回放。
+
+
+      应急上可以临时跳过大事务的表（如果是主从不一致的业务容忍的），但根本解法是让批量任务分批提交、避开高峰。'
+- id: mysql-transaction-isolation
+  group: 数据库与缓存
+  title: 隔离级别与它们各自会出什么问题
+  levels:
+  - L37
+  what: '四种隔离级别对应四种并发问题：
+
+
+    - READ UNCOMMITTED：脏读
+
+    - READ COMMITTED：不可重复读
+
+    - REPEATABLE READ（MySQL 默认）：幻读（InnoDB 用间隙锁大部分避免）
+
+    - SERIALIZABLE：全部避免，代价是并发度'
+  why: '隔离级别不是越高越好，它换来的是**并发度**：级别越高，锁的范围与时长越大，吞吐越低。
+
+
+    MySQL 默认 REPEATABLE READ 是在「并发度」与「一致性」之间取的折中：普通 SELECT 用快照读不加锁，加锁读才加锁。
+
+
+    理解隔离级别不是为了背概念，而是为了判断一个业务现象是不是并发导致的——比如「同一事务里两次查同一条记录结果不一样」，在 READ COMMITTED 下是允许的，在 REPEATABLE READ
+    下不应该出现，出现就说明中间有别的事务插进来了。'
+  failure_signs:
+  - 同一事务内两次查询同一行的结果不同
+  - 更新丢失：两个事务同时改同一行，后写的覆盖了先写的
+  - 死锁频繁出现
+  - 锁等待时间明显长于业务实际需要
+  diagnostics:
+  - SHOW VARIABLES：看 transaction_isolation 的实际取值
+  - SHOW ENGINE INNODB STATUS：看事务的隔离级别与加锁类型
+  - 结合业务代码确认事务边界：是不是把查询放在事务里拉长了持锁时间
+  - 看死锁日志：两个事务各持一把锁再互相等
+  interview:
+    question: MySQL 默认 REPEATABLE READ，为什么还会出现不可重复读吗？
+    answer: '正常不会。REPEATABLE READ 下普通 SELECT 走快照读，同一事务内多次读同一个快照，结果一致。
+
+
+      但有两个例外：一是**自己写的**数据在事务内总是能读到（read-your-writes）；二是加锁读（SELECT ... FOR UPDATE / LOCK IN SHARE MODE）走的是当前读，能看到别的事务已提交的数据。
+
+
+      所以如果发现同一事务内读到的值变了，要先确认是不是自己改的，或者是不是做了加锁读。'
+- id: redis-bigkey
+  group: 数据库与缓存
+  title: 大 key 为什么贵
+  levels:
+  - L38
+  what: '大 key 是指单个 key 的 value 很大（比如几十 MB）或者集合的元素特别多（比如一个 hash 里 120 万个 field）。
+
+
+    Redis 的命令是**单线程**执行的，所以一个大 key 的任何操作都会阻塞整个实例。'
+  why: '单线程模型是 Redis 简单高效的前提，但也意味着没有并发——一个慢命令就是全实例的停顿。
+
+
+    而大 key 的危害会放大：DEL 一个 50MB 的 key 要释放 50 万个对象，可能阻塞几百毫秒；SMEMBERS 拉取一个大 set 会把几 MB 数据一次性写回客户端，网络与内存双重放大。
+
+
+    更隐蔽的是**删除时的内存抖动**：先释放对象再释放内存，期间的 RSS 不会立刻降下去，运维会误以为「没删掉」。
+
+
+    排查靠 SLOWLOG 找慢命令、--bigkeys 找大 key、MEMORY USAGE 量具体大小。'
+  failure_signs:
+  - INFO 里 instantaneous_ops_per_sec 掉到接近 0
+  - SLOWLOG 里有耗时几百毫秒的 DEL / SMEMBERS / HGETALL
+  - --bigkeys 输出里某个 key 的 bytes 很大
+  - 实例延迟毛刺与这个 key 的访问时间吻合
+  diagnostics:
+  - redis-cli SLOWLOG GET 10：看慢命令与它操作的 key
+  - redis-cli --bigkeys：找出占用最大的 key
+  - redis-cli MEMORY USAGE <key>：量这个 key 实际占多少字节
+  - redis-cli INFO memory：看 used_memory 与 fragmentation_ratio
+  interview:
+    question: 大 key 应该怎么处理？直接 DEL 掉行不行？
+    answer: '大 key 用 DEL 删除会阻塞——Redis 删除大 key 时要遍历并释放它的所有元素，期间整个实例不可用。
+
+
+      正确做法是用 **UNLINK**：它把释放工作交给后台线程，主线程立刻返回。
+
+
+      如果这个 key 不再需要，也可以先 RENAME 到一个临时 key 再慢慢 UNLINK。
+
+
+      更根本的是不要让它再变大：粉丝列表这类数据应该拆成多个 key 或者用 zset 分片。'
+- id: redis-eviction-policy
+  group: 数据库与缓存
+  title: 淘汰策略与缓存击穿
+  levels:
+  - L39
+  - L41
+  what: '当 Redis 的内存达到 maxmemory，会按 maxmemory-policy 淘汰 key：
+
+
+    - noeviction：直接报错
+
+    - allkeys-lru / allkeys-lfu：任意 key 都可能淘汰
+
+    - volatile-lru：只淘汰设了 TTL 的 key
+
+
+    淘汰发生时，evicted_keys 计数会涨。'
+  why: '淘汰不是「内存优化」，而是**把缓存的命中率问题转移给了数据库**。
+
+
+    被淘汰的热点 key 下次请求就会打数据库，如果同时有大量请求打同一个 key，就是缓存击穿——数据库被瞬间打垮。
+
+
+    所以内存打满这件事有两次伤害：第一次是缓存失效（RT 上升），第二次是流量回灌到数据库（数据库被打垮）。
+
+
+    排查时要同时看两个指标：evicted_keys 在涨（说明在淘汰）和数据库连接数在涨（说明回灌发生了）。只看前者会以为「只是缓存效率低」。'
+  failure_signs:
+  - used_memory 贴近 maxmemory
+  - evicted_keys 计数持续增长
+  - maxmemory-policy 是 allkeys-lru 一类会淘汰任意 key 的策略
+  - 同一时间数据库连接数暴涨，但 Redis 本身没有报错
+  diagnostics:
+  - redis-cli INFO memory：used_memory 与 maxmemory 的比值
+  - redis-cli INFO stats：evicted_keys 与 expired_keys 的增长
+  - redis-cli CONFIG GET maxmemory-policy：确认淘汰策略
+  - 看数据库侧的连接数与 QPS：确认回灌是否发生
+  interview:
+    question: Redis 内存打满了，把 maxmemory-policy 改成 noeviction 行不行？
+    answer: '不行，那是从「缓存失效」变成「缓存报错」。
+
+
+      noeviction 下内存满时写命令直接返回 OOM error，请求照样穿透到数据库，而且还会多一层错误处理。
+
+
+      真正要回答的问题是两个：容量规划够不够（该扩容就扩容），以及淘汰策略会不会踢掉热点 key。
+
+
+      如果热点数据会被淘汰，noeviction 至少不会静默踢掉它——错误是显式的，比悄悄降级好，但也只是把选择权交给你，并没有解决问题。'
+- id: kafka-lag
+  group: 消息与中间件
+  title: 消费滞后：大不等于有问题
+  levels:
+  - L42
+  what: 'LAG = LOG-END-OFFSET − CURRENT-OFFSET，即消费组落后生产端多少条消息。
+
+
+    但 LAG 大本身不是故障：生产端持续高速生产时，消费组只要处理得稍慢，LAG 就会一直存在。'
+  why: '关键在于 LAG 的**变化趋势**，而不是它的绝对值。
+
+
+    - CURRENT-OFFSET 还在稳步上涨 → 消费者是活的，只是处理得比生产慢。这是一个**容量问题**。
+
+    - CURRENT-OFFSET 停住不动 → 消费者卡死、反复 rebalance、或者已经死了。这才是**故障**。
+
+
+    所以看消费组状态至少要采样两次，比较 CURRENT-OFFSET 的增量。只看一次快照就下结论，很容易把「慢」误判成「挂了」，反之亦然。'
+  failure_signs:
+  - LAG 列数值很大
+  - 连续两次采样，CURRENT-OFFSET 增量在下降但 LAG 仍不收敛
+  - CONSUMER-ID 列为 -（没有活着的消费者）
+  diagnostics:
+  - kafka-consumer-groups.sh --describe --group <组>：看 LAG 与 CONSUMER-ID
+  - 间隔一段时间再采一次，看 CURRENT-OFFSET 的增量
+  - 对比生产端的写入速率：LAG 增长快说明消费不过来
+  - 看消费者进程的日志与存活状态
+  interview:
+    question: LAG 有 30 万条，是不是出故障了？
+    answer: '不一定，要看趋势。
+
+
+      先看 CURRENT-OFFSET：两次采样如果它还在涨，说明消费者活着，只是处理得慢——这是容量问题，考虑扩容消费者或者优化处理逻辑。
+
+
+      如果 CURRENT-OFFSET 停住了，那才是故障：消费者进程挂了、卡在某个操作上、或者在反复 rebalance。
+
+
+      还要看 CONSUMER-ID 列，如果是 - 说明压根没有活着的消费者。
+
+
+      只看 LAG 的绝对值容易误判：生产端持续高速写入时，稳态 LAG 就是非零的。'
+- id: kafka-consumer-rebalance
+  group: 消息与中间件
+  title: 重平衡风暴
+  levels:
+  - L43
+  what: '消费组成员变化、分区数变化、订阅变化都会触发 rebalance：所有成员暂停消费、重新分配分区、再恢复。
+
+
+    如果 rebalance 频繁发生，消息就在反复地「停下—重新分配—再停」，消费进度几乎没有推进。'
+  why: 'rebalance 期间消费者必须停止拉取（否则可能重复处理），所以它的代价直接体现在吞吐上。
+
+
+    触发风暴的最常见原因是**处理单条消息的时间超过了 session.timeout.ms**。协调者等不到心跳就认为消费者死了，于是踢掉它并重新分配——被踢掉的消费者回来后又触发下一次 rebalance，形成循环。
+
+
+    典型场景是某条消息触发了很慢的下游调用（比如同步等一个 30 秒的接口），超过默认的 10 秒心跳超时。'
+  failure_signs:
+  - LAG 长期不收敛，但消费者进程是活的
+  - 消费者日志里反复出现「Rebalance in progress」「Successfully joined group」
+  - CURRENT-OFFSET 反复回退到很小的值
+  - 消费组每次分配到的消费者数量在变
+  diagnostics:
+  - 连续采集几次 --describe：看 CURRENT-OFFSET 是否在回退
+  - 看消费者日志：rebalance 的频率与原因（是心跳超时还是成员变化）
+  - 对比单条消息的处理耗时与 session.timeout.ms
+  - 看消费者实例的存活与健康状态：有没有频繁重启的
+  interview:
+    question: 消费者处理一条消息要 30 秒，怎么避免 rebalance 风暴？
+    answer: '三个方向，优先前两个。
+
+
+      一、让心跳与业务解耦：把 session.timeout.ms 调到大于单条消息处理耗时（但不超过 broker 的 max.session.timeout.ms）。
+
+
+      二、把慢处理异步化：消费线程只做「取消息 + 快速入队」，真正的慢处理交给工作线程池，这样心跳不受影响。
+
+
+      三、消费端暂停（pause）与恢复要小心：它同样会导致 rebalance。
+
+
+      最根本的是不要在消费线程里做同步的慢下游调用——那既拖慢了吞吐，也让心跳变得不可靠。'
+- id: kafka-partition-skew
+  group: 消息与中间件
+  title: 分区倾斜
+  levels:
+  - L44
+  what: '同一个 topic 的多个分区，消费进度差距很大：有的分区 LAG 接近 0，有的分区 LAG 几十万。
+
+
+    这说明消息没有均匀落到各分区上。'
+  why: 'Kafka 按 key 哈希决定消息进哪个分区，保证同 key 的消息有序。如果哈希键本身分布不均（比如按 userId 分区，而某个大客户占了 30% 的订单），那某些分区天然更热。
+
+
+    消费端的并发度是分区数决定的——一个分区同一时刻只能被一个消费者消费。所以倾斜的分区会成为瓶颈：消费者加到 10 个也没用，因为那 9 个都在抢同一个分区。
+
+
+    判断是「倾斜」还是「消费者慢」的关键：看**每个分区各自的 LAG**。全部相等且都大 → 消费者慢；某一个特别大 → 倾斜。'
+  failure_signs:
+  - 各分区的 LAG 差异明显，某一个分区远高于其它
+  - 加消费者实例后 LAG 不降
+  - 生产端按某个 key 分区，而该 key 的流量集中
+  diagnostics:
+  - kafka-consumer-groups.sh --describe：逐分区看 LAG，不要只看合计
+  - kafka-topics.sh --describe：看分区数与 leader 分布
+  - 确认生产端的分区键：统计一下 key 的分布
+  - 看消费者的分区分配：有几个消费者分到了那个热分区
+  interview:
+    question: 一个分区 LAG 80 万，其它分区都是 0，加消费者有用吗？
+    answer: '基本没用。
+
+
+      一个分区同一时刻只能被一个消费者线程消费，消费者加到 10 个，也只有一个能分到这个热分区，其余 9 个在空转。
+
+
+      根本原因是分区倾斜——生产端按 key 哈希，而这个 key 的流量太集中。
+
+
+      解法有三个：换分区键（让流量更分散）、增加分区数（但已有 key 的哈希会变，历史数据的顺序保证会破坏）、或者在生产端对热 key 做特殊处理（单独一个 topic 或直接走别的链路）。'
+- id: kafka-at-least-once
+  group: 消息与中间件
+  title: 至少一次与幂等
+  levels:
+  - L45
+  what: 'Kafka 的消费语义是**至少一次**：offset 的提交与消息处理不是原子的。
+
+
+    典型时序：消费消息 → 处理业务（写数据库）→ 提交 offset。如果在「写数据库」和「提交 offset」之间崩溃，重启后这条消息会被**重新消费**，业务数据就重复了。'
+  why: '要实现「恰好一次」需要分布式事务——要么把 offset 和业务数据放进同一个事务（Kafka 事务能覆盖同库场景，但跨库不行），要么业务侧做幂等。
+
+
+    所以工程上的通行做法是：**接受至少一次，把幂等做在业务侧**。
+
+
+    幂等的实现层次：唯一索引（数据库层面最可靠）、业务状态机（只允许状态向前转移）、去重表（记录已处理的消息 ID）。
+
+
+    关键认识：重复消费不是 Kafka 的 bug，是它的语义决定的。系统必须假设消息会重复。'
+  failure_signs:
+  - 下游出现重复的业务数据（同一个订单号出现两次）
+  - 重复只在消费者重启后出现
+  - offset 有回退的记录
+  - 业务代码里有「先查再写」这种非原子的逻辑
+  diagnostics:
+  - 对比消费组 offset 与业务数据的条数：业务比 offset 多，说明有重复
+  - 看消费者日志：处理成功但提交 offset 失败的那段时间
+  - 确认业务侧的写入是否有唯一约束或幂等判断
+  - 看 offset 的提交模式：自动提交与手动提交的风险完全不同
+  interview:
+    question: 消费者处理完就提交 offset，为什么还会重复？
+    answer: '因为「处理业务」和「提交 offset」是两个独立的动作，中间有窗口。
+
+
+      如果业务写库成功了、但提交 offset 之前进程崩溃了，重启后 offset 没前进，这条消息会被重新消费一次，业务数据就有了两条。
+
+
+      Kafka 的语义就是至少一次，这个窗口不可能完全消除。所以正确做法是在业务侧做幂等：数据库加唯一索引是最可靠的一层，其次是状态机只允许状态向前转移。
+
+
+      另外要注意自动提交：如果在处理消息的过程中就自动提交了 offset，同样会有重复窗口。'
+- id: kafka-backpressure
+  group: 消息与中间件
+  title: 积压如何反压到数据库
+  levels:
+  - L46
+  what: '当消息生产速度超过消费速度时，消息在 topic 里堆积，消费者的 LAG 持续增长。
+
+
+    为了追上进度，消费者会加快处理——如果处理逻辑包含写数据库，就会把数据库的写入压力同步放大。'
+  why: '这是典型的**反压链**：上游积压 → 下游加速 → 更下游被压垮。
+
+
+    它的可怕之处在于**故障会扩散**：本来只是消息队列积压（一个可容忍的问题），变成了数据库连接池打满（一个不可容忍的问题）。
+
+
+    排查这类故障时，如果只盯着数据库看，会以为是数据库的问题；实际上根因在队列的积压，而数据库是被反压拖垮的。
+
+
+    判断方法：看 LAG 的增长起始时间与数据库压力上升的时间是否吻合——积压在前，压力在后。'
+  failure_signs:
+  - LAG 持续增长，且生产速率高于消费速率
+  - 数据库写入 QPS 与连接数同步上升
+  - 消费端日志里大量超时重试
+  - 故障从消息队列蔓延到了其它依赖数据库的服务
+  diagnostics:
+  - kafka-consumer-groups.sh --describe：看 LAG 趋势与增长速率
+  - 对比生产速率与消费速率：差值就是积压速度
+  - 看消费者处理的耗时分布：是不是慢在某一步
+  - 对照数据库的压力上升时间与 LAG 的起始时间：确认因果顺序
+  interview:
+    question: 消息积压把数据库压垮了，怎么止血？
+    answer: '先止血再治本。
+
+
+      止血可以临时**限流消费端**——故意让消费慢一点，把写库的压力降下来。积压不会消失，但数据库先活下来。这比「让消费全速跑」更正确，因为数据库被打垮之后，积压只会更大。
+
+
+      治本要回答两个问题：为什么生产速率超过了消费能力？是消费逻辑变慢了（某次变更引入了慢下游），还是流量本身涨了？
+
+
+      另外要检查重试策略——无限制的快速重试会让压力更大，应该配退避。'
+- id: kafka-replication-min-isr
+  group: 消息与中间件
+  title: 副本数与 min.insync.replicas
+  levels:
+  - L47
+  what: 'Kafka 的每个分区有若干副本，分布在不同 broker 上。
+
+
+    `min.insync.replicas` 是写入时要求**至少多少个副本同步成功**才算成功的下限。`acks=all` 配合 min.insync.replicas > 1 才能保证不丢消息。'
+  why: '如果 min.insync.replicas=1，那么只要 leader 写成功就算成功，follower 还没同步。此时 leader 挂掉，新 leader 可能没有那条消息——**消息静默丢失**。
+
+
+    这是「副本数=3 但还是会丢消息」的根源：副本是冗余，不是保证。保证来自 acks 与 min.insync.replicas 的组合。
+
+
+    代价是可用性：min.insync.replicas 设成 2 时，broker 挂掉一个就拒绝写入。所以这是一致性与可用性的权衡，配置要跟业务能接受的数据丢失率挂钩。'
+  failure_signs:
+  - broker 挂掉一个之后写入开始报错：NOT_ENOUGH_REPLICAS
+  - 某段时间的消息在消费端找不到
+  - 配置里副本数是 3，但 min.insync.replicas 是 1
+  - acks 配置为 1（只等 leader）
+  diagnostics:
+  - kafka-configs.sh --describe：看 min.insync.replicas 与 retention.ms
+  - kafka-topics.sh --describe：看每个分区的副本数与 Isr 列表
+  - 确认生产端的 acks 配置：不是 1 或 -1
+  - 看 Isr 数量：少于副本数说明有副本掉队
+  interview:
+    question: topic 配了 3 个副本，为什么还是丢消息？
+    answer: '因为副本只是冗余，保证不丢靠的是 acks 与 min.insync.replicas 的组合。
+
+
+      如果 min.insync.replicas=1，那么 leader 写成功就算提交成功，follower 还没同步。这时 leader 挂掉，新 leader 上没有这条消息——消息静默丢失，而且没有任何报错。
+
+
+      要真正不丢，需要 acks=all（等所有 ISR 副本）配合 min.insync.replicas 大于 1。
+
+
+      代价是可用性下降：min.insync.replicas=2 时挂掉一个 broker 就拒绝写入。这个权衡要跟业务能接受的数据丢失率一起定。'
+- id: jvm-gc-frequency
+  group: 运行时与性能
+  title: GC 频率必须看两次采样的差值
+  levels:
+  - L48
+  what: 'jstat -gcutil 输出的 YGC/YGCT、FGC/FGCT 是**累计值**：从 JVM 启动到现在一共触发了多少次、总共花了多少时间。
+
+
+    所以单次采样看不出频率——必须间隔一段时间采两次，用增量除以时间间隔。'
+  why: '累计值容易造成两个方向的误判。
+
+
+    一是把「累计 GC 时间 134 秒」当成「现在 GC 很频繁」——跑了两周的 JVM 累计出这个数很正常。
+
+    二是看到 FGC=37 就觉得没问题——如果这台机器才启动 5 分钟，37 次 Full GC 就非常异常。
+
+
+    **绝对值要结合 JVM 的运行时长看，频率要靠差值看。** 这是 JVM 排障里最常被跳过的一步。'
+  failure_signs:
+  - 两次采样的 FGC 增量很大（比如 60 秒内涨了 12 次）
+  - 老年代 O 列长期在 90% 以上
+  - GC 总时间占运行时间的比例在上升
+  - 应用 RT 呈现周期性的尖峰，周期与 GC 节奏吻合
+  diagnostics:
+  - jstat -gcutil <pid> 1000 3：直接让它采三次，用增量算频率
+  - 看 O 列（老年代占用）：持续接近满就会频繁触发 Full GC
+  - jcmd <pid> GC.heap_info：看堆的总量与用量
+  - jmap -histo:live <pid>：看堆里什么对象占大头
+  interview:
+    question: jstat 显示 FGC 37 次，Full GC 是不是太频繁了？
+    answer: '单看这个数字判断不了。FGC 是**从 JVM 启动至今的累计次数**，要看它涨得多快。
+
+
+      正确做法是采两次算增量：如果这台机器跑了 14 天，37 次完全正常；如果它才启动 5 分钟就 37 次，那就极其异常。
+
+
+      jstat -gcutil <pid> 1000 3 就是干这个的——它按固定间隔采三次，直接给出可比较的序列。老年代 O 列接近满才是另一个独立信号。'
+- id: jvm-offheap-leak
+  group: 运行时与性能
+  title: 堆内看着很空，进程内存却在涨
+  levels:
+  - L49
+  what: 'JVM 的内存分两部分：**堆内**（-Xmx 控制，GC 管理）和**堆外**（Metaspace、DirectByteBuffer、线程栈、CodeCache、GC 自身结构）。
+
+
+    堆外不受 -Xmx 限制，也不由 Full GC 回收——DirectByteBuffer 要等它自己被引用释放。'
+  why: '所以会出现一个看起来自相矛盾的现场：jstat 显示老年代只用了 30%（堆很空），但容器 RSS 一直在涨，最后被 OOMKilled。
+
+
+    加 -Xmx 一点用都没有——问题不在堆上。
+
+
+    常见来源：Netty 的 DirectByteBuffer（堆外内存池）、大量线程的线程栈（默认 1M 一个，几百个线程就是几百 M）、动态生成的类撑大 Metaspace（每次重启不重启应用都会涨）。
+
+
+    判断方法：把堆用量与 RSS 分开对比，差值就是堆外。'
+  failure_signs:
+  - 堆用量很低但进程 RSS 持续增长
+  - 容器被 OOMKilled，但应用日志里没有任何 OOM
+  - Metaspace 使用量随时间单调增长
+  - 线程数远超预期（比如 2000 个线程）
+  diagnostics:
+  - 对比堆用量与进程 RSS：差值就是堆外的量级
+  - jcmd <pid> GC.heap_info：看堆的总量与用量
+  - jcmd <pid> VM.flags：确认 -Xmx 与堆外相关参数
+  - ps -o nlwp <pid>：数线程数，乘以线程栈大小估算
+  - jstat -gcutil <pid>：看 Metaspace 那一列（MCCS）
+  interview:
+    question: 容器被 OOMKilled，但 JVM 堆里只用了 30%，内存去哪了？
+    answer: '在堆外。堆外的几块都不受 -Xmx 管：Metaspace（类元数据）、DirectByteBuffer（堆外内存池）、每个线程的栈（默认 1M）、还有 GC 自身的结构与 CodeCache。
+
+
+      所以加 -Xmx 完全无效——问题压根不在堆上。
+
+
+      定位办法是把堆和 RSS 分开看：jcmd GC.heap_info 给出堆用量，进程 RSS 是总占用，两者之差就是堆外。
+
+
+      常见的元凶是 Netty 的堆外缓冲和没被回收的线程——线程数乘以栈大小就能算出量级。'
+- id: jvm-thread-pool
+  group: 运行时与性能
+  title: 线程池打满的表现
+  levels:
+  - L50
+  what: '线程池打满时，新任务进不了队列也拿不到线程，表现为请求排队等待、RT 飙升，但 CPU 反而下降。
+
+
+    jstack 里能看到大量线程处于 WAITING，栈顶是同一个队列的 `put` 或 `take`。'
+  why: '线程池是**有界**的：核心线程数、最大线程数、队列容量都是有限的。当到达上限，新任务只能等。
+
+
+    打满的根因通常不是「线程不够」，而是「线程被某个慢操作占住了」——比如每个线程都在等一个 30 秒的下游调用。这时加线程只会让更多线程一起等同一个慢依赖，把下游也压垮。
+
+
+    所以排查的第一件事是看那些 WAITING 的线程**在等什么**，而不是先想扩容。'
+  failure_signs:
+  - RT 飙升但 CPU 使用率下降
+  - jstack 里大量线程 WAITING 在同一个队列上
+  - 线程数稳定在最大值附近，不再增长
+  - 队列长度持续等于队列容量
+  diagnostics:
+  - jstack <pid>：数一下有多少线程 WAITING 在同一个队列
+  - 看这些线程的栈顶：确认它们在等什么
+  - 对比线程池配置与实际并发：配置的最大线程数是多少
+  - 看下游依赖的耗时：是不是慢操作占住了线程
+  interview:
+    question: 线程池打满了，加线程能解决吗？
+    answer: '不一定，很多时候会更糟。
+
+
+      线程池打满通常不是「线程不够」，而是「线程被慢操作占住了」——每个线程都在等一个慢的下游调用。这时候加线程，只是让更多线程一起等同一个慢依赖，把下游压得更狠。
+
+
+      正确顺序是：先 jstack 看那些 WAITING 的线程在等什么，定位到占住线程的那个操作（是数据库慢、还是外部接口慢、还是锁），再决定是加线程、加超时、还是做隔离。
+
+
+      只有当确认是「任务本身很快、纯粹是并发量大」时，加线程才是对症的。'
+- id: jvm-deadlock
+  group: 运行时与性能
+  title: 死锁的判读
+  levels:
+  - L51
+  what: '死锁是多个线程各自持有一把锁、又互相等待对方的锁，形成环。
+
+
+    jstack 会直接给出 `Found one Java-level deadlock:` 段落，把环上的每个线程和它们等待的 monitor 列出来。'
+  why: '死锁是**可判定**的：只要两个线程的等待关系构成环，就是死锁，没有歧义。这跟「变慢」不同——变慢有无穷多原因，死锁在栈上是确定的。
+
+
+    所以 jstack 是死锁排查的唯一权威证据，其它指标（CPU 下降、RT 飙升）只是提示。
+
+
+    注意两个容易混淆的点：一是 **BLOCKED** 才是死锁相关状态，WAITING 是正常的等待（可能是在队列上等活）；二是数据库层面的死锁由数据库自己检测并回滚，与 JVM 死锁不是一回事。'
+  failure_signs:
+  - 接口不再返回，但线程还在（不是崩溃也不是超时）
+  - CPU 使用率下降到接近 0
+  - jstack 末尾出现 Found one Java-level deadlock
+  - 只有特定的两条业务路径互相触发时必现
+  diagnostics:
+  - jstack <pid>：直接看有没有 deadlock 段落
+  - 对比两次 jstack：如果线程状态一模一样，说明是真死锁而不是慢
+  - 看环上的线程在等哪个 monitor、谁持有它
+  - 看这段代码的锁获取顺序：是不是两条路径的加锁顺序相反
+  interview:
+    question: CPU 降到 0、接口不返回，一定是死锁吗？
+    answer: '不一定。CPU 归零只说明没有线程在**计算**，可能是死锁，也可能是所有线程都在等同一个慢操作（数据库慢、外部接口慢），或者线程池被占满但任务本身在等待。
+
+
+      区分靠 jstack：死锁会明确给出「Found one Java-level deadlock」并列出环；慢操作则是线程都处于 RUNNABLE 或 WAITING 但栈顶指向同一个外部调用。
+
+
+      另一个要点是状态：BLOCKED 才是等锁，WAITING 是正常的等待条件（比如 Object.wait）。只看「很多线程等着」会误判。'
+- id: jvm-connection-pool
+  group: 运行时与性能
+  title: 应用侧连接池耗尽与数据库连接数打满
+  levels:
+  - L52
+  what: '应用通过连接池访问数据库。池满了，新请求拿不到连接，只能等待，表现为 RT 飙升。
+
+
+    但这时去看数据库的连接数，可能发现**连接数很少**——因为连接都还没被创建出来。'
+  why: '这是连接池耗尽与数据库连接数打满的**方向相反**的两种故障，症状却很像（都是 RT 飙升）。
+
+
+    - 数据库连接数打满：连接**已经建立**了但被占住不放，数据库侧连接数高。
+
+    - 应用池耗尽：连接**没建立**，池里的连接被慢查询占住了，数据库侧连接数反而低。
+
+
+    判断依据是「哪一侧的数字高」。看错方向会导致完全相反的处置：数据库侧高要处理长查询，应用侧低要处理池配置与连接泄漏。'
+  failure_signs:
+  - 应用 RT 飙升但数据库连接数不高
+  - 应用日志报获取连接超时
+  - 池的活跃连接数等于最大值且不降
+  - 数据库侧的慢查询列表是空的
+  diagnostics:
+  - 看应用连接池的指标：活跃数、最大值、等待队列长度
+  - 对比数据库的 Threads_connected：判断是池小还是数据库满
+  - jstack：看请求线程是在等池还是在等数据库
+  - 确认池配置的 maxLifetime 与数据库的 wait_timeout 是否匹配
+  interview:
+    question: 应用连接池打满了，去看数据库发现连接数很少，为什么？
+    answer: '因为连接还没被创建出来。池里的连接都被慢操作占住了，新请求在池的等待队列里排队，根本没走到数据库这一步。
+
+
+      这和「数据库连接数打满」是方向相反的两种情况：那种是连接已经建立但被占住不放，数据库侧数字很高。
+
+
+      判断依据就是看哪一侧的数字高：数据库侧高，去查长查询与锁；应用侧低，去查池配置、连接泄漏和下游耗时。
+
+
+      另外注意池的 maxLifetime 要小于数据库的 wait_timeout，否则池认为连接还活着，实际数据库已经单方面断开了。'
+- id: jvm-cpu-hotspot
+  group: 运行时与性能
+  title: CPU 热点怎么定位
+  levels:
+  - L53
+  what: '当进程吃满 CPU，定位到具体代码路径靠**线程栈采样**：多次 jstack，把所有 RUNNABLE 线程的栈顶统计一下。
+
+
+    栈顶出现频率最高的方法，就是热点。'
+  why: '单次 jstack 只是一张快照——线程可能在任何位置。但连续采样十几次，热点方法会反复出现在栈顶，而噪声会分散开。
+
+
+    这就是「采样」的意义：用多次快照的统计规律代替一次快照的偶然。
+
+
+    找到热点之后要区分是**死循环**还是**正常但量太大**：前者栈顶固定在同一个方法且 CPU 100%，后者栈顶分散在业务链条的多个方法上，热点只是调用量最大的那个。
+
+
+    这也解释了为什么加机器没用：如果是算法问题（正则回溯、循环里做 IO），机器更多只是让更多人一起慢。'
+  failure_signs:
+  - 进程 CPU 接近 100%
+  - 多次 jstack 的栈顶反复出现同一个方法
+  - 接口 RT 涨但没有明显的错误日志
+  - GC 正常、内存正常，说明不是 GC 压力
+  diagnostics:
+  - top -H -p <pid>：先找出哪个线程在吃 CPU（线程级 CPU 占用）
+  - 对那个线程多次 jstack：统计栈顶方法
+  - jcmd <pid> Thread.print：等价于 jstack
+  - 确认栈顶方法是死循环还是调用量太大：看它在业务链条上的位置
+  interview:
+    question: 怎么用 jstack 定位 CPU 热点？
+    answer: '先分层再统计。
+
+
+      分层：top -H -p <pid> 找出具体哪个线程在吃 CPU。JVM 的线程在操作系统里是独立的 task，只看进程级 CPU 不知道是谁。
+
+
+      统计：对这个线程连续 jstack 十几次，把栈顶方法做频次统计。热点方法会反复出现，噪声会分散。
+
+
+      单次快照没有意义——线程在任何位置都可能在跑。采样统计才能把「偶然位置」变成「热点」。
+
+
+      找到之后还要判断性质：栈顶固定在一个方法且 CPU 满，多半是死循环；栈顶分散在业务链条上，热点只是调用量最大的那个。'
+- id: jvm-slow-dependency
+  group: 运行时与性能
+  title: 指标全绿但接口变慢
+  levels:
+  - L54
+  what: 'CPU、内存、GC、连接池、线程数全部正常，接口 RT 却从 20ms 涨到 800ms。
+
+
+    这种情况在应用层几乎看不出来——因为慢的不在应用里，而在它调用的某个下游。'
+  why: '这类故障最难排查，是因为**没有任何指标异常**。应用自己的视角一切正常，问题在链路的更下游。
+
+
+    定位只能靠**分段耗时**：在调用链的每一段埋点，看是哪一段的耗时变了。没有分段耗时，只能靠逐个排除。
+
+
+    还有一个放大机制：重试。如果下游从 2ms 变成 300ms，而客户端配了 3 次重试，那么这一次调用的总耗时是 900ms——**下游的恶化被重试放大了三倍**。
+
+
+    所以排查时要同时看「哪一段慢了」和「有没有重试在放大它」。'
+  failure_signs:
+  - 应用自身所有指标正常
+  - RT 上升与某个时间点吻合
+  - 下游服务的 P99 也有上升，但幅度小于应用侧
+  - 总耗时接近单段耗时的整数倍（重试的痕迹）
+  diagnostics:
+  - 看分段耗时（trace / APM）：定位到变慢的那一段
+  - 逐个排除下游依赖：看它们的 RT 曲线
+  - 确认有没有重试：总耗时是不是单段耗时的整数倍
+  - 对比变更时间点：是不是某次发布引入了新的调用
+  interview:
+    question: 应用所有指标都正常，接口却变慢了，怎么查？
+    answer: '这说明慢的不在应用里，而在下游链路。应用侧没有任何异常指标可看，只能靠分段耗时定位。
+
+
+      方法上有两个要点。一是分段：给调用链的每一段埋点，看哪一段的耗时变了，逐个排除下游。二是看重试：如果总耗时接近单段耗时的整数倍（比如 300ms 变成 900ms），说明重试在放大下游的劣化——这种情况下真正的损失是三倍。
+
+
+      另外把时间点和变更记录对照一下，往往能直接定位到是某次发布引入的新调用。'
+- id: release-config-drift
+  group: 发布与变更
+  title: 配置漂移
+  levels:
+  - L55
+  what: '同一个服务的不同实例上生效的配置不一致。
+
+
+    它的现场特征不是「全错」也不是「随时间变化」，而是**一部分请求错、一部分请求对**，比例稳定。'
+  why: '声明式系统的全部价值在于「所有实例都应该是配置 X」这个期望被持续保证。漂移就是这个保证被绕过了。
+
+
+    漂移比看起来危险：它的错误率通常很低（1% 甚至 0.1%），不容易触发告警；而在扩容、重启、重新调度时会突然放大或突然消失——故障看起来自己好了，根子还在。
+
+
+    最常见的成因是**变更绕过了发布系统**：直接改单机、直接改环境变量、直接改挂载文件。'
+  failure_signs:
+  - 只有部分请求异常，比例与实例数吻合
+  - 各实例的 config_hash 不一致但 revision 相同
+  - 重启或扩容后错误比例变了
+  - 错误率很低，长期不触发告警
+  diagnostics:
+  - deployctl status：对比各实例的 config_hash（**revision 相同不代表配置相同**）
+  - diff <A> <B>：找到具体差在哪个配置项
+  - deployctl history：确认最近是否有绕过发布系统的变更
+  - 统计错误比例与实例数的比例是否吻合
+  interview:
+    question: 为什么说 revision 相同不代表配置相同？
+    answer: '因为它们是两套独立的版本。
+
+
+      revision 说的是「跑的是哪一版代码」，由发布系统管理；config_hash 说的是「用的哪一份配置」，可能来自配置中心、环境变量、挂载文件。
+
+
+      运维手工改一个实例的环境变量时，代码版本不变，但生效的配置已经变了——这正是漂移的典型成因。
+
+
+      所以排查漂移要看 config_hash，不能看 revision。'
+- id: release-dependency-conflict
+  group: 发布与变更
+  title: 同一个依赖出现两个版本
+  levels:
+  - L56
+  what: 'Maven/Gradle 的依赖树里，同一个 artifact 出现多个版本时，实际生效的版本取决于**依赖调解规则**（就近原则、声明顺序等）。
+
+
+    升级一个依赖后，某个传递依赖被带到了新版本，而代码还按老版本的约定用——于是行为变了。'
+  why: '版本冲突不会报错，编译照过、启动照过，只有在**运行到那段代码**时才出问题。所以它的现场是「某个功能突然不对了」，而不是「启动失败」。
+
+
+    排查的关键是看依赖树本身：同一个 artifact 出现两个版本（compile 是新的、runtime 是老的），就说明存在冲突。
+
+
+    依赖冲突的隐蔽之处在于它常常**跟着无关的变更出现**：有人升级了一个看起来无关的库，传递依赖顺带把 common-model 也升了，而所有人的注意力都在那个库上。'
+  failure_signs:
+  - 报错是解码/序列化异常，不是业务异常
+  - 依赖树里同一个 artifact 出现多个版本
+  - 配置声明的 model-version 与运行时实际加载的不一致
+  - 问题在升级某个依赖之后出现，但升级的库与报错模块无关
+  diagnostics:
+  - mvn dependency:tree -Dincludes=<group>：看同一个 artifact 有几个版本
+  - 看依赖树里 compile 与 runtime 两个 scope 的版本是否一致
+  - 对比应用配置里声明的版本与依赖树里的实际版本
+  - 对比最近依赖变更前后的依赖树
+  interview:
+    question: 升级了一个库，为什么另一个模块报错了？
+    answer: '因为传递依赖被带着一起升级了。
+
+
+      你升级 A，A 依赖 B，而 B 的新版本又依赖了 C 的新版本。C 的新版本改了序列化格式，老代码按老格式用，于是报解码异常。
+
+
+      所以看依赖树要往下看几层，不能只看直接依赖。用 mvn dependency:tree -Dincludes=目标artifact，如果同一个 artifact 出现两个版本，就是冲突。
+
+
+      处置上要么用 dependencyManagement 锁定版本，要么在升级前评估传递依赖的变化。'
+- id: release-canary-compatibility
+  group: 发布与变更
+  title: 灰度的前提是向后兼容
+  levels:
+  - L57
+  what: '灰度发布让一部分流量走新版本、另一部分走旧版本。这要求**新旧两版能够同时正确处理同一份数据**。
+
+
+    如果新版本写出的数据格式老版本读不了（或者反过来），灰度期间就会持续产生错误。'
+  why: '灰度的本质是「两版并存」，所以它对数据格式、消息格式、接口契约都提出了兼容要求：
+
+
+    - **写新读旧**：老版本读到新格式会崩（这一关的场景）
+
+    - **读新写旧**：新版本读到老格式会崩
+
+    - **字段语义变了**：两版都能解析，但算出来的结果不一样——最危险，因为不报错
+
+
+    灰度比例越高、持续越久，撞上不兼容数据的概率越高。所以灰度是**发现**兼容性问题的地方，不是**制造**它的��地方——制造它的是那次发布本身。'
+  failure_signs:
+  - 错误只出现在灰度的那批实例上
+  - canary 的错误率远高于 baseline
+  - 新版本写出的数据老版本解析不了
+  - 灰度比例提高时错误率同步上升
+  diagnostics:
+  - deployctl canary：对比 canary 与 baseline 的错误率
+  - deployctl status：确认两个 revision 同时在跑
+  - deployctl history：看最近一次改的是什么（通常是格式或契约）
+  - 对比两版的数据格式定义：新旧字段是否兼容
+  interview:
+    question: 灰度期间错误率涨了，是不是应该立刻把灰度权重调回 0？
+    answer: '调回 0 是合理的止血动作，但它不是结论。
+
+
+      灰度本来就是用来**发现**兼容性问题的。如果新版本写出的数据老版本读不了，那么无论灰度比例多少，这个发布都不能上——把权重调回 0 只是让错误停下来，问题还在代码里。
+
+
+      正确的处置顺序是：先止血（权重回 0 或全量回滚），然后判断是「本次发布不兼容、必须改代码」还是「灰度参数配置错了」。
+
+
+      所以灰度失败要写进发布记录，而不是简单记一条「灰度失败已回滚」。'
+- id: release-rollback-data-mismatch
+  group: 发布与变更
+  title: 回滚的边界：代码能回滚，数据不一定
+  levels:
+  - L58
+  what: '应用回滚把代码换回旧版本，但**数据层的变更通常不在回滚范围内**。
+
+
+    数据库的 schema 迁移、写入的数据格式、已经发出的消息——这些不会因为应用回滚而改变。'
+  why: '所以回滚应用之后，可能出现更糟的状态：**旧代码面对新数据**。
+
+
+    这叫次生故障，它比原故障更难解释——因为「我们回滚过了」这个动作本身成了新的怀疑对象，而实际上原故障可能已经消失，只是换了个表现。
+
+
+    回滚前必须问三个问题：这次发布改了数据结构吗？改了的话数据回滚了吗？写了新格式的数据吗？写了的话老代码能读吗？
+
+
+    这也是为什么大厂的发布规范要求**先发布兼容代码，再发布数据变更，最后切换读路径**——三步分离，让任意时刻回滚都是安全的。'
+  failure_signs:
+  - 已经回滚了，错误还在，而且错误类型变了
+  - 错误是解码/反序列化异常
+  - 应用版本是旧的，数据结构是新的
+  - 回滚记录与故障起始时间对得上
+  diagnostics:
+  - deployctl history：看最近有没有回滚动作，回滚到哪个版本
+  - 对比应用的运行时依赖版本与配置声明的版本
+  - 看数据库的 schema 版本与代码期望的版本
+  - 确认这次发布有没有做数据结构迁移
+  interview:
+    question: 回滚了应用，错误反而更严重了，为什么？
+    answer: '因为回滚只回滚了代码，数据层的变更留在原地了。
+
+
+      于是变成旧代码面对新数据——新版本写的格式旧版本解析不了，错误从「业务异常」变成了「解码异常」，看起来像是回滚引入了新问题。
+
+
+      这提示了一个发布规范：结构变更与代码发布要分步——先发兼容新旧两种格式的代码，再做数据迁移，最后切读路径。这样任意时刻回滚都是安全的。
+
+
+      所以回滚前要确认三件事：改数据结构了吗？数据回滚了吗？写过新格式的数据吗？'
+- id: release-connection-storm
+  group: 发布与变更
+  title: 变更的放大效应
+  levels:
+  - L59
+  what: '单个实例的连接池是 50，十个实例就是 500。如果发布让所有实例**同时**重建连接，下游在那一瞬间要承接 500 条新连接。
+
+
+    而下游的 max_connections 常常只有 150。'
+  why: '这是变更特有的风险：**单个实例的合理配置，在集群规模下会变成攻击流量**。
+
+
+    之所以会同时重建，是因为连接池的 max-lifetime 通常设成固定值，而所有实例的启动时间接近，所以它们的连接会在同一时刻集中过期。
+
+
+    解法有两个方向：给 max-lifetime 加随机抖动（避免同步过期），或者在发布时错开实例的启动时间。
+
+
+    排查这类故障的关键是**看时间点**：下游连接数在发布瞬间打满，而不是慢慢涨上来的——这与流量自然增长导致的打满完全不同。'
+  failure_signs:
+  - 下游连接数在发布瞬间打满并剧烈波动
+  - 下游自身并没有变慢（CPU、RT 都正常）
+  - 被拒绝的连接数（rejected_connections）在涨
+  - 扩容之后问题更严重
+  diagnostics:
+  - 看下游连接数曲线：是在发布瞬间跳上去的，还是慢慢涨的
+  - 算总连接数：实例数 × 池大小，与下游 max_connections 比
+  - 看应用的 max-lifetime 配置与实例启动时间是否接近
+  - deployctl status / history：确认时间点与发布的对应关系
+  interview:
+    question: 发布时下游数据库连接数被打满，怎么避免？
+    answer: '两个方向。
+
+
+      一是**打散过期时间**：给连接的 max-lifetime 加随机抖动，比如 300000 毫秒基础上加 ±10% 的随机值。这样十个实例的连接不会在同一刻集中过期。
+
+
+      二是**错开实例启动**：发布时让实例分批启动，或者滚动发布的间隔足够长。
+
+
+      另外要算清总账：实例数 × 池大小必须小于下游的 max_connections，否则再好的打散也只是把打满的时刻摊开。
+
+
+      排查时先看连接数曲线——是发布瞬间跳上去的（变更引起）还是慢慢涨上去的（自然增长引起），两者的处置完全不同。'
+- id: troubleshooting-signal-order
+  group: 排障方法论
+  title: 排查的信号顺序：先排除，再定位
+  levels: []
+  what: '一套可迁移的排查顺序：
+
+
+    1. **确认范围**：影响面多大、从什么时候开始、有没有变更
+
+    2. **排除资源类原因**：CPU、内存、磁盘、网络，先确认不是这些
+
+    3. **定位到组件**：是哪一个进程、哪一个实例、哪一个下游
+
+    4. **区分现象与结果**：症状消失不等于原因消除
+
+    5. **处置与复盘**：止血、修复、跟进单'
+  why: '这个顺序的价值在于**排除的成本远低于定位的成本**。
+
+
+    「服务慢」的可能性成千上万，但资源类原因只有几种，先花两分钟排除掉，能避免掉进「以为是应用问题、其实磁盘满了」这类最贵的误判。
+
+
+    第 4 步最容易被跳过。「现在不报错了」有两种可能：原因被消除了，或者原因还在但症状被掩盖了（重试生效了、缓存兜住了、连接池扩容撑住了）。
+
+
+    区分它们的方法是回到成因上：把判据写成「成因是否消除」而不是「现象是否消失」。'
+  failure_signs:
+  - 在没有排除资源类原因的情况下就开始查代码
+  - 处置后只看现象是否消失，不看成因是否消除
+  - 把「重启后好了」当成「问题解决了」
+  diagnostics:
+  - 第一步：看时间线，确认与最近变更的相关性
+  - 第二步：用资源类指标逐项排除（CPU/内存/磁盘/网络/连接数）
+  - 第三步：用可定位的证据缩小到组件（进程级、实例级、分段耗时）
+  - 第四步：把判据写成「成因是否消除」的形式
+  interview:
+    question: 为什么排查要先排除资源类原因？
+    answer: '因为排除的成本远低于定位的成本，而且资源类原因占实际问题的大多数。
+
+
+      「服务慢」背后可能有成千上万个应用层原因，但资源类原因只有 CPU、内存、磁盘、网络、连接数这几种。先花两分钟把它们排除掉，能避免掉进最贵的误判——比如磁盘满了却花一天查 SQL。
+
+
+      更关键的是这一步有**筛选力**：排除资源之后，剩下的可能性骤减，定位就从大海捞针变成了小范围排查。'
+- id: troubleshooting-metric-vs-symptom
+  group: 排障方法论
+  title: 指标正常不等于没有问题
+  levels: []
+  what: '指标是**聚合**的，症状是**具体的**。
+
+
+    集群平均 CPU 30% 可以掩盖「三个实例已经 95%」；平均响应时间 50ms 可以掩盖「1% 的请求是 5 秒」。'
+  why: '聚合会掩盖离群点，而故障恰恰躲在离群点里。
+
+
+    所以排查时有一个固定动作：**从聚合值下钻到分布值**——看分位数（P99 而不是平均）、看分实例（而不是集群平均）、看分项（而不是总数）。
+
+
+    另一个方向是「指标正常但故障确实存在」：连接池耗尽时数据库连接数很低（连接还没建），GC 正常但接口慢（慢在下游），堆很空但进程内存涨（漏在堆外）。
+
+
+    这类故障只能用**因果推理**而不是**指标匹配**来定位——先想清楚「如果真是这个原因，会看到什么」，再去验证那个现象。'
+  failure_signs:
+  - 集群平均指标正常，但个别实例已经饱和
+  - 平均响应时间正常，P99 极高
+  - 所有资源指标正常，故障却确实存在
+  - 监控面板一片绿，用户在投诉
+  diagnostics:
+  - 把平均值换成 P99 / 最大值再看一遍
+  - 按实例、按分区分组看指标分布
+  - 从「如果原因是 X，应该看到 Y」出发去验证 Y
+  - 对照现象的比例与拓扑的比例（比例吻合往往指向拓扑）
+  interview:
+    question: 监控全绿但用户在投诉，你的排查第一步是什么？
+    answer: '先怀疑指标本身有问题，也就是看的是聚合值而不是分布值。
+
+
+      集群平均 CPU 30% 完全可能掩盖三个实例已经 95%；平均 RT 50ms 也可能掩盖 1% 的请求是 5 秒。把平均换成 P99、把集群换成单实例，通常现象就浮出来了。
+
+
+      如果分布也正常，那就是「指标测不到的地方」——比如连接池耗尽时数据库连接数反而很低，堆很空但进程内存涨。这类只能靠因果推理定位：先想清楚如果真是某个原因，应该看到什么现象，再去验证那个现象。'

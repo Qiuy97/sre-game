@@ -415,3 +415,77 @@ NET_FALLBACK_DISTRACTORS = [
     "systemctl restart nginx",
     "curl -i http://shop.internal/api/orders",
 ]
+
+
+# --------------------------------------------------------------------------
+# 发布与变更
+# --------------------------------------------------------------------------
+
+RELEASE_COMMANDS = ("deployctl", "diff", "mvn", "helm", "releasectl", "gradle")
+
+RELEASE_DIAGNOSIS_ORDER = [
+    ("deployctl", 10), ("helm", 20), ("diff", 25), ("mvn", 30),
+    ("cat", 35), ("other", 90),
+]
+
+RELEASE_FIX_ORDER = [("deployctl", 10), ("helm", 20), ("other", 90)]
+
+RELEASE_COMMON_CHOICES: Dict[str, List[str]] = {
+    "deployctl": [
+        "deployctl status",
+        "deployctl history",
+        "deployctl canary",
+    ],
+    "helm": [
+        "helm history order-service",
+        "helm get values order-service",
+        "deployctl status",
+    ],
+    "diff": [
+        "diff /opt/app/config/application.yml /etc/app/config/application.yml",
+        "deployctl status",
+        "deployctl history",
+    ],
+    "mvn": [
+        "mvn dependency:tree -Dincludes=com.ecommerce",
+        "deployctl status",
+        "deployctl history",
+    ],
+    "cat": [
+        "cat /opt/app/config/application.yml",
+        "deployctl status",
+        "deployctl history",
+    ],
+    "other": ["deployctl status", "deployctl history"],
+}
+
+RELEASE_FOCUS: Dict[str, str] = {
+    "deployctl": "看各实例的 revision 与 config_hash 是否一致；看 canary 的 weight 与 metrics",
+    "helm": "看历史修订里最近一次改了什么（TIME、CHART、APP VERSION）",
+    "diff": "看差异的具体行——差在哪个配置项上",
+    "mvn": "看同一个依赖出现了几个版本（compile 与 runtime 打架就是冲突）",
+    "cat": "看当前生效的配置值，与期望值对不对得上",
+    "other": "对照现场的其它线索判断",
+}
+
+RELEASE_TITLES: Dict[str, str] = {
+    "deployctl": "看发布状态与各实例版本",
+    "helm": "看发布历史",
+    "diff": "比两处的配置差异",
+    "mvn": "看依赖版本",
+    "cat": "看当前生效的配置",
+    "other": "继续观察",
+}
+
+RELEASE_MUTATING = ("deployctl rollback", "deployctl promote", "helm rollback",
+                    "deployctl restart", "deployctl scale")
+
+RELEASE_REPAIR_ALTERNATIVES: Dict[str, List[str]] = {
+    "deployctl": ["deployctl rollback {revision}", "deployctl promote {revision}"],
+    "helm": ["helm rollback order-service {revision}"],
+}
+
+RELEASE_FALLBACK_DISTRACTORS = [
+    "deployctl rollback {revision}",
+    "deployctl restart",
+]

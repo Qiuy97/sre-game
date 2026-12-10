@@ -370,6 +370,28 @@ def _net_classify(command: str) -> str:
     return "other"
 
 
+def _release_classify(command: str) -> str:
+    """给一条发布/变更命令归类。"""
+    c = (command or "").strip().lower()
+    head = c.split()[0] if c.split() else ""
+    if head in ("deployctl", "releasectl"):
+        sub = c.split()[1] if len(c.split()) > 1 else ""
+        if sub in ("history", "revisions"):
+            return "deployctl"
+        if sub == "canary":
+            return "deployctl"
+        return "deployctl"
+    if head in ("helm",):
+        return "helm"
+    if head in ("mvn", "gradle"):
+        return "mvn"
+    if head == "diff":
+        return "diff"
+    if head == "cat":
+        return "cat"
+    return "other"
+
+
 def _generic_is_wellformed(commands: List[str]):
     """造一个"这条命令语法完整吗"的判定函数。
 
@@ -1127,7 +1149,7 @@ STACK_PROFILES: Dict[str, Dict[str, Any]] = {
     "linux": {
                 "commands": LINUX_COMMANDS,
         "wellformed": _generic_is_wellformed(LINUX_COMMANDS),
-"classify": _linux_classify,
+        "classify": _linux_classify,
         "diagnosis_order": LINUX_DIAGNOSIS_ORDER,
         "fix_order": LINUX_FIX_ORDER,
         "common_choices": LINUX_COMMON_CHOICES,
@@ -1138,9 +1160,9 @@ STACK_PROFILES: Dict[str, Dict[str, Any]] = {
         "fallback_distractors": LINUX_FALLBACK_DISTRACTORS,
     },
     "mysql": {
-                "commands": sp.MYSQL_COMMANDS,
+        "commands": sp.MYSQL_COMMANDS,
         "wellformed": _generic_is_wellformed(sp.MYSQL_COMMANDS),
-"classify": _mysql_classify,
+        "classify": _mysql_classify,
         "diagnosis_order": sp.MYSQL_DIAGNOSIS_ORDER,
         "fix_order": sp.MYSQL_FIX_ORDER,
         "common_choices": sp.MYSQL_COMMON_CHOICES,
@@ -1151,9 +1173,9 @@ STACK_PROFILES: Dict[str, Dict[str, Any]] = {
         "fallback_distractors": sp.MYSQL_FALLBACK_DISTRACTORS,
     },
     "redis": {
-                "commands": sp.REDIS_COMMANDS,
+        "commands": sp.REDIS_COMMANDS,
         "wellformed": _generic_is_wellformed(sp.REDIS_COMMANDS),
-"classify": _redis_classify,
+        "classify": _redis_classify,
         "diagnosis_order": sp.REDIS_DIAGNOSIS_ORDER,
         "fix_order": sp.REDIS_FIX_ORDER,
         "common_choices": sp.REDIS_COMMON_CHOICES,
@@ -1164,9 +1186,9 @@ STACK_PROFILES: Dict[str, Dict[str, Any]] = {
         "fallback_distractors": sp.REDIS_FALLBACK_DISTRACTORS,
     },
     "kafka": {
-                "commands": sp.KAFKA_COMMANDS,
+        "commands": sp.KAFKA_COMMANDS,
         "wellformed": _generic_is_wellformed(sp.KAFKA_COMMANDS),
-"classify": _kafka_classify,
+        "classify": _kafka_classify,
         "diagnosis_order": sp.KAFKA_DIAGNOSIS_ORDER,
         "fix_order": sp.KAFKA_FIX_ORDER,
         "common_choices": sp.KAFKA_COMMON_CHOICES,
@@ -1177,9 +1199,9 @@ STACK_PROFILES: Dict[str, Dict[str, Any]] = {
         "fallback_distractors": sp.KAFKA_FALLBACK_DISTRACTORS,
     },
     "jvm": {
-                "commands": sp.JVM_COMMANDS,
+        "commands": sp.JVM_COMMANDS,
         "wellformed": _generic_is_wellformed(sp.JVM_COMMANDS),
-"classify": _jvm_classify,
+        "classify": _jvm_classify,
         "diagnosis_order": sp.JVM_DIAGNOSIS_ORDER,
         "fix_order": sp.JVM_FIX_ORDER,
         "common_choices": sp.JVM_COMMON_CHOICES,
@@ -1190,9 +1212,9 @@ STACK_PROFILES: Dict[str, Dict[str, Any]] = {
         "fallback_distractors": sp.JVM_FALLBACK_DISTRACTORS,
     },
     "net": {
-                "commands": sp.NET_COMMANDS,
+        "commands": sp.NET_COMMANDS,
         "wellformed": _generic_is_wellformed(sp.NET_COMMANDS),
-"classify": _net_classify,
+        "classify": _net_classify,
         "diagnosis_order": sp.NET_DIAGNOSIS_ORDER,
         "fix_order": sp.NET_FIX_ORDER,
         "common_choices": sp.NET_COMMON_CHOICES,
@@ -1201,5 +1223,18 @@ STACK_PROFILES: Dict[str, Dict[str, Any]] = {
         "mutating": _generic_is_mutating(sp.NET_MUTATING),
         "repair_alternatives": sp.NET_REPAIR_ALTERNATIVES,
         "fallback_distractors": sp.NET_FALLBACK_DISTRACTORS,
+    },
+    "release": {
+        "commands": sp.RELEASE_COMMANDS,
+        "wellformed": _generic_is_wellformed(sp.RELEASE_COMMANDS),
+        "classify": _release_classify,
+        "diagnosis_order": sp.RELEASE_DIAGNOSIS_ORDER,
+        "fix_order": sp.RELEASE_FIX_ORDER,
+        "common_choices": sp.RELEASE_COMMON_CHOICES,
+        "focus": sp.RELEASE_FOCUS,
+        "titles": sp.RELEASE_TITLES,
+        "mutating": _generic_is_mutating(sp.RELEASE_MUTATING),
+        "repair_alternatives": sp.RELEASE_REPAIR_ALTERNATIVES,
+        "fallback_distractors": sp.RELEASE_FALLBACK_DISTRACTORS,
     },
 }

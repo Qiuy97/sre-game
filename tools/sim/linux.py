@@ -59,6 +59,8 @@ class LinuxSystem:
         "lsof", "cat", "lsblk", "kill", "systemctl", "ping", "curl",
         # 管道与文本处理：真实排障命令离不开它们
         "ls", "wc", "grep", "head", "tail", "sort", "uniq", "awk", "cut",
+        # 主机与系统幕（L21-L26）用到的命令
+        "nproc", "iotop", "date", "chronyc", "sed", "rm", "truncate",
     )
 
     def matches(self, argv: List[str]) -> bool:
@@ -70,7 +72,7 @@ class LinuxSystem:
             cmd = seg[0]
             if cmd not in self.COMMANDS:
                 return False
-            # `cat` 只有读 /proc、/etc、/var/log 时才归 linux 管；
+            # `cat` 只有读 /proc、/etc、/sys、/var/log、/opt、/data 时才归 linux 管；
             # 读其它路径的语义跟本模拟器无关。
             if cmd == "cat":
                 if len(seg) < 2:
@@ -78,7 +80,9 @@ class LinuxSystem:
                 path = seg[1]
                 if not (path.startswith("/proc") or path.startswith("/etc")
                         or path.startswith("/sys")
-                        or path.startswith("/var/log")):
+                        or path.startswith("/var/log")
+                        or path.startswith("/opt")
+                        or path.startswith("/data")):
                     return False
         return True
 
@@ -162,9 +166,7 @@ class LinuxSystem:
         load = host.get("load") or [0, 0, 0]
         cpu = int(host.get("cpu_used_pct") or 0)
         iowait = int(host.get("iowait_pct") or 0)
-        mem_total = int(host.get("mem_total_mb") or 1)
-        mem_used = int(host.get("mem_used_mb") or 0)
-        mem_pct = mem_used * 100 // max(mem_total, 1)
+        mem_total, mem_used, mem_free, mem_cache, _avail = _mem_view(host)
         lines = [
             "top - %s up 42 days,  3 users,  load average: %.2f, %.2f, %.2f"
             % (_stamp(host), load[0], load[1], load[2]),
@@ -172,8 +174,7 @@ class LinuxSystem:
             "%%Cpu(s): %.1f us, %.1f sy, %.1f ni, %.1f id, %.1f wa, 0.0 hi, 0.0 si"
             % (cpu * 0.8, cpu * 0.2, 0.0, max(100.0 - cpu - iowait, 0.0), iowait),
             "MiB Mem : %8d total, %8d free, %8d used, %8d buff/cache"
-            % (mem_total, max(mem_total - mem_used - mem_total // 4, 0),
-               mem_used, mem_total // 4),
+            % (mem_total, mem_free, mem_used, mem_cache),
             "",
             "    PID USER      PR  NI    VIRT    RES    SHR S  %%CPU  %%MEM     TIME+ COMMAND",
         ]
@@ -187,12 +188,7 @@ class LinuxSystem:
 
     def _cmd_free(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
         host = self._host(argv, world)
-        total = int(host.get("mem_total_mb") or 0)
-        used = int(host.get("mem_used_mb") or 0)
-        cache = total // 4
-        # free = 总量 - 已用 - 缓存；available = free + 缓存
-        free = max(total - used - cache, 0)
-        available = free + cache
+        total, used, free, cache, available = _mem_view(host)
         swap_total = int(host.get("swap_total_mb") or 0)
         swap_used = int(host.get("swap_used_mb") or 0)
         return ("              total        used        free      shared  buff/cache   available\n"
@@ -231,44 +227,84 @@ class LinuxSystem:
     def _cmd_iostat(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
         host = self._host(argv, world)
         iowait = int(host.get("iowait_pct") or 0)
-        await_ms = int((world.get("fault") or {}).get("params", {}).get("await_ms") or 0)
-        util = int((world.get("fault") or {}).get("params", {}).get("io_util_pct")
+        params = (world.get("fault") or {}).get("params", {})
+        # 优先读主机自身的字段：注入器写进 host，故障处置也改 host，
+        # 这样"现场"只有一个来源，不会出现参数与现象对不上的情况。
+        util = int(host.get("io_util_pct") or params.get("io_util_pct")
                    or (95 if iowait >= 20 else 8))
-        await_ms = await_ms or (220 if util >= 80 else 1)
+        await_ms = int(host.get("io_await_ms") or params.get("await_ms")
+                       or (220 if util >= 80 else 1))
+        row = (120 if util >= 80 else 30, 40, 80 if util >= 80 else 20,
+               1600 if util >= 80 else 400, 3200 if util >= 80 else 800,
+               await_ms, util)
         return ("Device             tps    r/s     w/s     rkB/s     wkB/s   await  %%util\n"
                 "sda               %6.0f %6.0f %6.0f %8.0f %8.0f %6.1f %5.0f\n"
                 "dm-0              %6.0f %6.0f %6.0f %8.0f %8.0f %6.1f %5.0f\n"
-                % (120 if util >= 80 else 30, 40, 80 if util >= 80 else 20,
-                   1600 if util >= 80 else 400, 3200 if util >= 80 else 800,
-                   await_ms, util)), "", 0
+                % (row + row)), "", 0
 
     def _cmd_mpstat(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
         host = self._host(argv, world)
         cpu = int(host.get("cpu_used_pct") or 0)
         iowait = int(host.get("iowait_pct") or 0)
-        return ("Linux 4.18.0-425.el7 (app-node-03)   12/10/2026   _x86_64_  (8 CPU)\n"
+        cores = max(int(host.get("cpu_cores") or 1), 1)
+        return ("Linux 4.18.0-425.el7 (%s)   12/10/2026   _x86_64_  (%d CPU)\n"
                 "\nCPU    %%usr   %%nice   %%sys %%iowait    %%irq %%soft  %%steal  %%guest  %%gnice   %%idle\n"
                 "all   %5.1f    %5.1f   %5.1f    %5.1f    %5.1f   %5.1f    %5.1f    %5.1f    %5.1f  %5.1f\n"
-                % (cpu * 0.8, 0.0, cpu * 0.2, iowait, 0.0, 0.0, 0.0, 0.0, 0.0,
+                % (host.get("name") or "app-node-03", cores,
+                   cpu * 0.8, 0.0, cpu * 0.2, iowait, 0.0, 0.0, 0.0, 0.0,
                    max(100 - cpu - iowait, 0))), "", 0
 
     def _cmd_df(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
         host = self._host(argv, world)
-        total = int(host.get("disk_total_gb") or 1)
-        used = int(host.get("disk_used_gb") or 0)
-        avail = max(total - used, 0)
-        pct = used * 100 // max(total, 1)
-        return ("Filesystem      1K-blocks      Used Available Use%% Mounted on\n"
-                "/dev/sda1       %10d %9d %9d %4d%% /\n"
-                "/dev/sda2       %10d %9d %9d %4d%% /data\n"
-                % (total * 1024 * 1024, used * 1024 * 1024, avail * 1024 * 1024, pct,
-                   total * 1024 * 1024, used * 1024 * 1024, avail * 1024 * 1024, pct)), "", 0
+        inodes = "-i" in argv
+        mounts = _mounts(host)
+        if inodes:
+            lines = ["Filesystem       Inodes    IUsed     IFree IUse% Mounted on"]
+            for mnt in mounts:
+                itotal = int(mnt.get("inode_total")
+                             or max(int(mnt.get("total_gb") or 1) * 65536, 1))
+                iused = int(mnt.get("inode_used") or 0)
+                ifree = max(itotal - iused, 0)
+                lines.append("%-14s %8d %7d %9d %5d%% %s"
+                             % (mnt["device"], itotal, iused, ifree,
+                                iused * 100 // max(itotal, 1), mnt["mount"]))
+            return "\n".join(lines), "", 0
+        lines = ["Filesystem      1K-blocks      Used Available Use% Mounted on"]
+        for mnt in mounts:
+            total = max(int(mnt.get("total_gb") or 1), 1)
+            used = int(mnt.get("used_gb") or 0)
+            lines.append("%-14s %10d %9d %9d %4d%% %s"
+                         % (mnt["device"], total * 1024 * 1024, used * 1024 * 1024,
+                            max(total - used, 0) * 1024 * 1024,
+                            used * 100 // total, mnt["mount"]))
+        return "\n".join(lines), "", 0
 
     def _cmd_du(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
+        """du -sh <目录>：看空间到底被谁吃了。
+
+        路径展开成"前缀匹配"：du -sh /data/logs 会把 /data/logs 下面所有条目
+        加起来，和真实 du 一样。
+        """
         host = self._host(argv, world)
-        used = int(host.get("disk_used_gb") or 0)
-        return ("8.1G\t./logs\n4.2G\t./data\n1.3G\t./app\n%s\t.\n"
-                % _human(max(used - 14, 0))), "", 0
+        want = ""
+        for arg in argv[1:]:
+            if arg.startswith("-"):
+                continue
+            want = arg.rstrip("/")
+            break
+        if not want:
+            want = "."
+        entries = _file_tree(host)
+        if not entries:
+            used = int(host.get("disk_used_gb") or 0)
+            return ("8.1G\t./logs\n4.2G\t./data\n1.3G\t./app\n%s\t.\n"
+                    % _human(max(used - 14, 0))), "", 0
+        picked = [(path, size) for path, size in entries.items()
+                  if path == want or path.startswith(want + "/")]
+        if not picked:
+            return ("0\t%s\n" % want), "", 0
+        total = sum(float(size) for _path, size in picked)
+        return ("%s\t%s\n" % (_human_gb(total), want)), "", 0
 
     def _cmd_ps(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
         host = self._host(argv, world)
@@ -312,12 +348,45 @@ class LinuxSystem:
         return "\n".join(logs), "", 0
 
     def _cmd_sysctl(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
+        """sysctl [-w] key[=value]
+
+        系统级参数（fs.file-max、vm.swappiness……）与进程级的 ulimit 是两套东西。
+        调大 fs.file-max 对"某个进程撞上自己的 ulimit"完全无效——
+        这层区分是句柄类故障里最容易搞错的地方。
+        """
         host = self._host(argv, world)
-        limit = int(host.get("fd_limit") or 65536)
-        return ("fs.file-max = %d\n"
-                "net.ipv4.tcp_tw_reuse = 1\n"
-                "net.core.somaxconn = 4096\n"
-                "vm.swappiness = 60\n" % limit), "", 0
+        params = host.setdefault("sysctl", {})
+        defaults = {
+            "fs.file-max": int(host.get("fd_max") or host.get("fd_limit") or 65536),
+            "net.ipv4.tcp_tw_reuse": 1,
+            "net.core.somaxconn": 4096,
+            "vm.swappiness": 60,
+        }
+        args = [a for a in argv[1:] if not a.startswith("-")]
+        if "-w" in argv or any(a.startswith("-w") and len(a) > 2 for a in argv[1:]):
+            if not args or "=" not in args[0]:
+                return "", "sysctl: expected key=value\n", 1
+            key, _, value = args[0].partition("=")
+            try:
+                params[key] = int(value)
+            except ValueError:
+                params[key] = value
+            _save(world)
+            return ("%s = %s\n" % (key, params[key]), "", 0)
+        if not args or "-a" in argv:
+            merged = dict(defaults)
+            merged.update(params)
+            return ("\n".join("%s = %s" % (k, merged[k]) for k in sorted(merged))
+                    + "\n", "", 0)
+        out = []
+        for key in args:
+            if key in params:
+                out.append("%s = %s" % (key, params[key]))
+            elif key in defaults:
+                out.append("%s = %s" % (key, defaults[key]))
+            else:
+                return "", "sysctl: cannot stat /proc/sys/%s\n" % key.replace(".", "/"), 1
+        return ("\n".join(out) + "\n", "", 0)
 
     def _cmd_ulimit(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
         """ulimit：查看或设置资源上限。
@@ -327,13 +396,16 @@ class LinuxSystem:
         所以判据是句柄数有没有回落，而不是上限有没有变大。
         """
         host = self._host(argv, world)
-        # 设置形态：ulimit -n <值>
-        if len(argv) >= 3 and argv[1] == "-n":
+        # 设置形态：ulimit -n <值> / ulimit -u <值>
+        if len(argv) >= 3 and argv[1] in ("-n", "-u"):
             try:
                 new_limit = int(argv[2])
             except ValueError:
                 return "", "ulimit: invalid number: %s\n" % argv[2], 1
-            host["fd_limit"] = new_limit
+            if argv[1] == "-n":
+                host["fd_limit"] = new_limit
+            else:
+                host["proc_limit"] = new_limit
             _save(world)
             return ("", "", 0)
         return ("core file size          (blocks, -c) 0\n"
@@ -397,10 +469,52 @@ class LinuxSystem:
             load = host.get("load") or [0, 0, 0]
             runnable = int(round(load[0]))
             return ("%.2f %.2f %.2f %d/%d %d\n"
-                    % (load[0], load[1], load[2], runnable, 412, 31872)), "", 0
+                    % (load[0], load[1], load[2], runnable,
+                       int(host.get("proc_count") or 412), 31872)), "", 0
         if path.startswith("/proc/sys/fs/file-nr"):
+            # 三个数字：已分配的 fd 数、空闲 fd 数、系统级上限（fs.file-max）。
+            # 第一个远小于第三个 → 系统没满，是某个进程撞上了自己的 ulimit。
             return ("%d\t0\t%d\n" % (int(host.get("fd_used") or 0),
-                                     int(host.get("fd_limit") or 65536))), "", 0
+                                     int(host.get("fd_max")
+                                         or host.get("fd_limit") or 65536))), "", 0
+        m = re.match(r"^/proc/(\d+)/(status|limits)$", path)
+        if m:
+            pid, what = m.group(1), m.group(2)
+            proc = _find_proc(host, pid)
+            if not proc:
+                return ("", "cat: %s: No such file or directory\n" % path, 1)
+            if what == "status":
+                return ("Name:\t%s\n"
+                        "State:\tS (sleeping)\n"
+                        "Tgid:\t%d\n"
+                        "Pid:\t%d\n"
+                        "Threads:\t%d\n"
+                        "FDSize:\t%d\n"
+                        "VmPeak:\t%10d kB\n"
+                        "VmSize:\t%10d kB\n"
+                        "VmRSS:\t%10d kB\n"
+                        "VmData:\t%10d kB\n"
+                        % (proc["cmd"].split()[0], proc["pid"], proc["pid"],
+                           int(proc.get("threads") or 1), int(proc.get("fd_size") or 64),
+                           int(proc.get("virt_mb") or 0) * 1024,
+                           int(proc.get("virt_mb") or 0) * 1024,
+                           int(proc.get("rss_mb") or 0) * 1024,
+                           int(proc.get("rss_mb") or 0) * 1024)), "", 0
+            return ("Limit                     Soft Limit           Hard Limit           Units\n"
+                    "Max open files            %-20d %-20d files\n"
+                    "Max processes             %-20d %-20d processes\n"
+                    "Max locked memory         %-20d %-20d bytes\n"
+                    % (int(host.get("fd_limit") or 65536),
+                       int(host.get("fd_limit") or 65536),
+                       int(host.get("proc_limit") or 32768),
+                       int(host.get("proc_limit") or 32768),
+                       8388608, 8388608)), "", 0
+        if path.startswith("/sys/fs/cgroup/"):
+            name = path.rsplit("/", 1)[-1]
+            cgroup = host.get("cgroup") or {}
+            if name in cgroup:
+                return ("%s\n" % cgroup[name],), "", 0
+            return ("", "cat: %s: No such file or directory\n" % path, 1)
         if path.startswith("/proc/"):
             return ("", "cat: %s: No such file or directory\n" % path, 1)
         if path.startswith("/var/log/"):
@@ -415,12 +529,15 @@ class LinuxSystem:
                 picked = ["Nov 10 03:12:01 app-node-03 order-service[3871]: "
                           "ERROR java.io.IOException: Too many open files"]
             return ("\n".join(picked), "", 0)
+        text_files = host.get("text_files") or {}
+        if path in text_files:
+            return (str(text_files[path]), "", 0)
         if path.startswith("/etc/sysctl.conf") or path.startswith("/etc/"):
             return ("# 系统参数\n"
                     "vm.swappiness = 60\n"
                     "fs.file-max = %d\n"
                     "net.core.somaxconn = 4096\n"
-                    % int(host.get("fd_limit") or 65536)), "", 0
+                    % int(host.get("fd_max") or host.get("fd_limit") or 65536)), "", 0
         return ("", "cat: %s: No such file or directory\n" % path, 1)
 
     # -- 管道与文本处理 ----------------------------------------------
@@ -636,6 +753,179 @@ class LinuxSystem:
                 out.append(cols[idx])
         return ("\n".join(out), "", 0)
 
+    # -- 主机与系统幕（L21-L26）用的命令 ----------------------------
+    def _cmd_nproc(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
+        host = self._host(argv, world)
+        return ("%d\n" % max(int(host.get("cpu_cores") or 1), 1), "", 0)
+
+    def _cmd_iotop(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
+        """iotop -b -n 1：谁在写盘。
+
+        load 高的时候，光看 top 看不出是谁在写——top 只显示 CPU。
+        iotop 显示每个进程的读写速率，是"load 高但 CPU 空闲"这一类
+        故障唯一能直接指认凶手的命令。
+        """
+        host = self._host(argv, world)
+        writer = str(host.get("io_writer_pid") or "")
+        rows = []
+        total_write = 0.0
+        for proc in _processes(host):
+            pid = str(proc.get("pid"))
+            if pid == writer:
+                write = float(host.get("io_writer_rate_mb") or 38.9)
+                ratio = 99.9
+            else:
+                write = round(float(proc.get("pid")) % 7 * 0.03, 2)
+                ratio = 0.1
+            total_write += write
+            rows.append("%5s  %-8s %9s %10s %6.2f %% %6.1f %% %s"
+                        % (pid, proc.get("user"), "0.00 B/s",
+                           "%.2f M/s" % write, 0.0, ratio, proc.get("cmd")))
+        lines = ["Total DISK READ: 0.00 B/s, Total DISK WRITE: %.2f M/s" % total_write,
+                 "DISK READ>0.00 B/s, DISK WRITE>%.2f M/s, 21450/s, 3204/s" % total_write,
+                 "  PID  USER      DISK READ  DISK WRITE  SWAPIN  IO>   COMMAND"]
+        lines.extend(rows)
+        return "\n".join(lines), "", 0
+
+    def _cmd_date(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
+        """date：本机当前时间。
+
+        时钟漂移这一类故障里，date 的输出本身不说明问题——
+        它和别人的时间对不上才说明问题。所以判据是"与参考时间的偏差"，
+        那个偏差由 chronyc tracking 报出来。
+        """
+        host = self._host(argv, world)
+        return ("%s\n" % _clock_text(host), "", 0)
+
+    def _cmd_chronyc(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
+        """chronyc tracking / sources / makestep。
+
+        tracking 里的 "System time : x.xxx seconds fast" 是时钟漂移的量纲，
+        "Leap status" 说明这个偏差是"没同步"还是"同步但有偏差"——
+        两者的处置完全不同。
+        """
+        host = self._host(argv, world)
+        args = [a for a in argv[1:] if not a.startswith("-")]
+        action = args[0] if args else "tracking"
+        offset_ms = int(host.get("clock_offset_ms") or 0)
+        synced = bool(host.get("chrony_synced"))
+        if action == "makestep":
+            # 手动把时钟按到参考时间上。
+            # 注意：这一步只改"此刻的读数"，不恢复与时间源的同步，
+            # 所以它不是修复，只是把症状按住。
+            host["clock_offset_ms"] = 0
+            _save(world)
+            return ("200 OK\n", "", 0)
+        if action == "sources":
+            if synced:
+                return ("MS Name/IP address         Stratum Poll Reach LastRx Last sample\n"
+                        "^* 10.20.0.10                   3   6   377    18   12ms   1.204ms\n"
+                        "+^ 10.20.0.11                   3   6   377    21   18ms   2.106ms\n",
+                        "", 0)
+            return ("MS Name/IP address         Stratum Poll Reach LastRx Last sample\n"
+                    "^? 10.20.0.10                   0   6     0     -    0ns   4.200s\n"
+                    "^? 10.20.0.11                   0   6     0     -    0ns   4.198s\n",
+                    "", 0)
+        if action == "activity":
+            return ("Reference ID    : 0AC10F0A (10.20.0.10)\n"
+                    "Stratum         : %d\n"
+                    "Leap status     : %s\n"
+                    % (3 if synced else 0,
+                       "Normal" if synced else "Not synchronised"), "", 0)
+        # tracking
+        return ("Reference ID    : 0AC10F0A (10.20.0.10)\n"
+                "System time     : %.3f seconds fast of NTP time\n"
+                "Last offset     : %+.3f seconds\n"
+                "RMS offset      : %.3f seconds\n"
+                "Frequency       : 3.210 ppm slow\n"
+                "Residual freq   : -0.020 ppm\n"
+                "Skew            : 0.012 ppm\n"
+                "Root delay      : 0.000456 seconds\n"
+                "Root dispersion : 0.000291 seconds\n"
+                "Update interval : 64.4 seconds\n"
+                "Leap status     : %s\n"
+                % (offset_ms / 1000.0, offset_ms / 1000.0,
+                   abs(offset_ms) / 1000.0,
+                   "Synchronised" if synced else "Not synchronised"), "", 0)
+
+    def _cmd_sed(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
+        """sed -i 's/OLD/NEW/' FILE。
+
+        启动脚本里写死的 ulimit 就是这样改的——只改脚本不够，
+        改完还要重启服务让新值被继承，这两步缺一不可。
+        """
+        host = self._host(argv, world)
+        in_place = "-i" in argv
+        args = [a for a in argv[1:] if not a.startswith("-")]
+        if len(args) < 2:
+            return "", "sed: no command specified\n", 1
+        expr, path = args[0], args[1]
+        if not expr.startswith("s/"):
+            return "", "sed: -e expression #1, char 0: unknown command: `%s'\n" % expr[:1], 2
+        parts = expr[2:].split("/")
+        if len(parts) < 2:
+            return "", "sed: -e expression #1, char %d: unterminated `s' command\n" % len(expr), 2
+        old, new = parts[0], parts[1]
+        files = host.setdefault("text_files", {})
+        if path not in files:
+            return "", "sed: can't read %s: No such file or directory\n" % path, 2
+        content = str(files[path])
+        updated = content.replace(old, new)
+        if in_place:
+            files[path] = updated
+            _save(world)
+            return ("", "", 0)
+        return (updated, "", 0)
+
+    def _cmd_rm(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
+        """rm [-rf] PATH：删文件，回收磁盘空间。
+
+        删完必须落在**正确的挂载点**上才算数——
+        删的是另一个分区上的文件，磁盘一点没腾出来。
+        """
+        host = self._host(argv, world)
+        paths = [a for a in argv[1:] if not a.startswith("-")]
+        if not paths:
+            return "", "rm: missing operand\n", 1
+        removed = _remove_files(host, paths)
+        if removed:
+            _save(world)
+        return ("\n".join("rm: removed '%s'" % path for path in removed) + "\n",
+                "", 0)
+
+    def _cmd_truncate(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
+        """truncate -s 0 FILE：把文件清空。
+
+        活跃日志不能直接删（进程还持有 fd，删了空间不会释放），
+        正确做法是 truncate——同一个 inode，空间立刻回来。
+        """
+        host = self._host(argv, world)
+        args = [a for a in argv[1:] if not a.startswith("-")]
+        size = 0
+        path = ""
+        i = 1
+        while i < len(argv):
+            arg = argv[i]
+            if arg == "-s" and i + 1 < len(argv):
+                try:
+                    size = int(argv[i + 1])
+                except ValueError:
+                    return "", "truncate: invalid number: '%s'\n" % argv[i + 1], 1
+                i += 1
+            elif not arg.startswith("-") and not path:
+                path = arg
+            i += 1
+        if not path:
+            return "", "truncate: missing file operand\n", 1
+        if size != 0:
+            return ("", "truncate: 只支持 -s 0（清空文件）\n", 1)
+        removed = _remove_files(host, [path])
+        if not removed:
+            return ("", "truncate: cannot open '%s' for truncation: No such file or directory\n"
+                    % path, 1)
+        _save(world)
+        return ("", "", 0)
+
     # -- 会改变世界的命令（修复动作） --------------------------------
     def _cmd_kill(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
         """杀掉一个进程。
@@ -658,6 +948,7 @@ class LinuxSystem:
             if str(proc.get("pid")) == str(pid):
                 procs.remove(proc)
                 _recompute_fds(host)
+                _apply_process_death(host, world, proc)
                 _recover_services(world, str(proc.get("cmd", "")))
                 _save(world)
                 return ("", "", 0)
@@ -669,28 +960,82 @@ class LinuxSystem:
         重启一个泄漏句柄的进程同样能释放句柄——
         但它比 kill 慢、而且会丢掉正在处理的请求，
         所以判据上两者都能修好，课程里会讲清代价差别。
+
+        重启还有一层含义常被忽略：**新进程会重新继承启动脚本里的上限**。
+        脚本里写死的 ulimit 是进程级上限的来源，
+        只在运行时调大而不改脚本，重启一次就又被打回原形。
         """
         if len(argv) < 3:
             return "", "systemctl: 缺少参数\n", 1
         action = argv[1]
-        unit = argv[2]
-        if action not in ("restart", "stop", "start"):
+        unit = argv[2].replace(".service", "")
+        if action not in ("restart", "stop", "start", "status"):
             return "", "Unsupported operation %s\n" % action, 1
         host = self._host(argv, world)
+        if unit == "chronyd":
+            return self._cmd_chronyd_unit(action, host, world)
         procs = host.get("processes") or []
+        target = None
         for proc in list(procs):
             if unit in str(proc.get("cmd", "")) or unit in str(proc.get("unit", "")):
-                procs.remove(proc)
-                if action in ("restart", "start"):
-                    fresh = dict(proc)
-                    fresh["pid"] = _next_pid(procs)
-                    fresh["fds"] = 12
-                    procs.append(fresh)
-                _recompute_fds(host)
-                _recover_services(world, str(proc.get("cmd", "")))
-                _save(world)
-                return ("", "", 0)
-        return "", "Failed to %s %s: Unit not found.\n" % (action, unit), 1
+                target = proc
+                break
+        if target is None:
+            return "", "Failed to %s %s: Unit not found.\n" % (action, unit), 1
+        if action == "status":
+            return ("● %s.service - %s\n"
+                    "     Loaded: loaded (/usr/lib/systemd/system/%s.service; enabled)\n"
+                    "     Active: active (running) since Mon 2026-12-07 22:14:03 CST; 11h ago\n"
+                    "   Main PID: %d\n"
+                    % (unit, unit, unit, target["pid"]), "", 0)
+        was_leak = str(host.get("mem_leak_pid") or "") == str(target.get("pid"))
+        procs.remove(target)
+        _apply_process_death(host, world, target)
+        if action in ("restart", "start"):
+            fresh = dict(target)
+            fresh["pid"] = _next_pid(procs)
+            fresh["fds"] = 12
+            procs.append(fresh)
+            if was_leak:
+                # 泄漏的进程重启后回到刚起来的内存水位
+                fresh["rss_mb"] = max(int(fresh.get("virt_mb") or 1024) // 8, 64)
+                fresh["mem_pct"] = round(
+                    fresh["rss_mb"] * 100.0
+                    / max(int(host.get("mem_total_mb") or 1), 1), 1)
+            _apply_process_start(host, world, fresh)
+        _recompute_fds(host)
+        limit = _script_ulimit(host)
+        if limit:
+            # 新进程继承启动脚本里写死的上限
+            host["fd_limit"] = limit
+        _recover_services(world, str(target.get("cmd", "")))
+        _save(world)
+        return ("", "", 0)
+
+    def _cmd_chronyd_unit(self, action: str, host: Dict[str, Any],
+                          world: Dict[str, Any]) -> Tuple[str, str, int]:
+        """chronyd 不是常驻进程，是一个时间同步服务，单独处理。
+
+        它没在跑，就是时钟没人管——机器开始漂。
+        把它拉起来，同步恢复，时钟回到参考时间。
+        """
+        if action == "status":
+            if host.get("chrony_synced"):
+                return ("● chronyd.service - NTP client\n"
+                        "     Loaded: loaded (/usr/lib/systemd/system/chronyd.service; enabled)\n"
+                        "     Active: active (running) since Tue 2026-12-08 09:16:22 CST; 4s ago\n",
+                        "", 0)
+            return ("● chronyd.service - NTP client\n"
+                    "     Loaded: loaded (/usr/lib/systemd/system/chronyd.service; enabled)\n"
+                    "     Active: inactive (dead) since Tue 2026-12-08 03:22:41 CST; 6h ago\n",
+                    "", 0)
+        if action in ("start", "restart"):
+            host["chrony_synced"] = True
+            host["clock_offset_ms"] = 0
+        else:
+            host["chrony_synced"] = False
+        _save(world)
+        return ("", "", 0)
 
     def _cmd_ping(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
         host = self._host(argv, world)
@@ -722,9 +1067,10 @@ class LinuxSystem:
                 svc = item
                 break
         if svc is not None and not svc.get("healthy"):
-            return ("", "curl: (7) Failed to connect to %s port %s: "
-                    "java.io.IOException: Too many open files\n"
-                    % (url, port), 7)
+            return ("", "curl: (7) Failed to connect to %s port %s: %s\n"
+                    % (url, port,
+                       str(svc.get("error")
+                           or "java.io.IOException: Too many open files")), 7)
         return ("{\"status\":\"ok\",\"uptime_seconds\":86400}\n", "", 0)
 
 
@@ -781,6 +1127,179 @@ def _processes(host: Dict[str, Any]) -> List[Dict[str, Any]]:
          "virt_mb": 256, "rss_mb": 48, "shr_mb": 16, "cpu_pct": 0.5,
          "mem_pct": 0.3, "time": "00:00:22", "fds": 18},
     ]
+
+
+def _find_proc(host: Dict[str, Any], pid: Any) -> Dict[str, Any]:
+    for proc in _processes(host):
+        if str(proc.get("pid")) == str(pid):
+            return proc
+    return {}
+
+
+def _mem_view(host: Dict[str, Any]) -> Tuple[int, int, int, int, int]:
+    """(total, used, free, cache, available)。
+
+    恒等式 used + free + cache == total 必须成立——所以 cache 不能大于
+    total - used：内存压力大的时候，内核会先回收缓存，
+    "used 很高"和"free 为 0"是可以同时成立的。
+    """
+    total = int(host.get("mem_total_mb") or 0)
+    used = int(host.get("mem_used_mb") or 0)
+    cache = min(total // 4, max(total - used, 0))
+    free = max(total - used - cache, 0)
+    return total, used, free, cache, free + cache
+
+
+def _mounts(host: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """这台机器的挂载点。
+
+    返回的是主机自己的列表（不是副本），这样删文件时能就地改用量。
+    没有声明 mounts 的老关卡退回原来的两行输出，既有行为一字不变。
+    """
+    mounts = host.get("mounts")
+    if isinstance(mounts, list) and mounts:
+        return mounts
+    total = int(host.get("disk_total_gb") or 1)
+    used = int(host.get("disk_used_gb") or 0)
+    return [
+        {"device": "/dev/sda1", "mount": "/", "total_gb": total, "used_gb": used},
+        {"device": "/dev/sda2", "mount": "/data", "total_gb": total, "used_gb": used},
+    ]
+
+
+def _file_tree(host: Dict[str, Any]) -> Dict[str, float]:
+    """所有挂载点上的文件与各自占的空间（GB）。"""
+    out: Dict[str, float] = {}
+    for mnt in _mounts(host):
+        for path, size in (mnt.get("files") or {}).items():
+            out[str(path)] = size
+    return out
+
+
+def _path_match(path: str, pattern: str) -> bool:
+    """路径匹配：支持目录前缀与结尾的通配符。"""
+    p = str(pattern).rstrip("/")
+    if p.endswith("*"):
+        return path.startswith(p[:-1])
+    return path == p or path.startswith(p + "/")
+
+
+def _remove_files(host: Dict[str, Any], patterns: List[str]) -> List[str]:
+    """按模式删文件，把空间还给**所属的挂载点**。
+
+    删在哪个分区上，空间就还到哪个分区——
+    删错分区，磁盘一点没腾出来，这是磁盘满这一类故障最常见的误操作。
+    """
+    removed: List[str] = []
+    for mnt in _mounts(host):
+        files = mnt.get("files")
+        if not files:
+            continue
+        for path in list(files):
+            if any(_path_match(path, pat) for pat in patterns):
+                size = float(files.pop(path))
+                mnt["used_gb"] = max(float(mnt.get("used_gb") or 0) - size, 0.0)
+                removed.append(path)
+    return removed
+
+
+def _script_ulimit(host: Dict[str, Any]) -> int:
+    """启动脚本里写死的 fd 上限。
+
+    进程启动时继承脚本里的 ulimit——这就是"进程级上限"与
+    "系统级 fs.file-max"分层的来源，也是"改了不生效"的常见原因。
+    """
+    for path, content in (host.get("text_files") or {}).items():
+        if not str(path).endswith(".sh"):
+            continue
+        m = re.search(r"ulimit\s+-n\s+(\d+)", str(content))
+        if m:
+            return int(m.group(1))
+    return 0
+
+
+def _human_gb(value: Any) -> str:
+    """GB 的人类可读写法：整数不带小数，带小数保留一位。"""
+    v = float(value)
+    if abs(v - round(v)) < 0.05:
+        return "%dG" % int(round(v))
+    return "%.1fG" % v
+
+
+def _clock_text(host: Dict[str, Any]) -> str:
+    """本机时间 = 参考时间 + 时钟偏移。
+
+    漂移的机器上，date 显示的时间是"错的"，但错多少得靠 chronyc 报。
+    """
+    ref = str(host.get("clock_ref") or "Wed Dec  8 09:14:18 CST")
+    off = int(host.get("clock_offset_ms") or 0)
+    m = re.search(r"(\d{2}):(\d{2}):(\d{2})(\.\d+)?", ref)
+    if not m:
+        return ref
+    frac = m.group(4) or ""
+    base_ms = ((int(m.group(1)) * 60 + int(m.group(2))) * 60 + int(m.group(3))) * 1000
+    if frac:
+        base_ms += int(round(float(frac) * 1000))
+    total = (base_ms + off) % (24 * 3600 * 1000)
+    stamp = "%02d:%02d:%02d" % (total // 3600000,
+                                (total % 3600000) // 60000,
+                                (total % 60000) // 1000)
+    if total % 1000:
+        stamp += ".%03d" % (total % 1000)
+    return ref[:m.start()] + stamp + ref[m.end():]
+
+
+def _mark_host_services(world: Dict[str, Any], host: Dict[str, Any],
+                        healthy: bool = True) -> None:
+    """把某台主机上的服务标记为恢复（或劣化）。
+
+    服务是否恢复由"承载它的进程/现场变了"这个事实决定，
+    而不是由玩家敲了哪条命令决定。
+    """
+    for svc in world.get("services", {}).values():
+        if str(svc.get("host") or "") == str(host.get("name") or ""):
+            svc["healthy"] = healthy
+            svc["state"] = "running" if healthy else "degraded"
+
+
+def _apply_process_death(host: Dict[str, Any], world: Dict[str, Any],
+                         proc: Dict[str, Any]) -> None:
+    """进程死了之后，机器上跟着变的东西要跟着变。
+
+    三个故障都挂在"某个进程"上：写盘的、漏内存的、狂开线程的。
+    这里按 pid 精确对账，不按进程名猜——杀错进程不会让故障消失。
+    """
+    pid = str(proc.get("pid"))
+    threads = int(proc.get("threads") or 1)
+    if host.get("pids_current") is not None:
+        host["pids_current"] = max(int(host.get("pids_current") or 0) - threads, 0)
+        host["proc_count"] = int(host["pids_current"])
+    if str(host.get("io_writer_pid") or "") == pid:
+        # 写盘的那股劲没了：IO 压力解除，负载随之回落
+        host["io_util_pct"] = 7
+        host["io_await_ms"] = 1
+        host["iowait_pct"] = 2
+        host["cpu_used_pct"] = 6
+        host["load"] = [0.85, 0.90, 1.05]
+        _mark_host_services(world, host, True)
+    if str(host.get("mem_leak_pid") or "") == pid:
+        host["mem_used_mb"] = int(host.get("mem_baseline_used_mb")
+                                  or host.get("mem_used_mb") or 0)
+        host["swap_used_mb"] = 0
+        _mark_host_services(world, host, True)
+    if str(host.get("thread_hog_pid") or "") == pid:
+        host["load"] = [0.42, 0.51, 0.63]
+        host["cpu_used_pct"] = 11
+        _mark_host_services(world, host, True)
+
+
+def _apply_process_start(host: Dict[str, Any], world: Dict[str, Any],
+                         proc: Dict[str, Any]) -> None:
+    """新进程起来了，占用的任务数要算回去。"""
+    threads = int(proc.get("threads") or 1)
+    if host.get("pids_current") is not None:
+        host["pids_current"] = int(host.get("pids_current") or 0) + threads
+        host["proc_count"] = int(host["pids_current"])
 
 
 def _next_pid(procs: List[Dict[str, Any]]) -> int:
@@ -848,3 +1367,376 @@ def _resolved_fd_exhausted(world: Dict[str, Any]) -> Tuple[bool, str]:
     if used < limit * 0.9:
         return True, "文件句柄已释放，当前 %d / %d" % (used, limit)
     return False, "文件句柄仍是 %d / %d，尚未释放" % (used, limit)
+
+
+# --------------------------------------------------------------------------
+# 故障类型：主机与系统幕（L21-L26）
+# --------------------------------------------------------------------------
+#
+# 每一类的判据都落在**成因**上：
+#   IO 等待    → 写盘的进程还在吗？iowait 降下来了吗？
+#   磁盘写满  → 满的那个挂载点腾出空间了吗？（不是"不报错了"）
+#   内存泄漏  → 内存回到基线、swap 不再换页了吗？
+#   进程级句柄 → 启动脚本里的上限改了吗？新进程继承到了吗？
+#   进程数超限 → cgroup 里的任务数降下来了吗？
+#   时钟漂移  → 时间源恢复同步、时钟回到参考时间了吗？
+
+def _degrade_services(world: Dict[str, Any], host: Dict[str, Any],
+                      error: str) -> None:
+    """把主机上的服务标记为劣化，并写明它们对外报的错。"""
+    for svc in world.get("services", {}).values():
+        if str(svc.get("host") or "") == str(host.get("name") or ""):
+            svc["healthy"] = False
+            svc["state"] = "degraded"
+            svc["error"] = error
+
+
+@faults.register_injector("linux_io_wait_saturation")
+def _inject_io_wait(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
+    """把"load 高但 CPU 空闲"落到主机上。
+
+    现场要同时满足四件事，缺一件玩家的推理链就断了：
+
+        load average 很高        → 说明有任务在排队
+        用户态 CPU 很低          → 排队不是因为算力不够
+        vmstat 的 wa 很高        → 排队是因为在等 IO
+        iostat 的 %util 接近 100 → 磁盘确实被打满了
+
+    再加一个能指认凶手的证据：iotop 里有一个进程在狂写盘。
+    """
+    params = fault.get("params") or {}
+    host = world.get("hosts", {}).get(str(fault.get("target") or ""))
+    if not host:
+        return
+    host["iowait_pct"] = int(params.get("iowait_pct") or 68)
+    host["cpu_used_pct"] = int(params.get("cpu_used_pct") or 9)
+    host["load"] = list(params.get("load") or [17.8, 16.4, 14.2])
+    host["io_util_pct"] = int(params.get("io_util_pct") or 99)
+    host["io_await_ms"] = int(params.get("await_ms") or 412)
+    host["io_writer_pid"] = str(params.get("writer_pid") or 4470)
+    host["io_writer_rate_mb"] = float(params.get("writer_rate_mb") or 38.9)
+    procs = _processes(host)
+    writer = {
+        "pid": int(params.get("writer_pid") or 4470),
+        "user": "app",
+        "cmd": str(params.get("writer_cmd")
+                   or "python3 /opt/report/exporter.py --batch 2026-11"),
+        "virt_mb": 512, "rss_mb": 224, "shr_mb": 32,
+        "cpu_pct": 3.2, "mem_pct": 0.7, "time": "01:41:07",
+        "fds": 96, "threads": 1,
+    }
+    procs.insert(0, writer)
+    host["processes"] = procs
+    _recompute_fds(host)
+    _degrade_services(world, host, "upstream timed out (io wait %d%%)" % host["iowait_pct"])
+
+
+@faults.register("linux_io_wait_saturation")
+def _resolved_io_wait(world: Dict[str, Any]) -> Tuple[bool, str]:
+    """IO 等待解除了吗？
+
+    判据是写盘的进程不在了、wa 落回正常区间、load 排空——
+    不是"接口现在快不快"。
+    """
+    host = faults.target_host(world)
+    if not host:
+        return False, "找不到故障对应的主机"
+    writer = str(host.get("io_writer_pid") or "")
+    if any(str(p.get("pid")) == writer for p in _processes(host)):
+        return False, "写盘的进程 %s 还活着，磁盘还在被写" % writer
+    iowait = int(host.get("iowait_pct") or 0)
+    if iowait > 10:
+        return False, "IO wait 仍有 %d%%，磁盘还在排队" % iowait
+    load = host.get("load") or [0.0, 0.0, 0.0]
+    if float(load[0]) > 4.0:
+        return False, "load 仍是 %.2f，等待队列没有排空" % load[0]
+    return True, "写盘进程已停，IO wait 降到 %d%%、load %.2f" % (iowait, load[0])
+
+
+@faults.register_injector("linux_disk_inode_exhausted")
+def _inject_disk_full(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
+    """把"磁盘写满"落到主机上。
+
+    两个挂载点故意做成不一样满：/ 上还宽裕，/data 满了。
+    这样"删日志文件"这个动作如果删错了目录，磁盘一点没腾出来——
+    红鲱鱼必须能真的把人带偏，才算有教学价值。
+
+    inode 单独留一栏且是宽裕的：block 满与 inode 满的现场一模一样，
+    只有 df -i 能区分。
+    """
+    params = fault.get("params") or {}
+    host = world.get("hosts", {}).get(str(fault.get("target") or ""))
+    if not host:
+        return
+    host["mounts"] = [
+        {
+            "device": "/dev/sda1", "mount": "/", "total_gb": 50, "used_gb": 36,
+            "inode_total": 3276800, "inode_used": 42610,
+            "files": {
+                "/var/log/app/order-service.log": 5.2,
+                "/var/log/app/nginx-access.log": 2.9,
+                "/var/cache/yum": 3.9,
+                "/opt/app": 9.0,
+                "/usr": 12.0,
+                "/home": 3.0,
+            },
+        },
+        {
+            "device": "/dev/sdb1", "mount": "/data", "total_gb": 200, "used_gb": 197,
+            "inode_total": 13107200, "inode_used": 310440,
+            "files": {
+                "/data/logs/order-service/order-service-2026-11-30.log": 62.0,
+                "/data/logs/order-service/order-service-2026-12-01.log": 41.0,
+                "/data/logs/gc/gc-2026-12-01.log": 24.0,
+                "/data/logs/archive/202611.tar.gz": 10.0,
+                "/data/app": 12.0,
+                "/data/backup": 8.0,
+                "/data/tmp": 40.0,
+            },
+        },
+    ]
+    host["disk_full_mount"] = "/data"
+    host["kernel_errors"] = list(params.get("kernel_errors") or [
+        "[Tue Dec  8 02:14:33 2026] EXT4-fs (sdb1): mounted filesystem with ordered data mode",
+        "[Tue Dec  8 02:14:51 2026] JBD2: sdb1: journal commit: No space left on device",
+        "[Tue Dec  8 02:15:07 2026] task_write: task_write: write failed: No space left on device",
+        "[Tue Dec  8 02:15:09 2026] EXT4-fs error (device sdb1): ext4_new_block: block 8388607 exceeds size of device",
+    ])
+    _degrade_services(world, host,
+                      "java.io.IOException: No space left on device")
+
+
+@faults.register("linux_disk_inode_exhausted")
+def _resolved_disk_full(world: Dict[str, Any]) -> Tuple[bool, str]:
+    """磁盘满解除了吗？
+
+    判据是**那个满的挂载点**腾出了空间。
+    删在别的分区上的文件不算数——空间没有回到同一个池子。
+    """
+    host = faults.target_host(world)
+    if not host:
+        return False, "找不到故障对应的主机"
+    target = str(host.get("disk_full_mount") or "/data")
+    for mnt in _mounts(host):
+        if str(mnt.get("mount")) != target:
+            continue
+        total = max(float(mnt.get("total_gb") or 1), 1.0)
+        used = float(mnt.get("used_gb") or 0)
+        if used <= total * 0.85:
+            return True, "%s 已腾出空间，当前用了 %.0fG / %.0fG" % (target, used, total)
+        return False, "%s 仍然用了 %.0fG / %.0fG，没有腾出空间" % (target, used, total)
+    return False, "找不到挂载点 %s" % target
+
+
+@faults.register_injector("linux_memory_leak_oom")
+def _inject_memory_leak(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
+    """把"内存泄漏拖到 OOM"落到主机上。
+
+    泄漏的特征是**单调增长**：日志里 heap used 一路涨，
+    机器开始换页，最后 OOM killer 出手。
+    只看某一时刻的内存水位是看不出泄漏的。
+    """
+    params = fault.get("params") or {}
+    host = world.get("hosts", {}).get(str(fault.get("target") or ""))
+    if not host:
+        return
+    baseline = int(params.get("baseline_used_mb") or 5200)
+    host["mem_baseline_used_mb"] = baseline
+    host["mem_used_mb"] = int(params.get("used_mb") or 15120)
+    host["swap_used_mb"] = int(params.get("swap_used_mb") or 3100)
+    host["mem_leak_pid"] = str(params.get("leak_pid") or 5512)
+    host["kernel_errors"] = list(params.get("kernel_errors") or [
+        "[Tue Dec  8 03:19:58 2026] EDAC MC0: Giving out device to module dax_pmem.0",
+        "[Tue Dec  8 03:22:38 2026] Out of memory: Killed process 5512 (java) total-vm:25165824kB, anon-rss:11468800kB, file-rss:524288kB, shmem:0kB",
+        "[Tue Dec  8 03:22:41 2026] memory: usage 15859712kB, limit 16384000kB, free 196608kB",
+    ])
+    procs = _processes(host)
+    for proc in procs:
+        if str(proc.get("pid")) == host["mem_leak_pid"]:
+            proc["rss_mb"] = int(params.get("leak_rss_mb") or 11200)
+            proc["virt_mb"] = int(params.get("leak_virt_mb") or 24576)
+            proc["mem_pct"] = round(proc["rss_mb"] * 100.0
+                                    / max(int(host.get("mem_total_mb") or 1), 1), 1)
+            proc["threads"] = int(params.get("leak_threads") or 48)
+    host["processes"] = procs
+    _degrade_services(world, host,
+                      "java.lang.OutOfMemoryError: Java heap space")
+
+
+@faults.register("linux_memory_leak_oom")
+def _resolved_memory_leak(world: Dict[str, Any]) -> Tuple[bool, str]:
+    """内存泄漏止住了吗？
+
+    判据是内存回到基线、swap 不再被换——
+    不是"现在不报 OOM 了"。
+    """
+    host = faults.target_host(world)
+    if not host:
+        return False, "找不到故障对应的主机"
+    baseline = int(host.get("mem_baseline_used_mb") or 0)
+    used = int(host.get("mem_used_mb") or 0)
+    swap_used = int(host.get("swap_used_mb") or 0)
+    leak_pid = str(host.get("mem_leak_pid") or "")
+    if leak_pid and any(str(p.get("pid")) == leak_pid for p in _processes(host)):
+        return False, "泄漏的进程 %s 还在跑，内存只会继续涨" % leak_pid
+    if baseline and used > baseline * 1.2:
+        return False, "内存占用 %dM 仍高于基线 %dM" % (used, baseline)
+    if swap_used > 0:
+        return False, "swap 仍在被换出（%dM），说明内存压力还在" % swap_used
+    return True, "内存回到 %dM，swap 已清空" % used
+
+
+@faults.register_injector("linux_process_ulimit_hit")
+def _inject_process_ulimit(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
+    """把"进程撞上自己的 ulimit"落到主机上。
+
+    这一类与"系统级句柄耗尽"长得很像，但根子完全不同：
+    系统级 fs.file-max 还有大量余量，是这个进程自己继承下来的
+    ulimit -n 太小了。分不清这两层，就会把力气花在调 fs.file-max 上——
+    对这个进程一点用都没有。
+    """
+    params = fault.get("params") or {}
+    host = world.get("hosts", {}).get(str(fault.get("target") or ""))
+    if not host:
+        return
+    limit = int(params.get("fd_limit") or 4096)
+    host["fd_limit"] = limit
+    host["fd_max"] = int(params.get("fd_max") or 2097152)
+    host["text_files"] = {
+        "/opt/payment-gateway/start.sh": (
+            "#!/bin/bash\n"
+            "# 支付网关启动脚本（2023 年上线时加的，一直没改过）\n"
+            "ulimit -n %d\n"
+            "exec /opt/payment-gateway/bin/gateway \\\n"
+            "    --listen 0.0.0.0:8083 \\\n"
+            "    --downstream-shards 512\n" % limit),
+    }
+    procs = _processes(host)
+    for proc in procs:
+        if str(proc.get("pid")) == str(params.get("leak_pid") or 6601):
+            proc["fds"] = int(params.get("proc_fds") or 4092)
+    host["processes"] = procs
+    _recompute_fds(host)
+    _degrade_services(world, host, "java.io.IOException: Too many open files")
+
+
+@faults.register("linux_process_ulimit_hit")
+def _resolved_process_ulimit(world: Dict[str, Any]) -> Tuple[bool, str]:
+    """进程级的 fd 上限抬起来了吗？
+
+    判据看**启动脚本**：脚本里的 ulimit 改了、并且进程重启后
+    继承到了新值，才算修好。只在运行时调大上限，重启一次就打回原形。
+    """
+    host = faults.target_host(world)
+    if not host:
+        return False, "找不到故障对应的主机"
+    script_limit = _script_ulimit(host)
+    runtime_limit = int(host.get("fd_limit") or 0)
+    if script_limit and script_limit < 8192:
+        return False, ("启动脚本里的 ulimit -n 仍是 %d，"
+                       "重启后进程会继承同一个上限" % script_limit)
+    if runtime_limit < 8192:
+        return False, ("进程当前继承到的上限仍是 %d，"
+                       "改完脚本还要重启服务才生效" % runtime_limit)
+    return True, "进程级上限已提高到 %d" % runtime_limit
+
+
+@faults.register_injector("linux_cgroup_pids_exhausted")
+def _inject_cgroup_pids(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
+    """把"cgroup 任务数打满，新进程起不来"落到主机上。
+
+    这类故障的特征是**系统看着很闲**：CPU 很低、内存很空、load 不高，
+    但 fork 一直返回 EAGAIN。因为限制不是来自资源，而是来自一个配额。
+    """
+    params = fault.get("params") or {}
+    host = world.get("hosts", {}).get(str(fault.get("target") or ""))
+    if not host:
+        return
+    pids_max = int(params.get("pids_max") or 512)
+    pids_current = int(params.get("pids_current") or 509)
+    host["pids_max"] = pids_max
+    host["pids_current"] = pids_current
+    host["proc_count"] = pids_current
+    host["cgroup"] = {
+        "pids.max": str(pids_max),
+        "pids.current": str(pids_current),
+        "memory.max": "max",
+        "cpu.max": "max 100000",
+    }
+    procs = _processes(host)
+    for proc in procs:
+        if str(proc.get("pid")) == str(params.get("hog_pid") or 7702):
+            proc["threads"] = int(params.get("hog_threads") or 480)
+    host["processes"] = procs
+    _degrade_services(world, host,
+                      "fork failed: Resource temporarily unavailable")
+
+
+@faults.register("linux_cgroup_pids_exhausted")
+def _resolved_cgroup_pids(world: Dict[str, Any]) -> Tuple[bool, str]:
+    """任务数配额解除了吗？
+
+    判据是 cgroup 里的任务数回落到配额之下——
+    加内存、加 CPU、调 ulimit 都不影响这个配额。
+    """
+    host = faults.target_host(world)
+    if not host:
+        return False, "找不到故障对应的主机"
+    pids_max = int(host.get("pids_max") or 0)
+    current = int(host.get("pids_current") or 0)
+    if pids_max and current > pids_max * 0.8:
+        return False, "cgroup 里的任务数仍是 %d / %d，没有让出配额" % (current, pids_max)
+    return True, "cgroup 任务数已回落到 %d / %d" % (current, pids_max)
+
+
+@faults.register_injector("linux_edac_clock_drift")
+def _inject_edac_clock_drift(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
+    """把"内存硬件错误 + 时钟漂移"落到主机上。
+
+    两件事必须串起来看：
+
+        dmesg 里的 EDAC / MCE 记录 → 硬件级故障，是根因；
+        时钟偏移 4.2 秒            → 时间同步服务被拖垮后的下游表现。
+
+    只修时钟不修硬件，下一次 MCE 还会把 chronyd 再打挂一次。
+    """
+    params = fault.get("params") or {}
+    host = world.get("hosts", {}).get(str(fault.get("target") or ""))
+    if not host:
+        return
+    host["clock_ref"] = str(params.get("clock_ref") or "Wed Dec  8 09:14:18 CST")
+    host["clock_offset_ms"] = int(params.get("clock_offset_ms") or 4200)
+    host["chrony_synced"] = False
+    host["kernel_errors"] = list(params.get("kernel_errors") or [
+        "[Tue Dec  8 03:18:41 2026] EDAC MC0: 1 Corrected error(s) at channel 0 DIMM 1",
+        "[Tue Dec  8 03:21:56 2026] EDAC MC0: 3 Uncorrected error(s) at channel 0 DIMM 1",
+        "[Tue Dec  8 03:22:03 2026] mce: Machine check exception: Machine Check: 0x9e Unknown error, CPU 3",
+        "[Tue Dec  8 03:22:03 2026] mce: Machine check handler: server error: unable to handle server error",
+        "[Tue Dec  8 03:22:04 2026] EDAC MC0: Removing affected DIMM",
+        "[Tue Dec  8 03:22:05 2026] mce: Corrected error: 4 pages marked offline",
+    ])
+    _degrade_services(world, host,
+                      "javax.net.ssl.SSLHandshakeException: "
+                      "certificate validity check failed (clock skew 4.2s)")
+
+
+@faults.register("linux_edac_clock_drift")
+def _resolved_edac_clock_drift(world: Dict[str, Any]) -> Tuple[bool, str]:
+    """时钟恢复同步了吗？
+
+    判据是**同步状态**，不是"此刻读数对了"：
+    手动把时钟按到参考时间（chronyc makestep）只是按住症状，
+    时间源没恢复，下一次漂移还会来。
+    """
+    host = faults.target_host(world)
+    if not host:
+        return False, "找不到故障对应的主机"
+    offset = int(host.get("clock_offset_ms") or 0)
+    if not host.get("chrony_synced"):
+        if offset == 0:
+            return False, ("时钟读数被手动按回去了，但时间源仍未同步，"
+                           "漂移会再次出现")
+        return False, "时间同步服务没有恢复，机器还在漂 %.1f 秒" % (offset / 1000.0)
+    if offset != 0:
+        return False, "时钟仍偏移 %.1f 秒" % (offset / 1000.0)
+    return True, "时间源已恢复同步，时钟回到参考时间"
