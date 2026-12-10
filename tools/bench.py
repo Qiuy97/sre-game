@@ -25,7 +25,7 @@ python3 tools/bench.py                      # 直接跑，打印表格
 python3 tools/bench.py --json before.json   # 存一份基线
 python3 tools/bench.py --json after.json    # 优化后再存一份
 python3 tools/bench.py --diff before.json after.json   # 对比，输出倍数
-python3 tools/bench.py --http --host http://<deploy-host>:5001   # 附带端到端
+python3 tools/bench.py --http --host http://127.0.0.1:8770   # 附带端到端
 ```
 
 ## 场景与真实接口的对应关系

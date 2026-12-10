@@ -40,7 +40,7 @@ if [ $# -eq 0 ]; then
     ./k8s.sh doctor       环境自检
     ./k8s.sh regress      全关卡回归
 
-  浏览器版（推荐）：http://<deploy-host>:5001/  或 ./web.sh
+  浏览器版（推荐）：./web.sh 本地起服务（默认 http://127.0.0.1:8770）
 
 EOF
   "$PY" tools/game.py list
