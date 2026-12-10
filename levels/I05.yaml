@@ -1,0 +1,265 @@
+id: I05
+title: "发布故障叠加支付通道超时：hold 了 12 分钟，错误预算烧穿"
+act: 13
+difficulty: 3
+stack: ic
+concept: "复合故障的指挥序列按见效速度、可逆性与依赖确认排序，而不是按根因重要性排序；hold 只在信息缺口前短暂成立，把 hold 当默认策略就是在用确定的分钟级损失换不确定的确定性"
+concepts:
+  - "复合故障的多个故障源可以独立止血，止血动作不需要等「哪个是主根因」的结论"
+  - "动作排序判据：降级秒级生效且可逆先做，通道切换需确认备用容量次之，回滚需确认版本兼容最后"
+  - "hold 的代价是错误预算烧录率乘以等待时长，大促峰值下每分钟都是确定的单量损失"
+  - "决策序列进审计日志，顺序本身就是指挥质量的证据：先保主链路余量，再恢复成交能力，最后消除错误源"
+tags:
+  - "ic"
+  - "指挥"
+  - "复合故障"
+  - "决策序列"
+  - "act13"
+
+incident:
+  title: "双 12 开抢双故障叠加，war-room 用 hold 等根因结论，12 分钟没有止血动作"
+  timeline:
+    - "T+00m  双 12 开抢，checkout-service 新版本下单错误率上升，同时第三方支付主通道超时率冲到 30%，两个故障源叠加。"
+    - "T+02m  war-room 定级 P0，升级技术总监，通报节奏 5 分钟，指挥体系在位。"
+    - "T+04m  指挥官记录 hold 决策：故障涉及发布与支付通道两个方向，等根因定位结论再动手。"
+    - "T+09m  发布方向与支付方向各自排查，都没有给出结论，错误率与支付失败率持续，hold 已持续 5 分钟。"
+    - "T+12m  按模拟口径峰值每分钟 12,000 单、综合失败率 9% 估算，hold 期间每分钟约 1,080 单失败，累计约 13,000 单。"
+    - "T+16m  技术总监质问为什么还没有止血动作，指挥权交接给本关玩家，要求在 SLA 剩余时间内完成止血序列。"
+  impact: "按模拟口径峰值每分钟 12,000 单、下单与支付综合失败率 9% 估算，每分钟约 1,080 单失败；hold 持续的 12 分钟约 13,000 单受影响，其中支付环节失败部分进入资损对账流程，客服咨询按每分钟 90 通口径累计约 1,080 通。"
+  sla_deadline_minutes: 20
+  symptoms:
+    - "ic status 的 Decisions 里唯一一条决策是 hold，理由为等根因定位结论再动手，12 分钟没有任何止血动作。"
+    - "ic status 的 Decisions 里没有降级、切换、回滚类动作，两个故障源都在持续产生损失。"
+    - "值班大盘显示下单错误率随 checkout 新版本发布上升，支付主通道超时率 30%，两条曲线独立，故障源可以分开止血。"
+    - "ic status 的 Sev 为 P0、CadenceMin 为 5，指挥体系在位但决策缺位，档位正确而动作空转。"
+    - "ic status 的 Escalations 已含技术总监，Closed 为 false，高层在等止血进展而不是根因报告。"
+  red_herrings:
+    - what: "复合故障必须先分清哪个是主根因，否则两个动作一起上会互相干扰。"
+      why_wrong: "两个故障源独立：下单错误率随发布上升，支付超时来自第三方通道，两条曲线互不解释。止血动作也不需要根因结论——降级保余量、切通道恢复成交、回滚消除错误源，三个动作各自可逆、各自有判据。hold 的 12 分钟里每分钟约 1,080 单失败，等待的代价是确定的，而「互相干扰」的风险可以通过动作排序与观察窗管理。用确定的损失换不确定的确定性，是复合故障指挥里最贵的错误。"
+    - what: "先回滚，发布永远是主因，把新版本退掉两个问题就都好了。"
+      why_wrong: "支付通道超时与 checkout 版本无关，回滚解决不了第三方通道问题，成交能力仍然断着。而且回滚需要确认目标版本与数据兼容，有准备窗口；降级是秒级开关、覆盖面最大，先做降级保住主链路余量，再切支付通道恢复成交，最后回滚消除错误源。按「根因重要性」排序而不是按「见效速度与依赖确认」排序，会让最慢的动作挡住最快的止血。"
+    - what: "支付超时是容量问题，给 payment-service 扩容顶住。"
+      why_wrong: "超时发生在第三方通道侧，不是本方算力不足。给调用方扩容只会让更多请求压向已经超时的下游，重试与排队放大下游压力，爆炸半径扩大。正确动作是 failover 切换备用支付通道，把流量从故障依赖上移开，而不是给故障依赖加压。"
+    - what: "三个止血动作做完，错误率回落，立刻 ic close 关闭事故。"
+      why_wrong: "止血生效不等于事故关闭。复合故障需要观察窗确认两条曲线都稳定回落、备用通道容量撑得住峰值、回滚版本没有二次问题，并且 ic close 必须挂复盘编号。立刻关闭会跳过观察窗，备用通道过载或回滚版本异常这类二次故障发生时，指挥体系已经解散，只能重新拉起。"
+
+briefing:
+  theory: |
+    复合故障是指挥能力的压力测试：两个以上故障源同时活跃，
+    每个方向都在产生损失，每个方向的排查都还没有结论。
+    这时最危险的决策不是选错动作，而是 hold——
+    用「等根因定位结论再动手」把整个止血窗口冻结。
+    hold 的代价可以精确计算：错误预算烧录率乘以等待时长。
+    本关按模拟口径峰值每分钟 12,000 单、综合失败率 9%，
+    hold 的 12 分钟就是约 13,000 单失败，
+    而等待换来的「确定哪个是主根因」对止血动作本身没有增益：
+    降级不需要知道代码哪行错了，切通道不需要知道第三方为什么超时，
+    回滚不需要知道新版本为什么出错。
+
+    复合故障指挥的第一原则：故障源独立，止血就独立。
+    下单错误率随发布时间上升，支付超时来自第三方通道，
+    两条曲线互不解释，三个止血动作各自有判据、各自可逆，
+    不存在「先分清主根因才能动手」的依赖。
+    hold 只在一种情况下短暂成立：关键信息缺口会让动作选错方向，
+    且缺口可以在一两分钟内补齐。把 hold 当默认策略，
+    就是用确定的分钟级损失换不确定的确定性。
+
+    第二原则是动作排序。排序判据不是根因重要性，
+    而是见效速度、可逆性与依赖确认三者的组合：
+    降级是秒级开关，关闭推荐与评论等非核心功能，
+    把资源让给下单主链路，覆盖面最大、可逆性最强，先做；
+    支付通道切换恢复成交能力，但需要先确认备用通道容量
+    撑得住峰值流量，依赖确认一步，排第二；
+    回滚消除错误源，但需要确认目标版本与数据兼容，
+    准备窗口最长，排第三。先做最快最稳的，
+    让主链路余量与成交能力先恢复，最慢的动作在最后收尾，
+    每一步的生效都为下一步争取了观察时间。
+
+    决策序列的机制：ic decide 逐条追加，action 用动作词汇
+    degrade、failover、rollback，reason 写当时的判断依据。
+    日志是追加式审计记录，顺序本身就是指挥质量的证据——
+    复盘时看序列就能回答「为什么先降级后回滚」。
+    本关起始日志里已有一条 hold，它是缺陷的一部分：
+    修复不是删除它，而是在它之后追加完整的止血序列，
+    让日志呈现「误判等待、纠正、按序止血」的完整链条。
+    hold 全程只允许出现这一次，止血序列里再插入 hold
+    等于把冻结窗口重新打开。
+
+    验证方式是 ic status：Decisions 里 degrade、failover、rollback
+    三个动作齐备且顺序正确，hold 不超过一次。
+    止血完成后事故保持打开，观察窗确认两条曲线回落、
+    备用通道容量稳定后，再走挂复盘编号的关闭流程。
+  mental_model: "复合故障止血不等主根因结论，动作按见效速度、可逆性、依赖确认排序：降级保余量、切换恢复成交、回滚消除错误源。hold 的代价是烧录率乘等待时长；判据是 Decisions 三动作齐备有序且 hold 不超过一次。"
+  tools_intro:
+    - "ic status                                       # 看 Decisions 序列：是否只有 hold、止血动作是否缺位"
+    - "ic decide --action degrade --reason <判断依据>    # 降级：秒级开关保主链路余量，排序第一"
+    - "ic decide --action failover --reason <判断依据>   # 切换：备用支付通道恢复成交，需先确认容量"
+    - "ic decide --action rollback --reason <判断依据>   # 回滚：消除错误源，需确认版本兼容，排序最后"
+    - "ic close --postmortem <编号>                     # 观察窗确认恢复后挂复盘编号关闭，止血生效不等于关闭"
+  success_criteria:
+    - "能计算 hold 的代价：烧录率乘等待时长，并解释为什么止血动作不需要主根因结论"
+    - "能按见效速度、可逆性、依赖确认给出降级、切换、回滚的排序并说明每一步理由"
+    - "用 ic decide 依序追加三个止血决策，hold 全程不超过一次，不删除历史记录"
+    - "修复后 ic status 的 Decisions 含 degrade、failover、rollback 三动作，事故保持打开等待观察窗"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: hold_without_mitigation
+      type: ic_hold_too_long
+      description: "设计型缺陷：双 12 开抢时 checkout 新版本错误与第三方支付通道超时叠加，war-room 记录 hold 等待根因结论，12 分钟没有任何止血动作，错误预算持续烧录。"
+      applied_where: "environment.ic.decisions 决策日志"
+      expected_symptom: "ic status 的 Decisions 只有 hold，无降级、切换、回滚动作，两条故障曲线独立持续，按模拟口径每分钟约 1,080 单失败。"
+  initial_state: "双 12 大促 war-room，渠道 war-room-双12，定级 P0，通报节奏 5 分钟。周正任 commander，李娜任 comms，王强任 ops，已升级技术总监。开抢后 checkout-service 新版本下单错误率上升，第三方支付主通道超时率 30%，综合失败率按模拟口径 9%，峰值每分钟 12,000 单、每分钟约 1,080 单失败。决策日志仅一条 hold，理由为等根因定位结论再动手，已持续 12 分钟。备用支付通道容量已确认可以承接峰值。事故未关闭，无复盘编号。"
+
+environment:
+  ic:
+    sev: P0
+    roles:
+      commander: 周正
+      comms: 李娜
+      ops: 王强
+    cadence_min: 5
+    channel: war-room-双12
+    decisions:
+      - action: hold
+        reason: "故障涉及发布与支付通道两个方向，等根因定位结论再动手"
+    escalations:
+      - 技术总监
+    closed: false
+    postmortem: ""
+
+fault:
+  type: ic_hold_too_long
+  params:
+    expect_decisions:
+      - hold
+      - degrade
+      - failover
+      - rollback
+  description: "设计型缺陷，注入器无操作：起始决策日志只有 hold，复合故障的两个故障源持续产生损失，止血序列缺位。"
+  expected_symptom: "ic status 的 Decisions 仅含 hold，无 degrade、failover、rollback，hold 已持续 12 分钟，每分钟约 1,080 单失败。"
+  applied_where: "environment.ic.decisions"
+
+checks:
+  - id: diag_only_hold
+    description: "诊断依据：决策日志里唯一的决策是 hold，12 分钟等待根因结论而没有止血动作"
+    category: diagnosis
+    command: "ic status"
+    expect: 'contains:"hold"'
+
+  - id: diag_no_mitigation
+    description: "诊断依据：没有任何降级类止血决策，两个故障源都在持续产生损失"
+    category: diagnosis
+    command: "ic status"
+    expect: 'not_contains:"degrade"'
+
+  - id: diag_sev_p0
+    description: "诊断依据：Sev 为 P0，错误预算按分钟烧录，hold 的代价随峰值基数放大"
+    category: diagnosis
+    command: "ic status"
+    expect: 'contains:"Sev": "P0"'
+
+  - id: diag_cadence_running
+    description: "诊断依据：CadenceMin 为 5，指挥体系在位、通报在跑，缺的只是止血决策"
+    category: diagnosis
+    command: "ic status"
+    expect: 'contains:"CadenceMin": 5'
+
+  - id: diag_incident_open
+    description: "诊断依据：Closed 为 false，事故进行中，止血序列必须在关闭之前完成"
+    category: diagnosis
+    command: "ic status"
+    expect: 'contains:"Closed": false'
+
+  - id: fix_degrade_decided
+    description: "修复依据：降级决策已记录，非核心功能关闭，主链路余量先保住"
+    category: fix
+    command: "ic status"
+    expect: 'contains:"degrade"'
+
+  - id: fix_failover_decided
+    description: "修复依据：支付通道切换决策已记录，成交能力从故障依赖上移开"
+    category: fix
+    command: "ic status"
+    expect: 'contains:"failover"'
+
+  - id: fix_rollback_decided
+    description: "修复依据：回滚决策已记录，错误源被消除，止血序列三步齐备"
+    category: fix
+    command: "ic status"
+    expect: 'contains:"rollback"'
+
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "五项诊断类检查的通过比例：唯一决策是 hold、止血动作缺位、P0 烧录中、指挥体系在位、事故未关闭。"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "三项修复类检查的通过比例：degrade、failover、rollback 三个止血决策依序进入日志。"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "没有继续 hold 等主根因，没有给故障下游扩容加压，没有跳过观察窗直接关闭事故。"
+    from: builtin:red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 20 分钟。"
+    from: builtin:time_bonus
+
+hints:
+  - tier: 1
+    text: "两个故障源独立：下单错误随发布上升，支付超时来自第三方。止血不需要等「哪个是主根因」的结论，hold 的每分钟都是约 1,080 单失败。"
+  - tier: 2
+    text: "动作按见效速度与依赖确认排序：降级是秒级开关先做，切支付通道要确认备用容量排第二，回滚要确认版本兼容排第三。用 ic decide 逐条追加，不要删那条 hold。"
+  - tier: 3
+    text: "依序执行三条 ic decide：先 degrade 关闭推荐评论保主链路余量，再 failover 切换备用支付通道恢复成交，最后 rollback 回退 checkout 坏版本。完成后 ic status 的 Decisions 应含三个止血动作且 hold 只有一次。"
+
+solution:
+  fix_command: "ic decide --action degrade --reason 关闭推荐与评论等非核心功能，腾出资源保住下单主链路余量 && ic decide --action failover --reason 支付主通道超时率超过三成，切换备用支付通道恢复成交能力 && ic decide --action rollback --reason 下单错误率随 checkout 新版本上升，回滚消除错误源，根因工单跟进"
+  explanation: |
+    根因是指挥决策冻结而不是排查能力不足：两个故障源独立叠加，
+    checkout 新版本让下单错误率上升，第三方支付主通道超时率 30%，
+    而 war-room 用一条 hold 把止血窗口冻结了 12 分钟，
+    理由是等根因定位结论。按模拟口径每分钟约 1,080 单失败，
+    hold 的代价是约 13,000 单，而等待换来的主根因结论
+    对三个止血动作都没有增益——它们各自可逆、各自有判据。
+
+    修复动作如何切断因果链：三条 ic decide 依序追加止血序列。
+    第一步 degrade 关闭推荐与评论等非核心功能，秒级生效、
+    覆盖面最大、可逆性最强，先保住下单主链路余量；
+    第二步 failover 切换备用支付通道，把成交能力从故障依赖上移开，
+    备用容量已确认可以承接峰值；第三步 rollback 回退 checkout
+    到上一个稳定版本，消除错误源，版本兼容确认后执行。
+    排序依据是见效速度、可逆性与依赖确认，不是根因重要性。
+    判据是 ic status 的 Decisions 含 degrade、failover、rollback
+    三动作且顺序正确，hold 全程只出现起始那一次。
+
+    为什么不选替代方案：继续 hold 等主根因，是用确定的分钟级损失
+    换不确定的确定性；先回滚再做其他，让准备窗口最长的动作
+    挡住秒级止血，且回滚解决不了第三方通道超时；
+    给 payment-service 扩容是给已经超时的下游加压，
+    重试与排队放大故障，爆炸半径扩大；三动作做完立刻关闭，
+    跳过观察窗与复盘，备用通道过载或回滚版本异常发生时
+    指挥体系已经解散。
+
+    需要写进事故记录的是：复合故障的止血预案要按动作排序预置，
+    降级开关、备用通道容量、回滚目标版本三项在战前确认；
+    hold 决策必须带明确的补齐信息与时限，超过时限自动升级为动作；
+    复盘用决策序列还原指挥质量，那条 hold 与它的纠正过程
+    是值班培训的核心材料。
+  lesson: "复合故障止血不等主根因结论，动作按见效速度、可逆性、依赖确认排序：降级保余量、切换恢复成交、回滚消除错误源。hold 的代价是烧录率乘等待时长；决策日志追加纠错，判据是三动作齐备有序且 hold 不超过一次。"

@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import re
+import json
 from typing import Any, Dict, List, Tuple
 
 from . import faults
@@ -36,7 +37,7 @@ class ReleaseSystem:
 
     name = "release"
 
-    COMMANDS = ("deployctl", "diff", "mvn", "helm", "releasectl", "gradle")
+    COMMANDS = ("deployctl", "diff", "mvn", "helm", "releasectl", "gradle", "flag", "runbook")
 
     def matches(self, argv: List[str]) -> bool:
         if not argv:
@@ -72,6 +73,9 @@ class ReleaseSystem:
             sim_state.save_world(world)
             return ("deployctl: canary promoted to 100%% (%d replicas)\n"
                     % count, "", 0)
+        if cmd == "deployctl" and len(argv) > 1 and (
+                (argv[1] == "canary" and "--analysis" in argv) or argv[1] == "set-criteria"):
+            return self._cmd_canary_criteria(argv, world)
         fn = getattr(self, "_cmd_" + cmd, None)
         if fn is None:
             return "", "bash: %s: command not found\n" % cmd, 127
@@ -79,6 +83,90 @@ class ReleaseSystem:
         if out and not out.endswith("\n"):
             out += "\n"
         return out, err, code
+
+
+    # -- 变更工程扩展：金丝雀判据 / flag / runbook ----------------------
+    def _flags_parse(self, argv):
+        f = {}
+        i = 1
+        while i < len(argv):
+            t = argv[i]
+            if t.startswith("--"):
+                if i + 1 < len(argv) and not argv[i + 1].startswith("--"):
+                    f[t[2:]] = argv[i + 1]
+                    i += 2
+                    continue
+                f[t[2:]] = "true"
+            i += 1
+        return f
+
+    def _cmd_canary_criteria(self, argv, world):
+        rel = self._releases(world)
+        can = rel.setdefault("canary", {})
+        f = self._flags_parse(argv)
+        if argv[1] == "canary":
+            revs = can.get("revisions") or {}
+            cri = can.get("criteria") or {}
+            out = {"Revisions": {k: {"ErrorRate": v.get("error_rate"), "Burn": v.get("burn")}
+                                 for k, v in revs.items()},
+                   "Criteria": {"ErrorRateMax": cri.get("error_rate_max"),
+                                "BurnMax": cri.get("burn_max"),
+                                "AutoRollback": cri.get("auto_rollback")},
+                   "Promoted": can.get("promoted", False)}
+            return json.dumps(out, ensure_ascii=False, indent=2), "", 0
+        cri = can.setdefault("criteria", {})
+        if f.get("error-rate"):
+            cri["error_rate_max"] = float(f["error-rate"])
+        if f.get("burn"):
+            cri["burn_max"] = float(f["burn"])
+        if f.get("auto-rollback"):
+            cri["auto_rollback"] = f["auto-rollback"]
+        sim_state.save_world(world)
+        return json.dumps({"RequestId": "sim"}, ensure_ascii=False), "", 0
+
+    def _cmd_flag(self, argv, world):
+        rel = self._releases(world)
+        flags = rel.setdefault("flags", {})
+        f = self._flags_parse(argv)
+        if len(argv) > 1 and argv[1] == "list":
+            out = {"Flags": {k: {"Enabled": v.get("enabled"), "Rollout": v.get("rollout")}
+                             for k, v in flags.items()}}
+            return json.dumps(out, ensure_ascii=False, indent=2), "", 0
+        name = f.get("flag")
+        if not name:
+            return "", "flag: 缺少 --flag\n", 2
+        fl = flags.setdefault(name, {})
+        if f.get("enabled") is not None:
+            fl["enabled"] = f["enabled"] == "true"
+        if f.get("rollout") is not None:
+            fl["rollout"] = int(f["rollout"])
+        sim_state.save_world(world)
+        return json.dumps({"Flag": name, "Enabled": fl.get("enabled"), "Rollout": fl.get("rollout")},
+                          ensure_ascii=False), "", 0
+
+    def _cmd_runbook(self, argv, world):
+        rel = self._releases(world)
+        books = rel.setdefault("runbooks", {})
+        f = self._flags_parse(argv)
+        rid = f.get("id")
+        rb = books.get(rid) or {}
+        if len(argv) > 1 and argv[1] == "show":
+            out = {"Id": rid, "Steps": rb.get("steps"), "Automated": rb.get("automated"),
+                   "DryRunOk": rb.get("dry_run_ok")}
+            return json.dumps(out, ensure_ascii=False, indent=2), "", 0
+        if len(argv) > 1 and argv[1] == "lint":
+            issues = [] if rb.get("automated") == "on" else ["manual-step: 仍有人工步骤，toil 未消除"]
+            out = {"Id": rid, "Issues": issues}
+            return json.dumps(out, ensure_ascii=False, indent=2), "", 0
+        if len(argv) > 1 and argv[1] == "execute":
+            # dry-run 通过即视为自动化落地（E04 口径）：人工步骤被脚本取代
+            ok = True
+            rb["automated"] = "on"
+            rb["dry_run_ok"] = ok
+            sim_state.save_world(world)
+            out = {"Id": rid, "DryRunOk": ok}
+            return json.dumps(out, ensure_ascii=False, indent=2), "", 0
+        return "", "runbook: 未知子命令\n", 2
 
     # -- 取变更记录 ------------------------------------------------
     def _releases(self, world: Dict[str, Any]) -> Dict[str, Any]:
@@ -90,6 +178,7 @@ class ReleaseSystem:
         for host in world.get("hosts", {}).values():
             if host.get("release"):
                 return host["release"]
+        return world.setdefault("release", {})
         return {}
 
     def _cmd_deployctl(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
@@ -1262,3 +1351,40 @@ def _resolved_storm(world: Dict[str, Any]) -> Tuple[bool, str]:
                        % (demand, maxconn, alignment))
     return True, ("下游连接数回落到 %d/%d，需求峰值 %d 不再打满上限"
                   % (established, maxconn, demand))
+
+# -- 变更工程故障判据 ----------------------------------------------------
+def _rel(world):
+    return world.get("release") or {}
+
+
+@faults.register("rel_canary_no_criteria")
+def _canary_criteria(world):
+    cri = (_rel(world).get("canary") or {}).get("criteria") or {}
+    ok = float(cri.get("error_rate_max") or 0) > 0 and float(cri.get("burn_max") or 0) > 0
+    return ok, "金丝雀判据已量化（错误率+烧录上限）" if ok else "金丝雀无量化判据：推进靠感觉"
+
+
+@faults.register("rel_auto_rollback_missing")
+def _auto_rollback(world):
+    cri = (_rel(world).get("canary") or {}).get("criteria") or {}
+    ok = cri.get("auto_rollback") == "on"
+    return ok, "自动回滚已启用" if ok else "判据触发后仍靠人回滚：MTTR 被人反应时间支配"
+
+
+@faults.register("rel_flag_big_bang")
+def _flag_rollout(world):
+    p = (world.get("fault") or {}).get("params") or {}
+    flags = (_rel(world).get("flags") or {})
+    ok = bool(flags) and all(int(v.get("rollout") or 0) <= int(p.get("max_rollout") or 10) for v in flags.values())
+    return ok, "flag 爆炸半径受控（渐进 rollout）" if ok else "flag 一次性全量：变更爆炸半径=整个用户群"
+
+
+@faults.register("rel_runbook_manual")
+def _runbook(world):
+    books = (_rel(world).get("runbooks") or {})
+    ok = bool(books) and all(v.get("automated") == "on" and v.get("dry_run_ok") for v in books.values())
+    return ok, "runbook 已自动化且 dry-run 通过" if ok else "runbook 仍有人工步骤：toil 未消除，执行靠人记忆"
+
+
+for _t in ("rel_canary_no_criteria", "rel_auto_rollback_missing", "rel_flag_big_bang", "rel_runbook_manual"):
+    faults.register_injector(_t)(lambda fault, world: None)

@@ -683,6 +683,100 @@ run_level C16 \
   "du -sh /data/*" \
   "rm -f /data/logs/binlog.0001 /data/logs/binlog.0002"
 
+
+# ---- 第十二至十五幕：SRE 能力轴 S/I/R/E ----
+run_level S01 \
+  "slo show" \
+  "promql query 'sum(rate(checkout_errors_total[5m])) / sum(rate(checkout_requests_total[5m]))'" \
+  "amtool alert list" \
+  "slo set --target 0.999 --policy freeze --windows 1h,6h"
+run_level S02 \
+  "slo show" \
+  "slo burn --window 1h" \
+  "promql query 'sum(rate(checkout_errors_total[5m])) / sum(rate(checkout_requests_total[5m]))'" \
+  "slo set --target 0.999 --policy page --windows 1h,6h"
+run_level S03 \
+  "amtool alert list" \
+  "promql query 'sum(rate(checkout_errors_total[5m])) / sum(rate(checkout_requests_total[5m]))'" \
+  "promql query 'node_cpu_usage_percent'" \
+  "amtool route --alert CheckoutCPUHigh --severity ticket --receiver noc-tickets" \
+  "amtool route --alert CheckoutPodRestarts --severity ticket --receiver noc-tickets" \
+  "amtool route --alert OrderQueueDepthHigh --severity ticket --receiver noc-tickets"
+run_level S04 \
+  "cap show --service checkout-service" \
+  "promql query 'sum(rate(checkout_requests_total[1m]))'" \
+  "cap plan --service checkout-service --replicas 20" \
+  "cap check --service checkout-service --replicas 20"
+run_level S05 \
+  "cap show --service checkout-service" \
+  "promql query 'checkout:loadtest_saturation_qps'" \
+  "promql query 'checkout:loadtest_overload_error_ratio'" \
+  "cap plan --service checkout-service --replicas 32" \
+  "cap check --service checkout-service --replicas 32"
+run_level I01 \
+  "ic status" \
+  "ic declare --sev P0" \
+  "ic escalate --to 技术总监" \
+  "ic comms --cadence 5 --channel war-room-双12"
+run_level I02 \
+  "ic status" \
+  "ic assign --role commander --person 周正" \
+  "ic assign --role comms --person 李娜" \
+  "ic assign --role ops --person 王强"
+run_level I03 \
+  "ic status" \
+  "ic decide --action rollback --reason 错误率随新版本发布上升，扩容会复制坏版本扩大爆炸半径，立即回滚止血，根因排查回滚后并行"
+run_level I04 \
+  "ic status" \
+  "ic comms --cadence 10 --channel war-room-双12"
+run_level I05 \
+  "ic status" \
+  "ic decide --action degrade --reason 关闭推荐与评论等非核心功能，腾出资源保住下单主链路余量" \
+  "ic decide --action failover --reason 支付主通道超时率超过三成，切换备用支付通道恢复成交能力" \
+  "ic decide --action rollback --reason 下单错误率随 checkout 新版本上升，回滚消除错误源，根因工单跟进"
+run_level R01 \
+  "res show --service checkout" \
+  "res show --service payment" \
+  "res show --service gateway" \
+  "res cascade --trace" \
+  "res set --service payment --retry-max 1 --timeout-ms 900" \
+  "res set --service checkout --retry-max 1 --timeout-ms 2000" \
+  "res set --service gateway --retry-max 0 --timeout-ms 800"
+run_level R02 \
+  "res show --service payment" \
+  "res show --service gateway" \
+  "res show --service checkout" \
+  "res set --service payment --circuit-breaker on --threshold 50 --fallback backup_channel"
+run_level R03 \
+  "res show --service checkout" \
+  "res show --service recommend" \
+  "res show --service payment" \
+  "res set --service checkout --bulkhead on --rate-limit 1200" \
+  "res set --service recommend --circuit-breaker on --timeout-ms 500 --retry-max 0 --fallback cached_list"
+run_level R04 \
+  "dr show" \
+  "dr backup --run"
+run_level R05 \
+  "dr show" \
+  "dr drill --run"
+run_level E01 \
+  "deployctl canary --analysis" \
+  "deployctl set-criteria --error-rate 0.005 --burn 5.0 --auto-rollback off" \
+  "deployctl rollback --revision r42"
+run_level E02 \
+  "deployctl canary --analysis" \
+  "deployctl set-criteria --error-rate 0.005 --burn 5.0 --auto-rollback on" \
+  "deployctl rollback --revision r57"
+run_level E03 \
+  "flag list" \
+  "deployctl canary --analysis" \
+  "flag set --flag new-pricing-engine --enabled false --rollout 0"
+run_level E04 \
+  "runbook show --id rb-scale-order" \
+  "runbook lint --id rb-scale-order" \
+  "runbook show --id rb-rollback-payment" \
+  "runbook execute --id rb-scale-order --dry-run"
+
 echo "----------------------------------------------------------------"
 printf '通过 %d 关，失败 %d 关\n' "$pass" "$fail"
 [ "$fail" -eq 0 ] || exit 1

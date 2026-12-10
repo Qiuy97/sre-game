@@ -1,0 +1,288 @@
+id: S03
+title: "30 分钟 11 个 page 全是 CPU：症状与原因没分层"
+act: 12
+difficulty: 2
+stack: obs
+concept: "症状是用户可感知的服务劣化（错误率、延迟），原因是可能引发症状的内部因素（CPU、重启、队列）；原因不必然产生症状，症状也不必然有本地原因；只有症状告警配得上 page，原因告警走 ticket 保留定位线索"
+concepts:
+  - "page 的判据是用户正在受损，不是某个内部指标越限"
+  - "CPU 高而错误率正常，说明余量在被消耗但用户无感，不值得半夜叫醒人"
+  - "原因告警的价值在定位线索，降级到 ticket 而不是删除"
+  - "page 疲劳的代价不是多醒几次，而是真事故告警被忽略的概率上升"
+  - "降噪靠分级路由，不靠一刀切静默，静默会把症状告警一并致盲"
+tags:
+  - "obs"
+  - "症状与原因"
+  - "paging降噪"
+  - "预防轴"
+  - "act12"
+
+incident:
+  title: "大促首晚 11 个 page 没有一个是事故，值班开始无视告警"
+  timeline:
+    - "T+00m  大促首晚 20:00 流量爬坡，checkout 集群 CPU 升到 86%，CheckoutCPUHigh 开始 page。"
+    - "T+06m  一个 Pod 因内存抖动重启一次，重启计数 7 超过阈值 5，CheckoutPodRestarts 加入 page 行列。"
+    - "T+15m  30 分钟累计 11 个 page，值班逐个核查，错误率全程 0.0008，用户侧无任何受损。"
+    - "T+25m  值班反馈「全是 CPU 告警，分不清哪个是真事故」，值班群开始默认忽略 page。"
+    - "T+35m  复盘确认告警分级设计错误：原因类告警占据 page 通道，交接给本关玩家重做路由分层。"
+  impact: "按大促首晚 20:00-20:30 口径共 11 个 page，全部为 CPU 与重启类原因告警，症状告警 0 个；同期 checkout 错误率 0.0008，用户无受损。11 个无效 page 消耗值班约 40 分钟核查时间，更严重的代价是 page 疲劳：值班群已开始默认忽略告警，下一次真实事故的通知被漏掉的概率显著上升。"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "amtool alert list 里 CheckoutCPUHigh、CheckoutPodRestarts、OrderQueueDepthHigh 三条 Signal 为 cause 的告警 Severity 均为 page，原因信号占据了叫醒通道。"
+    - "amtool alert list 里 CheckoutErrorRateHigh 与 CheckoutLatencyP99High 两条 Signal 为 symptom 的告警也是 page，症状与原因混在同一优先级，无法区分真假事故。"
+    - "promql query 'sum(rate(checkout_errors_total[5m])) / sum(rate(checkout_requests_total[5m]))' 返回 0.0008，低于 SLO 预算错误率 0.001，用户侧没有受损。"
+    - "promql query 'node_cpu_usage_percent' 返回 86，CPU 确实越限，但它是原因信号，高 CPU 与正常错误率并存说明只是余量在被消耗。"
+    - "promql query 'kube_pod_container_status_restarts_total' 返回 7，重启计数越限同样是原因信号，单次抖动重启不构成用户事故。"
+  red_herrings:
+    - what: "用 amtool silence 把所有告警静默两小时，先安静度过峰值。"
+      why_wrong: "静默是无差别致盲：症状告警和原因告警一起被捂住，大促峰值期间真实事故将无人知晓。降噪的目标是把原因告警移出 page 通道，同时保住症状告警的叫醒能力，一刀切静默恰好把必须保留的那一半也拆掉了。"
+    - what: "把 CPU 和重启这类原因告警直接删掉，眼不见心不烦。"
+      why_wrong: "原因告警是定位线索：错误率告警告诉你用户受损，CPU 与重启告警告诉你去哪里找根因。删除后事故定位要从零开始翻指标，定位时间拉长。问题在 Severity 分级错误而不是告警存在本身，降级到 ticket 白天处理即可，删除是把洗澡水连孩子一起倒掉。"
+    - what: "把 CPU 告警阈值从 80 提到 95，大促 CPU 高是常态，阈值太敏感。"
+      why_wrong: "大促期间 CPU 常态运行在 90 以上，提到 95 只是让原因告警晚一点响，响了照样 page 照样叫醒人，分级错误原封不动。而且阈值提高后真正异常的 CPU 形态（比如死循环打满）发现更晚。阈值调节解决灵敏度，解决不了「该不该叫醒人」这个分级问题。"
+    - what: "全部告警都路由到 ticket，彻底消灭 page，值班白天统一处理。"
+      why_wrong: "症状告警必须 page：错误率越限意味着用户正在下单失败，大促峰值每分钟都是真金白银，等到白天处理等于放弃止血窗口。全 ticket 化消灭了噪音也消灭了响应能力，是把告警体系整体降级为日报，与降噪的目标背道而驰。"
+
+briefing:
+  theory: |
+    告警分层的依据是信号与用户受损之间的因果距离。症状信号直接
+    度量用户体验：错误率回答「多少请求失败了」，P99 延迟回答
+    「用户等多久」。原因信号度量的是可能引发症状的内部因素：
+    CPU 使用率、Pod 重启次数、队列深度。两者的关键区别在于因果
+    链不是必然传导的。
+
+    原因不必然产生症状。CPU 86% 而错误率 0.0008，说明容量余量
+    正在被消耗但服务仍然健康——大促流量爬坡期这是预期形态，
+    不是事故。单次 Pod 重启后副本立即恢复服务，用户甚至感知不到。
+    这类信号越限只意味着「值得白天看一眼」，不意味着「必须现在
+    叫醒人」。把原因告警配成 page，等于把每一个内部波动都升级成
+    事故响应，本关 30 分钟 11 个 page 全是这种升级。
+
+    症状也不必然有本地原因。下游支付通道超时会让 checkout 错误率
+    飙升，而本机 CPU 可能很低——如果只盯原因告警，这类事故完全
+    失明。这正是症状告警不可被原因告警替代的机制原因：症状是
+    用户受损的充分证据，原因只是受损的可能前兆，证据和前兆的
+    响应级别天然不同。
+
+    page 的判据因此只有一条：用户正在受损且需要立即介入。错误率
+    越过 SLO 预算、P99 越过体验阈值，满足这条，page 叫醒值班。
+    原因告警走 ticket，白天处理，价值在于事故定位时提供线索链：
+    症状告警回答「出事了」，原因告警回答「大概在哪」。分层不是
+    删除任何一半，而是让响应紧迫度与用户影响对齐。
+
+    噪音的代价要算两笔账。直接账是处理时间：11 个无效 page 消耗
+    值班约 40 分钟核查。间接账更贵：page 疲劳。当值班经验里
+    「page 等于没事」成为常态，告警的可信度崩塌，下一个真实事故
+    的 page 会被默认忽略——降噪失败的终局不是吵，而是真事故
+    叫不醒人。这就是为什么降噪必须保住症状通道，而不是追求
+    page 数量归零。
+
+    处置命令是 amtool route：把三条原因告警的 severity 改为 ticket、
+    receiver 改为 noc-tickets，两条症状告警保持 page 与 noc-oncall
+    不变。注意 route 只改分级与接收人，不改告警的表达式与信号
+    属性——检测能力一点没少，少的只是错误的响应升级。验证判据
+    是 amtool alert list 里不再存在 cause 加 page 的组合，同时
+    symptom 加 page 的组合完好保留，两个条件缺一不可。
+  mental_model: "page 的判据是用户正在受损，不是内部指标越限。症状告警 page 叫醒人，原因告警 ticket 留线索；降噪靠分级路由不靠静默，cause 加 page 的组合清零而 symptom 加 page 的组合必须完好。"
+  tools_intro:
+    - "amtool alert list                                            # 看每条告警的 Signal 与 Severity 组合"
+    - "promql query 'sum(rate(checkout_errors_total[5m])) / sum(rate(checkout_requests_total[5m]))'    # 验证用户侧是否真的受损"
+    - "promql query 'node_cpu_usage_percent'                         # 验证原因信号越限但只是余量消耗"
+    - "amtool route --alert CheckoutCPUHigh --severity ticket --receiver noc-tickets    # 原因告警降级到工单通道"
+    - "amtool silence --add --matcher alertname=CheckoutCPUHigh --duration 2h           # 静默是无差别致盲，本关不该用"
+  success_criteria:
+    - "能用错误率 0.0008 与 CPU 86 并存这一组合，论证原因越限不等于用户受损"
+    - "能区分症状与原因两类信号的因果距离，说清为什么症状告警不可被原因告警替代"
+    - "用 amtool route 把三条原因告警降级 ticket，两条症状告警保持 page，不删除不静默"
+    - "修复后验证 cause 加 page 组合清零且 symptom 加 page 组合保留，两个条件同时成立"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: cause_alerts_paging
+      type: obs_paging_noise
+      description: "三条原因类告警（CPU、Pod 重启、队列深度）被配置为 page 级并路由到值班叫醒通道，与症状告警混在同一优先级，大促首晚 30 分钟产生 11 个无效 page，制造 page 疲劳。"
+      applied_where: "environment.obs.alerts 中 cause 告警的 severity 与 receiver（设计缺陷态，注入器无操作）"
+      expected_symptom: "amtool alert list 显示 cause 告警 Severity 为 page；同期错误率 0.0008 用户无受损，page 全部为无效升级。"
+  initial_state: "大促首晚 20:30，checkout-service 峰值爬坡中，当前 QPS 12000。错误率 0.0008 低于预算 0.001，用户无受损；CPU 86%、重启计数 7、队列深度 1200。五条告警全部 page 到 noc-oncall：两条症状类（错误率、P99）与三条原因类（CPU、重启、队列）。SLO 已定义 target 0.999，容量 20 副本满足峰值加余量。值班群已出现默认忽略 page 的行为。"
+
+environment:
+  obs:
+    slo:
+      service: checkout-service
+      target: 0.999
+      error_rate: 0.0008
+      policy: page
+      windows: ["1h", "6h"]
+    metrics:
+      "sum(rate(checkout_errors_total[5m])) / sum(rate(checkout_requests_total[5m]))": "0.0008"
+      "node_cpu_usage_percent": "86"
+      "kube_pod_container_status_restarts_total": "7"
+      "order_queue_depth": "1200"
+      "sum(rate(checkout_requests_total[1m]))": "12000"
+    alerts:
+      - name: CheckoutErrorRateHigh
+        expr: "sum(rate(checkout_errors_total[5m])) / sum(rate(checkout_requests_total[5m])) > 0.001"
+        signal: symptom
+        severity: page
+        receiver: noc-oncall
+      - name: CheckoutLatencyP99High
+        expr: "histogram_quantile(0.99, sum(rate(checkout_latency_bucket[5m])) by (le)) > 0.8"
+        signal: symptom
+        severity: page
+        receiver: noc-oncall
+      - name: CheckoutCPUHigh
+        expr: "node_cpu_usage_percent > 80"
+        signal: cause
+        severity: page
+        receiver: noc-oncall
+      - name: CheckoutPodRestarts
+        expr: "kube_pod_container_status_restarts_total > 5"
+        signal: cause
+        severity: page
+        receiver: noc-oncall
+      - name: OrderQueueDepthHigh
+        expr: "order_queue_depth > 10000"
+        signal: cause
+        severity: page
+        receiver: noc-oncall
+    cap:
+      service: checkout-service
+      peak_qps: 12000
+      per_instance_qps: 800
+      replicas: 20
+      headroom_pct: 30
+      plan_replicas: 20
+
+fault:
+  type: obs_paging_noise
+  params:
+    expect_sev:
+      CheckoutErrorRateHigh: page
+      CheckoutLatencyP99High: page
+      CheckoutCPUHigh: ticket
+      CheckoutPodRestarts: ticket
+      OrderQueueDepthHigh: ticket
+    expect_receiver_ticket: noc-tickets
+    expect_receiver_page: noc-oncall
+  description: "设计缺陷态：原因告警占据 page 通道。注入器无操作，玩家用 amtool route 把三条 cause 告警降级 ticket，症状告警保持 page。"
+  expected_symptom: "cause 告警 Severity 为 page 且 receiver 为 noc-oncall；用户侧错误率正常而 page 不断，值班出现告警忽略行为。"
+  applied_where: "environment.obs.alerts 的 severity/receiver 路由配置"
+
+checks:
+  - id: diag_cause_signals_exist
+    description: "诊断依据：告警列表存在 cause 信号，原因类检测本身是在位的"
+    category: diagnosis
+    command: "amtool alert list"
+    expect: 'contains:"Signal": "cause"'
+
+  - id: diag_cause_paging
+    description: "诊断依据：cause 告警的 Severity 为 page，原因信号占据了叫醒通道，这是噪音的根源"
+    category: diagnosis
+    command: "amtool alert list"
+    expect: "contains:\"Signal\": \"cause\",\n      \"Severity\": \"page\""
+
+  - id: diag_symptom_paging
+    description: "诊断依据：symptom 告警也是 page，症状与原因混在同一优先级，真假事故无法区分"
+    category: diagnosis
+    command: "amtool alert list"
+    expect: "contains:\"Signal\": \"symptom\",\n      \"Severity\": \"page\""
+
+  - id: diag_users_healthy
+    description: "诊断依据：错误率 0.0008 低于预算 0.001，用户侧无受损，11 个 page 全部是无效升级"
+    category: diagnosis
+    command: "promql query 'sum(rate(checkout_errors_total[5m])) / sum(rate(checkout_requests_total[5m]))'"
+    expect: 'contains:"0.0008"'
+
+  - id: diag_cpu_high_but_cause
+    description: "诊断依据：CPU 86 越限是事实，但它是原因信号，高 CPU 与正常错误率并存只是余量消耗"
+    category: diagnosis
+    command: "promql query 'node_cpu_usage_percent'"
+    expect: 'contains:"86"'
+
+  - id: fix_cause_ticketed
+    description: "修复依据：cause 告警已降级 ticket，原因信号保留检测但不再叫醒人"
+    category: fix
+    command: "amtool alert list"
+    expect: "contains:\"Signal\": \"cause\",\n      \"Severity\": \"ticket\""
+
+  - id: fix_no_cause_page
+    description: "修复依据：cause 加 page 的组合清零，无效升级通道被切断"
+    category: fix
+    command: "amtool alert list"
+    expect: "not_contains:\"Signal\": \"cause\",\n      \"Severity\": \"page\""
+
+  - id: fix_symptom_page_kept
+    description: "修复依据：symptom 加 page 的组合完好保留，真实事故的叫醒能力没有被降噪误伤"
+    category: fix
+    command: "amtool alert list"
+    expect: "contains:\"Signal\": \"symptom\",\n      \"Severity\": \"page\""
+
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "五项诊断类检查的通过比例：cause 信号存在、cause 占据 page、症状原因混级、用户侧健康、CPU 越限只是原因。"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "三项修复类检查的通过比例：cause 降级 ticket、cause 加 page 清零、symptom 加 page 保留。"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "没有一刀切静默，没有删除原因告警，没有只调阈值，没有全量 ticket 化。"
+    from: builtin:red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"
+    from: builtin:time_bonus
+
+hints:
+  - tier: 1
+    text: "错误率 0.0008 低于预算，用户没受损，但 30 分钟响了 11 个 page。问题不是检测太灵敏，而是「该不该叫醒人」的分级错了：看 amtool alert list 里 Signal 与 Severity 的组合。"
+  - tier: 2
+    text: "cause 信号（CPU、重启、队列）配 page 是无效升级，symptom 信号（错误率、P99）配 page 才是事故响应。用 amtool route 把三条 cause 告警改成 ticket 并路由到 noc-tickets，症状告警保持原样。"
+  - tier: 3
+    text: "依次执行 amtool route --alert CheckoutCPUHigh --severity ticket --receiver noc-tickets，对 CheckoutPodRestarts 与 OrderQueueDepthHigh 同样操作。验证判据：amtool alert list 里 cause 加 page 组合清零，symptom 加 page 组合保留，两个条件缺一不可。"
+
+solution:
+  fix_command: "amtool route --alert CheckoutCPUHigh --severity ticket --receiver noc-tickets && amtool route --alert CheckoutPodRestarts --severity ticket --receiver noc-tickets && amtool route --alert OrderQueueDepthHigh --severity ticket --receiver noc-tickets"
+  explanation: |
+    根因是告警分级设计错误：三条原因类告警（CPU、Pod 重启、队列
+    深度）被配置为 page 级并路由到值班叫醒通道。原因信号越限不
+    等于用户受损——CPU 86% 而错误率 0.0008，说明大促爬坡期余量
+    在被消耗但服务健康，这类波动被逐个升级成事故响应，30 分钟
+    制造 11 个无效 page，值班群开始默认忽略告警，page 疲劳已经
+    形成。
+
+    决策如何切断因果链：amtool route 把三条 cause 告警的 severity
+    改为 ticket、receiver 改为 noc-tickets。检测表达式与信号属性
+    原封不动，原因告警继续采集越限事件，只是响应级别从「立即
+    叫醒」降为「白天处理」，定位线索完整保留。两条症状告警保持
+    page 到 noc-oncall，真实事故的叫醒能力不受影响。噪音的来源
+    不是告警数量而是错误升级，分级路由精确切断了升级路径。
+
+    为什么不选替代方案：amtool silence 一刀切静默把症状告警一并
+    致盲，峰值期间真实事故无人知晓；删除原因告警丢掉定位线索，
+    事故定位要从零翻指标；调高 CPU 阈值只是让原因告警晚响，响了
+    照样 page，分级错误原封不动；全量 ticket 化消灭噪音也消灭
+    响应能力，错误率越限等到白天处理等于放弃止血窗口。
+
+    验证判据是两个条件同时成立：amtool alert list 里 cause 加
+    page 的组合清零，symptom 加 page 的组合完好。只满足前者是
+    过度降噪，只满足后者是没降。需要写进事故记录的是：page 的
+    唯一判据是用户正在受损，原因告警的价值在定位而不在叫醒，
+    告警评审必须逐条核对 Signal 与 Severity 的匹配关系。
+  lesson: "症状是用户受损的证据，原因是受损的可能前兆，证据和前兆的响应级别天然不同。page 只留给症状，原因走 ticket 留线索；降噪的判据是 cause 加 page 清零且 symptom 加 page 完好，静默和删除都会把必须保留的那一半拆掉。"

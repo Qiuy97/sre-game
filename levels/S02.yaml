@@ -1,0 +1,261 @@
+id: S02
+title: "只有 3d 一个窗口：烧录率 5 倍却等不到告警"
+act: 12
+difficulty: 2
+stack: obs
+concept: "烧录率 = 实际错误率 / 预算错误率，它决定预算烧完的速度；单一长窗口对快烧发现迟钝，单一短窗口对瞬时抖动误报，多窗口用短窗口保速度、长窗口保持续性，双窗口同时越限才 page"
+concepts:
+  - "烧录率 5.0 的含义是每小时花掉 5 小时的预算，30 天预算 6 天烧完"
+  - "窗口长度决定发现速度：3d 窗口要等累计消耗越限，快烧在窗口内已经造成大量失败"
+  - "单一短窗口会被瞬时抖动触发，大促期间尖峰是常态，误报会制造 page 疲劳"
+  - "多窗口的本质是两个时间尺度联合约束：短窗口证明烧得快，长窗口证明烧得持续"
+  - "调阈值和调 target 都替代不了补窗口，窗口结构才是检测能力的载体"
+tags:
+  - "obs"
+  - "burn-rate"
+  - "多窗口告警"
+  - "预防轴"
+  - "act12"
+
+incident:
+  title: "错误率 5 倍于预算烧了两个小时，3d 窗口的告警一声没响"
+  timeline:
+    - "T+00m  下游支付通道开始超时，checkout 错误率从 0.0004 爬升到 0.005，烧录率达到 5.0。"
+    - "T+15m  值班查看 slo burn --window 3d，预算消耗百分比还在低位，3d 窗口告警未触发。"
+    - "T+40m  错误率维持 0.005，按烧录率 5.0 口径 30 天错误预算将在 6 天内烧完，告警依然沉默。"
+    - "T+90m  用户侧失败持续累积，值班靠人工巡检大盘才发现异常，此时已过去一个半小时。"
+    - "T+120m  复盘确认告警配置只有 3d 一个窗口，快烧场景下检测能力缺失，交接给本关玩家重建多窗口告警。"
+  impact: "错误率 0.005 持续 120 分钟，按大促峰值 12000 QPS 口径估算约 8640 万次请求中 43.2 万次失败；3d 单窗口告警全程未 page，发现完全依赖人工巡检，检测延迟 90 分钟以上，错误预算在无人介入的情况下持续超速消耗。"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "slo show 的 Target 为 0.999、ErrorRate 为 0.005，SLO 已定义，问题不在缺目标而在窗口结构。"
+    - "slo show 的 Windows 只有 3d 一项，没有任何短窗口，快烧只能等长窗口累计越限。"
+    - "slo burn --window 1h 显示 BurnRate 5.0：实际错误率 0.005 是预算错误率 0.001 的 5 倍。"
+    - "promql query 'sum(rate(checkout_errors_total[5m])) / sum(rate(checkout_requests_total[5m]))' 返回 0.005，错误率实测与烧录率互相印证。"
+    - "amtool alert list 里唯一的预算告警 CheckoutBurnRate 表达式挂在 3d 窗口上，severity 为 page 但触发条件决定了它快不起来。"
+  red_herrings:
+    - what: "把 3d 窗口告警的阈值调低，让它早点触发。"
+      why_wrong: "3d 窗口的语义是三天累计消耗，调低阈值会让正常的慢速消耗也越限，page 噪音暴涨；而真正的问题是窗口长度——快烧需要短窗口在小时级发现，长窗口无论阈值多低都要等累计量积累。阈值解决灵敏度，窗口解决时间尺度，两者不能互相替代。"
+    - what: "把单一窗口直接换成 1h，越短越灵敏。"
+      why_wrong: "1h 单窗口会被瞬时抖动触发：大促期间一次几分钟的尖峰就能把短窗口烧录率推高，单窗口无法区分「持续快烧」与「瞬时尖峰」，误报制造 page 疲劳，真正的事故反而被淹没。多窗口要求短窗口与长窗口同时越限，长窗口负责确认持续性，这正是单短窗口缺失的那一半。"
+    - what: "把 target 从 0.999 提到 0.9999，更严格告警就更早响。"
+      why_wrong: "提高 target 只是缩小预算分母，烧录率从 5.0 变成 50.0，数字更吓人但窗口结构没变，3d 窗口照样要等累计越限。而且预算缩小到万分之一后日常抖动就会烧穿预算，freeze 类政策常年触发。target 来自用户体验承诺，不是用来调节告警灵敏度的旋钮。"
+    - what: "用 amtool silence 把预算告警静默，先人工盯完这次故障。"
+      why_wrong: "静默不产生检测能力，这次靠人工盯过去了，下一次快烧依然无人知晓。本关的问题是告警设计缺陷而不是单次事故处置，静默只是把缺陷掩盖到下一次爆发，且静默期间连慢烧的兜底检测也一并失去。"
+
+briefing:
+  theory: |
+    烧录率是错误预算的消耗速度，定义是实际错误率除以预算错误率。
+    本关 target 0.999，预算错误率 0.001；实测错误率 0.005，烧录率
+    5.0。这个数字的物理含义是：每过 1 小时，花掉相当于 5 小时的预算。
+    30 天滚动预算共 720 小时，按烧录率 5.0 口径 144 小时即 6 天烧完。
+    烧录率大于 1 就是超速消耗，大于 5 意味着必须小时级介入而不是天级。
+
+    窗口长度决定发现速度。3d 窗口观察的是三天累计消耗占预算的比例，
+    告警要等这个累计量越过阈值才触发。快烧场景下错误率在头两个小时
+    就造成数十万次失败，但三天累计占比还很低，告警沉默是窗口语义的
+    必然结果而不是配置失误——长窗口天生对快烧迟钝。反过来，长窗口
+    对慢烧有价值：烧录率 0.5 的慢性渗漏在短窗口里永远不越限，只有
+    长窗口能在预算烧穿前累计出信号。
+
+    单一短窗口的问题在另一头。大促期间流量尖峰是常态，一次几分钟的
+    抖动就能把 1h 窗口的烧录率推高，单短窗口无法区分「持续快烧」与
+    「瞬时尖峰」，每次尖峰都 page 会制造 page 疲劳，值班开始忽略告警，
+    真正的事故反而被淹没。误报的代价不是多醒几次，而是告警体系整体
+    失去可信度。
+
+    多窗口告警用两个时间尺度联合约束解决这个问题：短窗口 1h 证明
+    烧得快，长窗口 6h 证明烧得持续，两个窗口同时越限才 page。瞬时
+    尖峰能推高短窗口但推不高长窗口，被长窗口否决；慢性渗漏能推高
+    长窗口但推不高短窗口，走 ticket 而不是 page。速度与持续性两个
+    条件相与，既保住快烧的小时级发现，又过滤掉尖峰误报。这就是
+    windows 必须同时含 1h 与 6h 的机制原因，而不是随便凑两个窗口。
+
+    按本关口径算一遍双窗口的消耗：烧录率 5.0 时，1h 窗口消耗预算
+    5/720 约 0.69%，6h 窗口消耗 30/720 约 4.17%，3d 窗口消耗
+    360/720 即 50%。短窗口在事件第一小时就能给出快烧信号，而 3d
+    窗口要等到预算烧掉一半才可能越限——同一场事故，检测时间相差
+    两个数量级，差距完全来自窗口结构。
+
+    修复动作是 slo set 重建窗口为 1h,6h，同时保持 target 0.999 与
+    policy page 不变：target 是承诺不能为告警灵敏度让路，policy page
+    保证双窗口越限时立即叫醒值班。验证判据是 slo show 的 Windows
+    同时含 1h 与 6h，且 slo burn 在两个窗口上都能算出烧录率。需要
+    写进事故记录的是：单窗口告警的检测盲区是结构性的，调阈值、
+    调 target、加静默都补不上，窗口设计必须覆盖快烧与慢烧两类形态。
+  mental_model: "烧录率是预算消耗速度，窗口是检测的时间尺度。长窗口对快烧迟钝，短窗口对尖峰误报，1h 加 6h 双窗口同时越限才 page：短窗口保速度，长窗口保持续性，两者相与缺一不可。"
+  tools_intro:
+    - "slo show                       # 看 Target/ErrorRate/Policy/Windows，确认窗口结构"
+    - "slo burn --window 1h           # 短窗口烧录率，快烧信号"
+    - "slo burn --window 6h           # 长窗口烧录率，持续性确认"
+    - "slo burn --window 3d           # 现状单窗口的消耗口径，对照检测延迟"
+    - "slo set --target 0.999 --policy page --windows 1h,6h    # 重建多窗口告警基础"
+  success_criteria:
+    - "能算出烧录率 5.0 并解释其含义：每小时花掉 5 小时预算，30 天预算 6 天烧完"
+    - "能解释 3d 单窗口为什么对快烧迟钝、1h 单窗口为什么对尖峰误报，两类盲区都是结构性的"
+    - "用 slo set 重建 windows 为 1h,6h，保持 target 与 policy 不变，不为灵敏度篡改承诺"
+    - "修复后回到 slo show 与 slo burn 验证双窗口生效，理解双窗口相与的过滤机制"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: burn_single_3d_window
+      type: obs_burn_single_window
+      description: "错误预算告警只配置了 3d 一个观察窗口，快烧场景下累计消耗越限太慢，错误率 5 倍于预算持续两小时告警不触发，检测能力存在结构性盲区。"
+      applied_where: "environment.obs.slo.windows 只含 3d（设计缺陷态，注入器无操作）"
+      expected_symptom: "slo show 的 Windows 仅 3d；slo burn --window 1h 显示 BurnRate 5.0 但无对应短窗口告警；错误率 0.005 持续而 page 沉默。"
+  initial_state: "大促进行中，checkout-service 峰值 12000 QPS。下游支付通道超时导致错误率从 0.0004 升至 0.005 并持续。SLO 已定义：target 0.999、policy page，但 windows 只有 3d 一项。烧录率 5.0，30 天预算按此速度 6 天烧完。容量 20 副本、单实例 800 QPS、余量 30%。值班靠人工巡检在 T+90m 才发现异常。"
+
+environment:
+  obs:
+    slo:
+      service: checkout-service
+      target: 0.999
+      error_rate: 0.005
+      policy: page
+      windows: ["3d"]
+    metrics:
+      "sum(rate(checkout_errors_total[5m])) / sum(rate(checkout_requests_total[5m]))": "0.005"
+      "sum(rate(checkout_requests_total[1m]))": "12000"
+    alerts:
+      - name: CheckoutBurnRate
+        expr: "slo_burn_rate_3d > 1"
+        signal: symptom
+        severity: page
+        receiver: noc-oncall
+    cap:
+      service: checkout-service
+      peak_qps: 12000
+      per_instance_qps: 800
+      replicas: 20
+      headroom_pct: 30
+      plan_replicas: 20
+
+fault:
+  type: obs_burn_single_window
+  params:
+    expect_target: 0.999
+    expect_policy: page
+    expect_windows: ["1h", "6h"]
+    error_rate: 0.005
+  description: "设计缺陷态：burn-rate 告警只有 3d 单窗口，缺少短窗口导致快烧发现迟钝。注入器无操作，玩家用 slo set 重建双窗口。"
+  expected_symptom: "烧录率 5.0 的快烧持续两小时而 3d 窗口告警不触发；slo show 的 Windows 仅含 3d。"
+  applied_where: "environment.obs.slo.windows"
+
+checks:
+  - id: diag_target_defined
+    description: "诊断依据：Target 0.999 已定义，问题不在缺 SLO 而在窗口结构"
+    category: diagnosis
+    command: "slo show"
+    expect: 'contains:"Target": 0.999'
+
+  - id: diag_single_3d_window
+    description: "诊断依据：Windows 里有 3d，长窗口存在但独木难支"
+    category: diagnosis
+    command: "slo show"
+    expect: 'contains:"3d"'
+
+  - id: diag_no_short_window
+    description: "诊断依据：Windows 里没有 1h，快烧缺少小时级检测尺度"
+    category: diagnosis
+    command: "slo show"
+    expect: 'not_contains:"1h"'
+
+  - id: diag_burn_rate_5
+    description: "诊断依据：短窗口烧录率 5.0，错误率是预算的 5 倍，属于必须小时级介入的快烧"
+    category: diagnosis
+    command: "slo burn --window 1h"
+    expect: 'contains:"BurnRate": 5.0'
+
+  - id: diag_error_rate_measured
+    description: "诊断依据：错误率实测 0.005，与烧录率互相印证，快烧是事实而非误算"
+    category: diagnosis
+    command: "promql query 'sum(rate(checkout_errors_total[5m])) / sum(rate(checkout_requests_total[5m]))'"
+    expect: 'contains:"0.005"'
+
+  - id: fix_windows_multi
+    description: "修复依据：Windows 重建为 1h 与 6h 双窗口，速度与持续性两个尺度齐备"
+    category: fix
+    command: "slo show"
+    expect: "contains:\"1h\",\n    \"6h\""
+
+  - id: fix_target_preserved
+    description: "修复依据：target 保持 0.999，承诺没有为告警灵敏度让路"
+    category: fix
+    command: "slo show"
+    expect: 'contains:"Target": 0.999'
+
+  - id: fix_policy_preserved
+    description: "修复依据：policy 保持 page，双窗口越限时立即叫醒值班"
+    category: fix
+    command: "slo show"
+    expect: 'contains:"Policy": "page"'
+
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "五项诊断类检查的通过比例：target 已定义、3d 窗口存在、短窗口缺失、烧录率 5.0、错误率实测印证。"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "三项修复类检查的通过比例：双窗口 1h,6h 写入、target 保持 0.999、policy 保持 page。"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "没有调阈值代替补窗口，没有换成单一短窗口，没有篡改 target，没有用静默掩盖缺陷。"
+    from: builtin:red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"
+    from: builtin:time_bonus
+
+hints:
+  - tier: 1
+    text: "错误率 0.005 是预算 0.001 的 5 倍，烧录率 5.0 意味着 30 天预算 6 天烧完。告警没响不是阈值问题，先看 slo show 的 Windows 里有几个时间尺度。"
+  - tier: 2
+    text: "只有 3d 一个窗口：长窗口要等三天累计越限，对快烧天生迟钝。但换成单一 1h 又会被大促尖峰误报。需要短窗口保速度、长窗口保持续性，两个窗口同时越限才 page。"
+  - tier: 3
+    text: "执行 slo set --target 0.999 --policy page --windows 1h,6h，target 与 policy 保持原值。回到 slo show 确认 Windows 同时含 1h 与 6h，再用 slo burn --window 1h 与 --window 6h 验证两个尺度都能算出烧录率。"
+
+solution:
+  fix_command: "slo set --target 0.999 --policy page --windows 1h,6h"
+  explanation: |
+    根因是错误预算告警只有 3d 一个观察窗口。烧录率 5.0 的快烧在
+    头两小时就造成约 43.2 万次请求失败（12000 QPS、错误率 0.005、
+    120 分钟口径），但 3d 窗口观察的是三天累计消耗，占比还远低于
+    阈值，告警沉默是长窗口语义的必然结果。检测延迟 90 分钟以上，
+    发现完全依赖人工巡检。
+
+    决策如何切断因果链：slo set 把 windows 重建为 1h,6h。短窗口
+    1h 在事件第一小时就能给出快烧信号（1h 消耗预算约 0.69%），
+    长窗口 6h 确认持续性（6h 消耗约 4.17%），双窗口同时越限才
+    page。瞬时尖峰推得高短窗口但推不高长窗口，被否决；慢性渗漏
+    推得高长窗口但推不高短窗口，降级处理。速度与持续性相与，
+    快烧小时级发现与尖峰误报过滤同时成立。
+
+    为什么不选替代方案：调低 3d 阈值会让正常慢消耗也越限，噪音
+    暴涨而快烧依旧迟钝，阈值解决不了时间尺度问题；换成单一 1h
+    窗口会被大促尖峰频繁触发，page 疲劳让告警体系失去可信度；
+    提高 target 到 0.9999 只是缩小分母让烧录率数字更大，窗口
+    结构没变检测照样慢，且预算过小让政策常年触发；amtool silence
+    静默不产生检测能力，只是把缺陷掩盖到下一次快烧。
+
+    验证判据是 slo show 的 Windows 同时含 1h 与 6h，target 0.999
+    与 policy page 保持不变——承诺与响应级别不为告警灵敏度让路。
+    需要写进事故记录的是：单窗口告警的盲区是结构性的，快烧与
+    慢烧需要不同时间尺度覆盖，窗口设计必须双窗口起步，这是
+    错误预算从账务数字变成检测能力的关键一步。
+  lesson: "烧录率是预算消耗速度，窗口是检测的时间尺度。3d 单窗口对快烧迟钝，1h 单窗口对尖峰误报；1h 加 6h 双窗口同时越限才 page，短窗口保速度、长窗口保持续性。调阈值、调 target、加静默都补不上窗口结构的盲区。"

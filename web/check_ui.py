@@ -233,6 +233,17 @@ def main() -> int:
     html = dump(BASE + "?probe=knowledge")
     check("云平台" in html, "知识库含云平台分类")
 
+    # ---- SRE 能力轴 ----
+    print("\n[SRE 能力轴 S04/I02/R01/E01]")
+    for lid in ("S04", "I02", "R01", "E01"):
+        html = dump(BASE + "?probe=play&level=" + lid)
+        check(len(re.findall(r'class="choice"', html)) >= 3, lid + " 候选动作已渲染")
+        html = dump(BASE + "?probe=review&level=" + lid)
+        check("100/100" in text_of(html, "reviewFields"), lid + " 满分结算")
+    html = dump(BASE + "?probe=knowledge")
+    for g in ("可靠性预防", "故障指挥", "架构韧性", "变更工程与自动化"):
+        check(g in html, "知识库含「" + g + "」分类")
+
     print("\n" + "=" * 62)
     if FAILED:
         print("  失败 %d 项" % FAILED)

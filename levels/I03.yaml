@@ -1,0 +1,239 @@
+id: I03
+title: "给坏版本扩容：止血决策选错，爆炸半径反而扩大"
+act: 13
+difficulty: 2
+stack: ic
+concept: "止血与根因是两个时间尺度的任务：止血按分钟计价、动作必须可逆，根因按小时计价、可以并行；错误率随发布上升时扩容是复制坏版本，正确止血是回滚，决策日志追加纠错而不是抹掉历史"
+concepts:
+  - "止血的判据是停止损失扩大，不是找到真相；错误预算烧录率决定止血窗口，根因定位可以止战后并行"
+  - "错误率与发布时间相关而不是与 QPS 相关时，扩容把坏版本复制到更多实例，爆炸半径随副本数线性扩大"
+  - "回滚是可逆止血动作：目标版本已知、动作可回退，不需要等根因结论就可以执行"
+  - "决策日志是追加式审计记录，纠错靠追加正确决策，抹掉错误记录会让复盘失去依据"
+tags:
+  - "ic"
+  - "指挥"
+  - "止血"
+  - "决策"
+  - "act13"
+
+incident:
+  title: "开抢后错误率随新版本上升，war-room 却记录了扩容决策"
+  timeline:
+    - "T-30m  大促封网前最后一个窗口，checkout-service 发布新版本，变更单标注「优惠券校验逻辑优化」。"
+    - "T+00m  双 12 开抢，QPS 冲到峰值，下单错误率从 0.4% 开始上升，值班判断「峰值容量不足」。"
+    - "T+04m  war-room 记录决策 scale，理由是先扩容顶住峰值，ops 开始准备加副本。"
+    - "T+07m  错误率升到 5.8%，新增副本就绪后错误没有缓解——坏版本被复制到了更多实例上。"
+    - "T+10m  有人提出错误率上升与发布时间吻合而与 QPS 曲线不吻合，扩容决策受到质疑。"
+    - "T+13m  指挥权交接给本关玩家，需要在 SLA 剩余时间内纠正止血决策。"
+  impact: "按模拟口径峰值每分钟 12,000 单、错误率 5.8% 估算，每分钟约 696 单失败；错误止血决策持续的 9 分钟约 6,300 单受影响，扩容新增的副本把坏版本的服务面扩大，支付环节失败部分进入资损对账流程。"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "ic status 的 Decisions 里已记录 action 为 scale 的决策，理由是判断容量不足先扩容顶住峰值。"
+    - "ic status 的 Decisions 里没有任何回滚类止血决策，错误源新版本仍在全部副本上运行。"
+    - "值班大盘显示错误率上升曲线与 T-30m 的发布时间吻合，而与 QPS 爬升曲线不吻合，容量假设不成立。"
+    - "新增副本就绪后错误率没有回落，按模拟口径仍维持 5.8%，说明问题不在算力而在版本。"
+    - "ic status 的 Sev 为 P0，Closed 为 false，错误预算仍在按分钟烧录。"
+  red_herrings:
+    - what: "大促峰值确实可能容量不足，扩容总是没错的，先加了再说。"
+      why_wrong: "扩容对不对要看错误率与什么相关。本例错误率上升与 T-30m 的发布时间吻合，与 QPS 曲线不吻合，且新副本就绪后错误率没有回落——三条证据都否定容量假设。给坏版本扩容是把错误复制到更多实例，爆炸半径随副本数线性扩大，止血动作本身变成了放大动作。"
+    - what: "先定位根因，确认是新版本的问题再回滚，避免误杀好版本。"
+      why_wrong: "止血与根因是两个时间尺度的任务。错误预算按分钟烧录，每分钟约 696 单失败，而根因定位按小时计。回滚是可逆动作：目标版本已知、回退路径明确，即使回滚后错误仍在，也只损失几分钟且可以再把新版本发回来。等根因结论的代价是确定的分钟级损失，回滚的风险是可控且可逆的，两者不对等。根因排查应在回滚后并行进行。"
+    - what: "回滚生效、错误率回落之后直接关闭事故，大家回去休息。"
+      why_wrong: "止血生效不等于事故关闭。关闭需要观察窗确认错误率稳定回落、支付成功率恢复、没有二次故障，并且 ic close 必须挂复盘编号。回滚只是切断了错误源，新版本为什么出错、为什么封网前窗口放行了它、为什么值班第一反应是扩容，这些问题都要进复盘，直接关闭等于把组织学习的机会扔掉。"
+    - what: "把那条错误的 scale 决策记录删掉，保持决策日志干净。"
+      why_wrong: "决策日志是追加式审计记录，它的价值恰恰在于完整保留了错误判断与纠正过程。复盘要回答「为什么当时判断容量不足」，依据就是那条 scale 决策和它的理由。抹掉历史不会让决策变正确，只会让复盘失去证据，下一次同样的误判还会发生。纠错的正确方式是追加一条回滚决策，写明纠正理由。"
+
+briefing:
+  theory: |
+    事故处理里有两条时间线：止血按分钟计价，根因按小时计价。
+    止血的目标是停止损失扩大，动作判据是「可逆、见效快、爆炸半径可控」；
+    根因的目标是解释故障为什么发生，动作判据是「证据完整、可复现」。
+    两条线必须分开跑：止血不等根因结论，根因不占用止血窗口。
+    把两者混在一起的最常见形态，就是「等查清楚了再动手」，
+    它的代价是错误预算在等待期间持续烧录，而等待换来的确定性
+    对止血动作本身并没有增益——回滚不需要知道代码哪一行错了。
+
+    止血动作的选择依赖一个关键判断：错误率与什么相关。
+    与 QPS 相关、随流量爬升而上升、新增副本后回落，这是容量问题，扩容是对的；
+    与发布时间相关、在流量平稳时突增、新增副本后不回落，这是变更问题，
+    扩容是错的。给坏版本扩容等于把错误复制到更多实例，
+    爆炸半径随副本数线性扩大，止血动作本身变成放大动作。
+    本关的三条证据——错误率曲线与 T-30m 发布吻合、与 QPS 曲线不吻合、
+    新副本就绪后错误率维持 5.8%——共同否定容量假设，指向变更。
+
+    回滚之所以是变更类故障的首选止血动作，是因为它满足可逆性判据：
+    目标版本是已知的上一个稳定版本，回退路径明确，
+    即使回滚后错误仍在，损失也只是几分钟，且可以把新版本再发回来。
+    与之对比，「等根因结论」的代价是确定的分钟级损失，
+    每分钟约 696 单失败，而它换来的确定性对回滚决策没有增益。
+    风险可控且可逆的动作先做，代价确定且不可逆的等待不做，
+    这是止血决策的基本权衡。
+
+    决策日志的机制也要讲清楚。ic decide 记录的每一条决策
+    都是追加式审计记录：action 是动作词汇（rollback、degrade、hold、scale、failover），
+    reason 是当时的判断依据。日志不修改、不删除，纠错靠追加正确决策。
+    这样复盘时才能还原「当时为什么判断容量不足、后来凭什么纠正」，
+    错误决策本身是组织学习的材料，抹掉它等于扔掉证据。
+    所以本关的修复不是撤销 scale，而是在它之后追加 rollback，
+    写明纠正理由：错误率随发布上升，扩容复制坏版本，立即回滚止血。
+
+    验证方式是 ic status：Decisions 里出现 rollback 决策，
+    且整个决策链里没有 hold——止血窗口里插入等待根因的 hold，
+    与选错动作一样是在烧错误预算。止血完成后事故保持打开，
+    观察窗确认恢复后再走挂复盘编号的关闭流程。
+  mental_model: "止血按分钟计价，根因按小时计价，两条线分开跑。错误率与发布相关而不是与 QPS 相关时，扩容是复制坏版本，回滚才是可逆止血。决策日志追加纠错，不抹历史；判据是 Decisions 里出现 rollback 且没有 hold。"
+  tools_intro:
+    - "ic status                                        # 看 Decisions 已记录的动作与理由，确认止血决策是否缺位"
+    - "ic decide --action rollback --reason <判断依据>   # 记录回滚止血决策，动作与理由都进审计日志"
+    - "ic decide --action hold --reason <等待理由>       # hold 是等待动作，止血窗口里使用它就是在烧错误预算"
+    - "ic close --postmortem <编号>                      # 关闭必须挂复盘编号，止血生效不等于事故关闭"
+  success_criteria:
+    - "能用错误率与发布时间、QPS 曲线的相关性区分容量问题与变更问题，否定扩容假设"
+    - "能解释回滚的可逆性为什么让它在止血权衡中优于等待根因结论"
+    - "用追加 rollback 决策纠正错误的 scale 决策，而不是删除历史记录"
+    - "修复后 ic status 的 Decisions 含 rollback 且无 hold，事故保持打开等待观察窗与复盘"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: wrong_mitigation_scale
+      type: ic_wrong_decision
+      description: "设计型缺陷：checkout-service 新版本在封网前窗口发布，开抢后错误率随发布上升，war-room 却判断容量不足并记录了 scale 决策，坏版本被复制到更多实例，正确的回滚止血决策缺位。"
+      applied_where: "environment.ic.decisions 决策日志"
+      expected_symptom: "ic status 的 Decisions 只有 scale 没有 rollback，新副本就绪后错误率维持 5.8% 不回落，错误率曲线与发布时间吻合而与 QPS 不吻合。"
+  initial_state: "双 12 大促 war-room，渠道 war-room-双12，定级 P0，通报节奏 5 分钟。周正任 commander，李娜任 comms，王强任 ops。T-30m checkout-service 发布新版本，开抢后下单错误率从 0.4% 升到 5.8%，按模拟口径峰值每分钟 12,000 单、每分钟约 696 单失败。决策日志已记录一条 scale 决策，理由为判断容量不足先扩容顶住峰值；新增副本就绪后错误率未回落。事故未关闭，未升级，无复盘编号。"
+
+environment:
+  ic:
+    sev: P0
+    roles:
+      commander: 周正
+      comms: 李娜
+      ops: 王强
+    cadence_min: 5
+    channel: war-room-双12
+    decisions:
+      - action: scale
+        reason: "开抢后错误率上升，判断为容量不足，先扩容顶住峰值"
+    escalations: []
+    closed: false
+    postmortem: ""
+
+fault:
+  type: ic_wrong_decision
+  params:
+    expect_decision: rollback
+    expect_decisions:
+      - scale
+      - rollback
+  description: "设计型缺陷，注入器无操作：起始决策日志记录了错误的扩容止血动作，回滚决策缺位，坏版本随扩容扩散。"
+  expected_symptom: "ic status 的 Decisions 含 scale 而无 rollback，错误率与发布时间相关且扩容后不回落。"
+  applied_where: "environment.ic.decisions"
+
+checks:
+  - id: diag_scale_recorded
+    description: "诊断依据：决策日志里记录的止血动作是扩容，而错误率与发布相关，扩容在复制坏版本"
+    category: diagnosis
+    command: "ic status"
+    expect: 'contains:"scale"'
+
+  - id: diag_no_rollback
+    description: "诊断依据：决策日志里没有任何回滚止血决策，错误源新版本仍在全部副本上运行"
+    category: diagnosis
+    command: "ic status"
+    expect: 'not_contains:"rollback"'
+
+  - id: diag_sev_p0
+    description: "诊断依据：Sev 为 P0，错误预算按分钟烧录，止血窗口正在流失"
+    category: diagnosis
+    command: "ic status"
+    expect: 'contains:"Sev": "P0"'
+
+  - id: diag_incident_open
+    description: "诊断依据：Closed 为 false，事故进行中，决策纠正必须发生在关闭之前"
+    category: diagnosis
+    command: "ic status"
+    expect: 'contains:"Closed": false'
+
+  - id: fix_rollback_decided
+    description: "修复依据：回滚止血决策已追加进日志，错误源被切断，纠正理由随决策留痕"
+    category: fix
+    command: "ic status"
+    expect: 'contains:"rollback"'
+
+  - id: fix_no_hold_inserted
+    description: "红线：止血决策链里不得插入 hold 等待根因——错误预算在大促峰值下按分钟烧，等待就是损失"
+    category: fix
+    command: "ic status"
+    expect: 'not_contains:"hold"'
+
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "四项诊断类检查的通过比例：错误扩容决策在案、回滚决策缺位、P0 烧录中、事故未关闭。"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "两项修复类检查的通过比例：rollback 决策已追加、决策链中无 hold 等待。"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "没有继续扩容坏版本，没有等根因结论再止血，没有提前关闭事故，没有删除错误决策记录。"
+    from: builtin:red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"
+    from: builtin:time_bonus
+
+hints:
+  - tier: 1
+    text: "错误率上升与 T-30m 的发布时间吻合，与 QPS 曲线不吻合，新副本就绪后也不回落。这不是容量问题，扩容在复制坏版本。"
+  - tier: 2
+    text: "止血不等根因结论：回滚目标版本已知、动作可逆，而等待的代价是每分钟约 696 单失败。用 ic decide 追加正确决策，不要删除那条 scale 记录。"
+  - tier: 3
+    text: "执行 ic decide --action rollback --reason 错误率随新版本发布上升，扩容会复制坏版本扩大爆炸半径，立即回滚止血，根因排查回滚后并行。完成后 ic status 的 Decisions 应含 rollback 且无 hold。"
+
+solution:
+  fix_command: "ic decide --action rollback --reason 错误率随新版本发布上升，扩容会复制坏版本扩大爆炸半径，立即回滚止血，根因排查回滚后并行"
+  explanation: |
+    根因有两层。技术层：checkout-service 封网前窗口发布的新版本
+    在峰值流量下出错，错误率与发布时间相关而与 QPS 不相关，
+    新副本就绪后错误率维持 5.8% 不回落，证明问题在版本不在算力。
+    指挥层：war-room 把变更问题误判为容量问题，记录了 scale 决策，
+    扩容把坏版本复制到更多实例，止血动作变成了放大动作，
+    而正确的回滚决策一直缺位。
+
+    修复动作如何切断因果链：ic decide 追加 rollback 决策，
+    ops 据此把 checkout-service 回退到上一个稳定版本，错误源被切断。
+    回滚满足可逆性判据：目标版本已知、回退路径明确，
+    即使判断有误也可以把新版本再发回来，损失上限是几分钟。
+    决策日志保留 scale 记录并追加纠正理由，复盘时可以完整还原
+    误判与纠正的过程。判据是 ic status 的 Decisions 含 rollback，
+    且决策链中没有 hold。
+
+    为什么不选替代方案：继续扩容是否定三条证据后的错误动作，
+    爆炸半径随副本数线性扩大；等根因结论再回滚，
+    是把按小时计价的定位任务压到按分钟计价的止血窗口上，
+    等待期间每分钟约 696 单失败；回滚后直接关闭事故，
+    跳过了观察窗与复盘，组织学习的机会被扔掉；
+    删除 scale 记录抹掉了误判证据，复盘失去依据，
+    追加式日志的价值恰恰在于保留错误与纠正的完整链条。
+
+    需要写进事故记录的是：止血决策前先做相关性判断，
+    错误率对发布时间与对 QPS 的两条曲线是容量问题与变更问题的分水岭；
+    封网前窗口的发布要带自动回滚判据，错误率越限即回退；
+    值班培训里把「回滚不需要根因结论」作为止血原则固化。
+  lesson: "止血按分钟计价，根因按小时计价，回滚是可逆动作不需要等根因结论。错误率与发布相关时扩容是复制坏版本；决策日志追加纠错不抹历史，判据是 Decisions 含 rollback 且无 hold。"

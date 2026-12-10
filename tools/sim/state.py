@@ -95,8 +95,9 @@ def build_world(level: Any) -> Dict[str, Any]:
         if isinstance(link, (list, tuple)) and len(link) >= 2:
             world["links"].append([str(link[0]), str(link[1])])
 
-    # 云栈：整个阿里云账号的资源状态原样带入世界，命令在其上 CRUD。
-    world["cloud"] = copy.deepcopy(env.get("cloud") or {})
+    # 云栈与 SRE 能力轴栈：整段决策世界原样带入，命令在其上 CRUD。
+    for _k in ("cloud", "obs", "ic", "res", "release"):
+        world[_k] = copy.deepcopy(env.get(_k) or {})
 
     world["fault"] = _make_fault(fault, world)
     return world

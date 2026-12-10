@@ -730,7 +730,10 @@ def _repair_choices(correct: str, red_herrings: List[str], ns: str,
     fields.update(extra or {})
     picked: List[str] = []
     for tmpl in profile["repair_alternatives"].get(kind, []):
-        cmd = tmpl.format(**fields)
+        try:
+            cmd = tmpl.format(**fields)
+        except KeyError:
+            continue
         if cmd == correct or cmd in picked:
             continue
         if not is_mutating(cmd) or not is_wellformed(cmd):
@@ -755,7 +758,15 @@ def _repair_choices(correct: str, red_herrings: List[str], ns: str,
     # 玩家不需要理解任何东西，随便挑一个就有 50% 概率对。
     if len(choices) < 3:
         for tmpl in profile["fallback_distractors"]:
-            cmd = tmpl.format(**fields)
+            try:
+                try:
+                    cmd = tmpl.format(**fields)
+                except KeyError:
+                    continue
+            except KeyError:
+                # 模板需要的字段本关修复命令里没有（如新命令不含 revision）：
+                # 跳过该干扰项，而不是让整关 build_steps 崩掉。
+                continue
             if cmd == correct or any(c["command"] == cmd for c in choices):
                 continue
             choices.append({
@@ -1054,7 +1065,7 @@ def _choices_for(correct: str, red_herrings: List[str], ns: str,
     # 再补两条同阶段的常见动作，让选项不至于只有 3 个、也不至于太多
     kind = profile["classify"](correct)
     for extra in profile["common_choices"].get(kind, []):
-        pool.append(extra.format(ns=ns))
+        pool.append(extra.replace("{ns}", ns))
     picked: List[str] = []
     for cmd in pool:
         if cmd == correct or cmd in picked:
@@ -1246,7 +1257,79 @@ def _cloud_classify(command: str) -> str:
     return "other"
 
 
+def _obs_classify(command: str) -> str:
+    c = command.lower()
+    if c.startswith("promql"):
+        return "metrics"
+    if "burn" in c:
+        return "burn"
+    if c.startswith("slo"):
+        return "slo"
+    if c.startswith("amtool"):
+        return "alert"
+    if c.startswith("cap"):
+        return "cap"
+    return "other"
+
+
+def _ic_classify(command: str) -> str:
+    parts = command.split()
+    return parts[1] if len(parts) > 1 else "other"
+
+
+def _res_classify(command: str) -> str:
+    c = command.lower()
+    if "cascade" in c:
+        return "cascade"
+    if c.startswith("dr show"):
+        return "drshow"
+    if c.startswith("dr"):
+        return "drshow"
+    if c.startswith("res show"):
+        return "show"
+    return "other"
+
+
 STACK_PROFILES: Dict[str, Dict[str, Any]] = {
+    "obs": {
+        "commands": sp.OBS_COMMANDS,
+        "wellformed": _generic_is_wellformed(sp.OBS_COMMANDS),
+        "classify": _obs_classify,
+        "diagnosis_order": sp.OBS_DIAGNOSIS_ORDER,
+        "fix_order": sp.OBS_FIX_ORDER,
+        "common_choices": sp.OBS_COMMON_CHOICES,
+        "focus": sp.OBS_FOCUS,
+        "titles": sp.OBS_TITLES,
+        "mutating": _generic_is_mutating(sp.OBS_MUTATING),
+        "repair_alternatives": sp.OBS_REPAIR_ALTERNATIVES,
+        "fallback_distractors": sp.OBS_FALLBACK_DISTRACTORS,
+    },
+    "ic": {
+        "commands": sp.IC_COMMANDS,
+        "wellformed": _generic_is_wellformed(sp.IC_COMMANDS),
+        "classify": _ic_classify,
+        "diagnosis_order": sp.IC_DIAGNOSIS_ORDER,
+        "fix_order": sp.IC_FIX_ORDER,
+        "common_choices": sp.IC_COMMON_CHOICES,
+        "focus": sp.IC_FOCUS,
+        "titles": sp.IC_TITLES,
+        "mutating": _generic_is_mutating(sp.IC_MUTATING),
+        "repair_alternatives": sp.IC_REPAIR_ALTERNATIVES,
+        "fallback_distractors": sp.IC_FALLBACK_DISTRACTORS,
+    },
+    "res": {
+        "commands": sp.RES_COMMANDS,
+        "wellformed": _generic_is_wellformed(sp.RES_COMMANDS),
+        "classify": _res_classify,
+        "diagnosis_order": sp.RES_DIAGNOSIS_ORDER,
+        "fix_order": sp.RES_FIX_ORDER,
+        "common_choices": sp.RES_COMMON_CHOICES,
+        "focus": sp.RES_FOCUS,
+        "titles": sp.RES_TITLES,
+        "mutating": _generic_is_mutating(sp.RES_MUTATING),
+        "repair_alternatives": sp.RES_REPAIR_ALTERNATIVES,
+        "fallback_distractors": sp.RES_FALLBACK_DISTRACTORS,
+    },
     "k8s": {
         "commands": ("kubectl",),
         "wellformed": _is_wellformed,

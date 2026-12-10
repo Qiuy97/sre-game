@@ -477,15 +477,22 @@ RELEASE_TITLES: Dict[str, str] = {
     "other": "继续观察",
 }
 
-RELEASE_MUTATING = ("deployctl rollback", "deployctl promote", "helm rollback",
+RELEASE_MUTATING = ("deployctl rollback", "deployctl promote", "deployctl set-criteria",
+                    "flag set", "runbook execute", "helm rollback",
                     "deployctl restart", "deployctl scale")
 
 RELEASE_REPAIR_ALTERNATIVES: Dict[str, List[str]] = {
-    "deployctl": ["deployctl rollback {revision}", "deployctl promote {revision}"],
+    "deployctl": ["deployctl rollback {revision}", "deployctl promote {revision}",
+                  "deployctl set-criteria --error-rate 0.05 --burn 50 --auto-rollback off",
+                  "deployctl promote --revision canary",
+                  "flag set --flag pricing-v2 --enabled true --rollout 100"],
     "helm": ["helm rollback order-service {revision}"],
 }
 
 RELEASE_FALLBACK_DISTRACTORS = [
+    "deployctl set-criteria --error-rate 0.05 --burn 50 --auto-rollback off",
+    "flag set --flag pricing-v2 --enabled true --rollout 100",
+    "runbook execute --id scale-out --dry-run",
     "deployctl rollback {revision}",
     "deployctl restart",
 ]
@@ -648,3 +655,96 @@ CLOUD_FALLBACK_DISTRACTORS = [
     "aliyun ecs RevokeSecurityGroup --SecurityGroupId sg-bp1web --IpProtocol tcp --PortRange 443/443 --SourceCidrIp 0.0.0.0/0",
     "aliyun ess ModifyScalingGroup --ScalingGroupId asg-bp1web --MaxSize 20",
 ]
+
+# --------------------------------------------------------------------------
+# SRE 能力轴：预防 obs / 指挥 ic / 韧性 res
+# --------------------------------------------------------------------------
+
+OBS_COMMANDS = ("promql", "amtool", "slo", "cap")
+OBS_DIAGNOSIS_ORDER = [("metrics", 10), ("burn", 15), ("slo", 20), ("alert", 25), ("cap", 30), ("other", 90)]
+OBS_FIX_ORDER = [("set", 10), ("plan", 15), ("route", 20), ("silence", 25), ("other", 90)]
+OBS_COMMON_CHOICES = {
+    "metrics": ["promql query 'sum(rate(http_requests_total{code=~\"5..\"}[5m])) / sum(rate(http_requests_total[5m]))'",
+                "slo burn --window 1h", "slo show"],
+    "burn": ["slo burn --window 1h", "slo burn --window 6h", "slo show"],
+    "slo": ["slo show", "slo burn --window 6h", "amtool alert list"],
+    "alert": ["amtool alert list", "amtool config show", "slo show"],
+    "cap": ["cap show --service checkout-service", "cap plan --service checkout-service --replicas 8", "promql query 'max(qps_peak)'"],
+}
+OBS_FOCUS = {
+    "metrics": "看错误率/延迟分位的绝对值，对照 SLO 目标",
+    "burn": "看 BurnRate 与 BudgetConsumedPct：烧录率=错误率/(1-目标)",
+    "slo": "看 Target/Policy/Windows：目标、预算政策、多窗口齐不齐",
+    "alert": "看 Signal 是 symptom 还是 cause、Severity 是 page 还是 ticket",
+    "cap": "看 RequiredReplicas=ceil(峰值*(1+余量)/单实例容量)，对照 PlanReplicas",
+    "other": "看输出与判据的差",
+}
+OBS_TITLES = {"metrics": "查指标绝对值", "burn": "算烧录率", "slo": "看 SLO 定义", "alert": "看告警信号与分级", "cap": "算容量数学"}
+OBS_MUTATING = ("slo set", "amtool route", "amtool silence", "cap plan")
+OBS_REPAIR_ALTERNATIVES = {
+    "set": ["slo set --target 0.99 --policy ticket --windows 3d", "slo burn --window 3d"],
+    "plan": ["cap plan --service checkout-service --replicas 6", "cap show --service checkout-service"],
+    "route": ["amtool route --alert HighCPU --severity page --receiver noc", "amtool silence --add --matcher alertname=HighCPU --duration 24h"],
+}
+OBS_FALLBACK_DISTRACTORS = ["slo set --target 0.99 --policy ticket --windows 3d",
+                            "cap plan --service checkout-service --replicas 6",
+                            "amtool route --alert HighCPU --severity page --receiver noc"]
+
+IC_COMMANDS = ("ic",)
+IC_DIAGNOSIS_ORDER = [("status", 10), ("declare", 20), ("assign", 30), ("comms", 40), ("decide", 50), ("escalate", 60), ("close", 70), ("other", 90)]
+IC_FIX_ORDER = [("declare", 10), ("assign", 20), ("comms", 30), ("decide", 40), ("escalate", 50), ("close", 60), ("other", 90)]
+IC_COMMON_CHOICES = {
+    "status": ["ic status", "ic declare --sev P1", "ic assign --role commander --person 值班长"],
+    "declare": ["ic declare --sev P0", "ic declare --sev P2", "ic status"],
+    "assign": ["ic assign --role commander --person 值班长", "ic assign --role comms --person 值班长", "ic status"],
+    "comms": ["ic comms --cadence 15 --channel 大促作战群", "ic comms --cadence 60 --channel 大促作战群", "ic status"],
+    "decide": ["ic decide --action rollback --reason 止血优先", "ic decide --action hold --reason 继续观察", "ic decide --action degrade --reason 保核心链路"],
+    "escalate": ["ic escalate --to 技术负责人", "ic escalate --to 业务负责人", "ic status"],
+    "close": ["ic close --postmortem PM-2026-1210", "ic status", "ic decide --action hold --reason 再观察"],
+}
+IC_FOCUS = {
+    "status": "看 Sev/Roles/CadenceMin/Decisions：指挥结构齐不齐",
+    "declare": "定级对照影响面：核心链路全断=P0，部分降级=P1",
+    "assign": "三角色必须分到三个不同的人：决策/通报/动手分离",
+    "comms": "看 CadenceMin 与 Channel：信息真空比故障本身更贵",
+    "decide": "看决策序列：止血优先于根因，hold 不能超过一次",
+    "escalate": "升级对照定级与超时判据",
+    "close": "关闭必须挂无责复盘编号",
+    "other": "看指挥状态与判据的差",
+}
+IC_TITLES = {"status": "看指挥结构", "declare": "定级", "assign": "角色分工", "comms": "建立通报", "decide": "做止血/根因决策", "escalate": "升级", "close": "关闭挂复盘"}
+IC_MUTATING = ("ic declare", "ic assign", "ic comms", "ic decide", "ic escalate", "ic close")
+IC_REPAIR_ALTERNATIVES = {
+    "declare": ["ic declare --sev P2", "ic declare --sev P0"],
+    "assign": ["ic assign --role commander --person 值班工程师", "ic assign --role comms --person 值班工程师"],
+    "decide": ["ic decide --action hold --reason 继续观察根因", "ic decide --action scale --reason 扩容试试"],
+    "comms": ["ic comms --cadence 60 --channel 大促作战群", "ic comms --cadence 15 --channel 个人笔记"],
+}
+IC_FALLBACK_DISTRACTORS = ["ic decide --action hold --reason 继续观察根因",
+                           "ic assign --role commander --person 值班工程师",
+                           "ic comms --cadence 60 --channel 大促作战群"]
+
+RES_COMMANDS = ("res", "dr")
+RES_DIAGNOSIS_ORDER = [("cascade", 10), ("show", 20), ("drshow", 30), ("other", 90)]
+RES_FIX_ORDER = [("set", 10), ("backup", 20), ("restore", 30), ("drill", 40), ("other", 90)]
+RES_COMMON_CHOICES = {
+    "cascade": ["res cascade --trace", "res show --service checkout-service", "res show --service payment-service"],
+    "show": ["res show --service checkout-service", "res cascade --trace", "res show --service payment-service"],
+    "drshow": ["dr show", "dr backup --run", "dr drill --run"],
+}
+RES_FOCUS = {
+    "cascade": "看 AmplifiedTimeoutMs 与 RetryAmplification：超时与重试沿依赖链放大",
+    "show": "看 TimeoutMs 与下游超时的大小关系、RetryMax、Fallback、Bulkhead",
+    "drshow": "看 BackupAgeMin 对照 RpoMin、DowntimeMin 对照 RtoMin、DrillLast 有无",
+    "other": "看配置与判据的差",
+}
+RES_TITLES = {"cascade": "算级联放大", "show": "看韧性配置", "drshow": "看备份与演练状态"}
+RES_MUTATING = ("res set", "dr backup", "dr restore", "dr drill")
+RES_REPAIR_ALTERNATIVES = {
+    "set": ["res set --service checkout-service --retry-max 3 --timeout-ms 5000", "res set --service checkout-service --circuit-breaker off"],
+    "backup": ["dr show", "dr restore --snapshot snap-old"],
+    "drill": ["dr show", "dr backup --run"],
+}
+RES_FALLBACK_DISTRACTORS = ["res set --service checkout-service --retry-max 3 --timeout-ms 5000",
+                            "res set --service checkout-service --circuit-breaker off",
+                            "dr restore --snapshot snap-old"]

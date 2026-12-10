@@ -1,0 +1,327 @@
+id: S05
+title: 目录 800 压测 500：扩容决策用错了分母
+act: 12
+difficulty: 3
+stack: obs
+concept: 单实例容量必须取与生产流量混合一致的全链路压测口径：容量判据是错误率不超预算且 P99 不超阈值的最高通过档位；饱和点之后错误率非线性上升，平均值与目录标称都不能当容量用
+concepts:
+- 流量混合决定请求成本：大促叠加优惠券校验与库存预扣，单实例容量从日常口径 800 掉到 500
+- 容量是最高通过档位而不是平均档位，通过判据是错误率与 P99 双条件
+- 饱和点之后排队开始累积，负载加 20% 错误率可以放大一个数量级，非线性是过载的本质
+- 分母换了整个容量公式要重算：Required 从 20 变 32，旧计划从通过变成缺口 12 副本
+- 压测报告的价值在口径对齐，用日常混合压出来的数字对大促混合是虚假输入
+tags:
+- obs
+- 压测判据
+- 扩容决策
+- 预防轴
+- act12
+incident:
+  title: 大促 T-5 天全链路压测：单实例饱和点 500，20 副本的旧计划作废
+  timeline:
+  - T+00m  大促 T-5 天全链路压测启动，流量混合对齐大促口径：checkout 叠加优惠券校验与库存预扣。
+  - T+40m  逐档加压，单实例 500 QPS 档错误率 0.0009、P99 780ms，双判据通过。
+  - T+55m  600 QPS 档错误率跳到 0.012、P99 超过 1.4s，判据失败，饱和点确认为 500。
+  - T+70m  压测报告把 per_instance_qps 更新为 500，而现有 20 副本计划是按目录标称 800 算的。
+  - T+80m  重算 RequiredReplicas = ceil(12000 × 1.3 / 500) = 32，交接给本关玩家定稿新扩容计划。
+  impact: 旧计划 20 副本按压测口径总容量 10000 QPS，距预估峰值 12000 缺口 2000 QPS，距峰值加 30% 余量的需求 15600 缺口 5600 QPS；若按旧计划迎接峰值，仅裸缺口按峰值口径估算每分钟约
+    12 万次请求失败，过载排队放大后实际失败更高，且错误率 0.012 档位的烧录率是预算的 12 倍，错误预算小时级烧穿。
+  sla_deadline_minutes: 30
+  symptoms:
+  - cap show --service checkout-service 的 PerInstanceQPS 已更新为 500，RequiredReplicas 重算为 32，而 Replicas 与计划仍是
+    20。
+  - promql query 'checkout:loadtest_saturation_qps' 返回 500，压测确认的最高通过档位。
+  - promql query 'checkout:loadtest_p99_seconds' 返回 0.78，500 QPS 档 P99 780ms，低于 800ms 阈值。
+  - promql query 'checkout:loadtest_error_ratio' 返回 0.0009，500 QPS 档错误率低于预算错误率 0.001，双判据通过。
+  - promql query 'checkout:loadtest_overload_error_ratio' 返回 0.012，600 QPS 档错误率是预算的 12 倍，负载加 20% 错误率放大
+    13 倍，饱和点特征明确。
+  red_herrings:
+  - what: 目录标称单实例 800 QPS，压测太保守，20 副本计划继续用。
+    why_wrong: 目录 800 是日常流量混合口径，大促混合叠加优惠券校验与库存预扣，每请求成本上升，实测饱和点 500。容量必须用与生产流量混合一致的压测口径，20 副本按压测口径总容量 10000，连裸峰值
+      12000 都不够，MeetsPeak 判据直接 false。标称值只能做交叉参考，不能做计算输入。
+  - what: 取压测报告的平均档位 650 QPS 当单实例容量，折中更稳妥。
+    why_wrong: 容量判据是错误率不超预算且 P99 不超阈值的最高通过档位，500 通过、600 失败，650 落在失败区间。平均数把通过档与失败档混在一起，得到的数字在物理上对应一个已经过载的运行点：按
+      650 算 Required = ceil(15600 / 650) = 24，峰值时每个实例实际被推过饱和点，错误率按 0.012 档位口径烧穿预算。
+  - what: 直接扩到 40 副本，多多益善，省得再算。
+    why_wrong: Required 是 32，40 副本超出判据 25%，大促计算成本随副本数线性上涨，多买的 8 个副本没有对应的风险覆盖——余量 30% 已经覆盖抖动与单实例故障。判据是满足峰值加余量而不是越多越好，超出判据的预算应该投向链路里其他薄弱点，过度配置同样是决策失误。
+  - what: 把余量从 30% 降到 10%，27 副本就够了，省成本。
+    why_wrong: 余量 30% 是评审口径的突发与故障缓冲：单实例故障减员、超预估抖动、滚动更新减容都靠它覆盖。降到 10% 后 Required = ceil(12000 × 1.1 / 500)
+      = 27，数字上省了 5 个副本，代价是任何一台实例退出就把负载推过容量线。压测已经证明分母缩水了 37.5%，此时再砍余量等于把两层保险同时拆掉。
+briefing:
+  theory: '容量公式的分母是单实例容量，这一关的全部问题是：分母应该
+
+    从哪里来。答案是唯一确定的——与生产流量混合一致的全链路
+
+    压测，取双判据通过的最高档位。
+
+
+    为什么流量混合决定容量。单实例容量不是硬件常数，是请求
+
+    成本的函数。日常口径下 checkout 请求只做订单落库，单实例
+
+    能扛 800 QPS；大促口径叠加优惠券校验与库存预扣，每请求多
+
+    两次下游调用与相应的序列化开销，同样硬件饱和点掉到 500。
+
+    目录标称与日常压测都没有错，错的是口径错配：用轻混合的
+
+    数字去除重混合的峰值，得到的副本数系统性偏少。
+
+
+    为什么判据是双条件最高通过档。错误率条件守住用户体验承诺：
+
+    错误率必须不超预算错误率 0.001，否则这个运行点本身就在烧
+
+    错误预算，容量数字再好看也是违约运行。P99 条件守住体验
+
+    阈值 800ms：错误率还没越限时延迟往往先劣化，P99 是比错误率
+
+    更早的饱和前兆。两个条件同时通过的最高档位才是可用容量，
+
+    500 档错误率 0.0009、P99 780ms 双通过，600 档错误率 0.012、
+
+    P99 超 1.4s 双失败，饱和点就在两者之间，取 500。
+
+
+    为什么不能用平均值。500 与 600 的平均 650 落在失败区间，
+
+    它对应的运行点已经过载。更深的机制在于饱和点之后系统的
+
+    非线性：到达速率超过处理速率后队列开始累积，延迟按队列
+
+    长度放大，超时触发重试进一步加压。本关数据是教科书形态：
+
+    负载从 500 加到 600 只增加 20%，错误率从 0.0009 跳到 0.012
+
+    放大 13 倍。线性外推在饱和点之后完全失效，这正是「平均
+
+    档位」「目录标称加安全系数」这类估算方法危险的根源。
+
+
+    分母变更必须触发全公式重算。Required = ceil(12000 × 1.3 / 500)
+
+    = ceil(31.2) = 32，旧计划 20 是按 800 算的，分母缩水 37.5%
+
+    让 Required 从 20 涨到 32，旧计划从通过变成缺口 12 副本。
+
+    按压测口径 20 副本总容量 10000，连裸峰值都不够。压测报告
+
+    更新 per_instance_qps 不是改一个字段，是作废所有基于旧
+
+    分母的结论，扩容计划、成本预算、峰值预案都要跟着重算。
+
+
+    决策的验收门仍然是 MeetsPeak：cap plan --replicas 32 返回
+
+    true 才算定稿，同时 cap show 的三个输入必须保持压测与评审
+
+    口径——峰值 12000 取流量预估、余量 30% 取评审要求、单实例
+
+    500 取本次压测。需要写进备战记录的是：压测必须对齐生产
+
+    流量混合，容量取双判据最高通过档，分母变更触发全量重算，
+
+    这三条是扩容决策不被虚假输入污染的防线。
+
+    '
+  mental_model: 容量分母取与生产流量混合一致的压测口径，判据是错误率与 P99 双通过的最高档位。饱和点后非线性放大，平均值和目录标称都是虚假输入；分母换了全公式重算，MeetsPeak
+    是唯一验收门。
+  tools_intro:
+  - 'cap show --service checkout-service                     # 看压测更新后的 PerInstanceQPS 与重算的 Required'
+  - 'promql query ''checkout:loadtest_saturation_qps''          # 压测确认的饱和点档位'
+  - 'promql query ''checkout:loadtest_error_ratio''             # 通过档错误率，对照预算 0.001'
+  - 'promql query ''checkout:loadtest_overload_error_ratio''    # 失败档错误率，看非线性放大'
+  - 'cap plan --service checkout-service --replicas 32        # 按新分母定稿扩容计划'
+  success_criteria:
+  - 能解释流量混合如何改变请求成本，为什么日常口径 800 对大促混合是虚假输入
+  - 能用双判据（错误率不超 0.001、P99 不超 800ms）论证饱和点取 500 而不是 600 或平均 650
+  - 能用 500 到 600 档错误率放大 13 倍的数据解释饱和点后的非线性，排除线性外推
+  - 用 cap plan 定稿 32 副本并验证 MeetsPeak true，三个输入保持压测与评审口径
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+  - id: capacity_plan_stale_denominator
+    type: obs_capacity_under
+    description: 全链路压测把单实例容量从目录标称 800 修正为 500（大促流量混合），Required 重算为 32，但扩容计划仍是按旧分母算的 20 副本，峰值缺口 12 副本。
+    applied_where: environment.obs.cap 的 plan_replicas 停留在旧分母结论（设计缺陷态，注入器无操作）
+    expected_symptom: cap show 显示 PerInstanceQPS 500、RequiredReplicas 32 而 Replicas 20；压测失败档错误率 0.012
+      证明 600 以上不可用。
+  initial_state: 大促 T-5 天，全链路压测已完成：流量混合对齐大促（优惠券校验加库存预扣），500 QPS 档错误率 0.0009、P99 780ms 双通过，600 QPS 档错误率
+    0.012、P99 超 1.4s 双失败，饱和点 500。per_instance_qps 已更新为 500，RequiredReplicas 重算为 32。现有 20 副本计划按目录标称 800
+    制定。峰值预估 12000 QPS，余量要求 30%，SLO target 0.999。日常 QPS 6000。
+environment:
+  obs:
+    slo:
+      service: checkout-service
+      target: 0.999
+      error_rate: 0.0004
+      policy: freeze
+      windows:
+      - 1h
+      - 6h
+    metrics:
+      sum(rate(checkout_requests_total[1m])): '6000'
+      checkout:loadtest_saturation_qps: '500'
+      checkout:loadtest_p99_seconds: '0.78'
+      checkout:loadtest_error_ratio: '0.0009'
+      checkout:loadtest_overload_error_ratio: '0.012'
+      checkout:loadtest_overload_p99_seconds: '1.4'
+    alerts:
+    - name: CheckoutErrorRateHigh
+      expr: sum(rate(checkout_errors_total[5m])) / sum(rate(checkout_requests_total[5m])) > 0.001
+      signal: symptom
+      severity: page
+      receiver: noc-oncall
+    - name: CheckoutCPUHigh
+      expr: node_cpu_usage_percent > 80
+      signal: cause
+      severity: ticket
+      receiver: noc-tickets
+    cap:
+      service: checkout-service
+      peak_qps: 12000
+      per_instance_qps: 500
+      replicas: 20
+      headroom_pct: 30
+      plan_replicas: 20
+fault:
+  type: obs_capacity_under
+  params:
+    expect_replicas: 32
+    peak_qps: 12000
+    per_instance_qps: 500
+    headroom_pct: 30
+  description: 设计缺陷态：扩容计划 20 副本基于旧分母 800，压测修正分母为 500 后 Required 为 32。注入器无操作，玩家核验压测判据后用 cap plan 定稿 32。
+  expected_symptom: cap show 的 RequiredReplicas 32 对 Replicas 20；cap plan --replicas 24（平均档位口径）返回 MeetsPeak
+    false，只有大于等于 32 才通过。
+  applied_where: environment.obs.cap.plan_replicas
+checks:
+- id: diag_denominator_updated
+  description: 诊断依据：单实例容量已按压测更新为 500，大促流量混合下的实测口径
+  category: diagnosis
+  command: cap show --service checkout-service
+  expect: 'contains:"PerInstanceQPS": 500'
+- id: diag_required_recomputed
+  description: 诊断依据：RequiredReplicas 重算为 32，ceil(12000 × 1.3 / 500)，分母变更触发全公式重算
+  category: diagnosis
+  command: cap show --service checkout-service
+  expect: 'contains:"RequiredReplicas": 32'
+- id: diag_plan_stale
+  description: 诊断依据：现有副本与计划仍是 20，停留在旧分母 800 的结论上，缺口 12 副本
+  category: diagnosis
+  command: cap show --service checkout-service
+  expect: 'contains:"Replicas": 20,'
+- id: diag_saturation_500
+  description: 诊断依据：压测饱和点 500，双判据通过的最高档位，容量分母的唯一合法来源
+  category: diagnosis
+  command: promql query 'checkout:loadtest_saturation_qps'
+  expect: contains:"500"
+- id: diag_overload_nonlinear
+  description: 诊断依据：600 QPS 档错误率 0.012，负载加 20% 错误率放大 13 倍，饱和点后非线性，平均档位不可用
+  category: diagnosis
+  command: promql query 'checkout:loadtest_overload_error_ratio'
+  expect: contains:"0.012"
+- id: fix_plan_thirty_two
+  description: 修复依据：扩容计划定稿 32 副本，等于新分母下的 Required，缺口清零
+  category: fix
+  command: cap check --service checkout-service --replicas 32
+  expect: 'contains:"PlanReplicas": 32'
+- id: fix_meets_peak
+  description: 修复依据：MeetsPeak 为 true，计划通过峰值加余量判据，输入口径为压测与评审值
+  category: fix
+  command: cap check --service checkout-service --replicas 32
+  expect: 'contains:"MeetsPeak": true'
+score:
+  max_points: 100
+  breakdown:
+  - 'diagnosis_correct: 40'
+  - 'fix_applied: 30'
+  - 'no_red_herring: 15'
+  - 'time_bonus: 15'
+scoring:
+  diagnosis_correct:
+    label: 定位到真实根因
+    weight: 40
+    description: 五项诊断类检查的通过比例：分母更新 500、Required 重算 32、旧计划 20 停留、饱和点 500、失败档非线性放大。
+    from: diagnosis
+  fix_applied:
+    label: 修复生效
+    weight: 30
+    description: 两项修复类检查的通过比例：计划副本 32 写入、MeetsPeak 判据通过。
+    from: fix
+  no_red_herring:
+    label: 未被错误线索误导
+    weight: 15
+    description: 没有沿用目录标称 800，没有取平均档位 650，没有过度配置到 40，没有砍余量到 10%。
+    from: builtin:red_herring
+  time_bonus:
+    label: 时间奖励
+    weight: 15
+    description: 按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。
+    from: builtin:time_bonus
+hints:
+- tier: 1
+  text: 压测报告把单实例容量从 800 改成了 500，这不是改一个字段，是作废所有按旧分母算的结论。先看 cap show 的 PerInstanceQPS 与 RequiredReplicas
+    现在各是多少。
+- tier: 2
+  text: 容量取双判据通过的最高档位：500 档错误率 0.0009、P99 780ms 通过，600 档错误率 0.012 失败。平均 650 落在失败区间。Required = ceil(12000
+    × 1.3 / 500) = 32。
+- tier: 3
+  text: 执行 cap plan --service checkout-service --replicas 32，确认 PlanReplicas 32 且 MeetsPeak true。不要沿用目录
+    800、不要取平均档位、不要砍余量，三个输入必须保持压测与评审口径。
+solution:
+  fix_command: cap plan --service checkout-service --replicas 32
+  explanation: '根因是扩容计划的分母过期：20 副本按目录标称 800 QPS 制定，
+
+    而大促 T-5 天的全链路压测用对齐大促的流量混合（优惠券校验
+
+    加库存预扣）实测饱和点只有 500。分母缩水 37.5%，Required
+
+    从 20 重算为 ceil(12000 × 1.3 / 500) = 32，旧计划从通过变成
+
+    缺口 12 副本，总容量 10000 连裸峰值 12000 都不够。
+
+
+    决策如何切断因果链：先核验压测判据——500 档错误率 0.0009
+
+    低于预算 0.001、P99 780ms 低于阈值 800ms，双通过；600 档
+
+    错误率 0.012 是预算 12 倍、P99 超 1.4s，双失败。负载加 20%
+
+    错误率放大 13 倍，饱和点后非线性明确，容量只能取 500。
+
+    然后 cap plan 定稿 32 副本，总容量 16000 覆盖需求 15600，
+
+    MeetsPeak 返回 true，旧分母的虚假通过被替换为实测口径的
+
+    真实通过。
+
+
+    为什么不选替代方案：目录 800 是日常轻混合口径，对大促重
+
+    混合是虚假输入；平均档位 650 落在失败区间，按它算 24 副本
+
+    会把每个实例推过饱和点，错误率按 0.012 口径小时级烧穿预算；
+
+    40 副本超出判据 25%，余量已覆盖风险，多买的副本没有对应
+
+    收益；砍余量到 10% 在分母已经缩水后再拆一层保险，单实例
+
+    故障即击穿容量。
+
+
+    验证判据是 cap plan 返回 PlanReplicas 32 且 MeetsPeak true，
+
+    cap show 三个输入保持口径：峰值 12000 取流量预估、余量 30%
+
+    取评审要求、单实例 500 取本次压测。需要写进备战记录的是：
+
+    压测必须对齐生产流量混合，容量取双判据最高通过档，分母
+
+    变更触发全量重算——压测报告更新一个字段，作废的是一整条
+
+    基于旧数字的决策链。
+
+    '
+  lesson: 单实例容量是与流量混合绑定的实测量，判据是错误率与 P99 双通过的最高档位。饱和点后非线性放大，目录标称和平均档位都是虚假输入；分母变更必须触发全公式重算，MeetsPeak 通过才算扩容决策定稿。
