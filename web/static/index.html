@@ -37,7 +37,8 @@
   <!-- ==================== 事故队列 ==================== -->
   <section class="screen" id="screen-list">
     <div class="review-queue" id="reviewQueue"></div>
-    <div class="ds-main">
+    <div class="camp-map" id="campMap"></div>
+    <div class="ds-main" id="dsInbox" hidden>
       <div class="ds-alerts" id="dsAlerts"></div>
       <div class="ds-im">
         <div class="ds-im-head"><span id="imTitle">war-room · 未接入事故</span><span class="n" id="imCount"></span></div>
@@ -50,7 +51,10 @@
       <span>脚手架通关 <span class="n" id="stripScaff">0</span></span>
       <span>今日待提取 <span class="n gap" id="stripDue">0</span></span>
       <span id="stripShift"></span>
-      <span style="margin-left:auto"><button class="ghost-btn" id="btnAllQueue" style="padding:4px 12px;font-size:12px">全部事故 97</button></span>
+      <span style="margin-left:auto">
+        <button class="ghost-btn" id="btnMode" style="padding:4px 12px;font-size:12px">值班视角</button>
+        <button class="ghost-btn" id="btnAllQueue" style="padding:4px 12px;font-size:12px">列表</button>
+      </span>
     </div>
     <div class="queue-duty" hidden>
       <span id="dutyCallsign">值班人-07</span>
@@ -226,6 +230,43 @@
 
 </main>
 
+<div class="overlay" id="ovIntro" hidden>
+  <div class="ov-card">
+    <div class="ov-kicker" id="ovKicker"></div>
+    <h2 class="ov-title" id="ovTitle"></h2>
+    <p class="ov-goal" id="ovGoal"></p>
+    <div class="ov-rules" id="ovRules"></div>
+    <div class="ov-stars" id="ovStars"></div>
+    <div class="ov-actions">
+      <button class="primary-btn big" id="ovStart">开始挑战</button>
+      <button class="ghost-btn" id="ovBack">返回地图</button>
+    </div>
+  </div>
+</div>
+<div class="overlay" id="ovWin" hidden>
+  <div class="ov-card">
+    <div class="ov-kicker">挑战完成</div>
+    <h2 class="ov-title" id="winTitle"></h2>
+    <div class="ov-starline" id="winStars"></div>
+    <p class="ov-goal" id="winSummary"></p>
+    <div class="ov-actions">
+      <button class="primary-btn big" id="winNext">下一关 →</button>
+      <button class="ghost-btn" id="winRetry">重试冲三星</button>
+      <button class="ghost-btn" id="winMap">返回地图</button>
+    </div>
+  </div>
+</div>
+<div class="overlay" id="ovFail" hidden>
+  <div class="ov-card">
+    <div class="ov-kicker bad">SLA 超时 · 挑战失败</div>
+    <h2 class="ov-title">故障还在，时间用完了</h2>
+    <p class="ov-goal">真实值班里这就是升级时刻。重试本关（状态重置），或不计星继续把故障修完（仍记录训练分）。</p>
+    <div class="ov-actions">
+      <button class="primary-btn big" id="failRetry">重试本关</button>
+      <button class="ghost-btn" id="failContinue">不计星继续</button>
+    </div>
+  </div>
+</div>
 <div class="toast" id="toast" hidden></div>
 
 <script src="/static/app.js"></script>

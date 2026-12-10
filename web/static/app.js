@@ -39,6 +39,10 @@ const state = {
   blind: false,
   scaffold: true,
   comms: null,
+  introLevel: null,
+  failShown: false,
+  noStar: false,
+  mode: 'camp',
   comboBest: 0,
 };
 
@@ -571,6 +575,8 @@ async function loadLevels() {
   pickDaily();
   saveCareer();
   renderQueue();
+  $('campMap').hidden = false;
+  $('dsInbox').hidden = true;
   renderDuty();
   showScreen('list');
 }
@@ -664,8 +670,7 @@ function renderQueue() {
       row.appendChild(stCell);
       row.addEventListener('click', () => {
         if (!unlocked && !entry) { toast('先处置上一班次的任意一单，这一班次才会触发。'); return; }
-        setBlind();
-        openBrief(lv.id).then(() => startPlay()).catch((e) => toast(e.message));
+        openLevel(lv.id);
       });
       wrap.appendChild(row);
     }
@@ -679,7 +684,7 @@ function renderQueue() {
     daily.textContent = c.daily.done ? '今日值班单已完成' : '今日值班单 · 经验 ×1.5';
     daily.disabled = c.daily.done;
     note.textContent = lv ? ('今日值班单：' + lv.id + ' ' + lv.title.slice(0, 28) + ' · 由日期种子选出，偏向最久未玩') : '';
-    daily.onclick = () => { setBlind(); openBrief(c.daily.levelId).then(() => startPlay()).catch((e) => toast(e.message)); };
+    daily.onclick = () => openLevel(c.daily.levelId);
   } else {
     daily.hidden = true;
     note.textContent = '';
@@ -689,13 +694,14 @@ function renderQueue() {
   if (state.lastLevel && state.levels.some((l) => l.id === state.lastLevel)) {
     cont.hidden = false;
     cont.textContent = (c.levels[state.lastLevel] ? '重看 ' : '继续 ') + state.lastLevel;
-    cont.onclick = () => { setBlind(); openBrief(state.lastLevel).then(() => startPlay()).catch((e) => toast(e.message)); };
+    cont.onclick = () => openLevel(state.lastLevel);
   } else {
     cont.hidden = true;
   }
   renderInboxPanel();
   renderReviewQueue();
   renderInbox();
+  renderMap();
 }
 
 function renderInboxPanel() {
@@ -1209,6 +1215,10 @@ setInterval(() => {
       r.breached = true; r.mult = 2; r.escal += 1;
       repHit(-15, 'SLA 超时，升级技术负责人');
       pushEvent('资损速率 ×2', true);
+      if (!state.failShown && !state.blind) {
+        state.failShown = true;
+        $('ovFail').hidden = false;
+      }
     }
   }
 }, 1000);
@@ -1312,6 +1322,7 @@ function finishPlay() {
   const entry0 = c.levels[s.level_id];
   if (entry0) entry0.rep = Math.max(entry0.rep || 0, run.rep);
   scheduleReview(s.level_id, state.blind, score.total >= score.max);
+  showWin(score, s);
 
   const sign = $('signRow');
   sign.innerHTML = '';
@@ -1424,6 +1435,116 @@ $('btnSound').addEventListener('click', () => {
   if (state.sound) beep(660, 0.08);
 });
 
+/* ---------------- 闯关游戏循环：地图 / 星级 / 胜负 ---------------- */
+
+function starsOf(entry) {
+  if (!entry) return 0;
+  return entry.stars || 0;
+}
+function levelUnlocked(l) {
+  if (!actUnlocked(Number(l.act))) return false;
+  const inAct = state.levels.filter((x) => Number(x.act) === Number(l.act));
+  const idx = inAct.findIndex((x) => x.id === l.id);
+  if (idx <= 0) return true;
+  return !!state.career.levels[inAct[idx - 1].id];
+}
+function renderMap() {
+  const box = $('campMap');
+  if (!box) return;
+  box.innerHTML = '';
+  for (const act of state.acts) {
+    const inAct = state.levels.filter((l) => Number(l.act) === Number(act.no));
+    if (!inAct.length) continue;
+    const ch = el('div', 'camp-chapter');
+    const head = el('div', 'camp-head');
+    head.appendChild(el('span', 'no', 'ACT ' + pad2(Number(act.no))));
+    head.appendChild(el('span', 'nm', act.title));
+    const done = inAct.filter((l) => state.career.levels[l.id]).length;
+    head.appendChild(el('span', 'pg', done + ' / ' + inAct.length));
+    ch.appendChild(head);
+    const nodes = el('div', 'camp-nodes');
+    inAct.forEach((l, i) => {
+      const entry = state.career.levels[l.id];
+      const unlocked = levelUnlocked(l);
+      const node = el('button', 'camp-node' + (entry ? ' done' : '') + (unlocked ? '' : ' lock') +
+        (i === inAct.length - 1 ? ' boss' : '') +
+        (!entry && unlocked && !state.career.levels[inAct[Math.max(0, i - 1)].id] ? ' now' : ''));
+      node.appendChild(el('div', 'n', l.id.replace(/^[A-Z]+/, '')));
+      node.appendChild(el('div', 'st', entry ? '★'.repeat(starsOf(entry)) + '☆'.repeat(3 - starsOf(entry)) : (unlocked ? '待挑战' : '锁定')));
+      node.appendChild(el('div', 'lb', l.title.slice(0, 8)));
+      node.title = l.title;
+      node.addEventListener('click', () => {
+        if (!unlocked) { toast('先通过上一关解锁本关。'); return; }
+        openLevel(l.id);
+      });
+      nodes.appendChild(node);
+    });
+    ch.appendChild(nodes);
+    box.appendChild(ch);
+  }
+}
+function openLevel(levelId) {
+  const l = state.levels.find((x) => x.id === levelId);
+  if (!l) return;
+  state.introLevel = levelId;
+  state.failShown = false;
+  state.noStar = false;
+  const act = state.acts.find((a) => Number(a.no) === Number(l.act));
+  $('ovKicker').textContent = '第 ' + l.id + ' 关 · ' + (act ? act.title : '');
+  $('ovTitle').textContent = l.title;
+  $('ovGoal').textContent = impactExcerpt(l) + '。目标：让服务恢复，判定看集群状态不看命令。';
+  $('ovRules').textContent = '限制：SLA ' + (l.sla_minutes || 30) + ' 分钟（超时=挑战失败）· ' + l.steps + ' 步排查 · 可自由敲命令';
+  const e = state.career.levels[l.id];
+  $('ovStars').textContent = '三星条件：★ 通关 · ★ 零提示 · ★ 零误判' + (e ? '（当前 ' + '★'.repeat(starsOf(e)) + '）' : '');
+  $('ovIntro').hidden = false;
+}
+function showWin(score, s) {
+  const hints = (s.hints_used || []).length;
+  const wrong = s.wrong_count || 0;
+  let stars = 1 + (hints === 0 ? 1 : 0) + (wrong === 0 ? 1 : 0);
+  if (state.noStar) stars = 0;
+  const e = state.career.levels[s.level_id];
+  if (e) e.stars = Math.max(e.stars || 0, stars);
+  saveCareer();
+  $('winTitle').textContent = s.level_id + ' · ' + (state.brief ? state.brief.title : '');
+  $('winStars').textContent = '★'.repeat(stars) + '☆'.repeat(3 - stars);
+  $('winSummary').textContent = '训练分 ' + score.total + '/' + score.max + ' · 用时 ' + mmss(state.finalElapsed || s.elapsed) +
+    ' · 提示 ' + hints + ' · 误判 ' + wrong + (state.noStar ? ' · 超时不计星' : '');
+  $('ovWin').hidden = false;
+  renderMap();
+}
+function nextLevelId(cur) {
+  const inAct = state.levels.filter((x) => Number(x.act) === Number((state.levels.find((y) => y.id === cur) || {}).act));
+  const idx = inAct.findIndex((x) => x.id === cur);
+  for (let i = idx + 1; i < inAct.length; i++) if (levelUnlocked(inAct[i])) return inAct[i].id;
+  for (const l of state.levels) if (levelUnlocked(l) && !state.career.levels[l.id]) return l.id;
+  return null;
+}
+
+$('ovStart').addEventListener('click', () => {
+  $('ovIntro').hidden = true;
+  const id = state.introLevel;
+  setBlind();
+  openBrief(id).then(() => startPlay()).catch((e) => toast(e.message));
+});
+$('ovBack').addEventListener('click', () => { $('ovIntro').hidden = true; showScreen('list'); renderMap(); });
+$('winNext').addEventListener('click', () => {
+  $('ovWin').hidden = true;
+  const nxt = nextLevelId(state.session && state.session.level_id);
+  if (nxt) openLevel(nxt); else { showScreen('list'); renderMap(); }
+});
+$('winRetry').addEventListener('click', () => { $('ovWin').hidden = true; resetSession().catch((e) => toast(e.message)); });
+$('winMap').addEventListener('click', () => { $('ovWin').hidden = true; showScreen('list'); renderMap(); });
+$('failRetry').addEventListener('click', () => { $('ovFail').hidden = true; state.failShown = false; resetSession().catch((e) => toast(e.message)); });
+$('failContinue').addEventListener('click', () => { $('ovFail').hidden = true; state.noStar = true; });
+$('btnMode').addEventListener('click', () => {
+  state.mode = state.mode === 'camp' ? 'inbox' : 'camp';
+  $('campMap').hidden = state.mode !== 'camp';
+  $('dsInbox').hidden = state.mode !== 'inbox';
+  $('btnMode').textContent = state.mode === 'camp' ? '值班视角' : '闯关地图';
+  if (state.mode === 'camp') renderMap(); else renderInbox();
+});
+
 /* ---------------- 真实值班入口：告警推送 + war-room IM ---------------- */
 
 function buildComms(level) {
@@ -1509,7 +1630,7 @@ function renderInbox() {
     meta.appendChild(el('span', null, state.career.levels[focal.id] ? '已通关' : '未掌握'));
     card.appendChild(meta);
     const b = el('button', 'primary-btn', '认领处置 →');
-    b.addEventListener('click', () => { setBlind(); openBrief(focal.id).then(() => startPlay()).catch((e) => toast(e.message)); });
+    b.addEventListener('click', () => openLevel(focal.id));
     card.appendChild(b);
     box.appendChild(card);
   }
@@ -1520,7 +1641,7 @@ function renderInbox() {
     row.appendChild(el('span', 'sv ' + sevOf(l), sevOf(l).toUpperCase()));
     row.appendChild(el('span', 'tt', l.title));
     row.appendChild(el('span', 'st', state.career.levels[l.id] ? '已复盘' : '待认领'));
-    row.addEventListener('click', () => { setBlind(); openBrief(l.id).then(() => startPlay()).catch((e) => toast(e.message)); });
+    row.addEventListener('click', () => openLevel(l.id));
     box.appendChild(row);
   }
   const blindN = loadReview().filter((c) => c.blindPass).length;
