@@ -37,8 +37,8 @@ typography:
   reading:
     fontFamily: Noto Sans SC
     fontWeight: 400
-    fontSize: 1.0625rem
-    lineHeight: 1.95
+    fontSize: 0.9375rem
+    lineHeight: 1.85
   label:
     fontFamily: Noto Sans SC
     fontWeight: 500
@@ -115,7 +115,7 @@ components:
 ## Overview
 
 **Creative North Star:** 界面结构本身就是值班现场——开场即待认领的工单队列，修复成功时界面安静下来，复盘是一份盖朱红章的公文。fiction 靠结构与真实运维工件词（班次/值班单/通报/复盘报告/印章），不靠主题招牌；界面命名一律功能词：队列 › 简报 › 处置 › 复盘。
-**Product context:** 《值班》ON CALL，中文 SRE 故障排查实战训练游戏（工程标识 k8s-quest），57 关四幕；玩家是中国电商公司的值班 SRE；同类参照是真实 NOC 大促值班现场与 SOC 应急控制台，不是西方 sci-fi 黑客终端。
+**Product context:** 《值班》ON CALL，中文 SRE 故障排查实战训练游戏（工程标识 k8s-quest），59 关十幕；玩家是中国电商公司的值班 SRE；同类参照是真实 NOC 大促值班现场与 SOC 应急控制台，不是西方 sci-fi 黑客终端。
 **Mode per surface:** 队列首页 Experience / 处置 Operate / 原理与知识库 Read / 复盘公文 Read。
 **Reference sites:** 无外部竞品调研；参照系为用户真实工作中的 NOC 大促值班现场、Grafana 水位大盘与 SOC 应急控制台。
 **Key characteristics:**
@@ -137,7 +137,7 @@ components:
 四个角色全部 OFL、自托管 woff2 子集进仓库（大陆服务器不可达 Google Fonts CDN）：
 - **Barlow Condensed 600/700**：大屏数字、班次编号、资损计数。DIN 路牌血统，控制室 signage 语气。latin 子集 14.8KB/权重。
 - **JetBrains Mono 400/600**：终端输出、时间戳、表格数字、告警编号。tnum 必开。31KB/权重。
-- **Noto Sans SC variable**：屏幕中文 UI 与长文。按游戏语料子集化 1,295 汉字 → 406KB。长文阅读模式 17px/1.95/720px 行宽。
+- **Noto Sans SC variable**：屏幕中文 UI 与长文。按游戏语料子集化 1,295 汉字 → 406KB。长文阅读模式 15px/1.85/720px 行宽（与界面正文同字号，只放宽行高；17px 实测偏大被用户否）。
 - **Noto Serif SC variable**：公文纸面、盖章字与 wordmark「值班」。子集 528KB。回退 Songti SC/SimSun 反而更公文，成本近零。wordmark 配 Barlow Condensed 600 11px 的「ON CALL」拉丁小字。
 首载合计约 1.06MB，`Cache-Control: immutable` + 内容指纹文件名，二次访问 0 字节。回退栈用 size-adjust/ascent-override 对齐度量，CLS < 0.02。新增文案若引入子集外汉字，需重新子集化（fonttools + brotli，语料取自 levels/ knowledge/ web/ 全量文本）。
 
@@ -168,7 +168,7 @@ components:
 ## Do's and Don'ts
 
 - Do: 每个数字标口径（模拟口径/引擎口径）；资损速率从关卡 incident.impact 真实文本解析。
-- Do: 长文一律阅读模式 17px/1.95/720px；公文节用宋体。
+- Do: 长文一律阅读模式 15px/1.85/720px；公文节用宋体。
 - Do: 状态用方章/方点/状态轨/wash 底表达，不用彩色卡片边。
 - Don't: 不做暗色模式（用户定稿累眼）；不做 CRT 扫描线/磷光/霓虹。
 - Don't: 不做撒花/飘分/星星爆开/升级弹窗；奖励是印章与界面安静下来。
@@ -192,7 +192,7 @@ components:
 - 连续值班 + 调休卡：每满 7 天发一张 shields，漏一天自动消耗保连值。
 - 未读通报：首通写入 deliverAt=+1 天的后续通报（模板 + 关卡 lesson 摘录），次日队列顶栏未读方点。
 - 职级五档：见习值班 → 值班工程师 → 高级值班 → 值班长 → 大促总指挥；XP 只来自引擎 score（含 daily 加成）。
-- 评级章 S/A/B/C 映射引擎分数（满分 S / ≥80% A / ≥60% B / 其余 C），只做展示映射；零提示/零误判作章边注记；「S 级 n/57」收集账本进过滤签。
+- 评级章 S/A/B/C 映射引擎分数（满分 S / ≥80% A / ≥60% B / 其余 C），只做展示映射；零提示/零误判作章边注记；「S 级 n/59」收集账本进过滤签。
 
 ## Decisions Log
 | Date | Decision | Rationale |

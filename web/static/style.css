@@ -3,7 +3,7 @@
  * 依据仓库根目录 DESIGN.md（唯一 UI 依据）。
  * 单一浅色表面：暖灰白底 + 纸白面板 + 深墨字；语义独占色。
  * 圆角 0-2px；图标全部几何 CSS；零 emoji；零渐变零辉光。
- * 长文阅读模式 17px / 1.95 / 720px 行宽。
+ * 长文阅读模式 15px / 1.85 / 720px 行宽（与界面正文同字号，只放宽行高）。
  */
 
 @font-face { font-family: "Barlow Condensed"; font-weight: 600; src: url("/static/fonts/barlow-600.woff2?v=5bc49d41") format("woff2"); font-display: swap; }
@@ -205,7 +205,7 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .impact { font-size: 13px; line-height: 1.8; color: var(--text); background: var(--raised); border: 1px solid var(--line); padding: 8px 12px; }
 .concept-line { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
 .concept-tag { font-size: 11px; color: var(--p2); border: 1px solid var(--line); background: var(--raised); padding: 1px 8px; }
-.rich { max-width: 720px; font-size: 17px; line-height: 1.95; }
+.rich { max-width: 720px; font-size: 15px; line-height: 1.85; }
 .rich p { margin: 0 0 14px; }
 .rich ul { margin: 0 0 14px; padding-left: 22px; }
 .rich li { margin-bottom: 6px; }
@@ -372,8 +372,8 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .topic-title { font-size: 22px; margin: 0 0 16px; }
 .topic-sec { margin-bottom: 18px; }
 .topic-sec-title { font-size: 15px; margin: 0 0 8px; }
-.topic-text { font-size: 17px; line-height: 1.95; }
-.topic-list { margin: 0; padding-left: 20px; font-size: 15px; line-height: 1.95; }
+.topic-text { font-size: 15px; line-height: 1.85; }
+.topic-list { margin: 0; padding-left: 20px; font-size: 14px; line-height: 1.8; }
 .topic-list li { margin-bottom: 6px; }
 .topic-qa { border: 1px solid var(--line); background: var(--raised); padding: 10px 14px; margin-bottom: 8px; }
 .topic-q { font-size: 14px; font-weight: 700; }
