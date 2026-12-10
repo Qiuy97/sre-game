@@ -89,6 +89,7 @@ NET_FILES = (
     "/var/log/nginx/access.log",
     "/var/log/coredns/error.log",
     "/var/log/shop-gateway/gateway.log",
+    "/etc/nginx/ssl/shop.internal.pem",
 )
 
 NET_DIRS = (
@@ -145,7 +146,8 @@ class NetSystem:
         if cmd == "openssl":
             return "s_client" in argv
         if cmd == "cat":
-            return self._cat_path(argv) in NET_FILES
+            path = self._cat_path(argv)
+            return path in NET_FILES or path.startswith("/opt/pki/")
         if cmd == "ls":
             return self._ls_path(argv) in NET_DIRS
         if cmd == "nginx":
@@ -497,10 +499,13 @@ class NetSystem:
         # TLS 握手：证书过期时握手就断了，-k 只是让客户端不校验
         tls = net_of(target_host).get("tls") or {}
         scheme = url.split("://", 1)[0] if "://" in url else "http"
-        if scheme == "https" and tls.get("expired") and not insecure:
-            if verbose:
-                return ("", "curl: (60) SSL certificate problem: certificate has expired\n", 60)
-            return ("", "curl: (60) SSL certificate problem: certificate has expired\n", 60)
+        if scheme == "https" and tls.get("expired"):
+            if insecure:
+                # 用 -k 绕过去会留下一条记录：访问日志里会写明这次没有校验证书
+                self._note_insecure(world, host, path)
+            else:
+                return ("", "curl: (60) SSL certificate problem: "
+                        "certificate has expired\n", 60)
 
         status, body, headers, err = self._http_response(
             world, target_host, port, path, scheme, host)
@@ -521,13 +526,46 @@ class NetSystem:
                        port, path, _host_label(target_host)))
         if include or verbose:
             out += "\n".join(headers) + "\n\n"
-        out += body
+        if "-o" not in argv:
+            out += body
         if write_out:
             code = headers[0].split(" ")[1] if headers else "000"
-            out += write_out.replace("%{http_code}", code) + "\n"
+            text = write_out.replace("%{http_code}", code)
+            text = text.replace("%{time_total}", "%.3f" % (self._elapsed_ms(world, host, url) / 1000.0))
+            out += text + "\n"
         if not out.endswith("\n"):
             out += "\n"
         return (out, "", 0)
+
+    def _elapsed_ms(self, world: Dict[str, Any], host: Dict[str, Any],
+                    url: str) -> float:
+        """这次请求花了多久。
+
+        解析域名的那一段算在内——DNS 慢的时候，接口耗时的绝大部分
+        就花在解析上，这正是「慢在哪一段」的关键证据。
+        """
+        net = net_of(host)
+        dns = net.get("dns") or {}
+        netloc = url.split("://", 1)[-1].split("/", 1)[0].split("@")[-1]
+        delay = 0.0
+        if netloc and not netloc.replace(".", "").isdigit():
+            nameservers = list(dns.get("nameservers") or [])
+            unreachable = set(dns.get("unreachable") or [])
+            if nameservers and nameservers[0] in unreachable:
+                delay = float(dns.get("slow_ms") or 0)
+            else:
+                delay = float(dns.get("fast_ms") or 0)
+        return delay + float(net.get("latency_ms") or 1)
+
+    def _note_insecure(self, world: Dict[str, Any], host: Dict[str, Any],
+                       path: str) -> None:
+        """有人用 -k 绕过了证书校验——访问日志里要留痕。"""
+        files = files_of(host)
+        log = files.get("/var/log/nginx/access.log", "")
+        files["/var/log/nginx/access.log"] = log + (
+            "10.20.3.77 - - [10/Dec/2026:03:20:11 +0800] \"GET %s HTTP/1.1\" "
+            "200 16 0.001 \"-\" \"curl/7.61.1\" rt=0.002 tls_verify=off\n" % path)
+        sim_state.save_world(world)
 
     def _http_response(self, world: Dict[str, Any], target: Dict[str, Any],
                        port: int, path: str, scheme: str,
@@ -896,6 +934,17 @@ class NetSystem:
                         dropped.add(port)
                     net["listen_ports"] = sorted(listens)
                     net["drop_ports"] = sorted(dropped)
+                    if up:
+                        # 卡住的实例真的恢复了：耗时、队列、端点都回到正常值
+                        healthy = int(net.get("healthy_latency_ms") or 12)
+                        net["latency_ms"] = healthy
+                        net["p99_ms"] = int(net.get("healthy_p99_ms") or 13)
+                        net["max_queue"] = 0
+                        net["stuck"] = False
+                        for name, endpoint in (net.get("endpoints") or {}).items():
+                            if name == "/health":
+                                continue
+                            endpoint["latency_ms"] = healthy
         # 网关的上游：上游起来了，502 / 504 才会消失
         upstream_name = str(net.get("upstream_service") or "")
         if upstream_name and unit == upstream_name:
@@ -1207,7 +1256,7 @@ class NetSystem:
     def _target(self, argv: List[str]) -> str:
         """从命令行里认出目标域名/IP。"""
         for arg in argv[1:]:
-            if arg.startswith("-"):
+            if arg.startswith("-") or arg.startswith("+") or arg.startswith("@"):
                 continue
             if arg in ("s_client", "-connect"):
                 continue
@@ -1261,6 +1310,12 @@ def _setup_common(world: Dict[str, Any], host: Dict[str, Any],
     tls.setdefault("subject", "CN=shop.internal")
     tls.setdefault("san", ["shop.internal", "*.internal.ecommerce-prod"])
     units = net.setdefault("units", {})
+    units.setdefault("coredns", {
+        "active": True,
+        "since": str(params.get("coredns_since") or "Tue 2026-12-01 03:20:11 CST"),
+        "pid": int(params.get("coredns_pid") or 4180),
+        "desc": "CoreDNS DNS Server",
+    })
     units.setdefault("nginx", {
         "active": True,
         "since": str(params.get("gateway_since") or "Mon 2026-11-04 08:12:33 CST"),
@@ -1453,9 +1508,23 @@ def _inject_dns_fail(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     files = files_of(host)
     files["/etc/resolv.conf"] = _resolv_conf(nameservers, params)
     files["/etc/hosts"] = _hosts_file(params)
-    # 备份与空掉的 zone 文件
-    files["/var/lib/coredns/zones/internal.ecommerce-prod.zone"] = ""
+    # 备份与被清空的 zone 文件：清理任务把记录截掉了，只剩两行注释
+    files["/var/lib/coredns/zones/internal.ecommerce-prod.zone"] = (
+        "; zone file for %s\n"
+        "; truncated by cleanup-job at 2026-12-10 02:03:11\n"
+        % str(params.get("zone") or "internal.ecommerce-prod"))
     files["/var/backups/dns/internal.ecommerce-prod.zone"] = _zone_file(params)
+    files["/var/log/coredns/error.log"] = (
+        "2026/12/10 02:03:11 [INFO] plugin/file: reading zone %s\n"
+        "2026/12/10 02:03:11 [WARNING] plugin/file: zone %s: no SOA record found, "
+        "zone disabled\n"
+        "2026/12/10 02:03:11 [ERROR] plugin/errors: 2 plugin/reload: 0 "
+        "plugin/ready: 1\n"
+        "2026/12/10 02:03:12 [ERROR] plugin/errors: SERVFAIL: no SOA record for "
+        "zone %s, refusing to answer\n"
+        % (str(params.get("zone") or "internal.ecommerce-prod"),
+           str(params.get("zone") or "internal.ecommerce-prod"),
+           str(params.get("zone") or "internal.ecommerce-prod")))
 
 
 @faults.register_injector("net_conn_refused")

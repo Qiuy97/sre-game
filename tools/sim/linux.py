@@ -889,8 +889,8 @@ class LinuxSystem:
             return "", "rm: missing operand\n", 1
         removed = _remove_files(host, paths)
         if removed:
-            _save(world)
             _refresh_disk_health(host, world)
+            _save(world)
         return ("\n".join("rm: removed '%s'" % path for path in removed) + "\n",
                 "", 0)
 
@@ -924,8 +924,8 @@ class LinuxSystem:
         if not removed:
             return ("", "truncate: cannot open '%s' for truncation: No such file or directory\n"
                     % path, 1)
-        _save(world)
         _refresh_disk_health(host, world)
+        _save(world)
         return ("", "", 0)
 
     # -- 会改变世界的命令（修复动作） --------------------------------

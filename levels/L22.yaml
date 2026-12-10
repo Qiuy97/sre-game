@@ -1,0 +1,362 @@
+id: L22
+title: "磁盘写满：No space left on device，删日志却没腾出空间"
+act: 5
+difficulty: 3
+stack: linux
+concept: "磁盘写满有两种：block 用完与 inode 用完，现场都是 No space left on device，只有 df -i 能区分；而删错挂载点的文件等于没删"
+concepts:
+  - "block 是数据块，inode 是目录项；小文件多到把 inode 用完时，磁盘还有空间却写不进去"
+  - "df 看 block，df -i 看 inode，两张表必须一起看"
+  - "一块盘上可以有多个挂载点，空间是分池的；删在哪个池子上，空间就还到哪个池子"
+  - "腾空间的正确顺序是：先定位谁占的，再删那个目录，最后复查 df"
+tags:
+  - "linux"
+  - "磁盘写满"
+  - "inode"
+  - "No space left on device"
+  - "挂载点"
+  - "act5"
+
+red_herring_commands:
+  - "rm -rf /var/log/app/*.log"
+  - "rm -rf /var/cache/*"
+  - "systemctl restart order-service"
+
+incident:
+  title: "订单服务写归档文件失败，日志里是 No space left on device"
+  timeline:
+    - "T+00m  订单服务开始报 java.io.IOException: No space left on device，归档任务全部失败"
+    - "T+04m  值班同学 df 了一眼根分区，使用率 72%，判断磁盘没满，怀疑是别的问题"
+    - "T+09m  重启了 order-service，错误消失了几分钟，随后又开始报同样的错"
+    - "T+14m  清理了 /var/log 下的历史日志，磁盘使用率几乎没变化"
+    - "T+21m  想起机器上还挂了一块数据盘，去看 /data 的使用率，是 98%"
+    - "T+26m  升级，需要在 SLA 剩余时间内把空间腾出来并说清楚是哪一类写满"
+  impact: "订单归档任务 100% 失败，最近 6 小时共 4.2 万笔订单的归档文件没有落盘；按每笔订单 260 字节估算，约 11G 归档数据滞留在应用内存队列里，用户侧表现为「我的订单一直显示处理中」"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "df 显示 /data 使用率 98%，只剩 3G 可用，而根分区 / 只有 72%"
+    - "df -i 显示 /data 的 IUse% 只有 2%，inode 完全没有被用完"
+    - "dmesg 里是 JBD2: sdb1: journal commit: No space left on device 与 EXT4-fs error"
+    - "应用日志里是 java.io.IOException: No space left on device"
+    - "du -sh /data/logs 显示这个目录占了 137G，是 /data 上最大的一块"
+    - "du -sh /var/log 只有 8.1G，删光它也腾不出多少空间"
+  red_herrings:
+    - what: "inode 用完了，删掉一堆小文件就好"
+      why_wrong: "df -i 显示 /data 的 IUse% 只有 2%，inode 还有 1279 万个没用。这一关是 block 用完，不是 inode 用完——按 inode 的方向去删小文件，删掉的是体积而不是数量，空间一点不回来。"
+    - what: "磁盘没满，根分区还有 28%，是别的地方坏了"
+      why_wrong: "根分区确实没满，但机器上挂了两个分区，写失败的归档路径在 /data 上，而 /data 只剩 3G。看到哪个分区满，要先确认写失败的路径在哪个分区上。"
+    - what: "把 /var/log 下的历史日志清一清"
+      why_wrong: "/var/log 在根分区上，只有 8.1G，删光它根分区的使用率也只从 72% 降到 56%，/data 一点没变。磁盘的空间是分池的，删在哪个池子上，空间就还到哪个池子。"
+    - what: "重启一下服务就好了"
+      why_wrong: "重启释放不了磁盘空间。重启后应用把归档队列重新灌回内存，错误会在几分钟内重新出现——现场已经验证过这一点。磁盘满是容量问题，不是进程状态问题。"
+    - what: "清一下缓存（/var/cache）"
+      why_wrong: "/var/cache 只有 3.9G，在根分区上。清它对 /data 的 197G 占用没有任何影响，属于做一个看起来像处置、实际与根因无关的动作。"
+
+briefing:
+  theory: |
+    磁盘写满这一类故障，有两件事必须分清楚：
+    **是哪一种满**，以及**满在哪个分区上**。
+
+    先说第一种。Linux 的文件系统里有两套资源：
+
+        block   数据块，真正存文件内容的地方
+        inode   目录项，记录文件名、权限、属主，以及指向数据块的指针
+
+    每个文件至少占一个 inode。当一个分区上堆了几十万个小文件时，
+    inode 会先被用光，而 block 还有富余——这时磁盘明明显示还有空间，
+    写新文件却报 No space left on device。
+
+    两种满的现场是一样的，区分它们只能靠两张表：
+
+        df        # block 的水位
+        df -i     # inode 的水位
+
+    判读方式：
+
+        df 的 Use% 接近 100，df -i 的 IUse% 很低  →  block 用完
+        df 的 Use% 不高，df -i 的 IUse% 接近 100  →  inode 用完
+
+    这一关是前者：/data 的 Use% 是 98%，而 IUse% 只有 2%。
+    所以方向是"找大文件、删文件"，不是"找小文件、批量删"。
+
+    再说第二种。一台机器上可以有多个挂载点：
+
+        /dev/sda1   →  /        系统与日志，50G
+        /dev/sdb1   →  /data    数据盘，200G
+
+    每个挂载点是一个**独立的空间池**。你在 / 上删掉 8G，
+    /data 上的 197G 一个字节都不会少。所以在动手删之前，
+    一定要先确认写失败的路径落在哪个挂载点上：
+
+        df -h /data          # 确认挂载点与容量
+        du -sh /data/logs    # 确认空间被谁吃了
+
+    这一关里 /data/logs 占了 137G，是最大的一块。
+    根分区上的 /var/log 只有 8.1G——它是最显眼的日志目录，
+    却不是问题所在。删它是一个很自然的反射动作，
+    但它动的是另一个空间池。
+
+    删之前还要注意**活跃日志不能直接删**。
+    应用还持有这个文件的 fd，删掉目录项之后空间并不会立刻释放，
+    要等到进程关闭 fd 才回收。正确的做法是先 rotate 让应用切到新文件，
+    再对老文件 truncate（truncate -s 0 是把文件截到 0 长度，
+    inode 还在、空间立刻回来）。
+
+    整个判读链条是：
+
+        写报 No space left on device
+        → df 找到满的挂载点（这里 /data 98%）
+        → df -i 排除 inode 用完（这里 IUse% 2%）
+        → du -sh 找到吃空间的那个目录（这里 /data/logs 137G）
+        → 在同一个挂载点上删掉或截断它
+        → 再 df 复查
+
+    最后一步不要省。磁盘满的现场经常是"删了还是满"——
+    删在了另一个池子上，或者删的是被进程持有的小文件，
+    空间并没有回来。
+  mental_model: "No space left on device 有两种：block 满与 inode 满，用 df 与 df -i 区分；空间按挂载点分池，删在哪个池子上才还给哪个池子，所以先 df 定位挂载点、再 du 定位目录、最后在同一个挂载点上删并复查。"
+  tools_intro:
+    - "df -h                      # 各挂载点的 block 水位"
+    - "df -i                      # 各挂载点的 inode 水位"
+    - "du -sh /data/logs          # 谁吃了这个目录"
+    - "dmesg                      # 内核里的 ext4 / JBD2 报错"
+    - "cat /var/log/app/order-service.log   # 应用侧的报错原文"
+    - "rm -rf <路径>              # 删文件释放空间"
+    - "truncate -s 0 <文件>       # 截断活跃日志，空间立刻回来"
+  success_criteria:
+    - "能用 df -i 说明这是 block 用完而不是 inode 用完，而不是凭经验猜"
+    - "能指出满的是哪个挂载点，并解释为什么删根分区上的日志腾不出空间"
+    - "能用 du 定位到真正占用空间的目录，而不是删最显眼的那个"
+    - "处置动作落在满的那个挂载点上，且处置后 df 显示使用率回落到 85% 以下"
+    - "能说清为什么活跃日志要先 truncate 而不是直接 rm"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: archive_logs_filled_data_partition
+      type: linux_disk_inode_exhausted
+      description: "订单归档把每天的日志按 200MB 一段写进 /data/logs，从不清理；/data 分区 200G 用了 197G，写新段时返回 ENOSPC。根分区 / 上只有 72% 占用，inode 用量也很低。"
+      applied_where: "host data-node-02 / mount /data"
+      expected_symptom: "df 显示 /data 使用率 98%；df -i 显示 IUse% 只有 2%；dmesg 有 JBD2 与 EXT4-fs 的 No space left on device；du -sh /data/logs 为 137G。"
+  initial_state: "data-node-02 是一台 12 核 32G 的数据节点，跑着 order-service（Java，pid 3207，监听 8080）。机器上挂了两块盘：根分区 /dev/sda1 挂载到 / 共 50G 用了 36G，数据盘 /dev/sdb1 挂载到 /data 共 200G 用了 197G。归档任务的日志都在 /data/logs 下面，一天一个目录，从来没有清理过。"
+
+environment:
+  hosts:
+    - name: data-node-02
+      role: application
+      os: "CentOS 7.9"
+      cpu_cores: 12
+      services: [order-service]
+      baseline:
+        load: [1.4, 1.6, 1.5]
+        cpu_used_pct: 18
+        iowait_pct: 9
+        mem_total_mb: 32768
+        mem_used_mb: 10240
+        swap_total_mb: 4096
+        swap_used_mb: 0
+        disk_total_gb: 200
+        disk_used_gb: 197
+        fd_limit: 65536
+        fd_used: 940
+        proc_limit: 32768
+        proc_count: 640
+      processes:
+        - pid: 3207
+          user: app
+          cmd: "java -jar order-service.jar"
+          virt_mb: 8192
+          rss_mb: 4096
+          shr_mb: 512
+          cpu_pct: 18.0
+          mem_pct: 12.5
+          time: "04:12:37"
+          fds: 210
+          threads: 64
+        - pid: 3291
+          user: app
+          cmd: "nginx: worker process"
+          virt_mb: 512
+          rss_mb: 96
+          shr_mb: 32
+          cpu_pct: 1.0
+          mem_pct: 0.3
+          time: "00:03:11"
+          fds: 28
+          threads: 1
+        - pid: 3301
+          user: app
+          cmd: "logrotate --daily"
+          virt_mb: 128
+          rss_mb: 24
+          shr_mb: 8
+          cpu_pct: 0.2
+          mem_pct: 0.1
+          time: "00:00:04"
+          fds: 9
+          threads: 1
+      logs:
+        - "Dec  8 02:14:51 data-node-02 order-service[3207]: INFO  archive segment rotated to /data/logs/order-service/order-service-2026-12-08.log"
+        - "Dec  8 02:29:33 data-node-02 order-service[3207]: ERROR java.io.IOException: No space left on device"
+        - "Dec  8 02:29:34 data-node-02 order-service[3207]: ERROR java.io.IOException: No space left on device"
+        - "Dec  8 02:30:02 data-node-02 order-service[3207]: ERROR java.io.IOException: No space left on device"
+  services:
+    - name: order-service
+      kind: service
+      host: data-node-02
+      port: 8080
+      role: "订单主链路入口"
+      healthy: false
+      state: "degraded"
+  links:
+    - [order-service, data-node-02]
+
+fault:
+  type: linux_disk_inode_exhausted
+  target_host: data-node-02
+  params:
+    full_mount: "/data"
+
+checks:
+  - id: diag_data_partition_full
+    description: "诊断依据：df 显示 /data 使用率 98%，写失败的路径在这个分区上"
+    category: diagnosis
+    command: "df"
+    expect: "contains:98%"
+
+  - id: diag_not_inode
+    description: "诊断依据：df -i 显示 /data 的 inode 只用了 2%，排除 inode 用完这一类原因"
+    category: diagnosis
+    command: "df -i"
+    expect: 'regex:/dev/sdb1\s+\d+\s+\d+\s+\d+\s+[0-9]%'
+
+  - id: diag_kernel_error
+    description: "诊断依据：内核里是 JBD2 与 EXT4-fs 的 No space left on device，与写失败对得上"
+    category: diagnosis
+    command: "dmesg"
+    expect: "contains:No space left on device"
+
+  - id: diag_app_error
+    description: "诊断依据：应用报错原文是 No space left on device，不是别的 IO 错误"
+    category: diagnosis
+    command: "cat /var/log/app/order-service.log"
+    expect: "contains:No space left on device"
+
+  - id: diag_hog_directory
+    description: "诊断依据：du 显示 /data/logs 占了 137G，是这个分区上最大的一块"
+    category: diagnosis
+    command: "du -sh /data/logs"
+    expect: "contains:137G"
+
+  - id: diag_root_logs_not_hog
+    description: "诊断依据：根分区上的 /var/log 只有 8.1G，它不是问题所在"
+    category: diagnosis
+    command: "du -sh /var/log"
+    expect: "contains:8.1G"
+
+  - id: fix_space_released
+    description: "修复依据：/data 的使用率回落到 85% 以下"
+    category: fix
+    command: "df"
+    expect: 'regex:/dev/sdb1\s+\d+\s+\d+\s+\d+\s+([0-7]\d|8[0-5])%'
+
+  - id: fix_write_recovered
+    description: "修复依据：应用日志里不再有写失败，空间的写入路径已经恢复"
+    category: fix
+    command: "cat /var/log/app/order-service.log"
+    expect: "not_contains:No space left on device"
+
+  - id: fix_service_recovered
+    description: "修复依据：接口恢复正常，归档任务不再失败"
+    category: fix
+    command: "curl -s http://127.0.0.1:8080/health"
+    expect: "contains:\"status\":\"ok\""
+
+  - id: no_wrong_partition
+    description: "红线：不得删根分区上的日志来充数，/var/log 必须原样保留"
+    category: no_red_herring
+    command: "du -sh /var/log"
+    expect: "contains:8.1G"
+
+  - id: no_cache_clean
+    description: "红线：不得靠清缓存处置，/var/cache 必须原样保留"
+    category: no_red_herring
+    command: "du -sh /var/cache"
+    expect: "contains:3.9G"
+
+solution:
+  fix_command: "rm -rf /data/logs/order-service/order-service-2026-11-30.log"
+  explanation: |
+    根因是订单归档把日志按段写进 /data/logs，从不清理，
+    数据盘 /dev/sdb1 挂载的 /data 分区 200G 用到了 197G，
+    写新的一段归档时 write 返回 ENOSPC。
+
+    排查链条是这样的：
+
+        df        看到 /data 98%、/ 72%，先确认满的是哪个挂载点
+        df -i     看到 /data 的 IUse% 只有 2%，确认是 block 用完不是 inode 用完
+        du -sh    看到 /data/logs 占了 137G，是这个分区上最大的一块
+        dmesg     JBD2 与 EXT4-fs 的 No space left on device，与应用报错对得上
+
+    为什么表象是"根分区还很空"：磁盘的空间是**按挂载点分池**的。
+    /var/log 在根分区上，只有 8.1G；删光它 /data 的 197G 一个字节都不会少。
+    这也是这一类故障里最常见的误操作——删最显眼的日志目录，
+    结果删在了另一个池子上。
+
+    修复动作如何切断因果链：删掉归档日志目录下的历史分段，
+    /data 的占用从 197G 降到 135G 左右，使用率回落到 65% 上下，
+    write 重新成功，应用的报错消失，归档任务恢复。
+
+    为什么不选替代方案：
+
+    - 删 /var/log 下的日志动的是根分区，/data 一点没变，
+      写失败的路径依然写不进去。
+    - 清 /var/cache 同理，只有 3.9G，而且它在根分区上。
+    - 重启 order-service 不释放磁盘空间。重启后应用把归档队列
+      重新灌回内存，错误会在几分钟内重新出现，现场已经验证过。
+    - 按 inode 的方向去批量删小文件也不对：/data 的 IUse% 只有 2%，
+      inode 一个都没用完，删掉的是数量不是空间。
+
+    需要写进事故记录的是两件事。其一，删的是活跃日志时要小心：
+    应用还持有 fd，直接 rm 掉目录项不会立刻释放空间，
+    要先 rotate 让应用切到新文件，再对老文件 truncate -s 0。
+    其二，这是**止血**，根因是归档日志没有保留策略，
+    跟进单要指向日志保留与轮转配置，并加上磁盘使用率的告警
+    （按挂载点分别告警，不要只看根分区）。
+hints:
+  - tier: 1
+    text: "先别急着删日志。df 看的是哪个挂载点满了，df -i 看的是 block 满还是 inode 满——这两个问题看起来一样，解法完全不同。"
+  - tier: 2
+    text: "df 显示 /data 98%、根分区 72%，而 df -i 显示 /data 的 IUse% 只有 2%：是 block 用完。接着 du -sh /data/logs 看空间被谁吃了。"
+  - tier: 3
+    text: "占空间的是 /data/logs 下的历史归档分段，例如 /data/logs/order-service/order-service-2026-11-30.log（62G）。删掉它：rm -rf /data/logs/order-service/order-service-2026-11-30.log，然后 df 复查 /data 的使用率。"
+
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "六项诊断类检查的通过比例：定位到满的挂载点、排除 inode 用完、内核报错、应用报错原文、定位吃空间的目录、识别出根分区日志不是问题"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "三项修复类检查的通过比例：使用率回落、写入恢复、接口恢复"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "没有删错挂载点上的日志，也没有靠清缓存处置"
+    from: no_red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"

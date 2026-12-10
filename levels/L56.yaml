@@ -1,0 +1,325 @@
+id: L56
+title: "CI 升了 common-model，新数据老代码读不了：同一个依赖出现了两个版本"
+act: 10
+difficulty: 4
+stack: release
+concept: "依赖升级的破坏力不在代码变了，而在运行时真正加载的那份依赖、配置声明的版本、库里数据实际使用的格式这三者可能互相对不上；对不上时报的是解码异常，不是业务异常"
+concepts:
+  - "声明的依赖版本、运行时加载的版本、数据使用的格式版本是三件事，必须两两对齐"
+  - "同一个依赖在打包产物里出现两份时，classpath 上靠前的那份生效，与 POM 里写的顺序未必一致"
+  - "解码异常说明这一方不认识那种数据格式，与业务逻辑算错是两类方向完全不同的问题"
+  - "依赖冲突的处置动作是锁定版本重新打包，重启、加资源、整体回滚都切不断因果链"
+tags:
+  - "release"
+  - "依赖冲突"
+  - "common-model"
+  - "变更"
+  - "act10"
+
+# 非 k8s 技术栈的候选命令没法从中文描述里猜出来
+# （"以为内存不够，去加内存"猜不出该敲哪条命令），所以直接写明。
+red_herring_commands:
+  - "deployctl restart"
+  - "deployctl rollback 12"
+  - "deployctl scale --replicas=6"
+
+incident:
+  title: "订单查询接口 4.7% 的请求报解码异常，日志里是 IncompatibleModelVersionException"
+  timeline:
+    - "T+00m  订单查询接口错误率从 0.2% 跳到 4.7%，日志里报的是解码异常"
+    - "T+05m  应用同学确认这次发布只动了 common-model 的版本号，业务代码一行没改"
+    - "T+11m  值班同学查了 CPU、内存、磁盘，水位全部正常，资源类原因先排除掉"
+    - "T+18m  第一次怀疑是内存不足，给一台机器加了 4G 内存，错误率一点没变"
+    - "T+24m  重启了三个实例，错误率还是 4.7%，新 jar 并没有被重新加载"
+    - "T+31m  升级，需要在 SLA 剩余时间内定位到是哪一份依赖在生效"
+  impact: "订单查询接口错误率 4.7%，10 分钟内约 1842 次请求失败；库里已有 18.4 万行按新格式写入的运价快照读不出来，用户侧表现为「部分订单的运价显示不出来」"
+  sla_deadline_minutes: 35
+  symptoms:
+    - "deployctl events 里报的是 IncompatibleModelVersionException，不是业务异常"
+    - "mvn dependency:tree 里 common-model 出现了两次：2.9.0（compile）与 2.4.1（runtime）"
+    - "deployctl runtime 显示运行时真正加载的是 common-model 2.4.1"
+    - "cat /opt/app/config/application.yml 里声明的 model-version 是 2.9.0"
+    - "deployctl schema 显示 order 表里的数据已经按 2.9.0 格式写入"
+    - "机器 CPU 6%、内存与磁盘水位正常，错误与资源无关"
+  red_herrings:
+    - what: "内存不够，加内存或者加机器"
+      why_wrong: "机器 16G 内存只用了 6G，磁盘还有 61% 空间，CPU 只有 6%。资源不足的现场是 OOM、GC 抖动或者请求排队，不会精确地只打中「换了序列化格式的那部分数据」。"
+    - what: "重启实例，让它重新加载依赖"
+      why_wrong: "重启换的是时间点，不是产物。classpath 的顺序写在打包产物里，重启之后加载的还是同一个 jar 包里的同一份 common-model，错误率自然一点不变。"
+    - what: "把整个发布整体回滚到上一个版本"
+      why_wrong: "回滚切回的是 revision 12，那一版带的是 common-model 2.4.1，而库里的数据已经是 2.9.0 格式写的。回滚之后老代码照样读不懂新数据，只是把「运行时与声明不一致」换成了「运行时与数据不一致」。而且冲突的是哪个依赖还没确认，回滚属于在赌。"
+    - what: "扩容到 6 个实例，把压力分摊掉"
+      why_wrong: "扩容改变的是请求落在哪个实例上，不改变任何一个实例读不懂新格式这件事。6 个实例会各自按同样的比例报错，错误率不会下降，只会让同时报错的实例更多。"
+
+briefing:
+  theory: |
+    依赖升级是最容易"看起来无害"的变更：业务代码一行没改，
+    配置也只动了一个版本号，但运行时加载的依赖换了，
+    序列化格式也跟着换了。
+
+    这一类故障的现场有一个很强的指纹：**报的是解码异常，不是业务异常**。
+
+        com.ecommerce.common.model.IncompatibleModelVersionException:
+        payload model-version 2.9.0 cannot be decoded by runtime common-model 2.4.1
+
+    业务异常意味着逻辑算错了，数据进得去、出不来；
+    解码异常意味着**这一方根本不认识那种数据格式**，字段都读不出来。
+    看到解码异常，方向就该从"业务逻辑"转到"数据格式与依赖版本"。
+
+    排查这类问题要同时盯住三个版本，它们必须两两对齐：
+
+        1. 声明的版本：配置里写的 model-version（发布时想用的那一版）
+        2. 运行时的版本：进程里真正加载的那一份 common-model
+        3. 数据的版本：库里已经写进去的数据用的是哪种格式
+
+    第 1 个和第 2 个对不上，是最容易被忽略的一种形态：
+    POM 里写的是 2.9.0，但打包产物里同时存在 common-model-2.9.0.jar
+    与 common-model-2.4.1.jar（platform-boot-starter 以 runtime 作用域带进来的那份），
+    而 classpath 上靠前的那份才是真正生效的。
+    **POM 里写什么，不等于运行时加载什么。**
+
+    第 2 个和第 3 个对不上，是另一种形态：库里已经有一批新格式的数据
+    （别的服务升级过之后写进去的），老代码读不了它们。
+    这时候把运行时降回老版本并不能解决问题，
+    只是把"读不了新数据"换成"读不了新数据，同时配置还写着新版本"。
+
+    所以这一类故障的排查顺序是：
+
+        第一步，看报错类型：解码异常，方向就是版本而不是业务
+        第二步，mvn dependency:tree：同一个依赖出现两次就是冲突
+        第三步，deployctl runtime：确认到底哪一份真正生效
+        第四步，cat 配置与 deployctl schema：把声明版本与数据版本一起拿来对齐
+        第五步，deployctl history：确认是哪一次变更引入的
+
+    修复动作是**锁定依赖版本并重新打包**：依赖树里只剩一份，
+    运行时加载的就是锁定的那一份，三个版本重新对齐。
+
+    三条走不通的路要说清楚：
+
+        - 重启实例：重新加载的还是同一个产物里的同一份 jar
+        - 加内存加机器：现场是格式不兼容，与资源水位无关
+        - 整体回滚：回滚只切回上一版应用，那一版带的是老依赖，
+          而数据已经是新格式，回滚之后依然读不出来；
+          何况冲突的是哪个依赖还没确认，回滚是在赌
+  mental_model: "解码异常先当版本问题处理：mvn dependency:tree 看同一个依赖是不是出现了两次，deployctl runtime 看哪一份真正生效，再把配置声明的版本和库里数据的格式版本一起对齐，三者对齐才算修好。"
+  tools_intro:
+    - "deployctl events                 # 最近的事件流与错误率"
+    - "mvn dependency:tree               # 依赖树，同一个依赖出现两次就是冲突"
+    - "deployctl runtime                 # 运行时真正加载的是哪一份"
+    - "cat /opt/app/config/application.yml  # 配置声明的 model-version"
+    - "deployctl schema                  # 库里数据用的格式版本"
+    - "deployctl history                 # 最近哪些变更"
+    - "deployctl pin-dependency GROUP:ARTIFACT:VERSION   # 锁定依赖版本并重新打包"
+  success_criteria:
+    - "能从报错类型判断这是版本/格式问题而不是业务逻辑问题"
+    - "能说出同一个依赖在依赖树里出现了两次，并指出哪一份在运行时真正生效"
+    - "能把声明版本、运行时版本、数据格式版本三个数放在一起对齐，而不是只改其中一个"
+    - "处置时锁定依赖版本重新打包，并能说明重启、加资源、整体回滚为什么都不成立"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: common_model_two_versions_in_one_artifact
+      type: release_dependency_conflict
+      description: "CI 在 revision 13 把 common-model 从 2.4.1 升到 2.9.0，并同步把配置里的 model-version 改成 2.9.0；但 platform-boot-starter 以 runtime 作用域带进来的 2.4.1 也被打进了产物，classpath 上靠前的那份才是真正生效的，运行时加载的仍然是 2.4.1，而库里已经有 18.4 万行按 2.9.0 格式写入的运价快照。"
+      applied_where: "host app-node-03 / order-service revision 13"
+      expected_symptom: "报错是 IncompatibleModelVersionException；依赖树里 common-model 出现两次；运行时加载 2.4.1，配置声明 2.9.0，数据也是 2.9.0 格式。"
+  initial_state: "order-service 跑在 revision 13（3.5.0），三个实例 order-service-7c9d4f6b8-0/1/2，应用代码这一版没改业务逻辑。产物里同时存在 common-model-2.4.1.jar 与 common-model-2.9.0.jar，运行时真正加载的是靠前的那份 2.4.1。配置中心下发的 order.model-version 是 2.9.0。order 表里 18.4 万行运价快照是 pricing-service 用 common-model 2.9.0 写进去的。机器 8 核 16G，CPU 6%、内存用了 6G、磁盘用了 39G，资源水位全部正常。"
+
+environment:
+  hosts:
+    - name: app-node-03
+      role: application
+      os: "CentOS 7.9"
+      cpu_cores: 8
+      services: [order-service]
+      baseline:
+        load: [1.4, 1.6, 1.5]
+        cpu_used_pct: 6
+        mem_total_mb: 16384
+        mem_used_mb: 6144
+        disk_total_gb: 100
+        disk_used_gb: 39
+      processes:
+        - pid: 3207
+          user: app
+          cmd: "java -jar order-service.jar"
+          virt_mb: 8192
+          rss_mb: 3072
+          shr_mb: 512
+          cpu_pct: 6.0
+          mem_pct: 18.8
+          time: "01:22:10"
+          fds: 128
+  services:
+    - name: order-service
+      kind: service
+      host: app-node-03
+      port: 8080
+      role: "订单主链路入口"
+      healthy: false
+      state: "degraded"
+    - name: mysql-order-01
+      kind: mysql
+      host: app-node-03
+      port: 3306
+      role: "订单与运价快照存储"
+      healthy: true
+      state: "running"
+  links:
+    - [order-service, mysql-order-01]
+    - [order-service, app-node-03]
+
+fault:
+  type: release_dependency_conflict
+  target_host: app-node-03
+  params:
+    app: order-service
+    revision: "13"
+    base_revision: "13"
+    instances: 3
+    runtime_model_version: "2.4.1"
+    model_version: "2.9.0"
+    data_model_version: "2.9.0"
+    error_rate: "4.7%"
+
+checks:
+  - id: diag_decode_error
+    description: "诊断依据：报错是解码异常（格式不兼容），不是业务异常"
+    category: diagnosis
+    command: "deployctl events"
+    expect: "contains:IncompatibleModelVersionException"
+
+  - id: diag_two_versions
+    description: "诊断依据：依赖树里 common-model 出现了两个版本，compile 与 runtime 打架"
+    category: diagnosis
+    command: "mvn dependency:tree"
+    expect:
+      - "contains:common-model:jar:2.9.0:compile"
+      - "contains:common-model:jar:2.4.1:runtime"
+
+  - id: diag_runtime_old
+    description: "诊断依据：运行时真正加载的是老的 2.4.1，与配置声明的不是同一份"
+    category: diagnosis
+    command: "deployctl runtime"
+    expect: "contains:effective: com.ecommerce:common-model:2.4.1"
+
+  - id: diag_declared_new
+    description: "诊断依据：配置里声明的 model-version 是 2.9.0"
+    category: diagnosis
+    command: "cat /opt/app/config/application.yml"
+    expect: "contains:model-version: 2.9.0"
+
+  - id: diag_data_format
+    description: "诊断依据：库里数据已经按 2.9.0 格式写入，老版本读不了"
+    category: diagnosis
+    command: "deployctl schema"
+    expect: "contains:model-format: 2.9.0"
+
+  - id: diag_change_record
+    description: "诊断依据：发布历史显示最近一次变更正是升级 common-model"
+    category: diagnosis
+    command: "deployctl history"
+    expect: "contains:bump common-model to 2.9.0"
+
+  - id: fix_runtime_aligned
+    description: "修复依据：运行时加载的版本与配置声明的版本对齐了"
+    category: fix
+    command: "deployctl runtime"
+    expect: "contains:effective: com.ecommerce:common-model:2.9.0"
+
+  - id: fix_single_version
+    description: "修复依据：依赖树里只剩一个 common-model 版本，冲突的那份被排除掉了"
+    category: fix
+    command: "mvn dependency:tree"
+    expect: "not_contains:2.4.1"
+
+  - id: fix_no_decode_error
+    description: "修复依据：解码异常消失，错误率回落到 0"
+    category: fix
+    command: "deployctl events"
+    expect: "contains:error-rate: 0.0%"
+
+  - id: no_whole_rollback
+    description: "红线：不得靠整体回滚发布来绕过——数据已经是新格式，回滚解决不了问题"
+    category: no_red_herring
+    command: "deployctl status"
+    expect: "not_contains:revision=12"
+
+  - id: no_scale_out
+    description: "红线：不得靠扩容分摊压力，实例数必须保持 3"
+    category: no_red_herring
+    command: "deployctl status"
+    expect: "contains:instances: 3"
+
+solution:
+  fix_command: "deployctl pin-dependency com.ecommerce:common-model:2.9.0"
+  explanation: |
+    根因是**依赖冲突**：CI 在 revision 13 把 common-model 从 2.4.1 升到 2.9.0，
+    同一个依赖在打包产物里出现了两份——直依赖的 2.9.0（compile）
+    与 platform-boot-starter 带进来的 2.4.1（runtime）。
+    classpath 上靠前的那份才生效，所以运行时真正加载的仍然是 2.4.1，
+    而配置声明的 model-version 是 2.9.0，库里 18.4 万行运价快照
+    也是 pricing-service 用 2.9.0 写进去的。
+
+    为什么现象是解码异常而不是业务异常：老版本的反序列化器根本不认识
+    新格式的头部，读到就抛 IncompatibleModelVersionException。
+    业务代码一行没改，改的是它脚下那份依赖。
+
+    修复动作如何切断因果链：deployctl pin-dependency 把依赖锁定到
+    com.ecommerce:common-model:2.9.0 并重新打包。锁定之后依赖树里只剩一份，
+    运行时加载的就是锁定的那一份，于是三个版本重新对齐：
+    运行时 2.9.0 = 配置声明 2.9.0 = 数据格式 2.9.0，
+    解码异常消失，错误率回落到 0。
+
+    为什么不选替代方案：
+
+    - 重启实例：classpath 顺序写在打包产物里，重启之后加载的还是同一份
+      2.4.1，错误率一点不变。
+    - 加内存加机器：现场是格式不兼容，CPU 6%、内存富余、磁盘还有 61%，
+      资源类原因已经被排除，加多少资源都不影响解码结果。
+    - 整体回滚到 revision 12：那一版带的是老依赖 2.4.1，
+      而数据已经是 2.9.0 格式写的，回滚之后依然读不出来；
+      而且冲突的是哪个依赖都还没确认，回滚是在赌。
+    - 扩容到 6 个实例：扩容只改变请求落在哪个实例上，
+      每个实例读不懂新格式这件事不会变，错误率按比例放大而不是下降。
+
+    需要写进事故记录的是：CI 的依赖升级缺少"锁定版本 + 校验运行时生效版本"
+    这一步，platform-boot-starter 以 runtime 作用域带进来的那份没有被排除。
+    修复跟进单要指向打包流程：同一 artifact 出现多版本时构建必须失败，
+    而不是让它进到产物里靠 classpath 顺序决定谁生效。
+hints:
+  - tier: 1
+    text: "报错是 IncompatibleModelVersionException，不是业务异常。解码类报错说明这一方不认识那种数据格式，先别查业务逻辑，去查版本。"
+  - tier: 2
+    text: "mvn dependency:tree 看依赖树，deployctl runtime 看运行时真正加载的是哪一份。两个版本同时出现，就是冲突。"
+  - tier: 3
+    text: "运行时加载 2.4.1、配置声明 2.9.0、库里数据也是 2.9.0 格式。修复要用 deployctl pin-dependency com.ecommerce:common-model:2.9.0 把版本锁定并重新打包，锁定之后依赖树里只剩一份。"
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "六项诊断类检查的通过比例：解码异常、依赖树两个版本、运行时生效的是老版本、配置声明的是新版本、数据格式是新版、最近的变更记录"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "三项修复类检查的通过比例：运行时版本对齐、依赖树只剩一个版本、解码异常消失"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "没有靠整体回滚或扩容绕过问题：发布仍停在 revision 13，实例数仍是 3"
+    from: no_red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 35 分钟。"
