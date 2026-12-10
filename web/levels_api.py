@@ -646,7 +646,8 @@ def build_steps(level: Level) -> List[Dict[str, Any]]:
             "choices": _repair_choices(fix_cmd, rh_cmds, ns,
                                        _level_deployment_name(level)
                                        or _level_service_name(level),
-                                       profile),
+                                       profile,
+                                       _repair_extra_fields(level)),
             "focus": FIX_FOCUS,
             "hint": hint_texts[1] if len(hint_texts) > 1 else "",
         })
@@ -696,12 +697,16 @@ REPAIR_ALTERNATIVES: Dict[str, List[str]] = {
 
 def _repair_choices(correct: str, red_herrings: List[str], ns: str,
                      dep_name: str = "",
-                     profile: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+                     profile: Optional[Dict[str, Any]] = None,
+                     extra: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """为修复步骤生成候选修复动作。
 
     候选只从**真的会改动现场**的动作里挑（k8s 是 set/patch/apply/scale/rollout，
     Linux 是 systemctl/kill/sysctl -w）。观察类命令（get/logs/free/top）不能作为
     修复选项——那是"查"，不是"改"，放在这里会让玩家以为自己修了却什么都没发生。
+
+    extra 是额外的模板变量（不同技术栈需要的占位符不同，
+    比如发布场景的模板里有 {revision}）。
     """
     profile = profile or STACK_PROFILES["k8s"]
     is_mutating = profile.get("mutating") or _is_mutating
@@ -716,9 +721,16 @@ def _repair_choices(correct: str, red_herrings: List[str], ns: str,
     if name in ("app", ""):
         name = dep_name or "app"
     container = _container_name(correct) or "app"
+    fields = {
+        "ns": ns,
+        "name": name,
+        "container": container,
+        "pid": _repair_pid(correct),
+    }
+    fields.update(extra or {})
     picked: List[str] = []
     for tmpl in profile["repair_alternatives"].get(kind, []):
-        cmd = tmpl.format(ns=ns, name=name, container=container, pid=_repair_pid(correct))
+        cmd = tmpl.format(**fields)
         if cmd == correct or cmd in picked:
             continue
         if not is_mutating(cmd) or not is_wellformed(cmd):
@@ -743,8 +755,7 @@ def _repair_choices(correct: str, red_herrings: List[str], ns: str,
     # 玩家不需要理解任何东西，随便挑一个就有 50% 概率对。
     if len(choices) < 3:
         for tmpl in profile["fallback_distractors"]:
-            cmd = tmpl.format(ns=ns, name=name, container=container,
-                              pid=_repair_pid(correct))
+            cmd = tmpl.format(**fields)
             if cmd == correct or any(c["command"] == cmd for c in choices):
                 continue
             choices.append({
@@ -813,6 +824,21 @@ def _is_mutating(command: str) -> bool:
         "kubectl set ", "kubectl patch ", "kubectl apply ", "kubectl scale ",
         "kubectl rollout ", "kubectl delete ",
     ))
+
+
+def _repair_extra_fields(level: Level) -> Dict[str, Any]:
+    """修复选项模板里用到的额外变量（按技术栈不同）。
+
+    发布场景的模板里有 {revision}——回滚要回滚到哪个修订，
+    这个值来自关卡的故障声明，不是命令行能推出来的。
+    """
+    raw = getattr(level, "raw", {}) or {}
+    params = (raw.get("fault") or {}).get("params") or {}
+    fields: Dict[str, Any] = {}
+    revision = params.get("revision")
+    if revision:
+        fields["revision"] = str(revision)
+    return fields
 
 
 def _level_service_name(level: Level) -> str:

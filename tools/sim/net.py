@@ -1480,6 +1480,18 @@ def _inject_dns_slow(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     dns["zone_loaded"] = True
     files = files_of(host)
     files["/etc/resolv.conf"] = _resolv_conf(nameservers, params)
+    # 应用侧解析器的日志：第一台 nameserver 超时、退到下一台，这一轮花了多久
+    dead = dns["unreachable"][0] if dns["unreachable"] else ""
+    rest = [ns for ns in nameservers if ns != dead]
+    files["/var/log/shop-gateway/gateway.log"] = (
+        "2026-12-10 03:12:41 WARN  [resolver] query shop.internal timed out on "
+        "nameserver %s after 1000ms, falling back to %s\n"
+        "2026-12-10 03:12:42 INFO  [resolver] query shop.internal answered by %s "
+        "in %dms\n"
+        "2026-12-10 03:13:12 WARN  [resolver] query shop.internal timed out on "
+        "nameserver %s after 1000ms, falling back to %s\n"
+        % (dead, rest[0] if rest else "", rest[0] if rest else "",
+           int(params.get("slow_ms") or 1003), dead, rest[0] if rest else ""))
 
 
 @faults.register_injector("net_dns_fail")

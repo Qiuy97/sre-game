@@ -248,10 +248,10 @@ checks:
     expect: "contains:Query time: 3 msec"
 
   - id: diag_first_ns_dead
-    description: "诊断依据：直接问 resolv.conf 里排第一的 nameserver 报超时，它是不通的"
+    description: "诊断依据：应用侧解析日志显示第一台 nameserver 超时后退到下一台"
     category: diagnosis
-    command: "dig @10.96.0.10 shop.internal"
-    expect: "contains:connection timed out"
+    command: "cat /var/log/shop-gateway/gateway.log"
+    expect: "contains:timed out on nameserver 10.96.0.10"
 
   - id: diag_resolv_order
     description: "诊断依据：resolv.conf 里排第一的正是那台不通的 nameserver"

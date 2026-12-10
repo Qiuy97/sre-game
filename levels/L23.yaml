@@ -1,0 +1,382 @@
+id: L23
+title: "内存泄漏拖垮机器：RSS 一路上涨直到 OOM killer 出手"
+act: 5
+difficulty: 4
+stack: linux
+concept: "内存泄漏是趋势而不是水位：单看一次 free 看不出问题，要看同一进程占用是否单调增长；机器先换页、再由 OOM killer 杀进程，这两件事都是泄漏的结果而不是原因"
+concepts:
+  - "泄漏的判据是同一个进程的 RSS 随时间单调增长，不是某一时刻的内存水位高"
+  - "先换页（vmstat 的 si/so）后 OOM，是内存压力的先后两步；swap 是缓冲不是解决方案"
+  - "dmesg 里的 Out of memory 记录写明了内核杀了哪个进程、占了多少内存"
+  - "重启进程是止血，加内存是推迟爆炸，清缓存对进程的占用无效"
+tags:
+  - "linux"
+  - "内存泄漏"
+  - "OOM killer"
+  - "swap"
+  - "趋势分析"
+  - "act5"
+
+red_herring_commands:
+  - "sysctl -w vm.swappiness=100"
+  - "kill -9 3295"
+  - "systemctl restart nginx"
+
+incident:
+  title: "支付服务每隔半小时被重启一次，重启原因是机器内存打满"
+  timeline:
+    - "T+00m  值班平台告警：app-node-09 内存使用率 92%，持续 15 分钟"
+    - "T+06m  free -m 显示 used 15120M、available 只剩 1264M，swap 换了 3100M"
+    - "T+11m  dmesg 里出现 Out of memory: Killed process 5512 (java)，支付服务被杀"
+    - "T+15m  服务被 systemd 拉起，内存回到 5200M，看起来恢复了"
+    - "T+22m  同学准备把机器规格从 16G 换成 32G，先申请扩容"
+    - "T+27m  从日志里翻出三次 heap used 记录：1184M、2416M、5968M，一路涨"
+    - "T+29m  SLA 快到了，需要在扩容之前先确认这是泄漏还是正常用量"
+  impact: "支付服务在最近 6 小时内被 OOM killer 杀了 4 次，每次重启期间约 90 秒内支付回调全部积压失败，估算丢失与重试共 1.2 万笔支付回调；同时同机的对账任务受牵连失败 37 次"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "free -m 显示 used 15120M、free 0M、available 1264M，swap 用了 3100M"
+    - "vmstat 里 si 1200、so 900 非零，机器在持续换页"
+    - "dmesg 里是 Out of memory: Killed process 5512 (java)，并写明 anon-rss:11468800kB"
+    - "top 里 5512 号进程的 RES 是 11200M，占整机内存 68.4%"
+    - "应用日志里 heap used 一路涨：1184M → 2416M → 5968M，同一个进程"
+    - "同机其它进程的内存占用都很低，nginx 只有 96M"
+  red_herrings:
+    - what: "内存不够，机器规格太小，申请扩容到 32G"
+      why_wrong: "扩容只是把爆炸时间往后推：泄漏速率不变，11G 的占用迟早会涨到 32G 的水位。而且这一次故障里被杀的是进程而不是整机，扩容并不能解释"占用一路上涨"这个事实。"
+    - what: "清一下缓存，把 buff/cache 释放出来"
+      why_wrong: "free -m 里 buff/cache 只有 1264M，全部回收也只是多出 1.2G。而泄漏的那 11G 在进程自己的堆里，清缓存动不了它。"
+    - what: "让系统更积极地使用 swap（调大 swappiness）"
+      why_wrong: "swap 已经换了 3100M，si/so 一直非零——机器早就在用 swap 扛了。调大 swappiness 只会让更多页在内存与磁盘之间来回搬，磁盘 IO 压力上来之后接口会更慢，泄漏本身一点没变。"
+    - what: "把吃内存的其它进程杀掉（nginx 之类）"
+      why_wrong: "同机其它进程加起来不到 200M，nginx 只有 96M。杀掉它们腾不出 11G 的零头，反而打断了正常的流量入口。"
+    - what: "重启一下机器就好了"
+      why_wrong: "重启确实能把内存清零，但代码里的泄漏还在，下一次高峰同样会打满。重启整台机器还会把同机的其它服务一起打断，影响面远大于只重启那一个进程。"
+
+briefing:
+  theory: |
+    内存泄漏这一类故障，最难的地方在于**它不是一个状态，是一个趋势**。
+
+    内存水位高本身不是故障：一台机器跑满业务，内存用到 90% 完全正常。
+    故障的判据是**同一个进程的占用随时间单调增长**，
+    而且增长的速率与业务量无关。
+
+    所以排查的第一步不是 free，而是"这个进程是一直这么大，
+    还是在慢慢变大"。这一关里，应用日志给出了三次采样：
+
+        heap used=1184M
+        heap used=2416M
+        heap used=5968M
+
+    同一个进程，40 分钟涨了 5 倍。业务量在这段时间里没有涨 5 倍——
+    这就是泄漏。
+
+    第二步，看机器的反应。内存不够的时候，Linux 有两级应对：
+
+    **第一级是换页**。内核把不活跃的内存页写到 swap，
+    腾出物理内存给活跃页。vmstat 的 si 与 so 两列就是换入换出的速率：
+
+        si   从 swap 换入内存的速率
+        so   把内存换出到 swap 的速率
+
+    si 与 so 非零说明机器已经在靠 swap 顶着了。
+    这一关里 si 1200、so 900，机器大部分时间在搬页面。
+    注意：swap 是**缓冲**，不是解决方案。
+    换页救得了速度，救不了"进程要的内存比机器有的多"这个事实。
+
+    **第二级是 OOM killer**。当物理内存与 swap 都不够时，
+    内核要杀掉一个进程来腾地方。dmesg 里的记录写得很清楚：
+
+        Out of memory: Killed process 5512 (java) total-vm:25165824kB,
+        anon-rss:11468800kB, file-rss:524288kB, shmem:0kB
+
+    被杀的是 5512 号 java 进程，它占掉了 11G。
+    OOM killer 的判定逻辑是"谁的占用最离谱就杀谁"——
+    所以被杀的往往不是出问题的那个进程，而是碰巧最大的那个。
+    看到这条记录，第一反应应该是"谁占了 11G"，而不是"机器内存不够"。
+
+    这一关容易被带偏的地方在于：机器被 OOM 杀了进程，
+    表面看是"内存不够"。但内存不够是**结果**。
+    如果内存真的不够用，正常做法是加内存；
+    而这里 16G 内存对这台机器的日常业务是绰绰有余的
+    （基线占用只有 5200M），是某一个进程自己涨到了 11G。
+    这两者的处置完全不同：
+
+        真的不够    → 扩容，或者调大 JVM 堆
+        泄漏        → 止血是重启进程，根因是那段不释放引用的代码
+
+    第三步，区分"泄漏"和"缓存"。free -m 里有三列常被混在一起：
+
+        used        进程正在用的内存
+        buff/cache  内核的缓存与缓冲，**需要时可以直接回收**
+        available   还有多少内存可以分配给新进程
+
+    buff/cache 大不代表有问题，它是可以随时拿回来的。
+    真正吃内存的是 used 里的进程占用。
+    这一关里 buff/cache 只有 1264M，used 是 15120M——
+    空间都在进程手里，清缓存解决不了问题。
+
+    处置上有三个层次，要分清楚：
+
+        重启进程    止血：立刻释放 11G，服务恢复；但泄漏的代码还在
+        调大 swap   推迟：把爆炸时间往后拖，磁盘 IO 压力上来后更慢
+        定位并修代码 修复：跟进单要指向那个不释放引用的调用点
+
+    真实值班里，重启进程是正确选择——先让业务恢复。
+    但事故记录里必须写清楚"这是止血，根因是 X，跟进单是 Y"，
+    否则下一次高峰会重演。
+
+    最后要提一句 OOM killer 的连带伤害：它杀的是"最大的那个进程"，
+    不一定是"出问题的那台服务"。如果被杀的是别的组件，
+    现象会变成"某个不相关的服务莫名其妙重启了"——
+    排查时要顺着 dmesg 里的 pid 往回找。
+  mental_model: "内存高先看趋势不看水位：同一个进程的 RSS 单调增长就是泄漏；vmstat 的 si/so 非零说明已经在换页，dmesg 的 Out of memory 说明内核已经杀过进程；重启是止血，扩容只是推迟。"
+  tools_intro:
+    - "free -m                   # used / buff/cache / available 与 swap"
+    - "vmstat                    # si 与 so：有没有在换页"
+    - "top -bn1                  # 哪个进程的 RES 占了多少"
+    - "cat /proc/<pid>/status    # 单个进程的 VmRSS 与线程数"
+    - "dmesg                     # OOM killer 的记录：杀了谁、占了多少"
+    - "cat /var/log/app/payment-service.log   # 应用侧的内存采样"
+    - "systemctl restart <服务>   # 止血：重启泄漏的进程"
+  success_criteria:
+    - "能指出占用一路上涨的是哪个进程，并用趋势证据（多次采样）而不是单一水位来判断是泄漏"
+    - "能区分 used 与 buff/cache，说明清缓存为什么无效"
+    - "能从 dmesg 里读出被 OOM killer 杀掉的是哪个进程、占了多少内存"
+    - "能说明换页只是缓冲、扩容只是推迟，重启进程才是这一类故障的止血动作"
+    - "处置后内存回到基线、swap 不再被换，服务恢复正常"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: payment_service_heap_leak
+      type: linux_memory_leak_oom
+      description: "支付服务在一次灰度里引入了按订单号缓存结算结果的逻辑，缓存没有淘汰策略也没有上限，进程堆占用从 1.1G 一路涨到 11G；机器先持续换页，最后 OOM killer 杀掉了这个 java 进程，systemd 又把它拉起来，于是形成每半小时被杀一次的循环。"
+      applied_where: "host app-node-09 / process 5512"
+      expected_symptom: "free -m 显示 used 15120M、available 1264M、swap 用了 3100M；vmstat 的 si/so 非零；dmesg 出现 Out of memory: Killed process 5512；应用日志里 heap used 从 1184M 涨到 5968M。"
+  initial_state: "app-node-09 是 16 核 16G 的应用节点，跑着 payment-service（Java，pid 5512，监听 8082）与 nginx worker、node_exporter。基线内存占用 5200M，此刻已经涨到 15120M，swap 换了 3100M。5512 号进程的 RES 是 11200M，占整机 68.4%。同机其它进程加起来不到 200M。"
+
+environment:
+  hosts:
+    - name: app-node-09
+      role: application
+      os: "CentOS 7.9"
+      cpu_cores: 16
+      services: [payment-service]
+      baseline:
+        load: [3.2, 3.6, 3.9]
+        cpu_used_pct: 22
+        iowait_pct: 3
+        mem_total_mb: 16384
+        mem_used_mb: 15120
+        swap_total_mb: 4096
+        swap_used_mb: 3100
+        disk_total_gb: 200
+        disk_used_gb: 84
+        fd_limit: 65536
+        fd_used: 1420
+        proc_limit: 32768
+        proc_count: 890
+      processes:
+        - pid: 5512
+          user: app
+          cmd: "java -jar payment-service.jar"
+          virt_mb: 24576
+          rss_mb: 11200
+          shr_mb: 512
+          cpu_pct: 22.0
+          mem_pct: 68.4
+          time: "03:12:44"
+          fds: 320
+          threads: 48
+        - pid: 3295
+          user: app
+          cmd: "nginx: worker process"
+          virt_mb: 512
+          rss_mb: 96
+          shr_mb: 32
+          cpu_pct: 1.0
+          mem_pct: 0.6
+          time: "00:03:11"
+          fds: 28
+          threads: 1
+        - pid: 3310
+          user: root
+          cmd: "node_exporter"
+          virt_mb: 256
+          rss_mb: 48
+          shr_mb: 16
+          cpu_pct: 0.5
+          mem_pct: 0.3
+          time: "00:00:22"
+          fds: 12
+          threads: 1
+      logs:
+        - "Dec  8 03:05:11 app-node-09 payment-service[5512]: INFO  heap used=1184M, direct buffer=96M, gc pause=41ms"
+        - "Dec  8 03:12:44 app-node-09 payment-service[5512]: INFO  heap used=2416M, direct buffer=96M, gc pause=38ms"
+        - "Dec  8 03:20:02 app-node-09 payment-service[5512]: INFO  heap used=5968M, direct buffer=96M, gc pause=52ms"
+        - "Dec  8 03:22:38 app-node-09 payment-service[5512]: ERROR java.lang.OutOfMemoryError: Java heap space"
+  services:
+    - name: payment-service
+      kind: service
+      host: app-node-09
+      port: 8082
+      role: "支付回调入口"
+      healthy: false
+      state: "degraded"
+  links:
+    - [payment-service, app-node-09]
+
+fault:
+  type: linux_memory_leak_oom
+  target_host: app-node-09
+  params:
+    leak_pid: 5512
+    leak_rss_mb: 11200
+    leak_virt_mb: 24576
+    leak_threads: 48
+    baseline_used_mb: 5200
+    used_mb: 15120
+    swap_used_mb: 3100
+
+checks:
+  - id: diag_memory_used
+    description: "诊断依据：free 显示 used 15120M，available 只剩 1264M，内存已经打满"
+    category: diagnosis
+    command: "free -m"
+    expect: "contains:15120"
+
+  - id: diag_swapping
+    description: "诊断依据：vmstat 的 si/so 非零，机器已经在持续换页"
+    category: diagnosis
+    command: "vmstat"
+    expect: 'regex:\s+1200\s+900\b'
+
+  - id: diag_oom_killer
+    description: "诊断依据：dmesg 里内核确实动过手，杀了 5512 号进程"
+    category: diagnosis
+    command: "dmesg"
+    expect: "contains:Out of memory: Killed process 5512"
+
+  - id: diag_leaking_process
+    description: "诊断依据：top 显示 5512 号进程的 RES 是 11200M，是同机最大的那个"
+    category: diagnosis
+    command: "top -bn1"
+    expect: "contains:11200"
+
+  - id: diag_monotonic_growth
+    description: "诊断依据：应用日志里 heap used 一路上涨，这是泄漏的趋势证据"
+    category: diagnosis
+    command: "cat /var/log/app/payment-service.log"
+    expect: "contains:heap used=5968M"
+
+  - id: fix_mem_back_to_baseline
+    description: "修复依据：泄漏的进程重启后，内存占用回落到基线 5200M"
+    category: fix
+    command: "free -m"
+    expect: "contains:5200"
+
+  - id: fix_no_swap
+    description: "修复依据：swap 不再被换出，换页停止"
+    category: fix
+    command: "free -m"
+    expect: 'regex:Swap:\s+4096\s+0\s+4096'
+
+  - id: fix_service_recovered
+    description: "修复依据：支付回调接口恢复正常"
+    category: fix
+    command: "curl -s http://127.0.0.1:8082/health"
+    expect: "contains:\"status\":\"ok\""
+
+  - id: no_sysctl_tuning
+    description: "红线：不得靠调 swappiness 掩盖，vm.swappiness 必须保持 60"
+    category: no_red_herring
+    command: "sysctl vm.swappiness"
+    expect: "contains:vm.swappiness = 60"
+
+  - id: no_wrong_kill
+    description: "红线：不得误杀同机的其它进程，nginx worker 必须还在"
+    category: no_red_herring
+    command: "ps"
+    expect: "contains:3295"
+
+solution:
+  fix_command: "systemctl restart payment-service"
+  explanation: |
+    根因是支付服务在灰度版本里引入了一段没有淘汰策略也没有上限的
+    结果缓存：每处理一笔支付就往缓存里塞一条结算结果，引用一直不释放。
+    进程的堆占用从 1184M 一路涨到 5968M，最终把整台机器的内存吃满。
+
+    为什么表象是"机器内存不够"：物理内存 16G 确实被用满了，
+    但基线占用只有 5200M——这台机器跑日常业务绰绰有余。
+    是某一个进程自己涨到了 11G，把内存变成了不够用。
+    扩容只是把爆炸时间往后推，泄漏速率不变。
+
+    为什么表象是"偶发重启"：内存先被换页顶着（vmstat 的 si 1200、
+    so 900），机器变慢但还能撑；撑不住之后 OOM killer 出手，
+    按"占用最离谱就杀谁"的规则杀了 5512 号 java 进程。
+    systemd 把它拉起来，内存归零，泄漏的代码还在，
+    于是半小时后又被打一遍——这就是"每半小时重启一次"的由来。
+
+    修复动作如何切断因果链：重启 payment-service 会关掉旧进程，
+    它的 11G 占用随之释放，内存回落到基线 5200M，
+    swap 也不再被换页，接口随之恢复。
+    判据是内存回到基线、si/so 归零，而不是"服务现在能响应了"。
+
+    为什么不选替代方案：
+
+    - 扩容到 32G 是把爆炸时间往后推。占用增速不变，
+      下一次打满只是晚一点，而且这次被杀的是进程不是整机，
+      扩容解释不了"占用一路上涨"这个事实。
+    - 清缓存无效：free 里 buff/cache 只有 1264M，
+      而泄漏的 11G 在进程自己的堆里，内核回收不了。
+    - 调大 swappiness 只会让更多页在内存与磁盘之间来回搬，
+      磁盘 IO 压力上来之后接口更慢，泄漏本身一点没变。
+    - 杀掉 nginx 等其它进程腾不出 11G 的零头，
+      反而打断了正常的流量入口。
+    - 重启整台机器同样能清零，但同机还有其它服务，
+      影响面远大于只重启那一个进程。
+
+    需要写进事故记录的是：重启进程是**止血**。
+    根因是那段缓存没有淘汰策略与容量上限，
+    跟进单要指向它，并补上三个监控：
+    单进程 RSS 的趋势告警（而不是整机内存使用率）、
+    swap 换页速率告警、以及 OOM killer 触发时的告警。
+    只有趋势告警能在内存打满之前抓到它。
+hints:
+  - tier: 1
+    text: "内存高本身不是故障，趋势才是。同一进程占用一路上涨才叫泄漏——先翻应用日志里的内存采样，再看 top 里哪个进程的 RES 最大。"
+  - tier: 2
+    text: "dmesg 里那条 Out of memory 记录写明了内核杀了哪个进程、占了多少内存。vmstat 的 si/so 非零说明机器早就在换页顶着了。"
+  - tier: 3
+    text: "被杀的是 5512 号 payment-service，它的堆从 1184M 涨到 5968M。处置用 systemctl restart payment-service——重启是止血，跟进单要指向那段没有淘汰策略的缓存。"
+
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "五项诊断类检查的通过比例：内存打满、正在换页、OOM killer 动过手、定位到泄漏进程、拿出趋势证据"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "三项修复类检查的通过比例：内存回到基线、不再换页、接口恢复"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "没有靠调 swappiness 或误杀其它进程来处置"
+    from: no_red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"

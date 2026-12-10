@@ -76,7 +76,7 @@ def _save(world: Dict[str, Any]) -> None:
 def _kafka_service(world: Dict[str, Any]) -> Dict[str, Any]:
     """找到 Kafka 实例。
 
-    先按 kind 找，再退回故障目标——因为一个关卡里可能同时有 kafka 和 mysql
+    先按 kind 找，再退回故障目标——一个关卡里可能同时有 kafka 和 mysql
     实例，而故障目标未必是 kafka 那个。
     """
     services = world.get("services", {})
@@ -88,6 +88,14 @@ def _kafka_service(world: Dict[str, Any]) -> Dict[str, Any]:
         return services[target]
     for name in sorted(services):
         return services[name]
+    return {}
+
+
+def _mysql_service(world: Dict[str, Any]) -> Dict[str, Any]:
+    services = world.get("services", {})
+    for name in sorted(services):
+        if services[name].get("kind") == "mysql":
+            return services[name]
     return {}
 
 
@@ -166,8 +174,7 @@ def _served(group: Dict[str, Any]) -> List[Dict[str, Any]]:
 def _drain(group: Dict[str, Any], target_lag: int) -> None:
     """有消费者的分区把积压追平；没人管的分区原样留着。
 
-    这是"扩容之后"的静态投影：模拟器不跑时间轴，
-    只把扩容完成之后的稳态水位写进状态。
+    模拟器不跑时间轴，只把"处置完成之后"的稳态水位写进状态。
     """
     for part in _partitions(group):
         if str(part.get("consumer") or "-") == "-":
@@ -176,6 +183,13 @@ def _drain(group: Dict[str, Any], target_lag: int) -> None:
         lag = min(int(part.get("lag") or 0), target_lag)
         part["lag"] = lag
         part["current"] = end - lag
+
+
+def _worst_lag(group: Dict[str, Any]) -> int:
+    worst = 0
+    for part in _partitions(group):
+        worst = max(worst, int(part.get("lag") or 0))
+    return worst
 
 
 def _producer(svc: Dict[str, Any]) -> Dict[str, Any]:
@@ -200,7 +214,27 @@ def _restart_producer(svc: Dict[str, Any]) -> None:
         if m:
             producer["key"] = m.group(1)
     producer["restarted_at"] = "03:18:40"
-    producer["running_key"] = producer.get("key")
+
+
+def _spread_traffic(svc: Dict[str, Any]) -> None:
+    """key 改成按订单号之后，新流量均匀落到各分区。
+
+    倾斜的成因消掉了，历史积压不会凭空消失——这一段只改 end offset。
+    """
+    producer = _producer(svc)
+    spread = int(producer.get("spread_per_partition") or 0)
+    if not spread:
+        return
+    group = _group(svc)
+    for part in _partitions(group):
+        old_end = int(part.get("end") or 0)
+        part["end"] = old_end + spread
+        part["current"] = old_end
+        part["lag"] = int(part.get("end") or 0) - int(part.get("current") or 0)
+    total = sum(int(v) for v in (producer.get("distribution") or {}).values()) or 0
+    count = len(_partitions(group)) or 1
+    producer["distribution"] = {str(i): total // count for i in range(count)}
+    producer["key"] = producer.get("key") or "order_id"
 
 
 # --------------------------------------------------------------------------
@@ -226,9 +260,8 @@ class KafkaSystem:
         if cmd in ("cat", "tail", "head", "grep", "wc") and "/var/log/kafka/" in joined:
             return True
         # 应用配置与告警规则文件
-        if cmd == "sed" and ("/opt/app/" in joined or "/etc/prometheus/" in joined):
-            return True
-        if cmd in ("cat", "grep") and ("/opt/app/" in joined or "/etc/prometheus/" in joined):
+        if cmd in ("cat", "tail", "head", "grep", "wc", "sed") and (
+                "/opt/app/" in joined or "/etc/prometheus/" in joined):
             return True
         # 消费实例与生产端的 systemd 单元
         if cmd == "systemctl" and re.search(r"-(consumer(@\d+)?|producer)\b", joined):
@@ -237,7 +270,6 @@ class KafkaSystem:
 
     def handle(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
         cmd = argv[0]
-        joined = " ".join(argv)
         if cmd == "kafka-consumer-groups.sh":
             return self._consumer_groups(argv, world)
         if cmd == "kafka-topics.sh":
@@ -262,9 +294,9 @@ class KafkaSystem:
         if _has(argv, "--list"):
             return self._groups_list(svc), "", 0
         if _has(argv, "--delete"):
-            return self._delete_group(svc, group_name), "", 0
+            return self._delete_group(svc, group_name, world), "", 0
         if _has(argv, "--reset-offsets"):
-            return self._reset_offsets(argv, svc, group_name)
+            return self._reset_offsets(argv, svc, group_name, world)
         group = _group(svc, group_name)
         if not group:
             return ("Consumer group '%s' does not exist.\n" % (group_name or ""), "", 1)
@@ -317,8 +349,8 @@ class KafkaSystem:
                                               part.get("lag", 0)))
         return "\n".join(lines)
 
-    def _delete_group(self, svc: Dict[str, Any],
-                      group_name: Optional[str]) -> str:
+    def _delete_group(self, svc: Dict[str, Any], group_name: Optional[str],
+                      world: Dict[str, Any]) -> str:
         """删掉消费组：offset 一起没了，下次从最早的重新消费。
 
         这是"看着最狠、实际最糟"的动作——它会让积压瞬间归零，
@@ -330,12 +362,13 @@ class KafkaSystem:
             if group_name and str(group.get("group")) != group_name:
                 continue
             groups.remove(group)
-            detail["consumer_groups"] = groups
-            _save(world=svc, world=svc)  # 占位，下面会用正确的 world 覆盖
+        detail["consumer_groups"] = groups
+        _save(world)
         return ""
 
     def _reset_offsets(self, argv: List[str], svc: Dict[str, Any],
-                       group_name: Optional[str]) -> Tuple[str, str, int]:
+                       group_name: Optional[str],
+                       world: Dict[str, Any]) -> Tuple[str, str, int]:
         """重置消费组的 offset。
 
         --to-earliest 往回挪：全量重放，重复消费。
@@ -368,7 +401,7 @@ class KafkaSystem:
             "op": "reset-%s" % target,
             "at": "03:20:11",
         })
-        _save(_world_of(svc))
+        _save(world)
         return ("", "", 0)
 
     # -- topic -------------------------------------------------------
@@ -379,13 +412,13 @@ class KafkaSystem:
             return ("\n".join(names) + "\n", "", 0)
         topic_name = _flag(argv, "--topic")
         if _has(argv, "--alter"):
-            return self._topics_alter(argv, svc, topic_name)
+            return self._topics_alter(argv, svc, topic_name, world)
         topic = _topic(svc, topic_name)
         if not topic:
             return ("Error while executing topic command : Topic '%s' does not exist.\n"
                     % (topic_name or ""), "", 1)
         if _has(argv, "--config"):
-            return _topic_config_lines(topic), "", 0
+            return "\n".join(_topic_config_lines(topic)) + "\n", "", 0
         lines = ["Topic: %s\tPartitionCount: %d\tReplicationFactor: %d"
                  % (topic.get("name"), int(topic.get("partitions") or 0),
                     int(topic.get("replicas") or 0))]
@@ -398,7 +431,8 @@ class KafkaSystem:
         return "\n".join(lines), "", 0
 
     def _topics_alter(self, argv: List[str], svc: Dict[str, Any],
-                      topic_name: Optional[str]) -> Tuple[str, str, int]:
+                      topic_name: Optional[str],
+                      world: Dict[str, Any]) -> Tuple[str, str, int]:
         """改分区数或副本数。"""
         topic = _topic(svc, topic_name)
         if not topic:
@@ -411,16 +445,18 @@ class KafkaSystem:
             have = int(topic.get("partitions") or 0)
             if want < have:
                 return ("Error while executing topic command : "
-                        "Topic '%s' currently has %d partitions, which is higher than "
-                        "the requested %d.\n" % (topic.get("name"), have, want), "", 1)
-            topic["partitions"] = want
+                        "Topic '%s' currently has %d partitions, which is higher "
+                        "than the requested %d.\n" % (topic.get("name"), have, want),
+                        "", 1)
             detail = topic.get("partition_detail") or []
+            replicas = detail[0].get("replicas", "1,2,3") if detail else "1,2,3"
             while len(detail) < want:
                 idx = len(detail)
-                detail.append({"partition": idx, "leader": "1",
-                               "replicas": topic.get("replicas_detail") or "1,2,3",
-                               "isr": topic.get("replicas_detail") or "1,2,3"})
+                detail.append({"partition": idx, "leader": detail[0].get("leader", "1")
+                               if detail else "1",
+                               "replicas": replicas, "isr": replicas})
             topic["partition_detail"] = detail
+            topic["partitions"] = want
             changed = True
         new_rf = _flag(argv, "--replication-factor")
         if new_rf:
@@ -428,11 +464,12 @@ class KafkaSystem:
             brokers = len(_detail(svc).get("brokers") or [])
             if brokers and want > brokers:
                 return ("Error while executing topic command : Replication factor: %d "
-                        "larger than available brokers: %d.\n" % (want, brokers), "", 1)
+                        "larger than available brokers: %d.\n" % (want, brokers),
+                        "", 1)
             topic["replicas"] = want
             changed = True
         if changed:
-            _save(_world_of(svc))
+            _save(world)
         return ("", "", 0)
 
     # -- kafka-run-class ---------------------------------------------
@@ -445,8 +482,8 @@ class KafkaSystem:
             lines = []
             for part in topic.get("partition_detail") or []:
                 idx = int(part.get("partition", 0))
-                end = _partition_end(svc, topic, idx)
-                lines.append("%s:%s:%s" % (topic.get("name"), idx, end))
+                lines.append("%s:%s:%s" % (topic.get("name"), idx,
+                                           _partition_end(svc, idx)))
             return ("\n".join(lines) + "\n", "", 0)
         if "DumpLogSegments" in joined:
             return _dump_segments(svc, argv), "", 0
@@ -458,22 +495,22 @@ class KafkaSystem:
         entity_type = _flag(argv, "--entity-type", "topics")
         entity_name = _flag(argv, "--entity-name")
         if _has(argv, "--alter"):
-            return self._configs_alter(argv, svc, entity_type, entity_name)
+            return self._configs_alter(argv, svc, entity_type, entity_name, world)
         if entity_type == "groups":
             group = _group(svc, entity_name)
             if not group:
                 return ("Error while executing config command : "
                         "Group '%s' does not exist.\n" % (entity_name or ""), "", 1)
-            return ("\n".join(_group_config_lines(group)) + "\n", "", 0)
+            return ("\n".join(_group_config_lines(group)) + "\n", "", 0
         topic = _topic(svc, entity_name)
         if not topic:
             return ("Error while executing config command : "
                     "Topic '%s' does not exist.\n" % (entity_name or ""), "", 1)
         return ("\n".join(_topic_config_lines(topic)) + "\n", "", 0
 
-    def _configs_alter(self, argv: List[str], svc: Dict[str, Any],
-                       entity_type: str,
-                       entity_name: Optional[str]) -> Tuple[str, str, int]:
+    def _configs_alter(self, argv: List[str], svc: Dict[str, Any], entity_type: str,
+                       entity_name: Optional[str],
+                       world: Dict[str, Any]) -> Tuple[str, str, int]:
         """改配置。
 
         group 的动态配置（session.timeout.ms / max.poll.interval.ms）改完
@@ -508,8 +545,9 @@ class KafkaSystem:
             if processing and int(group.get("session_timeout_ms") or 0) > processing:
                 group["storm"] = False
                 group["state"] = "Stable"
+                group["rebalance_count"] = 0
                 _drain(group, int(group.get("drain_lag") or 240))
-            _save(_world_of(svc))
+            _save(world)
             return ("Dynamic config for group %s is: %s\n"
                     % (group.get("group"), add), "", 0)
         topic = _topic(svc, entity_name)
@@ -519,7 +557,7 @@ class KafkaSystem:
         config = topic.setdefault("config", {})
         for key, value in pairs:
             config[key] = value
-        _save(_world_of(svc))
+        _save(world)
         return ("Dynamic config for topic %s is: %s\n" % (topic.get("name"), add), "", 0)
 
     # -- 文件与日志 ---------------------------------------------------
@@ -536,11 +574,9 @@ class KafkaSystem:
             content = files[path]
         else:
             return ("cat: %s: No such file or directory\n" % path, "", 1)
-        if argv[0] in ("cat", "tail", "head", "grep", "wc"):
-            from .linux import LinuxSystem
-            return LinuxSystem()._run_one(argv + ([path] if path not in argv else []),
-                                          world, content)
-        return (content, "", 0)
+        if argv[0] == "cat":
+            return (content, "", 0)
+        return _text_pipeline(argv, path, content, world)
 
     def _sed(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
         """sed -i 's/old/new/' <file>：改应用配置或告警规则。"""
@@ -548,15 +584,15 @@ class KafkaSystem:
         files = _detail(svc).setdefault("files", {})
         expr = ""
         path = ""
-        for i, arg in enumerate(argv[1:], start=1):
-            if arg == "-i":
+        for arg in argv[1:]:
+            if arg == "-i" or arg.startswith("-i"):
                 continue
-            if arg.startswith("s/"):
+            if arg.startswith("s") and "/" in arg:
                 expr = arg
-            elif not path and not arg.startswith("-"):
+            elif not path:
                 path = arg
         if not expr or not path:
-            return ("", "sed: missing argument\n", "", 1)
+            return ("", "sed: missing argument\n", 1)
         if path not in files:
             return ("sed: can't read %s: No such file or directory\n" % path, "", 1)
         m = re.match(r"^s(.)(.*?)\1(.*?)\1([gI]*)$", expr)
@@ -565,9 +601,9 @@ class KafkaSystem:
         old, new, flags = m.group(2), m.group(3), m.group(4)
         count = 0 if "g" in flags else 1
         pattern = re.compile(re.escape(old))
-        content = files[path]
-        new_content, hits = pattern.subn(new.replace("\\", "\\"), content, count=count)
-        files[path] = new_content
+        files[path], hits = pattern.subn(new, files[path], count=count)
+        if not hits:
+            return ("", "sed: no match for %s\n" % old, 0)
         _save(world)
         return ("", "", 0)
 
@@ -608,7 +644,10 @@ class KafkaSystem:
             m = re.match(r"^(?P<prefix>.+)-producer$", unit)
             if m:
                 if action in ("start", "restart"):
+                    before = _producer(svc).get("key")
                     _restart_producer(svc)
+                    if str(_producer(svc).get("key")) != str(before):
+                        _spread_traffic(svc)
                     changed = True
                 continue
         if changed:
@@ -620,15 +659,6 @@ class KafkaSystem:
 # 渲染辅助
 # --------------------------------------------------------------------------
 
-def _world_of(svc: Dict[str, Any]) -> Dict[str, Any]:
-    """从实例反查世界——实例本身不存世界，只能靠一个全局引用。
-
-    模拟器里所有会改状态的命令都拿到过 world，
-    这里用服务实例里挂的引用兜底。
-    """
-    return svc.get("_world") or {}
-
-
 def _first_path(argv: List[str]) -> Optional[str]:
     for arg in argv[1:]:
         if arg.startswith("-"):
@@ -638,7 +668,19 @@ def _first_path(argv: List[str]) -> Optional[str]:
     return None
 
 
-def _partition_end(svc: Dict[str, Any], topic: Dict[str, Any], index: int) -> int:
+def _text_pipeline(argv: List[str], path: str, content: str,
+                   world: Dict[str, Any]) -> Tuple[str, str, int]:
+    """把 linux 模拟器的文本处理命令接到一段已经渲染好的文本上。"""
+    from .linux import LinuxSystem
+    args = [argv[0]]
+    for arg in argv[1:]:
+        if arg == path:
+            continue
+        args.append(arg)
+    return LinuxSystem()._run_one(args, world, content)
+
+
+def _partition_end(svc: Dict[str, Any], index: int) -> int:
     """某个分区的 log end offset。"""
     group = _group(svc)
     for part in _partitions(group):
@@ -680,7 +722,6 @@ def _dump_segments(svc: Dict[str, Any], argv: List[str]) -> str:
     副本没同步过去的消息在段文件里根本不存在，
     所以这里打印出来的 offset 是断的——这就是丢消息的现场证据。
     """
-    files = _detail(svc).get("files") or ""
     path = _flag(argv, "--files", "") or ""
     segments = _detail(svc).get("segments") or {}
     entries = segments.get(path) or []
@@ -695,7 +736,6 @@ def _dump_segments(svc: Dict[str, Any], argv: List[str]) -> str:
 
 def _render_log(svc: Dict[str, Any], path: str) -> str:
     """按路径渲染日志。日志内容全部由世界状态推导。"""
-    detail = _detail(svc)
     if path.endswith("kafka-server.log"):
         return "\n".join(_broker_log(svc))
     if "/consumer-" in path:
@@ -736,7 +776,7 @@ def _broker_log(svc: Dict[str, Any]) -> List[str]:
             current = int(part.get("current") or 0)
             topic = str(group.get("topic") or "")
             if group.get("storm"):
-                # 消费者被踢出组后，提交的 offset 反复回退
+                # 消费者被踢出组之后，提交的 offset 反复回退
                 trail = [current + 640, current]
             else:
                 trail = [max(current - 240, 0), max(current - 120, 0), current]
@@ -756,7 +796,6 @@ def _broker_log(svc: Dict[str, Any]) -> List[str]:
 
 
 def _consumer_log(svc: Dict[str, Any]) -> List[str]:
-    detail = _detail(svc)
     group = _group(svc)
     name = str(group.get("group") or "consumer")
     lines: List[str] = []
@@ -778,7 +817,8 @@ def _consumer_log(svc: Dict[str, Any]) -> List[str]:
                      "available" % name)
         lines.append("Dec 10 03:12:26 app-node-03 %s-consumer[5501]: INFO  "
                      "[AbstractCoordinator] Member %s sending LeaveGroup request "
-                     "to the coordinator" % (name, "%s-1-%s" % (name, _SUFFIXES[0])))
+                     "to the coordinator"
+                     % (name, "%s-1-%s" % (name, _SUFFIXES[0])))
         lines.append("Dec 10 03:12:26 app-node-03 %s-consumer[5501]: INFO  "
                      "[ConsumerCoordinator] Revoking previously assigned partitions "
                      "{%s-0}" % group.get("topic"))
@@ -802,7 +842,6 @@ def _consumer_log(svc: Dict[str, Any]) -> List[str]:
 
 
 def _producer_log(svc: Dict[str, Any]) -> List[str]:
-    detail = _detail(svc)
     producer = _producer(svc)
     lines: List[str] = []
     lines.append("Dec 10 03:10:01 kafka-node-01 %s[7710]: INFO  [ProducerConfig] "
@@ -816,7 +855,8 @@ def _producer_log(svc: Dict[str, Any]) -> List[str]:
     if distribution:
         total = sum(int(v) for v in distribution.values())
         if len(distribution) == 1:
-            text = "%s=%s" % (list(distribution.keys())[0], list(distribution.values())[0])
+            text = "%s=%s" % (list(distribution.keys())[0],
+                              list(distribution.values())[0])
         else:
             text = ", ".join("%s=%s" % (k, distribution[k])
                              for k in sorted(distribution, key=lambda x: int(x)))
@@ -833,3 +873,96 @@ def _producer_log(svc: Dict[str, Any]) -> List[str]:
                      % (producer.get("client_id", "order-producer"), topic,
                         producer.get("acked_offset")))
     return lines
+
+
+# --------------------------------------------------------------------------
+# 故障类型：消费滞后
+# --------------------------------------------------------------------------
+
+@faults.register_injector("kafka_consumer_lag")
+def _inject_lag(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
+    """把"消费滞后"落到 broker 上。
+
+    现象要能互相印证：
+      - LAG 一列很大
+      - 但 CURRENT-OFFSET 还在缓慢增长（消费者活着，只是慢）
+      - 一个实例扛着全部分区（成员表里 #PARTITIONS 很大）
+    """
+    params = fault.get("params") or {}
+    svc = world.get("services", {}).get(str(fault.get("target") or ""))
+    if not svc:
+        svc = _kafka_service(world)
+    if not svc:
+        return
+    detail = svc.setdefault("detail", {})
+    metrics = svc.setdefault("metrics", {})
+    group_name = str(params.get("group") or "order-processor")
+    topic_name = str(params.get("topic") or "order-events")
+    partitions = int(params.get("partitions") or 6)
+    instances = int(params.get("instances") or 1)
+    end = int(params.get("log_end_offset") or 1400000)
+    current = int(params.get("current_offset") or (end - int(params.get("lag") or 380000)))
+    detail["topics"] = [{
+        "name": topic_name,
+        "partitions": partitions,
+        "replicas": int(params.get("replicas") or 3),
+        "partition_detail": [
+            {"partition": i, "leader": "1", "replicas": "1,2,3", "isr": "1,2,3"}
+            for i in range(partitions)
+        ],
+        "config": {
+            "cleanup.policy": "delete",
+            "min.insync.replicas": str(params.get("min_insync_replicas") or 1),
+            "retention.ms": "604800000",
+        },
+    }]
+    detail["consumer_groups"] = [{
+        "group": group_name,
+        "topic": topic_name,
+        "instances": instances,
+        "state": "Stable",
+        "rebalance_count": int(params.get("rebalance_count") or 2),
+        "session_timeout_ms": int(params.get("session_timeout_ms") or 30000),
+        "max_poll_interval_ms": int(params.get("max_poll_interval_ms") or 300000),
+        "max_poll_records": int(params.get("max_poll_records") or 500),
+        "processing_ms": int(params.get("processing_ms") or 120),
+        "drain_lag": int(params.get("drain_lag") or 240),
+        "offset_ops": [],
+        "partitions": [
+            {
+                "partition": i,
+                "current": current,
+                "end": end,
+                "lag": end - current,
+                "consumer": "-",
+                "host": "-",
+                "client": "-",
+            }
+            for i in range(partitions)
+        ],
+    }]
+    _assign_partitions(detail["consumer_groups"][0])
+    metrics["topic"] = topic_name
+    metrics["group"] = group_name
+
+
+@faults.register("kafka_consumer_lag")
+def _resolved_lag(world: Dict[str, Any]) -> Tuple[bool, str]:
+    """消费滞后解决了吗？
+
+    判据：所有分区的滞后都降到阈值以内。
+    不是"消息被消费完了"——那要等生产端停下来才算，
+    排障时需要的是一个"追得上"的判据。
+    """
+    svc = _kafka_service(world)
+    if not svc:
+        return False, "找不到故障对应的实例"
+    group = _group(svc)
+    if not group:
+        return False, "找不到消费组"
+    worst = _worst_lag(group)
+    threshold = int((world.get("fault") or {}).get("params", {}).get(
+        "lag_threshold") or 1000)
+    if worst <= threshold:
+        return True, "消费滞后已降到 %d（阈值 %d）" % (worst, threshold)
+    return False, "消费滞后仍是 %d，超过阈值 %d" % (worst, threshold)

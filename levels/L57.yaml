@@ -1,0 +1,320 @@
+id: L57
+title: "灰度 20% 的实例在报错：错误只出现在新版本那批上"
+act: 10
+difficulty: 4
+stack: release
+concept: "灰度期间新旧两个版本同时在跑，整体错误率会被流量比例稀释，判据不是错误率有多高，而是错误是否集中在某一个 revision 上；只把错误率压下去不等于修好了不兼容"
+concepts:
+  - "整体错误率是加权平均，灰度占比越小，灰度上的问题越容易被稀释掉"
+  - "灰度排查的第一判据是「错误是否集中在某一个 revision 上」"
+  - "下线灰度能让错误率立刻下降，但那是放弃这次发布，不是修复不兼容"
+  - "灰度与基线兼容之后才能放量，兼容的判据是两版产出格式一致"
+tags:
+  - "release"
+  - "灰度"
+  - "canary"
+  - "事件格式"
+  - "act10"
+
+red_herring_commands:
+  - "deployctl canary --weight=0%"
+  - "deployctl scale --replicas=20"
+  - "deployctl restart"
+
+incident:
+  title: "订单服务整体错误率 2.7%，但错误几乎全部来自 20% 的灰度实例"
+  timeline:
+    - "T+00m  revision 13 灰度 20%（10 个实例里的 2 个）已放量 12 分钟"
+    - "T+04m  监控上看到整体错误率 2.7%，值班同学判断「不算严重，先观察」"
+    - "T+11m  业务侧反馈部分订单的履约状态没有更新"
+    - "T+17m  查了基线实例，错误率只有 0.3%，与平时一样"
+    - "T+24m  第一次怀疑是下游抖动，扩容到 20 个实例，错误率反而升到 5.4%"
+    - "T+31m  升级，需要在 SLA 剩余时间内定位到错误到底落在哪一批实例上"
+  impact: "订单服务整体错误率 2.7%，10 分钟内约 971 次请求失败，其中 100% 落在 2 个灰度实例上；基线实例错误率 0.3% 属正常水平，受影响的是灰度批次承接的约 20% 订单，用户侧表现为「部分订单状态长时间不更新」"
+  sla_deadline_minutes: 35
+  symptoms:
+    - "deployctl canary 显示 canary-error-rate 12.4%，baseline-error-rate 只有 0.3%"
+    - "deployctl status 显示 10 个实例里同时跑着 revision 12 与 revision 13"
+    - "deployctl events 里 971 次错误全部来自 order-service-7c9d4f6b8-8 与 -9"
+    - "deployctl events 按 revision 归因显示 revision 12 是 0 次、revision 13 是 971 次"
+    - "deployctl history 显示最近一次发布把订单事件格式切到了 v2"
+    - "灰度实例的报错是 OrderEventFormatMismatch，下游只认 v1 事件"
+  red_herrings:
+    - what: "整体错误率才 2.7%，先观察一会儿，不算严重"
+      why_wrong: "2.7% 是 0.2 × 12.4% + 0.8 × 0.3% 算出来的加权平均，灰度占比小，灰度上的问题被稀释掉了。971 次失败里没有一次来自基线实例，比例再低也是集中在一批实例上的系统性错误。"
+    - what: "把灰度权重调回 0%，先下线灰度止损"
+      why_wrong: "下线灰度确实能让整体错误率掉回 0.3%，但那是放弃这次发布，不兼容本身一个字节都没变；下一个版本改事件格式时还会再撞一次，下线期间的功能需求也落空了。"
+    - what: "扩容到 20 个实例，把流量分摊开"
+      why_wrong: "扩容改变的是请求落在哪个实例上，不改变灰度实例写出的事件格式。灰度占比还是 20%，错误按比例放大——整体错误率从 2.7% 升到 5.4%，正是这个机制。"
+    - what: "重启灰度实例，让它重新加载配置"
+      why_wrong: "重启不改变产物里的代码与配置项。灰度实例重启之后写出的仍然是 v2 事件，下游仍然拒绝，错误率一点不变。"
+
+briefing:
+  theory: |
+    灰度发布期间，新旧两个版本同时在跑，这是它最有价值的地方——
+    灰度本身就是一次小规模的对照实验。
+
+    灰度出问题时，最容易走错的一条路是盯着**整体错误率**看。
+    整体错误率会被流量比例稀释：灰度只占 20% 流量，
+    灰度实例上的错误率是 12.4%，基线是 0.3%，
+    整体算下来只有 2.7%，看上去"不算严重"。
+    而这 2.7% 恰恰把真正的问题藏了起来：
+    971 次失败里有 971 次来自那 2 台灰度实例。
+
+    所以灰度排查的第一判据不是"错误率高不高"，而是
+    **"错误是不是集中在某一个 revision 上"**。
+
+    怎么把它变成一条可执行的判据：
+
+        deployctl events    看错误落在哪些实例上，再按 revision 归因
+        deployctl status    看每个实例跑的是哪个 revision
+        deployctl canary    看灰度权重、灰度与基线的错误率各是多少
+
+    错误只出现在灰度那批实例上，通常对应三种原因：
+
+        1. 新旧版本之间不兼容：新版本写出的数据老版本读不了，或者反过来
+        2. 新版本自身的缺陷：功能分支没被测试覆盖到
+        3. 灰度实例拿到了不一样的配置或数据
+
+    这一关的场景是第 1 种：revision 13 把订单事件格式切到了 v2，
+    下游消费者只认 v1。灰度实例写出 v2 事件，下游拒绝，
+    于是错误全部落在灰度那 2 个实例上，
+    基线实例写 v1 事件、下游收得下，所以它们一切正常。
+
+    处置上有两条路，性质完全不同：
+
+        - 下线灰度（把权重调回 0%，或者直接回滚整个发布）：
+          这条路能让错误率立刻掉下来，但它是**放弃这次发布**，
+          不是修好了不兼容。它把「还没放量的问题」
+          变成了「下个版本还要重来一遍的问题」。
+        - 让灰度与基线兼容：把灰度写出的事件格式改回基线那一版，
+          或者修代码让新格式向下游兼容。
+
+    判据是**新旧两版的产出格式一致了**，不是"错误率降下来了"。
+    下线灰度同样能让错误率降下来，但它没有让任何两个版本变得兼容。
+    这也是这一类故障里最容易自我欺骗的地方：
+    指标好看不等于问题消失，只是把问题藏进了还没放量的那一小片流量里。
+  mental_model: "灰度出问题先看错误落在哪个 revision 上，而不是看整体错误率：deployctl events 按 revision 归因，deployctl status 对实例版本，deployctl canary 对灰度与基线的错误率；判据是两版产出格式一致，不是错误率降下来。"
+  tools_intro:
+    - "deployctl canary                  # 灰度权重、灰度与基线的错误率"
+    - "deployctl status                  # 每个实例跑的是哪个 revision"
+    - "deployctl events                  # 错误落在哪些实例上，并按 revision 归因"
+    - "deployctl history                 # 最近哪些变更"
+    - "deployctl describe 13             # 某个修订改了什么"
+    - "cat /opt/app/config/application.yml  # 灰度当前的事件格式配置"
+    - "deployctl set-config KEY=VALUE    # 改运行时配置"
+  success_criteria:
+    - "能算出整体错误率与灰度错误率的关系，说出为什么 2.7% 会掩盖 12.4%"
+    - "能用「错误集中在某一个 revision 上」而不是「整体错误率高」来定位问题"
+    - "能区分下线灰度与修复不兼容这两条处置路径的性质差别"
+    - "处置后新旧两版的产出格式一致，且能说明为什么这不等于「错误率降下来了」"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: canary_writes_incompatible_event_format
+      type: release_canary_incompatible
+      description: "revision 13 把订单事件格式切到 v2 并灰度 20%，下游消费者只认 v1，灰度实例写出的事件被下游拒绝，错误全部落在灰度那 2 个实例上，基线实例不受影响。"
+      applied_where: "host app-node-03 / order-service canary revision 13"
+      expected_symptom: "灰度错误率 12.4%、基线 0.3%、整体 2.7%；错误按 revision 归因全部落在 revision 13。"
+  initial_state: "order-service 共 10 个实例（order-service-7c9d4f6b8-0 到 -9），其中 -0 到 -7 跑的是基线 revision 12（订单事件格式 v1），-8 与 -9 跑的是灰度 revision 13（订单事件格式 v2），灰度权重 20%。下游结算消费者只支持 v1 事件，灰度实例写出的 v2 事件被拒绝，10 分钟内累计 971 次 OrderEventFormatMismatch。基线实例一切正常，错误率 0.3% 与平时一致。"
+
+environment:
+  hosts:
+    - name: app-node-03
+      role: application
+      os: "CentOS 7.9"
+      cpu_cores: 8
+      services: [order-service]
+      baseline:
+        load: [2.2, 2.4, 2.3]
+        cpu_used_pct: 18
+        mem_total_mb: 16384
+        mem_used_mb: 7168
+        disk_total_gb: 100
+        disk_used_gb: 41
+      processes:
+        - pid: 3207
+          user: app
+          cmd: "java -jar order-service.jar"
+          virt_mb: 8192
+          rss_mb: 3072
+          shr_mb: 512
+          cpu_pct: 18.0
+          mem_pct: 18.8
+          time: "01:22:10"
+          fds: 128
+  services:
+    - name: order-service
+      kind: service
+      host: app-node-03
+      port: 8080
+      role: "订单主链路入口"
+      healthy: false
+      state: "degraded"
+    - name: settlement-consumer
+      kind: service
+      host: app-node-03
+      port: 9092
+      role: "结算消费者，只支持 v1 订单事件"
+      healthy: true
+      state: "running"
+  links:
+    - [order-service, settlement-consumer]
+    - [order-service, app-node-03]
+
+fault:
+  type: release_canary_incompatible
+  target_host: app-node-03
+  params:
+    app: order-service
+    revision: "13"
+    base_revision: "12"
+    replicas: 10
+    canary_replicas: 2
+    canary_weight: "20%"
+    canary_error_rate: "12.4%"
+    baseline_error_rate: "0.3%"
+    error_rate: "2.7%"
+    event_format: "v2"
+    base_event_format: "v1"
+
+checks:
+  - id: diag_canary_vs_baseline
+    description: "诊断依据：灰度错误率 12.4% 远高于基线 0.3%，两者不可混为一谈"
+    category: diagnosis
+    command: "deployctl canary"
+    expect:
+      - "contains:canary-error-rate: 12.4%"
+      - "contains:baseline-error-rate: 0.3%"
+
+  - id: diag_two_revisions
+    description: "诊断依据：10 个实例上同时跑着两个 revision"
+    category: diagnosis
+    command: "deployctl status"
+    expect:
+      - "contains:revision=12"
+      - "contains:revision=13"
+
+  - id: diag_errors_attributed
+    description: "诊断依据：错误按 revision 归因全部落在 revision 13，基线一次都没有"
+    category: diagnosis
+    command: "deployctl events"
+    expect:
+      - "contains:revision 13: 971 (100.0%)"
+      - "contains:revision 12: 0 (0.0%)"
+
+  - id: diag_format_mismatch
+    description: "诊断依据：报错是事件格式不匹配，指向新旧版本不兼容"
+    category: diagnosis
+    command: "deployctl events"
+    expect: "contains:OrderEventFormatMismatch"
+
+  - id: diag_recent_change
+    description: "诊断依据：发布历史显示最近一次变更正是切换订单事件格式"
+    category: diagnosis
+    command: "deployctl history"
+    expect: "contains:switch order event format to v2"
+
+  - id: fix_format_aligned
+    description: "修复依据：灰度当前的事件格式与基线一致了"
+    category: fix
+    command: "cat /opt/app/config/application.yml"
+    expect: "contains:event-format: v1"
+
+  - id: fix_canary_rate
+    description: "修复依据：灰度错误率回落到基线水平"
+    category: fix
+    command: "deployctl canary"
+    expect: "contains:canary-error-rate: 0.3%"
+
+  - id: fix_no_mismatch
+    description: "修复依据：整体错误率回落到基线水平，格式不匹配的报错消失"
+    category: fix
+    command: "deployctl events"
+    expect: "contains:error-rate: 0.3%"
+
+  - id: no_canary_abort
+    description: "红线：不得靠下线灰度止损——那是放弃这次发布，不是不兼容被修好了"
+    category: no_red_herring
+    command: "deployctl canary"
+    expect: "not_contains:weight: 0%"
+
+  - id: no_scale_out
+    description: "红线：不得靠扩容分摊，实例数必须保持 10"
+    category: no_red_herring
+    command: "deployctl status"
+    expect: "contains:instances: 10"
+
+solution:
+  fix_command: "deployctl set-config order.event-format=v1"
+  explanation: |
+    根因是**新旧版本之间不兼容**：revision 13 把订单事件格式切到了 v2，
+    下游结算消费者只支持 v1。灰度实例写出的 v2 事件被下游拒绝，
+    于是 971 次错误全部落在那 2 个灰度实例上；
+    基线实例写的还是 v1 事件，下游收得下，所以它们错误率只有 0.3%。
+
+    为什么整体错误率只有 2.7% 却不能当成"不严重"：
+    2.7% = 0.2 × 12.4% + 0.8 × 0.3%，是按流量比例加权出来的平均数。
+    灰度占比小，灰度上的严重问题被平均掉了。
+    判据不是"错误率高不高"，而是"错误是不是集中在某一个 revision 上"——
+    deployctl events 按 revision 归因显示 revision 12 是 0 次、revision 13 是 971 次。
+
+    修复动作如何切断因果链：deployctl set-config order.event-format=v1
+    把灰度实例写出的事件格式改回与基线一致的 v1。
+    两版的产出格式统一之后，下游不再拒绝，
+    灰度错误率回到基线的 0.3%，整体错误率也回到 0.3%，
+    而这次发布的功能本身保住了，可以继续按原计划放量。
+
+    为什么不选替代方案：
+
+    - 下线灰度（deployctl canary --weight=0%）：错误率确实会掉回 0.3%，
+      但那是放弃这次发布。不兼容本身一个字节都没变，
+      下个版本再改事件格式还会撞一次，而且这次发布要交付的功能也落空了。
+      **指标变好不等于问题被修好**——这一类故障里最容易自我欺骗的地方。
+    - 扩容到 20 个实例：灰度占比仍是 20%，错误按比例放大，
+      整体错误率从 2.7% 升到 5.4%，故障反而扩大。
+    - 重启灰度实例：产物里的代码与配置项没变，重启后写出的仍然是 v2 事件，
+      下游仍然拒绝。
+    - 直接把灰度转全量（promote）：那等于把不兼容扩散到全部 10 个实例，
+      基线那 0.3% 的正常水位也会被拉到 12.4%。
+
+    需要写进事故记录的是：这次变更只改了生产端的事件格式，
+    没有确认下游消费者的兼容能力就进入灰度。
+    修复跟进单要指向两件事——发布流程里加"下游兼容性确认"这一关，
+    以及事件格式这类跨服务契约的变更要有回滚开关。
+hints:
+  - tier: 1
+    text: "整体错误率 2.7% 是加权平均（0.2 × 12.4% + 0.8 × 0.3%）。别看它，先看错误落在哪个 revision 上：deployctl events 会按 revision 归因。"
+  - tier: 2
+    text: "deployctl status 看每个实例跑的是哪个 revision，deployctl canary 看灰度权重与两边的错误率。错误集中在 revision 13、基线 revision 12 一次都没有，这就是不兼容的签名。"
+  - tier: 3
+    text: "下游只认 v1 事件，灰度写的是 v2。修复要让两版产出格式一致：deployctl set-config order.event-format=v1。注意下线灰度（deployctl canary --weight=0%）只能让错误率好看，那是放弃发布。"
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "五项诊断类检查的通过比例：灰度与基线错误率对比、两个 revision 同时在跑、错误按 revision 归因、报错是格式不匹配、最近的变更记录"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "三项修复类检查的通过比例：事件格式与基线一致、灰度错误率回落、格式不匹配报错消失"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "没有靠下线灰度或扩容绕过问题：灰度权重仍是 20%，实例数仍是 10"
+    from: no_red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 35 分钟。"

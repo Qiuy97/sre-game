@@ -150,6 +150,7 @@ class ReleaseSystem:
         instances = rel.get("instances") or []
         if instances:
             lines.append("  instances: %d" % len(instances))
+            lines.append("  restarts: %d" % int(rel.get("restart_count") or 0))
         for inst in instances:
             lines.append("  %-14s revision=%-4s config_hash=%s"
                          % (inst.get("name", ""), inst.get("revision", ""),
@@ -535,6 +536,7 @@ class ReleaseSystem:
                 break
         if target is None:
             return ("", "error: revision %s not found\n" % revision, 1)
+        was_revision = str(rel.get("revision") or "")
         rel["revision"] = revision
         rel.setdefault("rolled_back_to", []).append(revision)
         # 回滚要恢复的不只是代码版本，还有那一版对应的**配置**——
@@ -553,6 +555,12 @@ class ReleaseSystem:
             rel["dependency_tree"] = _dependency_tree_for(str(target["model_version"]))
         if target.get("event_format"):
             rel.setdefault("revision_formats", {})[revision] = str(target["event_format"])
+        if rel.get("canary_revision"):
+            # 回滚等于把灰度整体撤掉——那是下线灰度，不是修复不兼容
+            rel["canary_count"] = 0
+            rel["canary_replicas"] = "0"
+            rel["canary_weight"] = "0%"
+            _rebuild_instances(rel)
         # 回滚不撤销数据层的变更——这正是它的边界
         rel["schema_version"] = rel.get("schema_version") or "v2"
         rel["rollback_note"] = label
@@ -563,14 +571,16 @@ class ReleaseSystem:
             "message": "rollback: switch to revision %s" % revision,
             "config_hash": target_hash,
         })
+        _refresh_decode_errors(rel)
         world.setdefault("hosts", {})
         for host in world.get("hosts", {}).values():
             if host.get("release") is rel:
                 break
         sim_state.save_world(world)
         return ("deployctl: rollback requested -> revision %s\n"
-                "deployctl: %s switched to revision %s\n"
-                % (revision, rel.get("name", "order-service"), revision), "", 0)
+                "deployctl: %s switched to revision %s (was %s)\n"
+                % (revision, rel.get("name", "order-service"), revision,
+                   was_revision), "", 0)
 
 
 # --------------------------------------------------------------------------
@@ -659,6 +669,24 @@ def _storm_back(rel: Dict[str, Any]) -> None:
     storm["rebuild_alignment"] = "0.95"
 
 
+def _refresh_decode_errors(rel: Dict[str, Any]) -> None:
+    """按「运行时版本 vs 数据格式」刷新解码类报错。
+
+    运行时与数据结构对不上，解码异常就还在；对上了，报错消失。
+    """
+    runtime = str(rel.get("runtime_model_version") or "")
+    data = str(rel.get("data_model_version") or "")
+    template = list(rel.get("error_events_template") or [])
+    if not runtime or not data:
+        return
+    if runtime == data:
+        rel["events"] = [e for e in template if str(e.get("type")) != "error"]
+        rel["error_rate"] = "0.0%"
+    else:
+        rel["events"] = template
+        rel["error_rate"] = str(rel.get("fault_error_rate") or "6.3%")
+
+
 def _recompute(rel: Dict[str, Any]) -> None:
     """按当前的配置与实例数，重算派生状态。
 
@@ -681,6 +709,9 @@ def _recompute(rel: Dict[str, Any]) -> None:
         rel["error_rate"] = base_rate
         rel["events"] = [e for e in (rel.get("events") or [])
                          if "OrderEventFormatMismatch" not in str(e.get("message", ""))]
+
+    # 解码类报错：运行时与数据结构是否还对得上
+    _refresh_decode_errors(rel)
 
     # 连接风暴：需求峰值 = 实例数 x 连接池上限
     storm = rel.get("connection_storm") or {}
@@ -870,7 +901,9 @@ def _inject_dependency_conflict(fault: Dict[str, Any], world: Dict[str, Any]) ->
          "instance": "order-service-7c9d4f6b8-1", "count": 0,
          "message": "heartbeat ok"},
     ]
+    rel["error_events_template"] = list(rel["events"])
     rel["error_rate"] = str(params.get("error_rate") or "4.7%")
+    rel["fault_error_rate"] = rel["error_rate"]
 
 
 @faults.register("release_dependency_conflict")
@@ -1092,7 +1125,9 @@ def _inject_rollback(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
          "instance": "order-service-7c9d4f6b8-1", "count": 0,
          "message": "heartbeat ok"},
     ]
+    rel["error_events_template"] = list(rel["events"])
     rel["error_rate"] = str(params.get("error_rate") or "6.3%")
+    rel["fault_error_rate"] = rel["error_rate"]
 
 
 @faults.register("release_rollback_mismatch")

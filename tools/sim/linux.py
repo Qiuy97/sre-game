@@ -1570,7 +1570,7 @@ def _inject_memory_leak(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     host["swap_used_mb"] = int(params.get("swap_used_mb") or 3100)
     host["mem_leak_pid"] = str(params.get("leak_pid") or 5512)
     host["kernel_errors"] = list(params.get("kernel_errors") or [
-        "[Tue Dec  8 03:19:58 2026] EDAC MC0: Giving out device to module dax_pmem.0",
+        "[Tue Dec  8 03:19:58 2026] Memory cgroup out of memory: Killed process 5512 (java) total-vm:25165824kB, anon-rss:11468800kB, file-rss:524288kB, shmem:0kB",
         "[Tue Dec  8 03:22:38 2026] Out of memory: Killed process 5512 (java) total-vm:25165824kB, anon-rss:11468800kB, file-rss:524288kB, shmem:0kB",
         "[Tue Dec  8 03:22:41 2026] memory: usage 15859712kB, limit 16384000kB, free 196608kB",
     ])
