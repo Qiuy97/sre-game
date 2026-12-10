@@ -149,6 +149,8 @@ class MySQLSystem:
                     "+--------------------+\n"), "", 0
         if upper.startswith("KILL"):
             return self._kill(inst, world, sql), "", 0
+        if upper.startswith("FLUSH"):
+            return self._flush(inst, world, sql), "", 0
         if upper.startswith("SET"):
             return ("Query OK, 0 rows affected (0.00 sec)\n", "", 0)
         return ("ERROR 1064 (42000): You have an error in your SQL syntax\n", "", 1)
@@ -194,14 +196,14 @@ class MySQLSystem:
             ("Innodb_row_lock_time", metrics.get("innodb_row_lock_time", "91204")),
             ("Created_tmp_disk_tables", metrics.get("created_tmp_disk_tables", "22014")),
             ("Seconds_Behind_Master", metrics.get("seconds_behind_master", "0")),
+            ("Active_transactions", metrics.get("active_transactions", "2")),
+            ("Com_kill", metrics.get("com_kill", "0")),
+            ("Com_kill_query", metrics.get("com_kill_query", "0")),
+            ("Com_flush", metrics.get("com_flush", "0")),
         ]
-        lines = ["+--------------------------+---------------+",
-                 "| Variable_name            | Value         |",
-                 "+--------------------------+---------------+"]
-        for name, value in pairs:
-            lines.append("| %-24s | %-13s |" % (name, value))
-        lines.append("+--------------------------+---------------+")
-        return "\n".join(lines)
+        # 真实的 SHOW GLOBAL STATUS 就是 key:value 的形式（不带 LIKE 时）。
+        # 这里保持一致，断言才能写成 "contains:变量名:值" 这种可读的形式。
+        return "\n".join("%s:%s" % (name, value) for name, value in pairs)
 
     def _variables(self, inst: Dict[str, Any]) -> str:
         metrics = inst.get("metrics") or {}
@@ -214,13 +216,8 @@ class MySQLSystem:
             ("autocommit", metrics.get("autocommit", "ON")),
             ("transaction_isolation", metrics.get("transaction_isolation", "REPEATABLE-READ")),
         ]
-        lines = ["+--------------------------+------------------+",
-                 "| Variable_name            | Value           |",
-                 "+--------------------------+------------------+"]
-        for name, value in pairs:
-            lines.append("| %-24s | %-16s |" % (name, value))
-        lines.append("+--------------------------+------------------+")
-        return "\n".join(lines)
+        # 真实的 SHOW VARIABLES 也是 key:value 的形式。
+        return "\n".join("%s:%s" % (name, value) for name, value in pairs)
 
     def _innodb_status(self, inst: Dict[str, Any]) -> Tuple[str, str, int]:
         detail = inst.get("detail") or {}
@@ -251,7 +248,7 @@ class MySQLSystem:
                  ""]
         if detail.get("innodb_tail"):
             lines.append(detail["innodb_tail"])
-        return "\n".join(lines), "", 0
+        return "\n".join(lines)
 
     def _replica_status(self, inst: Dict[str, Any]) -> Tuple[str, str, int]:
         metrics = inst.get("metrics") or {}
@@ -292,21 +289,55 @@ class MySQLSystem:
                 "+----+\n"), "", 0
 
     def _kill(self, inst: Dict[str, Any], world: Dict[str, Any], sql: str) -> str:
-        """KILL 一个连接。
+        """KILL 与 KILL QUERY 是两件不同的事。
 
-        杀掉那个持锁的长事务，锁就释放了——这正是"长事务持锁"
-        这一类故障的修复动作。
+        KILL <id>         断开连接，事务回滚，**锁被释放**。
+        KILL QUERY <id>   只取消当前语句，**事务还开着，锁还在**。
+
+        真实事故里分不清这两者的代价很大：只取消语句看起来"不报错了"，
+        但事务没提交、锁没释放，下一个查询照样等。
         """
+        detail = inst.setdefault("detail", {})
+        metrics = inst.setdefault("metrics", {})
+        only_query = " query " in (" " + sql.lower() + " ")
         digits = "".join(ch for ch in sql if ch.isdigit())
-        detail = inst.get("detail") or {}
         rows = list(detail.get("processlist") or [])
         for row in rows:
             if str(row.get("id")) == digits:
-                detail.setdefault("killed", []).append(row.get("id"))
+                if only_query:
+                    detail.setdefault("killed_queries", []).append(row.get("id"))
+                    row["state"] = "Query terminated"
+                    row["info"] = None
+                    metrics["com_kill_query"] = str(
+                        int(metrics.get("com_kill_query") or 0) + 1)
+                else:
+                    detail.setdefault("killed", []).append(row.get("id"))
+                    detail["processlist"] = [r for r in rows
+                                            if str(r.get("id")) != digits]
+                    metrics["com_kill"] = str(
+                        int(metrics.get("com_kill") or 0) + 1)
+                    metrics["active_transactions"] = "1"
+                    metrics["innodb_row_lock_waits"] = "0"
+                    metrics["innodb_row_lock_time"] = "0"
                 inst["detail"] = detail
+                inst["metrics"] = metrics
                 sim_state.save_world(world)
                 return ""
         return "ERROR 1094 (HY000): Unknown thread id: %s\n" % digits
+
+    def _flush(self, inst: Dict[str, Any], world: Dict[str, Any], sql: str) -> str:
+        """FLUSH TABLES：刷新表缓存。
+
+        它**不释放行锁**——这是这一关最容易踩的坑：
+        重得像在"解决"问题，实际上什么都没变。
+        """
+        detail = inst.setdefault("detail", {})
+        metrics = inst.setdefault("metrics", {})
+        metrics["com_flush"] = str(int(metrics.get("com_flush") or 0) + 1)
+        inst["detail"] = detail
+        inst["metrics"] = metrics
+        sim_state.save_world(world)
+        return ""
 
 
 # --------------------------------------------------------------------------

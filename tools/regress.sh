@@ -187,6 +187,13 @@ run_level L20 \
   'curl -s http://127.0.0.1:8080/health' \
   'systemctl restart order-service'
 
+run_level L34 \
+  "mysql -e 'SHOW FULL PROCESSLIST'" \
+  "mysql -e 'SHOW ENGINE INNODB STATUS'" \
+  "mysql -e 'SHOW GLOBAL STATUS'" \
+  "mysql -e 'SHOW VARIABLES'" \
+  "mysql -e 'KILL 4188'"
+
 echo "----------------------------------------------------------------"
 printf '通过 %d 关，失败 %d 关\n' "$pass" "$fail"
 [ "$fail" -eq 0 ] || exit 1

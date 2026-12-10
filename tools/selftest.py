@@ -1496,6 +1496,62 @@ def _is_json(text: str) -> bool:
 # 入口
 # --------------------------------------------------------------------------
 
+def test_sim_systems_registered(t: TestRunner) -> None:
+    """所有技术栈模拟器都要注册成功。
+
+    这一条守的是"某个技术栈悄悄消失"——
+    模拟器模块加载失败时，_load_systems 会容错跳过，
+    游戏照常跑照常发分，只是那个栈的命令全都不对了。
+    这种问题没有断言就发现不了，所以这里显式守住。
+    """
+    T.section("多技术栈模拟器")
+    try:
+        import sim
+        sim._load_systems()
+    except Exception as exc:
+        t.check("sim 包可导入", False, "%s" % exc)
+        return
+    registered = set(sim.SYSTEMS.keys())
+    for name in sim.EXPECTED_SYSTEMS:
+        t.check("技术栈 %s 已注册" % name, name in registered,
+                "已注册的有：%s" % "、".join(sorted(registered)))
+    types = sim.known_fault_types()
+    t.check("已注册至少 %d 种故障类型" % len(sim.EXPECTED_SYSTEMS),
+            len(types) >= len(sim.EXPECTED_SYSTEMS),
+            "实际 %d 种" % len(types))
+
+
+def test_same_command_quote_aware(t: TestRunner) -> None:
+    """命令等价判断必须尊重引号。
+
+    非 k8s 关卡的命令大量带引号包裹的 SQL。
+    如果切分时忽略引号，同一条 SQL 的单引号写法与双引号写法
+    会被判成两条不同的命令，诊断类检查回看历史就找不到证据，
+    直接丢掉诊断分。
+    """
+    T.section("命令等价判断")
+    cases = [
+        ("单引号与双引号等价",
+         'mysql -e "SHOW FULL PROCESSLIST"',
+         "mysql -e 'SHOW FULL PROCESSLIST'", True),
+        ("带空格的 SQL 等价",
+         'mysql -e "select count(*) from orders"',
+         "mysql -e 'select count(*) from orders'", True),
+        ("参数顺序不同也算等价",
+         "kubectl get pods -n ecommerce-prod",
+         "kubectl get -n ecommerce-prod pods", True),
+        ("jsonpath 引号写法不同也算等价",
+         "kubectl get pod -o jsonpath='{.items[*].metadata.name}'",
+         "kubectl get pod -o jsonpath={.items[*].metadata.name}", True),
+        ("确实不同的命令不能判成等价",
+         "mysql -e 'SHOW GLOBAL STATUS'",
+         "mysql -e 'SHOW VARIABLES'", False),
+    ]
+    for name, a, b, expect in cases:
+        t.check(name, game._same_command(a, b) == expect,
+                "实际=%s 期望=%s" % (game._same_command(a, b), expect))
+
+
 def main() -> int:
     """运行全部自检。"""
     print("=" * 64)
@@ -1530,6 +1586,8 @@ def main() -> int:
             ("命令安全策略", test_unsafe_command_guard),
             ("game CLI", test_game_cli),
             ("check 的状态复用", test_check_state_reuse),
+            ("多技术栈模拟器", test_sim_systems_registered),
+            ("命令等价判断", test_same_command_quote_aware),
         ]
         for name, fn in stages:
             try:

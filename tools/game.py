@@ -243,14 +243,22 @@ class ClusterRunner:
 
 
 def _same_command(a: str, b: str) -> bool:
-    """判断两条 kubectl 命令是否等价（忽略参数顺序与引号写法差异）。
+    """判断两条命令是否等价（忽略参数顺序与引号写法差异）。
 
     玩家手敲的命令常常与关卡里写的检查命令在引号上不同
     （比如 jsonpath={...} 与 jsonpath='{...}'），这两者语义完全一致，
     不应该因为引号差异就判定为"没做过这条观察"。
+
+    **切分必须用 _split_command（尊重引号），不能用朴素的 split()**。
+    朴素切分会把 ``mysql -e 'SHOW FULL PROCESSLIST'`` 切成
+    ``['mysql', '-e', "'SHOW", 'FULL', "PROCESSLIST'"]``——
+    引号里的空格被当成了参数分隔符。于是同一条 SQL，
+    单引号写法和双引号写法会被判成"两条不同的命令"，
+    诊断类检查的回看历史就找不到证据，直接丢掉 40 分的诊断分。
+    这不是理论问题：非 k8s 关卡的命令大量带引号包裹的 SQL。
     """
     def norm(text: str) -> str:
-        parts = text.split()
+        parts = _split_command(text)
         # 去掉 kubectl 前缀，统一参数顺序
         if parts and parts[0] == "kubectl":
             parts = parts[1:]

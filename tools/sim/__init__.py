@@ -86,6 +86,11 @@ def _load_systems() -> None:
 
     导入是**逐个容错**的：某个技术栈的模块有问题，
     不该让其它技术栈和整个游戏一起挂掉。
+
+    但**不能静默**——技术栈悄悄消失是最难查的一类问题：
+    游戏照常跑、照常发分，只是那个栈的命令全部落到别的模拟器上，
+    或者直接"不支持的命令"。所以这里必须打一条 stderr 警告，
+    并由 selftest 断言"该注册的栈都注册上了"。
     """
     if SYSTEMS:
         return
@@ -95,28 +100,48 @@ def _load_systems() -> None:
                               ("mysql", "MySQLSystem"),
                               ("redis", "RedisSystem"),
                               ("kafka", "KafkaSystem"),
-                              ("jvm", "JVMSystem")):
+                              ("jvm", "JVMSystem"),
+                              ("release", "ReleaseSystem")):
         try:
             mod = importlib.import_module("." + modname, __package__)
-        except Exception:  # pragma: no cover - 单个技术栈坏了不该拖垮全局
+        except Exception as exc:  # pragma: no cover - 单个技术栈坏了不该拖垮全局
+            sys.stderr.write(
+                "[sim] 警告：技术栈 %s 加载失败（%s: %s），"
+                "该栈的命令将无法执行\n"
+                % (modname, type(exc).__name__, exc))
             continue
         cls = getattr(mod, cls_name, None)
-        if cls is not None:
-            register(cls())
+        if cls is None:
+            sys.stderr.write("[sim] 警告：%s 里找不到 %s\n" % (modname, cls_name))
+            continue
+        register(cls())
 
 
 def route(argv: List[str]) -> Optional[Tuple[str, str, int]]:
     """把一条命令路由到对应的技术栈。
 
     返回 None 表示"没有技术栈管这条命令"，调用方应该走 k8s 那条路。
+
+    **本关声明的技术栈有优先权**。
+    有些命令是多个技术栈都关心的（curl、cat、grep……），
+    如果按注册顺序"谁先匹配上算谁的"，
+    就会出现"写的是网络关卡，结果命令跑到了 Linux 模拟器上"的怪事。
+    所以先按关卡自己声明的 stack 试一遍，再回落到其它技术栈。
     """
     if not argv:
         return None
     _load_systems()
+    from . import state
+    world = state.load_world()
+    stack = str(world.get("stack") or "")
+    ordered: List[SimSystem] = []
+    if stack in SYSTEMS:
+        ordered.append(SYSTEMS[stack])
     for system in SYSTEMS.values():
+        if system not in ordered:
+            ordered.append(system)
+    for system in ordered:
         if system.matches(argv):
-            from . import state
-            world = state.load_world()
             return system.handle(argv, world)
     return None
 
@@ -130,6 +155,11 @@ def known_fault_types() -> set:
     _load_systems()
     from . import faults
     return set(faults.RESOLVERS) | set(faults.INJECTORS)
+
+
+# 全部技术栈都应当注册成功。
+# selftest 用它来守住"某个栈悄悄消失"这种问题。
+EXPECTED_SYSTEMS = ("linux", "net", "mysql", "redis", "kafka", "jvm", "release")
 
 
 def stack_of(level: Any) -> str:
