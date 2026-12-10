@@ -2,6 +2,7 @@ meta:
   version: 1
   updated: '2026-12-10'
   group_order:
+    - 零基础入门
     - 核心思维
     - 对象模型
     - 生命周期与状态
@@ -3272,3 +3273,311 @@ topics:
 
 
       如果分布也正常，那就是「指标测不到的地方」——比如连接池耗尽时数据库连接数反而很低，堆很空但进程内存涨。这类只能靠因果推理定位：先想清楚如果真是某个原因，应该看到什么现象，再去验证那个现象。'
+- id: zero-why-kubernetes
+  group: 零基础入门
+  title: Kubernetes 解决什么问题：从一台机器到一群机器
+  levels: []
+  what: 在一台机器上跑一个进程，不需要 Kubernetes：进程崩了手动拉起，流量大了换台更大的机器。问题出现在服务变成几十个、机器变成几十台之后：某个进程半夜崩了谁拉起，新服务该放在哪台机器，扩容时新实例怎么被流量找到，发布时怎么保证不断服务。这四件事人工做就会出错且不可持续。Kubernetes
+    把它们变成控制器的循环工作：你声明期望状态（几个副本、什么镜像、多少资源），控制器持续比对实际状态并修正。它不是更大的 docker，而是一套把运维动作自动化的决策系统。
+  why: 理解这一层才能理解后面所有对象的存在理由：Deployment 是为了自动维持副本数，Service 是为了让流量不依赖会变的 Pod IP，探针是为了让集群自己判断健康。每个对象都对应一类原本要人盯着做的事。跳过这一层直接背对象，会把
+    Kubernetes 学成一堆名词。
+  failure_signs:
+  - 把 Kubernetes 当成远程 docker 用，手动删 Pod 期望它消失
+  - 服务崩了先怪集群，而不是先看期望状态与实际状态的差
+  - 认为扩容是加机器，而不是改副本数声明
+  diagnostics:
+  - kubectl get deployments -n <ns>：看 DESIRED 与 READY 两列的差，差值就是控制器正在补的量
+  - kubectl get pods -n <ns>：看每个 Pod 是否属于某个控制器（NAME 带随机后缀）
+  - kubectl describe pod <pod> -n <ns>：Controlled By 一行写明谁在管这个 Pod
+  interview:
+  - question: Kubernetes 和 docker 的关系是什么？
+    answer: docker 负责在一台机器上把容器跑起来，Kubernetes 负责在一群机器上决定跑什么、跑几份、崩了怎么办。Kubernetes 不替代容器运行时，它通过节点上的 kubelet
+      调用运行时；它替代的是人做的调度、自愈、扩缩与发现决策。所以单机开发用 docker 足够，多服务多机器的生产环境才需要 Kubernetes 这一层。
+- id: zero-container-image
+  group: 零基础入门
+  title: 容器与镜像：被隔离的进程和只读模板
+  levels:
+  - L10
+  what: 容器不是虚拟机。它是宿主机上的一个普通进程，加上两样东西：namespace 让它只看见自己的进程表、网络与挂载，cgroup 给它设定 CPU 与内存的用量上限。内核还是宿主机那一个内核。镜像是这个进程启动所需的只读模板：文件系统内容加启动命令。容器启动时在镜像之上叠一层可写层，容器删除时可写层一起消失，镜像不变。这就是为什么容器里写的文件重启就没了，也是为什么配置不该打进镜像。
+  why: 镜像只读加可写层分离，换来可重复：同一镜像在任何机器上启动得到同样的文件系统，「在我机器上是好的」这类差异被镜像消掉。代价是持久数据必须放卷，配置必须外置，否则每次重建容器都回到模板状态。后面
+    ConfigMap 与 PVC 的存在理由都在这里。
+  failure_signs:
+  - 容器重启后里面写的文件消失，以为是故障
+  - 把配置写进镜像，改配置要重新构建发布
+  - 容器内存超限被杀，以为是应用 bug（实际是 cgroup 上限）
+  diagnostics:
+  - kubectl describe pod <pod> -n <ns>：Image 行确认跑的是哪个镜像哪个 tag
+  - kubectl get pod <pod> -n <ns> -o yaml：containerStatuses 的 imageID 确认实际拉到的镜像
+  - kubectl describe pod <pod> -n <ns>：Last State 的 Reason 与 Exit Code 区分应用崩溃与被杀
+  interview:
+  - question: 容器和虚拟机的区别是什么？
+    answer: 虚拟机虚拟出一整套硬件并跑独立内核，隔离强但启动慢、开销大；容器共享宿主机内核，只隔离进程的视野与资源配额，启动是进程级速度。因此容器适合密集部署同一内核上的服务，需要不同内核或强隔离时才用虚拟机。容器被
+      cgroup 限内存时进程会被内核直接 SIGKILL，退出码 137，这一点与虚拟机里应用自己 OOM 不同。
+- id: zero-cluster-anatomy
+  group: 零基础入门
+  title: 集群的组成：谁决策，谁执行
+  levels: []
+  what: 集群分两半。控制平面负责决策：API server 是所有读写的唯一入口，kubectl 的每条命令都到它；etcd 是唯一存状态的地方，集群记得的一切都在这；scheduler 决定新
+    Pod 放哪个节点；controller-manager 跑各种控制器做期望与实际的比对修正。节点负责执行：kubelet 接受指令并在本机管理 Pod，容器运行时真正起容器，kube-proxy
+    维护 Service 的转发规则。「集群」不是一台大机器，是这组分工的进程集合。
+  why: 知道分工才能知道故障该问谁：Pod 起不来问节点上的 kubelet 与运行时（事件里是 FailedScheduling 还是 FailedCreate），声明改了没生效问控制器，查不到对象问
+    API server 与 namespace。所有排查命令最终都是在读 etcd 里的状态或节点上的事实，理解这条链就不会把命令当咒语背。
+  failure_signs:
+  - kubectl 报 connection refused，以为是 Pod 故障（实际是 API server 不可达）
+  - 对象查不到就以为没创建，实际是 namespace 不对
+  - Pod Pending 就重启集群，实际是 scheduler 没找到满足条件的节点
+  diagnostics:
+  - kubectl get nodes：节点 Ready 与否决定执行侧是否可用
+  - kubectl get events -n <ns> --sort-by=.lastTimestamp：事件来源区分调度侧与节点侧
+  - kubectl describe pod <pod> -n <ns>：Events 段的 from 字段写明是哪个组件报的
+  interview:
+  - question: kubectl 一条命令背后经过哪些组件？
+    answer: kubectl 把请求发给 API server，API server 认证鉴权后把对象写进 etcd（写操作）或从 etcd 读（读操作）。控制器监听到对象变化后计算差异并执行，比如
+      Deployment 控制器派生 ReplicaSet、ReplicaSet 控制器创建 Pod 对象；scheduler 给无节点的 Pod 绑定节点；目标节点的 kubelet 监听到属于自己的
+      Pod 后调用容器运行时起容器，并把状态回报 API server。所以 kubectl get 看到的是 etcd 里的声明与回报状态，不是节点上的实时进程表。
+- id: zero-spec-status
+  group: 零基础入门
+  title: 每个对象的两半：spec 是期望，status 是事实
+  levels:
+  - L03
+  - L11
+  what: 任何 Kubernetes 对象的 YAML 都有两段核心：spec 写你期望的样子，status 写集群观察到的样子。spec 由你或控制器写入，status 由控制器与 kubelet
+    回报。控制器的工作就是不断缩小两者的差。读任何对象先找这两段：get -o yaml 输出里 spec 与 status 平级；describe 输出是把这两段翻译成人读的字段。「改了没生效」多数时候是改错了段（比如改
+    Deployment 顶层而不是 spec.template），或者差正在收敛还没追上。
+  why: 把期望与事实分开存，是声明式能自愈的前提：控制器不需要信任你的操作历史，只需要每轮比对当前两份状态。这也解释了为什么修复要改成因而不是结果：你把 status 里的现象压下去没有用，下一轮比对还会按
+    spec 的成因重新产生现象。
+  failure_signs:
+  - 改了 Deployment 的 image 却没滚动更新，因为改在顶层而不是 spec.template
+  - 把 status 里的旧现象当成没修好，实际是回报还没刷新
+  - 手动改 Pod 的 label 想影响 Service，下一轮却被控制器改回
+  diagnostics:
+  - kubectl get <kind> <name> -n <ns> -o yaml：对照 spec 与 status 两段找差
+  - kubectl describe deployment <dep> -n <ns>：Replicas 行 desired/updated/ready 的差就是收敛量
+  - kubectl get pod <pod> -n <ns> -o yaml：status.containerStatuses 的 state/waiting/lastState 读事实
+  interview:
+  - question: 为什么 Kubernetes 对象要分 spec 和 status？
+    answer: spec 是期望状态，由声明者写入；status 是观察状态，由控制器与 kubelet 回报。分开存让控制器可以做无记忆的比对修正：每轮只读两份当前状态算差异并执行，不依赖操作历史，因此幂等且能自愈。排查时
+      spec 回答「应该是什么样」，status 回答「现在是什么样」，两者的差就是故障或收敛本身。
+- id: zero-pod
+  group: 零基础入门
+  title: Pod：最小调度单位，为什么不是容器
+  levels:
+  - L01
+  what: Pod 是一组共享网络与存储的容器：同一个 Pod 里的容器共用一个 IP 与端口空间，可以挂同一个卷，被一起调度到同一个节点、一起生死。Kubernetes 调度与管理的单位是 Pod
+    而不是容器，因为有些进程必须同机同网络协作（主进程加日志侧车加代理）。 入门阶段按一个 Pod 一个主容器理解即可。Pod 是一次性的：IP 会变、名字带随机后缀、删除不复活（除非有控制器管它）。所以不要手动管理
+    Pod，也不要依赖 Pod IP。
+  why: 把共命运容器打包成一个调度单位，避免了「两个容器被调度到两台机器」这类协作失败；Pod 一次性则让节点故障与滚动更新可以简单粗暴地换 Pod 而不是修 Pod。这两条决定了上层对象的存在：Deployment
+    管 Pod 的副本与版本，Service 管 Pod 的稳定入口。
+  failure_signs:
+  - 手动 kubectl delete pod 以为服务会停，实际控制器立刻补一个新 Pod
+  - 把 Pod IP 写进配置，Pod 重建后连接失败
+  - 同 Pod 两容器端口冲突，以为镜像 bug（实际共享端口空间）
+  diagnostics:
+  - kubectl get pods -n <ns> -o wide：IP 与 NODE 两列确认 Pod 落在哪、地址是什么
+  - kubectl describe pod <pod> -n <ns>：Controlled By 确认是否有控制器管它
+  - kubectl get pod <pod> -n <ns> -o yaml：spec.containers 数组看 Pod 里有几个容器
+  interview:
+  - question: 为什么 Kubernetes 调度 Pod 而不是容器？
+    answer: 因为协作容器必须同机、同网络命名空间、同生命周期：共享 IP 与端口空间、共享卷、一起调度一起销毁。以容器为单位调度无法保证这些约束。Pod 把这组容器打包成最小单位，调度器只需决定
+      Pod 放哪个节点。代价是 Pod 内容器端口不能冲突，且一个容器崩溃的重启策略会影响整组，所以侧车模式要谨慎设计探针与资源。
+- id: zero-kubectl-reading
+  group: 零基础入门
+  title: 逐字段读 kubectl get pods 的输出
+  levels:
+  - L01
+  - L07
+  what: 输出五列：NAME 是 Pod 名（控制器管的带随机后缀）；READY 是「就绪容器数/总容器数」，0/1 表示容器没通过就绪检查；STATUS 是阶段或等待原因，Running/Pending/Succeeded/Failed
+    是阶段，CrashLoopBackOff/ContainerCreating/ImagePullBackOff 是原因；RESTARTS 是容器重启次数，涨说明容器反复死；AGE 是 Pod 对象存在时长，不是容器运行时长。初学者
+    的观察顺序：先看 READY 与 STATUS 定大类，再看 RESTARTS 区分「起不来」与「起来又死」，最后 describe 看细节。
+  why: 这五列是集群事实的最便宜入口：不读它们就直接 describe 或 logs，会在信息里迷路。STATUS 里阶段与原因混排是刻意的设计：原因比阶段更有判别力，CrashLoopBackOff
+    直接告诉你容器在反复崩溃等待重试，而 Running 只说明容器活着、不代表能服务。把这两层分开读，后面所有判据表才读得懂。
+  failure_signs:
+  - 看到 Running 就认为服务正常，实际 READY 0/1 没有流量
+  - 把 RESTARTS 高当成当前正在崩，实际可能是历史累计
+  - 把 CrashLoopBackOff 当成阶段去查调度，实际要查容器为什么死
+  diagnostics:
+  - kubectl get pods -n <ns>：五列全读，先 READY 后 STATUS 再 RESTARTS
+  - kubectl get pods -n <ns> -o wide：加 IP 与 NODE，跨节点问题才看
+  - kubectl describe pod <pod> -n <ns>：Last State 的 Exit Code 与 Reason 定死因
+  interview:
+  - question: READY 1/1 但服务不可用，可能是什么原因？
+    answer: READY 只表示容器通过了 readiness 探针，不表示业务正确。可能原因包括：Service 的 selector 与 Pod label 不匹配导致没有 endpoints；targetPort
+      指向没人监听的端口；探针路径太宽松（只探 TCP 或根路径）而业务接口已坏；依赖的下游故障但本容器仍就绪。所以 READY 全绿时要查 endpoints 与真实请求，而不是继续看 Pod。
+- id: zero-deployment
+  group: 零基础入门
+  title: Deployment 与副本：谁保证「一直有 N 个在跑」
+  levels:
+  - L01
+  - L11
+  what: Deployment 声明「这个应用要 N 个副本、跑这个版本的 Pod 模板」。它自己不直接管 Pod，而是派生 ReplicaSet，由 ReplicaSet 保证当前版本的 Pod
+    数量等于 N。改镜像或环境变量时改的是 spec.template，Deployment 会新建一个 ReplicaSet 并逐步把旧副本换成新副本，这就是滚动更新。删一个 Pod，ReplicaSet
+    发现少一个就补一个；所以「重启服务」在 Kubernetes 里通常是删 Pod 让控制器重建，而不是登录机器重启进程。
+  why: 三层（Deployment/ReplicaSet/Pod）把版本与数量分开管：ReplicaSet 锁住一个模板版本，Deployment 管版本间的推进与回退。这让回滚有明确边界（回到旧
+    ReplicaSet），也让「改了配置没生效」有明确查点（改的是不是 spec.template）。入门阶段记住：应用的一切变更都进 spec.template，其它段的修改不会触发滚动。
+  failure_signs:
+  - 改 Deployment 顶层 image 字段不生效，滚动更新没触发
+  - 删 Pod 以为能停服务，实际被立刻补回
+  - 滚动卡住就全删 Pod，实际是新模板本身起不来
+  diagnostics:
+  - kubectl get deployment <dep> -n <ns>：READY/UP-TO-DATE/AVAILABLE 三列看推进
+  - kubectl get rs -n <ns>：两个 ReplicaSet 的 DESIRED 分布看滚动进度
+  - kubectl describe deployment <dep> -n <ns>：Conditions 与 Events 看推进被什么挡住
+  interview:
+  - question: Deployment、ReplicaSet、Pod 三者关系是什么？
+    answer: Deployment 管版本与推进策略，ReplicaSet 管某个模板版本的副本数量，Pod 是实际运行单位。Deployment 通过创建与缩放 ReplicaSet 实现滚动更新与回滚，ReplicaSet
+      通过创建与删除 Pod 维持数量。因此查副本数问题看 ReplicaSet，查版本推进问题看 Deployment，查容器死因看 Pod。
+- id: zero-service-labels
+  group: 零基础入门
+  title: Service 与标签：流量怎么稳定找到会变的 Pod
+  levels:
+  - L03
+  - L12
+  what: Pod IP 会变，所以调用方不能写死 Pod IP。Service 提供一个稳定的虚拟 IP 与 DNS 名，背后靠 selector 匹配 Pod 的 label：label 是 Pod
+    上的键值标签，selector 是精确字符串匹配，匹配上且就绪的 Pod 进入这个 Service 的 endpoints 列表，转发规则只发给 endpoints 里的地址。于是「Service
+    存在」不等于「有后端」：selector 写错一个字符，endpoints 就是空的，所有请求失败而 Pod 全绿。
+  why: 用标签匹配而不是固定名单，让 Pod 可以随意增删换 IP 而入口不变：新 Pod 带上匹配 label 就自动进 endpoints，旧 Pod 删除就自动出。代价是匹配是无声的：写错 selector
+    不报错，只是没有后端。这就是为什么排查「服务不通」要先 kubectl get endpoints 看有没有地址，而不是先怀疑网络。
+  failure_signs:
+  - Service 建好但请求全失败，endpoints 为空（selector 与 label 不匹配）
+  - Pod 全绿但流量只到部分实例，label 版本不一致
+  - targetPort 写错，endpoints 有地址但端口没人监听
+  diagnostics:
+  - kubectl get endpoints <svc> -n <ns>：ENDPOINTS 列是否为 <none> 或有地址
+  - kubectl get pods -n <ns> --show-labels：对照 Service selector 逐字符比
+  - kubectl describe service <svc> -n <ns>：Selector 与 TargetPort 两行确认匹配与端口
+  interview:
+  - question: Service 的 selector 和 Pod 的 label 是什么关系？
+    answer: label 是 Pod metadata 里的键值对，selector 是 Service 声明的匹配条件，精确匹配键值。匹配且就绪的 Pod 被列入 Service 的 endpoints，kube-proxy
+      据此维护转发。selector 不匹配时 Service 仍存在但 endpoints 为空，表现为集群内全绿而请求全部失败，因此这是静默故障的第一查点。
+- id: zero-namespace
+  group: 零基础入门
+  title: namespace 与命名：对象住在哪个房间
+  levels:
+  - L02
+  what: namespace 是集群内的分组边界：同名对象可以存在于不同 namespace，kubectl 默认只看 default，查别的房间要加 -n。它同时是配额与权限的边界：ResourceQuota
+    按 namespace 限制总量，RBAC 按 namespace 授权。初学者最常撞的墙是「对象明明创建了却 get 不到」：创建时用了 -n ecommerce-prod，查的时候没带，就在
+    default 里找空。集群级对象（Node、PersistentVolume、Namespace 本身）不属于任何 namespace。
+  why: 分组边界让多团队多环境共用一个集群而不互相踩：名字不冲突、配额独立、权限独立。代价是所有命令都要带对房间号，排查时「NotFound」先怀疑 namespace 再怀疑对象不存在，能省大量时间。
+  failure_signs:
+  - kubectl get pods 看不到对象，实际在别的 namespace
+  - 配额报错以为是集群没资源，实际是本 namespace 的 Quota 触顶
+  - 跨 namespace 调用服务写短名解析失败（要写 svc.ns.svc.cluster.local）
+  diagnostics:
+  - kubectl get pods -A：全 namespace 看一眼对象到底在哪
+  - kubectl get resourcequota -n <ns>：USED 与 HARD 两列看配额余量
+  - kubectl get ns：确认房间存在且名字拼写一致
+  interview:
+  - question: namespace 和节点是一回事吗？
+    answer: 不是。namespace 是 API 层面的逻辑分组与配额权限边界，不对应任何机器；节点是物理或虚拟的执行机器。同一个 namespace 的 Pod 可以分布在多个节点，同一个节点也跑多个
+      namespace 的 Pod。配额按 namespace 算，调度按节点算，两者是独立的两层约束。
+- id: zero-configmap-secret
+  group: 零基础入门
+  title: ConfigMap 与 Secret：配置为什么不在镜像里
+  levels:
+  - L05
+  what: 镜像只读且与环境无关，配置必须外置。ConfigMap 存非敏感配置，Secret 存敏感配置（base64 编码，不是加密）。两者都以键值或文件形式存在集群里，Pod 通过 env 注入或
+    volume 挂载消费。两种缺失要分开：对象不存在时 Pod 卡在 ContainerCreating（卷挂不上或 env 来源找不到），容器从未启动；对象存在但 key 不存在时容器启动后读不到配置而崩溃，表现为
+    CrashLoopBackOff。前者查对象，后者查 key 与应用读取逻辑。
+  why: 配置外置让同一镜像跑多环境：改配置不改镜像，发布与配置变更解耦。代价是多了一类故障面：引用关系写错名字或 key，故障表现是启动失败而不是配置错误提示，所以 describe pod 的 Events
+    与 Environment 段是这类故障的第一现场。
+  failure_signs:
+  - Pod ContainerCreating，事件里 configmap not found（对象缺失）
+  - Pod CrashLoopBackOff，日志里配置项为空（key 缺失或名字拼错）
+  - 改 ConfigMap 后 env 注入的 Pod 没变化（env 只在启动时注入，要重建 Pod）
+  diagnostics:
+  - kubectl get configmap -n <ns>：确认对象存在与名字拼写
+  - kubectl get configmap <name> -n <ns> -o yaml：对照 data 里的 key 与 Pod 引用
+  - kubectl describe pod <pod> -n <ns>：Events 与 Environment 段看注入来源与缺失项
+  interview:
+  - question: ConfigMap 改了为什么 Pod 里没变？
+    answer: 取决于消费方式。env 注入在容器启动时一次性读取，之后 ConfigMap 变更不会进已运行的容器，必须重建 Pod；volume 挂载的文件会由 kubelet 周期性同步更新（有延迟），应用还要自己支持重读文件才生效。因此「改配置不生效」先问消费方式，再决定是重建
+      Pod 还是等挂载同步。
+- id: zero-probes
+  group: 零基础入门
+  title: 探针：集群怎么知道「活着」和「能接流量」
+  levels:
+  - L06
+  what: 集群不进去看应用，只靠三种探针问话：liveness 失败就重启容器，readiness 失败就把 Pod 从 Service endpoints 摘掉，startup 给慢启动应用一段保护期避免被
+    liveness 误杀。三者职责不同：liveness 管「死了没」，readiness 管「能不能接流量」，startup 管「起来没」。探针可以是 HTTP 请求、TCP 连接或执行命令，阈值（间隔、超时、失败次数）决定灵敏度。
+  why: 分开两种判断是因为「活着但暂时不能服务」是正常状态（启动中、过载、依赖抖动）：这时该摘流量而不是重启，重启反而丢掉现场并加重负载。liveness 配得太敏感会在高峰期把健康应用杀掉，表现为
+    Exit Code 143（被 SIGTERM）的反复重启，与应用自己崩溃的 Exit Code 1、被内存杀的 137 是三回事。
+  failure_signs:
+  - 高峰期 Pod 反复重启，Exit Code 143（liveness 误杀）
+  - Pod Running 但无流量，readiness 一直失败
+  - 慢启动应用启动途中被 liveness 杀掉，无限循环
+  diagnostics:
+  - kubectl describe pod <pod> -n <ns>：Liveness/Readiness 行看探针配置与阈值
+  - kubectl get events -n <ns>：Unhealthy 事件的 message 写明哪种探针失败与原因
+  - kubectl describe pod <pod> -n <ns>：Last State Exit Code 区分 143/137/1
+  interview:
+  - question: liveness 和 readiness 探针的区别是什么？
+    answer: liveness 失败触发容器重启，用于处理死锁等「进程活着但已坏」的状态；readiness 失败把 Pod 从 Service endpoints 摘除，用于处理「暂时不能接流量」的状态，不重启。配错后果不同：liveness
+      过敏感会误杀健康应用（143 重启），readiness 过宽松会让坏实例继续接流量。慢启动应用另配 startup 探针保护启动期。
+- id: zero-resources
+  group: 零基础入门
+  title: requests 与 limits：调度账本与运行上限
+  levels:
+  - L07
+  - L08
+  what: 每个容器声明两个数：requests 是调度账本，scheduler 按它找「剩余可分配量够」的节点，保证的是底线；limits 是运行上限，内存超 limits 会被内核 OOM kill（Exit
+    Code 137），CPU 超 limits 只被节流不会杀。节点「看起来有空闲」不等于能调度：scheduler 看的是已分配 requests 之和与 allocatable 的差，不是实时使用率。所以「集群
+    CPU 30% 却 Pod Pending」完全可能：requests 账本已经记满了。
+  why: 两本账分开是因为调度要可预测（按声明预留），运行要可限制（按上限 enforcing）。内存与 CPU 的执行差异也来自介质：内存是不可压缩资源，超了只能杀；CPU 是可压缩资源，超了排队即可。理解这两条，OOMKilled
+    与 Pending 这两类最常见故障的判据就清楚了：前者查 limits 与实际用量，后者查 requests 账本与配额。
+  failure_signs:
+  - Pod Pending 而节点空闲，requests 账本或 Quota 触顶
+  - 容器反复 137 重启，limits.memory 低于实际峰值
+  - 接口变慢但不报错，CPU 被 limits 节流
+  diagnostics:
+  - kubectl describe node <node>：Allocated resources 段看 requests 已分配比例
+  - kubectl describe pod <pod> -n <ns>：Limits/Requests 段与 Last State Reason 对照
+  - kubectl get resourcequota -n <ns>：USED/HARD 看命名空间配额余量
+  interview:
+  - question: requests 和 limits 的区别是什么？
+    answer: requests 是调度依据与资源底线，scheduler 按节点 allocatable 减去已分配 requests 之和决定能否放置；limits 是运行时上限，内存超限触发
+      OOM kill（137），CPU 超限被节流。requests 不影响运行时用量上限，limits 不影响调度预留。因此 Pending 查 requests 与配额，OOMKilled 查
+      limits 与实际峰值，两者不能混查。
+- id: zero-yaml-reading
+  group: 零基础入门
+  title: 初学者读 YAML：认四块和缩进就够
+  levels:
+  - L05
+  what: Kubernetes YAML 起步只需认四块：apiVersion 与 kind 说明对象类型，metadata 是名字标签命名空间，spec 是期望状态，status 是观察状态（手写清单不写
+    status）。缩进表示层级，同层对齐；短横线开头是列表项；字符串含冒号或特殊字符要加引号。读故障清单时先找 kind 定对象，再进 spec 找与现象相关的字段：容器问题进 spec.containers（或
+    Deployment 的 spec.template.spec.containers），服务问题进 spec.selector 与 ports。
+  why: YAML 只是声明的载体，判别力在字段语义不在语法。初学者不需要背全字段，需要的是「现象→该看哪个字段」的映射：重启看 containers 的 resources 与探针，无流量看
+    selector 与 ports，起来看 image 与 env 来源。这张映射就是游戏里观察判据表的底层逻辑。
+  failure_signs:
+  - 缩进错一层导致字段挂错父级，apply 报 schema 错
+  - 改 Deployment 改到顶层 spec.containers（不存在），实际在 template 里
+  - 字符串没加引号被解析成数字或布尔，配置值变样
+  diagnostics:
+  - kubectl apply -f <file> --dry-run=server：服务端校验 schema 不真创建
+  - kubectl explain deployment.spec.template.spec.containers：逐层查字段语义
+  - kubectl get <kind> <name> -n <ns> -o yaml：对照线上生效版本与手写清单的差
+  interview:
+  - question: 读一份陌生的 Kubernetes YAML 应该按什么顺序？
+    answer: 先 apiVersion/kind 定对象类型，再 metadata 定名字与 namespace，然后进 spec 按对象类型找核心段：Deployment 看 replicas
+      与 template，Service 看 selector 与 ports，Pod 看 containers。status 段只读不写，用于对照事实。遇到不认识的字段用 kubectl explain
+      逐层查，而不是猜。
+- id: zero-first-look
+  group: 零基础入门
+  title: 初学者的观察顺序：现象、事件、对象、周边
+  levels:
+  - L01
+  what: 排查按四层推进，每层回答一个问题。第一层现象：kubectl get pods 看 READY/STATUS/RESTARTS，定「起不来、起来又死、还是全绿但坏」。第二层事件：kubectl
+    get events 按时间看集群报了什么，reason 是分类、message 才是病因。第三层对象：describe 具体 Pod/Deployment/Service，读探针、资源、环境变量、端口这些成因字段。第四层周边：endpoints、quota、nodes、configmap，查「对象自己没问题但环境不给它条件」。全绿但业务坏时跳过第一二层直接查周边与业务指标，因为容器层没有信号。
+  why: 顺序的意义是先用便宜信息排除大方向，再花贵信息定成因：get 一眼定大类，events 定责任侧，describe 定字段，周边定环境。跳序的代价是在错误方向上读大量输出：没看 events
+    就 logs，会在应用日志里找调度问题的答案。游戏里每关的候选动作与判据表就是按这四层组织的，干扰项则是「跳序」或「层内看错字段」的真实误判。
+  failure_signs:
+  - 没看 events 直接翻日志，在应用日志里找调度失败的答案
+  - 全绿故障仍反复 get pods，实际该查 endpoints 与业务指标
+  - 看到报错关键字就下结论，没对照 message 里的对象名与 namespace
+  diagnostics:
+  - kubectl get pods -n <ns>：第一层定大类
+  - kubectl get events -n <ns> --sort-by=.lastTimestamp：第二层定责任侧与病因
+  - kubectl describe pod <pod> -n <ns> 与 kubectl get endpoints -n <ns>：第三四层定成因与环境
+  interview:
+  - question: 集群全绿但业务报错，排查应该怎么走？
+    answer: 容器层全绿说明 Pod 存活与就绪信号正常，故障在容器层之外：先查 Service 与 endpoints 确认流量路径，再查依赖（数据库、缓存、下游服务）与配置正确性，最后看业务指标与
+      trace 定段。这类故障没有容器层信号，继续看 Pod 状态得不到信息；判据要从业务事实（错误率、重复扣款、超时分布）反推该查哪一层。
