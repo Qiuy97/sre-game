@@ -33,6 +33,7 @@
   </nav>
   <div class="topbar-right">
     <span class="score-chip" id="scoreChip" hidden></span>
+    <button class="ghost-btn" id="btnSound" style="padding:2px 9px;font-size:12px">音效 关</button>
     <button class="ghost-btn" id="btnRestart" hidden>重来本关</button>
   </div>
 </header>
@@ -88,10 +89,15 @@
       <div class="tension" id="tensionBar">
         <span class="sla" id="slaBox">SLA -- 分 · 已用 <b id="slaElapsed">00:00</b></span>
         <span class="sla" id="nsBox">命名空间 ecommerce-prod</span>
+        <span class="sla">声誉 <b id="repChip">100</b></span>
+        <span class="sla" id="comboChip" hidden>连击 <b id="comboVal">0</b></span>
+        <span class="sla" id="stepsLeft">还差 -- 步</span>
         <span class="loss"><span class="lbl">资损累计</span><span class="v" id="lossValue">--</span><span class="cal" id="lossCal"></span></span>
       </div>
+      <div class="event-feed" id="eventFeed"></div>
       <div class="play-grid">
         <div class="play-main">
+          <div class="step-progress"><i id="stepBar"></i></div>
           <div class="task-head">
             <span class="step-badge" id="stepBadge"></span>
             <span class="task-title" id="taskTitle"></span>
@@ -170,6 +176,8 @@
         <p id="lessonBox"></p>
         <h3>已排除方向</h3>
         <div id="redHerringList"></div>
+        <h3 id="runHead" hidden>值班表现</h3>
+        <p id="runReport" hidden></p>
         <div class="signrow" id="signRow"></div>
         <div class="sealbox" id="sealGrade">S</div>
         <div class="sealnote" id="sealNote"></div>

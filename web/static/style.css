@@ -405,3 +405,22 @@ button:disabled { opacity: .5; cursor: not-allowed; }
   .sealbox { animation: none; }
   * { transition-duration: 0ms !important; }
 }
+/* ---------------- 游戏层：代价与手感 ---------------- */
+.event-feed { border-bottom: 1px solid var(--line); background: var(--warn-wash); padding: 6px 16px; font-size: 12px; color: var(--p1); min-height: 0; }
+.event-feed:empty { display: none; }
+.event-feed .ev { padding: 2px 0; border-bottom: 1px dashed var(--line); animation: evIn .24s ease-out; }
+.event-feed .ev:last-child { border-bottom: 0; }
+.event-feed .ev.bad { color: var(--p0); background: var(--p0-wash); }
+@keyframes evIn { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
+.step-progress { height: 2px; background: var(--line); margin-bottom: 12px; }
+.step-progress i { display: block; height: 2px; background: var(--p1-fill); width: 0; transition: width .24s ease-out; }
+#repChip { transition: color .12s; }
+#repChip.hit { animation: flashRed .5s ease-out; }
+@keyframes flashRed { 0% { color: var(--p0); transform: scale(1.25); } 100% { color: inherit; transform: none; } }
+#lossValue.bump { animation: bump .3s ease-out; }
+@keyframes bump { 0% { transform: scale(1.12); } 100% { transform: none; } }
+.choice.is-right { animation: pulseGreen .45s ease-out; }
+@keyframes pulseGreen { 0% { box-shadow: 0 0 0 0 rgba(30,122,74,.45); } 100% { box-shadow: 0 0 0 12px rgba(30,122,74,0); } }
+.choice.is-wrong { animation: shake .3s ease-out; }
+@keyframes shake { 0%,100% { transform: translateX(0); } 25% { transform: translateX(-4px); } 75% { transform: translateX(4px); } }
+#comboChip b { color: var(--ok); }

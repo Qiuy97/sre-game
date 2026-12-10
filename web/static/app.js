@@ -33,6 +33,9 @@ const state = {
   finalLoss: 0,
   finalElapsed: 0,
   lastLevel: '',
+  run: null,
+  sound: false,
+  comboBest: 0,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -288,6 +291,61 @@ function startDutyClock() {
   };
   tick();
   setInterval(tick, 1000);
+}
+
+/* ---------------- 游戏层：代价与手感（判定引擎之外） ---------------- */
+
+let _audio = null;
+function beep(freq, dur, type) {
+  if (!state.sound) return;
+  try {
+    _audio = _audio || new (window.AudioContext || window.webkitAudioContext)();
+    const o = _audio.createOscillator();
+    const g = _audio.createGain();
+    o.type = type || 'sine';
+    o.frequency.value = freq;
+    g.gain.value = 0.06;
+    o.connect(g); g.connect(_audio.destination);
+    o.start();
+    g.gain.exponentialRampToValueAtTime(0.0001, _audio.currentTime + (dur || 0.12));
+    o.stop(_audio.currentTime + (dur || 0.12) + 0.02);
+  } catch (e) { /* 无音频环境忽略 */ }
+}
+
+function repHit(delta, why) {
+  const r = state.run;
+  if (!r) return;
+  r.rep = Math.max(0, r.rep + delta);
+  const chip = $('repChip');
+  chip.textContent = String(r.rep);
+  chip.classList.remove('hit');
+  void chip.offsetWidth;
+  chip.classList.add('hit');
+  pushEvent(why + '：声誉 ' + delta, true);
+  beep(180, 0.16, 'square');
+}
+
+function pushEvent(text, bad) {
+  const feed = $('eventFeed');
+  const line = el('div', 'ev' + (bad ? ' bad' : ''));
+  const d = new Date();
+  line.textContent = pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ' ' + text;
+  feed.appendChild(line);
+  while (feed.children.length > 4) feed.removeChild(feed.firstChild);
+}
+
+function bumpLoss() {
+  const v = $('lossValue');
+  v.classList.remove('bump');
+  void v.offsetWidth;
+  v.classList.add('bump');
+}
+
+function runGrade(rep) {
+  if (rep >= 90) return 'S';
+  if (rep >= 75) return 'A';
+  if (rep >= 60) return 'B';
+  return 'C';
 }
 
 /* ---------------- 屏幕切换 ---------------- */
@@ -583,6 +641,12 @@ function initTension() {
   state.playAccum = 0;
   state.resumeAt = Date.now();
   state.actionLog = [];
+  state.run = { rep: 100, mult: 1, combo: 0, half: false, breached: false, escal: 0 };
+  state.comboBest = 0;
+  $('repChip').textContent = '100';
+  $('comboChip').hidden = true;
+  $('eventFeed').innerHTML = '';
+  $('stepBar').style.width = '0';
   $('tensionBar').classList.remove('stopped');
   $('vignette').style.opacity = '1';
   $('noticeLine').textContent = '';
@@ -660,6 +724,8 @@ function renderStep() {
     box.appendChild(btn);
   }
   $('termMeta').textContent = '第 ' + (s.step_index + 1) + ' / ' + s.total_steps + ' 步';
+  $('stepsLeft').textContent = '还差 ' + (s.total_steps - s.step_index) + ' 步';
+  $('stepBar').style.width = Math.round(s.step_index * 100 / s.total_steps) + '%';
   renderProgress();
   refreshCluster();
 }
@@ -776,6 +842,15 @@ async function doAction(btn, command, cur) {
 
   if (res.correct) {
     btn.classList.add('is-right');
+    if (state.run) {
+      state.run.combo += 1;
+      state.comboBest = Math.max(state.comboBest, state.run.combo);
+      if (state.run.combo >= 2) {
+        $('comboChip').hidden = false;
+        $('comboVal').textContent = String(state.run.combo);
+      }
+    }
+    beep(880, 0.09);
     state.session = res.state;
     if (res.finished) {
       state.finalElapsed = elapsedSec();
@@ -787,6 +862,16 @@ async function doAction(btn, command, cur) {
   } else {
     refreshCluster();
     btn.classList.add('is-wrong');
+    if (state.run) {
+      state.run.combo = 0;
+      $('comboChip').hidden = true;
+      repHit(-8, '误判方向');
+      if (state.lossRate && state.lossRate.perSec > 0) {
+        state.loss += state.lossRate.perSec * 30 * state.run.mult;
+        renderLoss();
+        bumpLoss();
+      }
+    }
     toast(res.message || '这个方向查下去，现场就是这样。');
     setTimeout(() => {
       all.forEach((b) => { b.disabled = false; });
@@ -872,14 +957,22 @@ function appendTerminal(command, out) {
   const body = (out.stdout || '') + (out.stderr || '');
   if (!body.trim()) {
     pre.appendChild(el('div', 'empty', '（无输出）'));
-  } else {
-    for (const line of body.replace(/\n+$/, '').split('\n')) {
-      const d = el('div', out.stderr && line === out.stderr.trim() ? 'err-line' : null);
-      d.textContent = line;
-      pre.appendChild(d);
-    }
+    pre.scrollTop = pre.scrollHeight;
+    return;
   }
-  pre.scrollTop = pre.scrollHeight;
+  const lines = body.replace(/\n+$/, '').split('\n');
+  const nodes = lines.map((line) => {
+    const d = el('div', out.stderr && line === out.stderr.trim() ? 'err-line' : null);
+    d.textContent = line;
+    d.style.opacity = '0';
+    pre.appendChild(d);
+    return d;
+  });
+  const step = Math.max(6, Math.min(18, Math.floor(500 / Math.max(lines.length, 1))));
+  nodes.forEach((d, i) => setTimeout(() => {
+    d.style.opacity = '1';
+    pre.scrollTop = pre.scrollHeight;
+  }, i * step));
 }
 
 async function askHint() {
@@ -888,6 +981,7 @@ async function askHint() {
     $('hintBox').hidden = false;
     $('hintBox').textContent = res.hint || '这一关没有更多提示了。';
     $('btnHint').disabled = true;
+    repHit(-5, '动用提示');
   } catch (err) {
     toast('提示取不到：' + err.message);
   }
@@ -903,8 +997,22 @@ setInterval(() => {
   const limit = (inc.sla_deadline_minutes || 30) * 60;
   $('slaBox').classList.toggle('over', e > limit);
   if (!state.stopped && state.lossRate && state.lossRate.perSec > 0) {
-    state.loss += state.lossRate.perSec;
+    state.loss += state.lossRate.perSec * (state.run ? state.run.mult : 1);
     renderLoss();
+  }
+  const r = state.run;
+  if (r && !state.stopped) {
+    const limit = (inc.sla_deadline_minutes || 30) * 60;
+    if (!r.half && e >= limit * 0.5) {
+      r.half = true; r.mult = 1.5; r.escal += 1;
+      pushEvent('客服工单涌入，升级压力上升：资损速率 ×1.5', false);
+      beep(520, 0.1);
+    }
+    if (!r.breached && e >= limit) {
+      r.breached = true; r.mult = 2; r.escal += 1;
+      repHit(-15, 'SLA 超时，升级技术负责人');
+      pushEvent('资损速率 ×2', true);
+    }
   }
 }, 1000);
 
@@ -997,6 +1105,16 @@ function finishPlay() {
     rh.appendChild(box);
   }
 
+  const run = state.run || { rep: 100, escal: 0 };
+  const rg = runGrade(run.rep);
+  $('runHead').hidden = false;
+  $('runReport').hidden = false;
+  $('runReport').textContent = '声誉终值 ' + run.rep + '（误判与提示扣减、SLA 超时升级扣减）；升级事件 ' +
+    run.escal + ' 次；诊断连击峰值 ' + state.comboBest + '；值班表现评级 ' + rg +
+    '。该评级只反映值班过程代价，与处置评级（引擎按集群状态计分）相互独立。';
+  const entry0 = c.levels[s.level_id];
+  if (entry0) entry0.rep = Math.max(entry0.rep || 0, run.rep);
+
   const sign = $('signRow');
   sign.innerHTML = '';
   sign.appendChild(el('span', null, '处置人签字：' + c.callsign));
@@ -1087,6 +1205,15 @@ $('btnInbox').addEventListener('click', () => {
     renderDuty();
     renderInboxPanel();
   }
+});
+
+try { state.sound = localStorage.getItem('kq-sound') === '1'; } catch (e) { state.sound = false; }
+$('btnSound').textContent = state.sound ? '音效 开' : '音效 关';
+$('btnSound').addEventListener('click', () => {
+  state.sound = !state.sound;
+  $('btnSound').textContent = state.sound ? '音效 开' : '音效 关';
+  try { localStorage.setItem('kq-sound', state.sound ? '1' : '0'); } catch (e) { /* 忽略 */ }
+  if (state.sound) beep(660, 0.08);
 });
 
 $('btnStart').addEventListener('click', () => {
