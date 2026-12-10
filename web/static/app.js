@@ -347,21 +347,51 @@ function explainCommand(cmd) {
     const o = K8S_OBJ[obj.toLowerCase()];
     const name = (parts[3] && !parts[3].startsWith('-')) ? parts[3] : '';
     const ns = (c.match(/-n\s+(\S+)/) || [])[1] || '';
+    const flagPhrases = [];
+    const sel = (c.match(/(?:-l|--selector)[= ](\S+)/) || [])[1];
+    if (sel) flagPhrases.push('按标签 ' + sel + ' 筛选');
+    const out = (c.match(/-o[= ](\S+)/) || [])[1];
+    if (out === 'wide') flagPhrases.push('加宽列（多看 IP 与所在节点）');
+    else if (out === 'yaml') flagPhrases.push('输出完整 YAML（含 spec 与 status）');
+    else if (out && out.startsWith('jsonpath')) flagPhrases.push('只取 jsonpath 指定的字段');
+    else if (out === 'name') flagPhrases.push('只输出对象名字');
+    if (c.includes('--show-labels')) flagPhrases.push('把标签列显示出来');
+    if (c.includes('--previous')) flagPhrases.push('看上一个已死实例');
+    const tail = (c.match(/--tail[= ](\d+)/) || [])[1];
+    if (tail) flagPhrases.push('只看最后 ' + tail + ' 行');
+    if (/(^|\s)-A(\s|$)/.test(c) || c.includes('--all-namespaces')) flagPhrases.push('跨所有命名空间');
+    if (c.includes('--sort-by')) flagPhrases.push('按指定字段排序');
+    if (/(^|\s)-w(\s|$)/.test(c)) flagPhrases.push('持续观察变化');
     if (v) {
       const act = SUB[subkey] || v[0];
-      const name2 = SUB[subkey] ? (parts[4] && !parts[4].startsWith('-') ? parts[4] : '') : name;
-      summary = v[1] + '：' + act + (o ? '，对象是 ' + o : '') + (name2 ? '「' + name2 + '」' : '') +
-        (ns ? '；-n ' + ns + ' 指定命名空间' : '');
+      let name2 = name;
+      let o2 = o;
+      if (SUB[subkey]) {
+        const target = parts[3] || '';
+        if (target.includes('/')) {
+          const kk = target.split('/')[0];
+          o2 = K8S_OBJ[kk.toLowerCase()] || kk;
+          name2 = target.split('/').slice(1).join('/');
+        } else {
+          name2 = target;
+        }
+      }
+      const oUse = SUB[subkey] ? o2 : o;
+      summary = v[1] + '：' + act + (oUse ? '，对象是 ' + oUse : '') + (name2 ? '「' + name2 + '」' : '') +
+        (ns ? '；-n ' + ns + ' 指定命名空间' : '') +
+        (flagPhrases.length ? '；' + flagPhrases.join('；') : '');
       tokens.push([parts[0], '客户端命令'], [SUB[subkey] ? subkey : verb, act + '（' + v[1] + '）']);
-      if (obj) tokens.push([obj, o || '对象类型']);
+      if (obj) tokens.push([obj, oUse || '对象类型']);
       if (name2) tokens.push([name2, '对象名字']);
     } else {
-      summary = 'kubectl 命令：' + verb;
+      summary = 'kubectl 命令：' + verb + (flagPhrases.length ? '；' + flagPhrases.join('；') : '');
       tokens.push([parts[0], '客户端命令'], [verb, '子命令']);
     }
+    if (sel) tokens.push(['-l ' + sel, '按标签筛选（精确匹配）']);
+    if (out) tokens.push(['-o ' + out, '输出格式']);
     for (const m of c.matchAll(/(-{1,2}[a-zA-Z-]+)/g)) {
       const f = K8S_FLAG[m[1]];
-      if (f) tokens.push([m[1], f]);
+      if (f && m[1] !== '-l' && m[1] !== '--selector' && m[1] !== '-o') tokens.push([m[1], f]);
     }
   } else if (parts[0] === 'aliyun') {
     const prod = parts[1] || '';
@@ -377,8 +407,11 @@ function explainCommand(cmd) {
     else if (/^Add/.test(action)) { act = '添加'; }
     else if (/^Remove/.test(action)) { act = '移除'; }
     else if (/^(Start|Stop|Reboot)/.test(action)) { act = '实例电源操作'; }
-    summary = kind + '：' + pname + ' 的 ' + act + ' 操作（' + action + '）';
+    const keyParam = (c.match(/--(SecurityGroupId|InstanceId|DBInstanceId|LoadBalancerId|ScalingGroupId|DiskId|DomainName|VSwitchId|NatGatewayId|AllocationId|ClusterId|NodepoolId)[= ](\S+)/) || []);
+    summary = kind + '：' + pname + ' 的' + act + '操作（' + action + '）' +
+      (keyParam[2] ? '，目标 ' + keyParam[2] : '');
     tokens.push([parts[0], '阿里云 CLI'], [prod, pname], [action, act + '（' + kind + '）']);
+    if (keyParam[2]) tokens.push(['--' + keyParam[1], '目标 ' + keyParam[2]]);
     for (const m of c.matchAll(/--([A-Za-z.]+)/g)) tokens.push(['--' + m[1], '参数']);
   } else if (LINUX_CMD[parts[0]]) {
     const v = LINUX_CMD[parts[0]];
