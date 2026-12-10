@@ -1,0 +1,29 @@
+# 对照组 Ingress：/promotion-legacy 路径的后端写的是真实存在的 promotion-service。
+#
+# 这条 Ingress 一切正常——同一个控制器、同一套规则写法、同样指向 promotion-service，
+# 唯一差别是名字拼对了。
+#
+# 它是玩家判断"是 Ingress 控制器坏了还是这条规则写错了"的参照物。
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shop-legacy
+  namespace: ecommerce-prod
+  labels:
+    app: shop-legacy
+    component: gateway
+  annotations:
+    kubernetes.io/ingress.class: nginx
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: legacy.ecommerce.com
+      http:
+        paths:
+          - path: /promotion
+            pathType: Prefix
+            backend:
+              service:
+                name: promotion-service
+                port:
+                  number: 80

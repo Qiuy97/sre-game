@@ -1,0 +1,97 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: order-processor
+  namespace: ecommerce-prod
+  labels:
+    app: order-processor
+    version: v4.2.0
+    component: consumer
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app: order-processor
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: order-processor
+        version: v4.2.0
+        component: consumer
+        # 稳定标识：消费者组用 POD_NAME 参与 leader election，
+        # 三个副本分别是 order-processor-0、1、2。
+        # 注意稳定标识只解决"我是谁"，不解决"谁在干活"，
+        # 后者要靠 Lease 的租约机制。
+        consumer-group: order-processor-group
+    spec:
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: order-processor
+          image: registry.internal.ecommerce-prod/order-processor:v4.2.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: LEASE_NAME
+              valueFrom:
+                configMapKeyRef:
+                  name: order-processor-config
+                  key: lease-name
+            - name: LEASE_DURATION_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: order-processor-config
+                  key: lease-duration-seconds
+            - name: RENEW_DEADLINE_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: order-processor-config
+                  key: renew-deadline-seconds
+            - name: RETRY_PERIOD_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: order-processor-config
+                  key: retry-period-seconds
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: KAFKA_BROKERS
+              valueFrom:
+                configMapKeyRef:
+                  name: order-processor-config
+                  key: kafka-brokers
+            - name: JAVA_OPTS
+              value: "-Xms512m -Xmx1024m"
+            - name: SPRING_PROFILES_ACTIVE
+              value: "prod"
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2

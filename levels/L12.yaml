@@ -1,0 +1,336 @@
+id: L12
+title: "三个副本全在 Running，却一个请求都收不到：Service 的 targetPort 指向了没人监听的端口"
+act: 4
+difficulty: 4
+concept: "Running 只说明容器活着，不说明它被 Service 正确寻址；协调问题要用幂等与 fencing 兜底"
+concepts:
+  - "Pod Running 且 READY 1/1 不代表流量能进来，探针直连容器端口、不经过 Service"
+  - "Service 的 targetPort 决定 kube-proxy 把流量转到容器的哪个端口，与容器实际监听的端口必须一致"
+  - "多副本系统里的协调问题：leader election 选出唯一处理者，但租约续期失败会出现脑裂窗口"
+  - "脑裂窗口内重复处理是必然结果而非意外，必须靠幂等（业务唯一键）与 fencing（租约版本号）兜底"
+  - "回滚恢复代码路径，不恢复被新版本写入的数据"
+tags:
+  - "wrongport"
+  - "leaderelection"
+  - "coordination"
+  - "idempotency"
+  - "act4"
+
+incident:
+  title: "order-processor 三个副本全部 Running，但订单处理管道一条消息都消费不到"
+  timeline:
+    - "T+00m  09:40 发布平台把 order-processor 升到 v4.0.0，该版本把管理端口从 8080 改成了 9090。"
+    - "T+04m  三个副本都起来且 READY 1/1，但订单处理管道一条消息都消费不到，队列积压持续增长。"
+    - "T+08m  值班同学确认 Pod 全绿、日志正常、容器进程在跑，判断不是应用问题。"
+    - "T+13m  重启 Pod、扩副本、重新 apply Deployment，均无效果。"
+    - "T+17m  网关侧反馈调用这个服务全部 connection refused。"
+    - "T+22m  交接给本关玩家，SLA 40 分钟。"
+  impact: >
+    订单处理管道完全堵塞，消息队列积压约 24 万条，
+    按当前消费速率需要 6 小时以上才能追平。
+    期间订单只能落库不处理，下游履约与对账全面延迟；
+    超过积压阈值后可能触发上游限流，订单直接失败，
+    涉及金额按客单价估算约 320 万元。
+  sla_deadline_minutes: 40
+  symptoms:
+    - "kubectl get pods -n ecommerce-prod -l app=order-processor 显示三个副本全部 Running，READY 为 1/1，RESTARTS 为 0"
+    - "kubectl logs <pod> -n ecommerce-prod 显示应用启动正常，在监听端口上有请求处理日志"
+    - "kubectl get events -n ecommerce-prod 里有 Unhealthy 事件，Message 是 Readiness probe failed: connection refused"
+    - "kubectl describe deployment order-processor 显示容器 ports 的 containerPort 是 9090"
+    - "kubectl describe service order-processor 显示 targetPort 是 8080"
+    - "kubectl get endpoints order-processor -n ecommerce-prod 显示后端地址存在，但端口是 8080"
+    - "kubectl describe pod 显示探针配置里的端口是 9090，与 Service 的 targetPort 不一致"
+    - "队列积压持续增长，但三个副本的日志里都没有处理到新消息的记录"
+  red_herrings:
+    - what: "看到三个副本都 Running 且 READY 1/1，判定应用没问题，去查消费者组配置与消息格式。"
+      why_wrong: >
+        Running 与 READY 1/1 只说明容器活着并且它自己的探针通过了，
+        而探针是**直连容器端口**的，根本不经过 Service。
+        所以"探针通过"与"Service 能把流量转给它"是两件事。
+        日志里没有处理到新消息的记录，加上网关侧 connection refused，
+        指向的是流量根本没到容器，而不是到了容器被拒绝。
+    - what: "怀疑是消费者组配置错了导致消息被别的实例消费，去查 CONSUMER_GROUP 与 offset。"
+      why_wrong: >
+        消费者组与 offset 决定"哪条消息交给哪个实例处理"，
+        但前提是消息得先被取到。如果连接建立就失败，
+        消费者根本没走到"取消息"这一步，offset 与组配置都无从谈起。
+        而且三个实例的配置是一样的，无论组名怎么配，
+        它们都同样连不上——同因的三个副本同时不出问题，
+        更像共同依赖上的问题，而不是各自的配置差异。
+    - what: "怀疑是 leader election 没选出 leader，准备去掉选主逻辑让三个实例都处理。"
+      why_wrong: >
+        这条路会把故障放大而不是修好。
+        去掉选主意味着三个实例同时消费同一批消息，
+        重复处理与重复扣款立刻发生。
+        更根本的是：当前连都连不上，还没到"谁能处理"这一步。
+        而且 leader election 的选主与"能不能连上"是两层独立的问题，
+        选主正常也不能解决连接被拒。
+    - what: "怀疑是 v4.0.0 的代码有 bug，准备回滚到 v3.9.0。"
+      why_wrong: >
+        回滚会把容器端口改回 8080，**顺带**让 Service 的 targetPort 又对上了，
+        所以现象会消失——但这是蒙对的，不是查对的。
+        根因在配置（Service 的 targetPort 没跟着端口变更更新），
+        不在代码。回滚之后下一次升级还会重演。
+        而且回滚撤销的是整个模板变更，会把这次发布里的其它必要变更一起撤掉。
+        正确动作是改正 Service 的 targetPort，让 v4.0.0 自己能正常工作。
+
+briefing:
+  theory: |
+    这一关要同时讲两件事：一件是排查路径，一件是协调。
+    排查路径更急，先讲它。
+
+    **Running 与"被 Service 寻址"是两件事。**
+    Pod 显示 Running 且 READY 1/1，只说明两件事：
+    容器进程活着，以及**它自己的探针**通过了。
+    而 kubelet 探针是直连容器端口的（httpGet.port 写的是 9090），
+    根本不经过 Service。
+    Service 那一侧是另一条链路：
+    kube-proxy 按 Service 的 targetPort 在节点上写转发规则，
+    把发往 ClusterIP 的流量转到**容器的那个端口**。
+    两条链路各走各的，任何一条断了，Pod 表格看起来都可能完全正常。
+
+    所以"Pod 全绿但请求进不来"是一类有明确特征的症状，
+    排查要顺着 Service 这一侧走：
+    第一步 `kubectl get endpoints <svc>`，看后端列表里的地址与端口；
+    第二步 `kubectl describe svc <svc>` 与
+    `kubectl describe deployment` 对照三组数字——
+    **Service 的 targetPort**、**容器的 containerPort**、
+    **探针的 port**。
+    三者必须一致，任何一处对不上，流量就会打到没有进程监听的端口上，
+    表现为 connection refused。
+
+    这里有个容易忽略的细节：**被拒绝的是"连接"，不是"请求"。**
+    容器没监听那个端口，内核直接回 RST，
+    所以调用方看到的是 connection refused 而不是超时。
+    如果是超时，那更可能是网络策略或路由问题，方向不同。
+
+    还有一个反直觉的地方：**就绪探针失败不等于容器不健康。**
+    探针失败会让 Pod 退出 Service 的后端列表，
+    但如果探针本身配的是对的端口（像本关这样 9090），
+    探针应该是通过的。
+    本关里探针确实通过了（READY 1/1），
+    而 Endpoints 里的端口是错的（8080）——
+    这两件事的差别要能从事件和端口配置里读出来。
+
+    第二个主题是协调，也就是这一关标题里的另一半。
+
+    当一个服务有多个副本处理同一批消息时，
+    必须有人决定"这一刻谁有权处理"。
+    **leader election** 就是这个决定：
+    多个实例竞争一个 Lease 对象（通常在 etcd 里），
+    拿到租约的那个是 leader，只有它有处理权；
+    leader 必须在租约有效期内周期性续期，
+    续期失败时其它实例可以接管。
+
+    但 leader election 解决的是"谁来做"，
+    **它不解决"旧的那个会不会停下来"**。
+    从 leader 续期失败、租约过期，到新 leader 接管并开始处理，
+    这中间必然存在一个重叠窗口：
+    旧 leader 可能还没意识到自己已经失去租约，仍在处理消息。
+    这个窗口叫**脑裂窗口**，它在设计上必然存在，
+    因为分布式系统无法在租约失效的瞬间通知到所有节点。
+
+    所以结论是：**任何依赖单一 leader 的系统，都必须额外具备两道保险。**
+
+    第一道是**幂等**。处理逻辑要能识别"这条我已经处理过"。
+    典型做法是用业务唯一键（订单号）做去重：
+    维护一个已处理订单号的集合或表，
+    处理前先查、处理后写入。
+    幂等把"重复处理"从数据事故降级为一次无副作用的重复动作。
+
+    第二道是**fencing**。给每次租约一个单调递增的版本号（epoch），
+    leader 处理消息时把这个版本号一起写下去，
+    下游拒绝版本比当前更旧的写入。
+    这样即使旧 leader 在脑裂窗口里继续写，
+    它手里的版本号是旧的，下游会直接拒绝。
+    fencing 解决的是"旧 leader 的写入不能生效"，
+    幂等解决的是"重复执行不产生副作用"，两者互补。
+
+    回到本关的具体故障。当前 Service 的 targetPort 是 8080，
+    容器监听 9090，流量被转发到一个没人监听的端口。
+    修好之后三个实例能连上、能消费了，
+    这时候 leader election 才真正开始起作用——
+    而它带来的脑裂窗口与重复处理风险，
+    才是这一关真正想让玩家记住的东西。
+    这也是为什么这一关的"可迁移原则"要同时覆盖排查与设计两条线。
+
+  mental_model: "Pod Running 且探针通过，只说明容器活着且它自己的端口是通的——探针不经过 Service。Service 那一侧要单独对三组数字：targetPort、containerPort、探针 port。协调方面：leader election 选出谁来做，但租约失效到新 leader 接管之间必然有重叠窗口，所以幂等与 fencing 是必需品而不是可选项。"
+  tools_intro:
+    - "kubectl get pods -n ecommerce-prod -l app=order-processor"
+    - "kubectl get endpoints order-processor -n ecommerce-prod"
+    - "kubectl describe svc order-processor -n ecommerce-prod"
+    - "kubectl describe deployment order-processor -n ecommerce-prod"
+    - "kubectl describe pod <pod-name> -n ecommerce-prod"
+    - "kubectl get svc order-processor -n ecommerce-prod -o yaml"
+    - "kubectl get events -n ecommerce-prod"
+    - "kubectl logs <pod-name> -n ecommerce-prod"
+  success_criteria:
+    - "定位到 Service 的 targetPort 与容器实际监听的端口不一致"
+    - "理解 Running 加 READY 1/1 不代表流量能进来，因为探针不经过 Service"
+    - "把 Service 的 targetPort 改正，让三个副本都能接收到流量"
+    - "副本保持 Running 且 READY 1/1，Service 端点端口同步为正确值"
+    - "在 40 分钟 SLA 内完成以上全部动作"
+
+lab:
+  namespace: "ecommerce-prod"
+  manifests:
+    - path: "lab/manifests/L12/deployment.yaml"
+      purpose: "order-processor 的 Deployment，3 个副本。v4.0.0 把管理端口改成了 9090，容器 ports 声明的 containerPort 是 9090。三个实例通过 leader election 竞争 order-processor-leader 这个 Lease。"
+    - path: "lab/manifests/L12/service.yaml"
+      purpose: "order-processor 的 ClusterIP Service。故障点：targetPort 还是旧版本的 8080，与容器实际监听的 9090 不一致。"
+    - path: "lab/manifests/L12/configmap.yaml"
+      purpose: "order-processor 的 ConfigMap，含租约时长、续期截止时间与幂等键配置。"
+  injected_faults:
+    - id: "wrong_port"
+      description: "Service order-processor 的 targetPort 是 8080，而 v4.0.0 的容器监听 9090，kube-proxy 按 8080 写转发规则，流量被转到没有进程监听的端口上，所有连接被拒绝；Pod 自身探针直连 9090 因此依然通过，READY 保持 1/1。"
+      applied_where: "service/order-processor.spec.ports[0].targetPort"
+      expected_symptom: "三个副本全部 Running 且 READY 1/1、RESTARTS 为 0，日志显示应用启动正常；describe deployment 显示 containerPort 是 9090；describe service 显示 targetPort 是 8080；get endpoints 显示后端地址存在但端口是 8080；事件里有 Unhealthy（Readiness probe failed: connection refused）。"
+  initial_state: >
+    ecommerce-prod 命名空间下运行着 order-processor 的 Deployment（3 副本）、
+    同名的 ClusterIP Service、order-processor-config ConfigMap，
+    以及 checkout-service、payment-service 等其它组件，其它组件一切正常。
+    order-processor 的三个副本全部 Running、READY 1/1、RESTARTS 为 0，
+    容器日志显示应用启动正常。
+    Service 的 ClusterIP 存在，端点列表里有地址但端口是 8080，
+    订单处理管道一条消息都消费不到，队列持续积压。
+    玩家尚未执行任何变更操作。
+fault:
+  type: "wrong_port"
+  namespace: "ecommerce-prod"
+  target_deployment: "order-processor"
+  target_service: "order-processor"
+  target_container: "order-processor"
+  description: "Service order-processor 的 targetPort 是 8080，而 v4.0.0 的容器监听 9090，流量被转到没有进程监听的端口上，连接被拒绝；探针直连 9090 因此仍通过，READY 保持 1/1。"
+  expected_symptom: "三个副本 Running 且 READY 1/1，describe service 显示 targetPort 是 8080，describe deployment 显示 containerPort 是 9090，Endpoints 里端口是 8080。"
+  applied_where: "service/order-processor.spec.ports[0].targetPort"
+
+checks:
+  # ---- 诊断类：断言"故障还在时"能观察到的现象 ----
+  - id: "diag_pods_running"
+    description: "诊断依据：三个副本全部 Running，容器进程本身是活的"
+    category: "diagnosis"
+    command: "kubectl get pods -n ecommerce-prod -l app=order-processor"
+    expect: "contains:Running"
+  - id: "diag_pods_ready"
+    description: "诊断依据：READY 是 1/1，探针通过——但探针直连容器端口，不经过 Service，所以这不能证明流量进得来"
+    category: "diagnosis"
+    command: "kubectl get pods -n ecommerce-prod -l app=order-processor"
+    expect: "contains:1/1"
+  - id: "diag_endpoints_wrong_port"
+    description: "诊断依据：Endpoints 里有地址但端口是 8080，流量被转发到没人监听的端口"
+    category: "diagnosis"
+    command: "kubectl get endpoints order-processor -n ecommerce-prod"
+    expect: "contains:8080"
+  - id: "diag_target_port_mismatch"
+    description: "诊断依据：Service 的 targetPort 是 8080"
+    category: "diagnosis"
+    command: "kubectl describe svc order-processor -n ecommerce-prod"
+    expect: "contains:8080"
+  - id: "diag_container_port"
+    description: "诊断依据：容器实际监听的 containerPort 是 9090，与 targetPort 对不上"
+    category: "diagnosis"
+    command: "kubectl describe deployment order-processor -n ecommerce-prod"
+    expect: "contains:9090"
+  - id: "diag_connection_refused"
+    description: "诊断依据：事件里是 connection refused，指向没有进程监听的端口，而不是超时"
+    category: "diagnosis"
+    command: "kubectl get events -n ecommerce-prod"
+    expect: "contains:connection refused"
+
+  # ---- 修复类：断言"修好之后"的样子 ----
+  - id: "fix_endpoints_port_corrected"
+    description: "Endpoints 里的端口已改成 9090，流量能转发到真正在监听的端口"
+    category: "fix"
+    command: "kubectl get endpoints order-processor -n ecommerce-prod"
+    expect: "contains:9090"
+  - id: "fix_target_port_corrected"
+    description: "Service 的 targetPort 已改成容器实际监听的 9090"
+    category: "fix"
+    command: "kubectl describe svc order-processor -n ecommerce-prod"
+    expect: "contains:9090"
+  - id: "fix_pods_still_ready"
+    description: "三个副本保持 Running 且就绪，工作负载本身没有被破坏"
+    category: "fix"
+    command: "kubectl get pods -n ecommerce-prod -l app=order-processor"
+    expect: "contains:1/1"
+  - id: "fix_no_connection_refused"
+    description: "事件里不再有 connection refused"
+    category: "fix"
+    command: "kubectl get events -n ecommerce-prod"
+    expect: "not_contains:connection refused"
+
+solution:
+  fix_command: "kubectl patch service/order-processor -n ecommerce-prod -p '{\"spec\":{\"ports\":[{\"name\":\"http\",\"port\":80,\"targetPort\":9090,\"protocol\":\"TCP\"}]}}'"
+  explanation: >
+    根因是 Service order-processor 的 targetPort 还是 8080，
+    而 v4.0.0 把容器监听端口改成了 9090。
+    kube-proxy 按 Service 的 targetPort 写转发规则，
+    把发往 ClusterIP 的流量转到容器的 8080 端口，
+    而容器上没有进程监听它，内核直接回 RST，
+    所以调用方看到的是 connection refused 而不是超时。
+
+    这一关的陷阱在于症状与根因不在一个维度上：
+    Pod 显示 Running 且 READY 1/1，
+    因为 kubelet 的就绪探针是**直连容器端口 9090** 的，根本不经过 Service。
+    两条链路各走各的，探针通过不能证明 Service 能寻址到容器。
+    排查时必须把三组数字放在一起看：
+    Service 的 targetPort（9090 才对）、容器的 containerPort（9090）、
+    探针的 port（9090）。
+
+    修复方式是把 Service 的 targetPort 改成 9090。
+    注意它只影响转发规则，不触发 Pod 重建，
+    因为 Service 与 Pod 模板是解耦的。
+
+    这里要说明为什么**不要用回滚**：
+    回滚到 v3.9.0 会把容器端口改回 8080，
+    顺带让 targetPort 又对上了，现象确实会消失——
+    但这是蒙对的，不是查对的。
+    根因在配置（Service 的 targetPort 没跟着端口变更更新），不在代码。
+    回滚之后下一次升级还会重演，
+    而且回滚撤销的是整个模板变更，会把这次发布里的其它必要变更一起撤掉。
+    正确动作是改正 Service，让 v4.0.0 自己能正常工作。
+
+    最后是这一关真正想让记住的那半件事——协调。
+    端口修好之后，三个实例能连上、能消费了，
+    这时 leader election 才真正开始起作用。
+    但 leader election 解决的是"谁来做"，
+    它**不解决"旧的那个会不会停下来"**：
+    从 leader 续期失败、租约过期，到新 leader 接管并开始处理，
+    这中间必然存在一个重叠窗口，
+    旧 leader 可能还没意识到自己已失去租约，仍在处理消息。
+    这个脑裂窗口在设计上必然存在，因为分布式系统无法在租约失效的瞬间通知到所有节点。
+
+    所以任何依赖单一 leader 的系统都必须额外具备两道保险：
+    **幂等**——用业务唯一键（订单号）做去重，让重复处理不产生副作用；
+    **fencing**——给每次租约一个单调递增的版本号，
+    leader 写入时把版本号一起带上，下游拒绝版本比当前更旧的写入，
+    这样旧 leader 在脑裂窗口里的写入会被直接拒掉。
+    幂等解决"重复执行无副作用"，fencing 解决"旧 leader 的写入不生效"，两者互补。
+
+    这也解释了本关为什么值得单独一关：
+    端口配错是看得见的故障，能靠对照数字查出来；
+    脑裂窗口是看不见的，它只在"恰好"发生时才显形，
+    而那时候的表现是重复扣款这种直接影响资金的结果。
+    前者靠排查能力，后者只能靠设计。
+  lesson: >
+    Running 且 READY 1/1 只说明容器活着且它自己的端口通——探针不经过 Service。
+    Service 侧要单独对照三组数字：targetPort、containerPort、探针 port。
+    leader election 选出谁来做，但不解决旧的那个会不会停；
+    租约失效到新 leader 接管之间必然有重叠窗口，
+    所以幂等（业务唯一键去重）与 fencing（租约版本号）是必需品而不是可选项。
+
+hints:
+  - tier: 1
+    text: "三个副本都 Running 且 READY 1/1，但网关说 connection refused——先别看应用。kubelet 的探针是直连容器端口的，不经过 Service，所以探针通过根本不能证明流量进得来。第一步查 kubectl get endpoints order-processor -n ecommerce-prod，看后端地址在不在、端口是多少。"
+  - tier: 2
+    text: "接下来把三组数字放在一起对：kubectl describe svc order-processor -n ecommerce-prod 里的 targetPort、kubectl describe deployment order-processor -n ecommerce-prod 里的 containerPort，以及探针配置里的 port。注意 connection refused 与 timeout 的区别：被拒是端口上没人监听，超时才是网络或路由问题。"
+  - tier: 3
+    text: "Service 的 targetPort 是 8080，容器实际监听 9090。用 kubectl patch service/order-processor -n ecommerce-prod 把 spec.ports 改成 {name: http, port: 80, targetPort: 9090, protocol: TCP}。注意不要用 rollout undo 回滚——回滚会让容器端口也变回 8080，现象看似消失，但根因在配置不在代码，下次升级还会重演。"
+
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"

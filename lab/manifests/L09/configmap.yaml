@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: order-service-config
+  namespace: ecommerce-prod
+  labels:
+    app: order-service
+data:
+  order-db-url: "jdbc:mysql://orderdb.ecommerce-prod.svc.cluster.local:3306/orders"

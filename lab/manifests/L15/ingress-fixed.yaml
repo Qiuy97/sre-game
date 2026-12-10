@@ -1,0 +1,39 @@
+# 修正后的 shop-frontend Ingress：把 /promotion 路径的后端从
+# promotion-service-mall（不存在的 Service）改回真实存在的 promotion-service。
+#
+# 其它路径、host、TLS 配置全部保持不变。
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shop-frontend
+  namespace: ecommerce-prod
+  labels:
+    app: shop-frontend
+    component: gateway
+  annotations:
+    kubernetes.io/ingress.class: nginx
+    nginx.ingress.kubernetes.io/proxy-body-size: "8m"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: shop.ecommerce.com
+      http:
+        paths:
+          - path: /promotion
+            pathType: Prefix
+            backend:
+              service:
+                name: promotion-service
+                port:
+                  number: 80
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: shop-api
+                port:
+                  number: 80
+  tls:
+    - hosts:
+        - shop.ecommerce.com
+      secretName: shop-frontend-tls

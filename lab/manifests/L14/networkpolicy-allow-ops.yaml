@@ -1,0 +1,30 @@
+# 对照组策略：它放行的是另一个服务（inventory-service）的 8080 端口，
+# 选中的 Pod 也不是 pricing-service。
+#
+# 这条策略在集群里是健康且生效的，inventory-service 的调用一切正常。
+# 它存在的意义是给玩家一条对照线：
+# "网络策略机制本身在工作，只是 default-deny 漏了 pricing-service 的放行规则"。
+#
+# 注意：修正 default-deny 时不要顺手把这张对照表也改掉——
+# 它是判断"改的是不是正确对象"的参照物。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ops
+  namespace: ecommerce-prod
+  labels:
+    purpose: "放行运维域对 inventory-service 的访问"
+spec:
+  podSelector:
+    matchLabels:
+      app: inventory-service
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: ops-console
+      ports:
+        - protocol: TCP
+          port: 8080

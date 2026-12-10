@@ -1,0 +1,86 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout-service
+  namespace: ecommerce-prod
+  labels:
+    app: checkout-service
+    version: v1.3.0
+    component: checkout
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app: checkout-service
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: checkout-service
+        version: v1.3.0
+        component: checkout
+    spec:
+      terminationGracePeriodSeconds: 30
+      # 故障点：Pod 模板没有任何 toleration。
+      #
+      # 集群里用于大促流量的专用节点组打了 NoSchedule 污点
+      # （special=true:NoSchedule），只有带对应容忍的 Pod 才能调度上去。
+      # 本关的 checkout-service 副本要落到这批节点上，
+      # 但模板里没声明 toleration，调度器在所有节点上都找不到可放置的位置。
+      #
+      # 注意 NoSchedule 与 NoExecute 的区别：
+      #   NoSchedule  —— 调度器不放新 Pod 上去，但已在那台节点上的 Pod 不受影响；
+      #   NoExecute   —— 立刻把该节点上没声明容忍的 Pod 驱逐掉。
+      # 排障时要先看清是哪一个，处置方式完全不同。
+      #
+      # 修复方式二选一：
+      #   A. 给 Pod 模板补上 toleration，让它能落到这批节点；
+      #   B. 去掉节点上的污点（但那是基础设施变更，通常要找平台团队）。
+      containers:
+        - name: checkout-service
+          image: registry.internal.ecommerce-prod/checkout-service:v1.3.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: PAYMENT_GATEWAY_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: checkout-service-config
+                  key: payment-gateway-url
+            - name: DATABASE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: checkout-service-config
+                  key: database-url
+            - name: JAVA_OPTS
+              value: "-Xms512m -Xmx1024m"
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3

@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: shop-api
+  namespace: ecommerce-prod
+  labels:
+    app: shop-api
+spec:
+  type: ClusterIP
+  selector:
+    app: shop-api
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+      protocol: TCP

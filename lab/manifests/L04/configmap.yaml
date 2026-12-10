@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: payment-service-config
+  namespace: ecommerce-prod
+  labels:
+    app: payment-service
+data:
+  payment-gateway-url: "https://pay-gateway.internal"
+  order-db-url: "jdbc:mysql://orderdb.ecommerce-prod.svc.cluster.local:3306/orders"
+  # 集群 DNS 的地址。故障发生时，容器没有拿到这个键对应的环境变量。
+  dns-resolver-conf: "10.96.0.10"
+  application.properties: |
+    server.port=8080
+    spring.profiles.active=prod
+    payment.gateway.url=${PAYMENT_GATEWAY_URL}
+    order.db.url=${ORDER_DB_URL}
+    # 应用按这个配置项指定的上游解析器解析集群内服务名
+    dns.resolver.conf=${DNS_RESOLVER_CONF}

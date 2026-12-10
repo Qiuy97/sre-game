@@ -1,0 +1,307 @@
+id: L10
+title: "灰度版本拉不到镜像：回滚能止血，但回滚不是解法"
+act: 4
+difficulty: 4
+concept: "镜像拉取失败与容器崩溃是不同阶段的故障；回滚是撤销变更，不是完成变更"
+concepts:
+  - "ImagePullBackOff 停在拉取阶段，容器从未创建，与 CrashLoopBackOff 是完全不同的故障"
+  - "ErrImagePull 与 ImagePullBackOff 的区别：前者是首次拉取失败，后者是反复失败后进入退避"
+  - "rollout undo 撤销的是整个模板变更，不只是出问题的那一个字段"
+  - "回滚恢复代码路径，不恢复被新版本写入的数据"
+  - "灰度发布要有明确的终止条件与回滚判据，否则止损动作会变成常态动作"
+tags:
+  - "imagepullbackoff"
+  - "rollout"
+  - "rollback"
+  - "release"
+  - "act4"
+
+incident:
+  title: "checkout-service 灰度版本拉不到镜像，订单提交全面 503"
+  timeline:
+    - "T+00m  20:05 发布平台把 checkout-service 滚到灰度版本 v1.3.0-rc1，期望先放 20% 流量验证。"
+    - "T+03m  新 Pod 一直停在 ImagePullBackOff，READY 恒为 0/1，Service 端点只剩旧版本的地址。"
+    - "T+06m  订单提交接口开始 503，错误率 100%。"
+    - "T+09m  值班同学执行 kubectl rollout undo，回滚到 v1.2.4，服务短暂恢复后又再次失败——因为发布流水线把新版本又推了上来。"
+    - "T+14m  值班同学确认镜像 tag 与 registry 里的实际列表对不上，CI 构建产物名与发布清单里的 tag 不一致。"
+    - "T+19m  交接给本关玩家，SLA 35 分钟。"
+  impact: >
+    订单提交接口完全不可用，19 分钟内约 1.9 万次订单请求失败，
+    按客单价估算直接损失约 14 万元。
+    灰度验证未能完成，本次发布已暂停；
+    已切到新版本的其它服务需要单独确认是否受影响。
+  sla_deadline_minutes: 35
+  symptoms:
+    - "kubectl get pods -n ecommerce-prod -l app=checkout-service 显示两个副本都是 ImagePullBackOff，RESTARTS 为 0"
+    - "kubectl describe pod 显示 State 是 ImagePullBackOff，容器状态是等待拉取镜像，从未进入运行"
+    - "kubectl get events -n ecommerce-prod 里有 Failed 事件，Message 是 Failed to pull image \"registry.internal.ecommerce-prod/checkout-service:v1.3.0-rc1-build.7\": rpc error: code = NotFound"
+    - "事件里还有 BackOff 事件，写明 Back-off pulling image"
+    - "kubectl describe deployment checkout-service 显示容器 image 是 registry.internal.ecommerce-prod/checkout-service:v1.3.0-rc1-build.7"
+    - "kubectl get deployment checkout-service -n ecommerce-prod 显示 Deployment 的 labels 里 version 是 v1.3.0-rc1"
+    - "kubectl get endpoints checkout-service -n ecommerce-prod 显示后端为空或只剩旧版本地址"
+    - "kubectl rollout history deployment/checkout-service 能看到多个 revision"
+  red_herrings:
+    - what: "第一反应是回滚，执行 kubectl rollout undo deployment/checkout-service。"
+      why_wrong: >
+        回滚在这一次确实让服务短暂恢复了，但它**撤销的是整个模板变更**，
+        不只是出问题的那一个镜像 tag。
+        本次发布里还有别的必要变更（配置项、灰度开关、数据库迁移），
+        回滚会把它们一起撤掉，等于用"取消整个发布"来修"一个 tag 写错"的问题。
+        更实际的后果是：发布流水线仍在按计划推进，
+        回滚之后新版本又被推上来，故障原样重演——这就是现场看到"回滚后又失败"的原因。
+        **回滚是撤销变更，不是完成变更。**
+    - what: "怀疑是镜像太大拉不动，准备调大 imagePullPolicy 或改用 sidecar 预拉取。"
+      why_wrong: >
+        事件里写的是 rpc error: code = NotFound，
+        意思是 registry 里**根本没有这个 tag**，不是拉不动。
+        拉不动会是超时、TooManyRequests、或者磁盘空间不足这类错误。
+        调 imagePullPolicy 也解决不了"镜像不存在"——
+        Always 只会变成每次都去 registry 问一次，每次都得到 NotFound。
+    - what: "怀疑是节点问题，把 Pod 删掉让它调度到别的节点再拉一次。"
+      why_wrong: >
+        镜像拉取是 kubelet 通过节点访问 registry 完成的，
+        但 tag 不存在这件事与在哪台节点上拉无关——
+        所有节点问 registry 得到的答案都一样。
+        反复删 Pod 只会让事件里堆满 Failed 与 BackOff 记录，干扰排查。
+    - what: "怀疑是节点上磁盘满了导致镜像缓存写不进去，去清理节点上的容器运行时缓存。"
+      why_wrong: >
+        磁盘满导致的拉取失败是另一种错误（no space left on device），
+        而且它通常发生在拉取**已有**镜像的过程中。
+        本次是 registry 侧根本没有这个 tag，
+        清理本地缓存不会让一个不存在的镜像出现。
+
+briefing:
+  theory: |
+    先把"拉不到镜像"和"容器跑起来又挂了"分开，
+    这两类故障发生在完全不同的阶段，排查路径没有交集。
+
+    Pod 拉镜像属于**拉取阶段**，发生在容器创建之前。
+    这个阶段里 kubelet 要按 image 字段去 registry 取镜像清单与分层，
+    成功之后才会创建容器。
+    拉不到镜像时，容器根本不存在，
+    所以你看不到任何容器日志，也没有重启次数——
+    **RESTARTS 是 0**，因为容器从来没运行过，也就谈不上重启。
+
+    拉取失败有两种状态，区别在于是首次失败还是反复失败：
+    **ErrImagePull** 是单次拉取失败，
+    **ImagePullBackOff** 是反复失败之后 kubelet 进入了退避，
+    和 CrashLoopBackOff 的退避是同一套机制。
+    事件里通常两条都有：一条 Failed 写明具体错误，一条 BackOff 写明在退避。
+
+    错误码要读准，它直接区分病因：
+    **NotFound** 意味着 registry 里没有这个 tag —— 名字写错了或镜像没构建出来；
+    **Unauthorized** 意味着凭据不对 —— 拉取权限或 secret 的问题；
+    **TooManyRequests** 是被限流；
+    **no space left on device** 是节点本地磁盘满；
+    **dial tcp / i/o timeout** 是网络到 registry 不通。
+    本关是 NotFound，属于"名字对不上"这一类。
+
+    第二部分讲回滚，这是本关真正的训练点。
+
+    **rollout undo 撤销的是整个 Deployment 模板变更，不是单个字段。**
+    Deployment 的每次模板变更都会产生一个 revision，
+    undo 是回到上一个 revision 的**完整模板**。
+    所以如果这次发布里除了镜像 tag 写错，还改了别的必要内容——
+    配置项、开关、参数、甚至数据库迁移——
+    回滚会把这些一起撤掉。
+    用"取消整个发布"来解决"一个 tag 写错"，代价往往比问题本身更大。
+
+    更实际的第二条：**回滚不是完成发布。**
+    本次发布的目标是灰度验证新版本，回滚只是放弃了这次发布，
+    新版本的问题一个都没解决。
+    如果发布流水线仍在按计划推进，回滚之后新版本会被再次推上来，
+    故障原样重演。现场"回滚后又失败"就是这么来的。
+    灰度发布必须配明确的终止条件与回滚判据：
+    什么指标跌到多少就停、回滚由谁触发、多久之内决策。
+
+    第三条边界同样重要：**回滚恢复代码路径，不恢复数据。**
+    如果新版本已经往数据库或下游写了错误数据，
+    把镜像换回旧版本不会让那些数据消失。
+    这类情况回滚之后必须接一轮数据校验与冲正。
+    这是"回滚"这个动作最容易被误解的地方——
+    它让人产生"回到发布前就安全了"的错觉。
+
+    所以正确的处置顺序是：
+    先止损（确认业务是否可接受短时中断），
+    再定位（确认病因是 tag 写错而不是别的），
+    然后**改正当前版本**（把镜像换成 registry 里真实存在的 tag），
+    只有当新版本本身不可救、或者业务要求立刻回到旧版本行为时，才用回滚。
+    本关的镜像是 tag 拼错，改成真实存在的 tag 就能让这次发布继续推进，
+    不需要放弃整个版本。
+
+    还有一个细节要记住：**改镜像 tag 属于模板变更，会触发滚动更新。**
+    新 Pod 起来之前，旧 Pod 还在服务，所以这段时间是平滑的。
+    但要注意滚动更新期间新旧版本同时接流量，
+    实际流量比例由 maxSurge 与 maxUnavailable 决定，
+    不是简单的"一半一半"。
+
+  mental_model: "拉不到镜像 = 拉取阶段，容器从未创建（RESTARTS 为 0、无日志）；跑起来又挂 = 运行阶段，看 exit code。回滚撤销整个模板变更，不解决新版本本身的问题，也不恢复已写入的数据。"
+  tools_intro:
+    - "kubectl get pods -n ecommerce-prod -l app=checkout-service"
+    - "kubectl describe pod <pod-name> -n ecommerce-prod"
+    - "kubectl get events -n ecommerce-prod"
+    - "kubectl describe deployment checkout-service -n ecommerce-prod"
+    - "kubectl get deployment checkout-service -n ecommerce-prod -o yaml"
+    - "kubectl rollout history deployment/checkout-service -n ecommerce-prod"
+    - "kubectl set image deployment/checkout-service checkout-service=<image> -n ecommerce-prod"
+  success_criteria:
+    - "定位到 Pod 卡在拉取阶段，且从错误码确认是 registry 里没有这个 tag"
+    - "读出正确的镜像 tag 并改正，而不是用回滚撤销整个发布"
+    - "两个副本都进入 Running 且 READY 1/1，Service 端点重新填充"
+    - "镜像版本是修正后的 tag，没有把 Deployment 退回到旧版本"
+    - "在 35 分钟 SLA 内完成以上全部动作"
+
+lab:
+  namespace: "ecommerce-prod"
+  manifests:
+    - path: "lab/manifests/L10/deployment.yaml"
+      purpose: "checkout-service 的 Deployment。故障点：容器 image 是 v1.3.0-rc1-build.7，这个 tag 在 registry 里不存在，kubelet 拉不到镜像，Pod 停在 ImagePullBackOff。"
+    - path: "lab/manifests/L10/configmap.yaml"
+      purpose: "checkout-service 的 ConfigMap，含订单库连接串与支付网关地址。"
+    - path: "lab/manifests/L10/service.yaml"
+      purpose: "checkout-service 的 ClusterIP Service，selector 为 app=checkout-service,version=v1.3.0-rc1。"
+  injected_faults:
+    - id: "image_pull_backoff"
+      description: "容器镜像 tag 是 registry.internal.ecommerce-prod/checkout-service:v1.3.0-rc1-build.7，CI 实际推上去的 tag 是 v1.3.0-rc1，registry 里没有前者，kubelet 拉取返回 NotFound 并进入 ImagePullBackOff，Pod 永远起不来。"
+      applied_where: "deployment.spec.template.spec.containers[0].image"
+      expected_symptom: "两个副本都是 ImagePullBackOff，RESTARTS 为 0；describe pod 的 State 是 ImagePullBackOff；事件里有 Failed（rpc error: code = NotFound）与 BackOff；describe deployment 显示 image 是 v1.3.0-rc1-build.7；Service 端点为空。"
+  initial_state: >
+    ecommerce-prod 命名空间下运行着 checkout-service 的 Deployment（2 副本）、
+    同名的 ClusterIP Service、checkout-service-config ConfigMap，
+    以及 payment-service、order-service 等其它组件，其它组件一切正常。
+    checkout-service 的两个副本都处于 ImagePullBackOff，容器从未创建，
+    Service 端点为空。
+    Deployment 的 labels 里 version 是 v1.3.0-rc1，是本次灰度发布的目标版本。
+    玩家尚未执行任何变更操作。
+fault:
+  type: "image_pull_backoff"
+  namespace: "ecommerce-prod"
+  target_deployment: "checkout-service"
+  target_container: "checkout-service"
+  bad_image: "registry.internal.ecommerce-prod/checkout-service:v1.3.0-rc1-build.7"
+  description: "容器镜像 tag 是 v1.3.0-rc1-build.7，CI 实际推上去的 tag 是 v1.3.0-rc1，registry 里没有前者，kubelet 拉取返回 NotFound 并进入 ImagePullBackOff。"
+  expected_symptom: "两个副本 ImagePullBackOff，RESTARTS 为 0，事件里有 Failed NotFound 与 BackOff。"
+  applied_where: "deployment.spec.template.spec.containers[0].image"
+
+checks:
+  # ---- 诊断类：断言"故障还在时"能观察到的现象 ----
+  - id: "diag_imagepullbackoff"
+    description: "诊断依据：Pod 停在 ImagePullBackOff，说明卡在拉取阶段"
+    category: "diagnosis"
+    command: "kubectl get pods -n ecommerce-prod -l app=checkout-service"
+    expect: "contains:ImagePullBackOff"
+  - id: "diag_never_restarted"
+    description: "诊断依据：RESTARTS 为 0，容器从未创建过，排查不该往容器日志方向走"
+    category: "diagnosis"
+    command: "kubectl get pods -n ecommerce-prod -l app=checkout-service"
+    expect: "contains:0/1"
+  - id: "diag_pull_failed_event"
+    description: "诊断依据：事件里有 Failed，说明镜像拉取失败"
+    category: "diagnosis"
+    command: "kubectl get events -n ecommerce-prod"
+    expect: "contains:Failed to pull image"
+  - id: "diag_not_found_error"
+    description: "诊断依据：错误码是 NotFound，registry 里没有这个 tag，不是拉不动也不是权限问题"
+    category: "diagnosis"
+    command: "kubectl get events -n ecommerce-prod"
+    expect: "contains:NotFound"
+  - id: "diag_bad_tag_in_template"
+    description: "诊断依据：Deployment 模板里的镜像 tag 是 v1.3.0-rc1-build.7"
+    category: "diagnosis"
+    command: "kubectl describe deployment checkout-service -n ecommerce-prod"
+    expect: "contains:v1.3.0-rc1-build.7"
+  - id: "diag_no_crashloop"
+    description: "诊断依据：事件里没有 CrashLoopBackOff 相关的容器崩溃记录，说明不是运行阶段的问题"
+    category: "diagnosis"
+    command: "kubectl get events -n ecommerce-prod"
+    expect: "not_contains:Back-off restarting failed container"
+
+  # ---- 修复类：断言"修好之后"的样子 ----
+  - id: "fix_pod_running"
+    description: "两个副本都进入 Running 状态，镜像拉取成功"
+    category: "fix"
+    command: "kubectl get pods -n ecommerce-prod -l app=checkout-service"
+    expect: "contains:Running"
+  - id: "fix_pod_ready"
+    description: "两个副本都就绪，READY 列变为 1/1"
+    category: "fix"
+    command: "kubectl get pods -n ecommerce-prod -l app=checkout-service"
+    expect: "contains:1/1"
+  - id: "fix_image_corrected"
+    description: "镜像 tag 已改成 registry 里真实存在的那个"
+    category: "fix"
+    command: "kubectl describe deployment checkout-service -n ecommerce-prod"
+    expect: "contains:v1.3.0-rc1"
+  - id: "fix_not_rolled_back"
+    description: "没有用回滚撤销整个发布：Deployment 的 version 仍是灰度版本 v1.3.0-rc1"
+    category: "fix"
+    command: "kubectl describe deployment checkout-service -n ecommerce-prod"
+    expect: "contains:v1.3.0-rc1"
+  - id: "fix_endpoints_populated"
+    description: "Service 重新拥有后端端点，订单提交恢复"
+    category: "fix"
+    command: "kubectl get endpoints checkout-service -n ecommerce-prod"
+    expect: "not_contains:<none>"
+
+solution:
+  fix_command: "kubectl set image deployment/checkout-service checkout-service=registry.internal.ecommerce-prod/checkout-service:v1.3.0-rc1 -n ecommerce-prod"
+  explanation: >
+    根因是容器镜像 tag 写错了：Deployment 里写的是 v1.3.0-rc1-build.7，
+    而 CI 实际推到 registry 的 tag 是 v1.3.0-rc1。
+    registry 里没有前者，kubelet 拉取返回 NotFound，
+    反复失败后进入 ImagePullBackOff，容器从未创建。
+
+    判据分两层：
+    状态上，Pod 停在 ImagePullBackOff 且 RESTARTS 为 0，
+    说明卡在拉取阶段、容器从未运行，与 CrashLoopBackOff 是不同阶段的故障；
+    错误码上，rpc error: code = NotFound 精确指出是"registry 里没有这个 tag"，
+    而不是拉不动（超时）、权限不足（Unauthorized）或节点磁盘满（no space left）。
+
+    修复方式是把镜像改成 registry 里真实存在的 tag：
+    kubectl set image deployment/checkout-service checkout-service=<正确的 tag> -n ecommerce-prod。
+    这是一次模板变更，会触发滚动更新，新 Pod 起来之前旧 Pod 还在服务，过渡是平滑的。
+
+    这里要专门说明**为什么不用回滚**，这是本关真正要训练的部分：
+
+    第一，rollout undo 撤销的是**整个 Deployment 模板变更**，不是单独一个 image 字段。
+    这次发布除了镜像 tag，还有配置项、灰度开关等其它变更，
+    回滚会把它们一起撤掉，等于用"取消整个发布"来修"一个 tag 拼错"。
+
+    第二，回滚**不是完成发布**。本次发布的目标是灰度验证 v1.3.0-rc1，
+    回滚只是放弃了这次发布，新版本的问题一个都没解决。
+    现场"回滚后又失败"就是这么来的：发布流水线仍在推进，
+    新版本又被推上来，故障原样重演。
+
+    第三，回滚**恢复代码路径，不恢复数据**。
+    如果新版本已经写入了错误数据，换回旧镜像不会让那些数据消失，
+    回滚之后还需要单独做数据校验与冲正。
+    这条边界让"回滚就安全了"成为一个危险的错觉。
+
+    正确的顺序是：先止损，再定位，然后改正当前版本，
+    只有当新版本本身不可救、或业务要求立刻回到旧版本行为时才用回滚。
+    本关的镜像是 tag 拼错，改对 tag 就能让灰度继续推进。
+
+    最后补一条工程实践：灰度发布必须有明确的终止条件与回滚判据——
+    什么指标跌到多少就停、由谁触发回滚、多久之内决策。
+    没有这套判据，止损动作就会退化成常态动作。
+  lesson: >
+    ImagePullBackOff 停在拉取阶段，容器从未创建（RESTARTS 为 0、无日志），
+    与 CrashLoopBackOff 是不同阶段的故障；错误码 NotFound 精确指向 tag 写错。
+    rollout undo 撤销整个模板变更，不解决新版本本身的问题，
+    也不恢复被新版本写入的数据——回滚是止损手段，不是完成变更的手段。
+
+hints:
+  - tier: 1
+    text: "先看 STATUS 列是 ImagePullBackOff 还是 CrashLoopBackOff，再看 RESTARTS 是 0——这两条一起说明容器从未创建过，卡在拉取阶段。然后去 kubectl get events -n ecommerce-prod 看 Failed 事件里的错误码，NotFound 和 Unauthorized、no space left 指向的完全不同。"
+  - tier: 2
+    text: "错误码是 NotFound，registry 里没有这个 tag。用 kubectl describe deployment checkout-service -n ecommerce-prod 看模板里的 image 字段具体是什么 tag，再和 CI 实际推上去的 tag 对照。同时注意 rollout history 里能看到多个 revision，说明这次发布是有前一个版本的。"
+  - tier: 3
+    text: "把镜像改成 registry 里真实存在的 tag：用 kubectl set image deployment/checkout-service checkout-service=registry.internal.ecommerce-prod/checkout-service:v1.3.0-rc1 -n ecommerce-prod。注意不要用 rollout undo——回滚撤销的是整个模板变更，会把这次发布里的其它必要变更一起撤掉，而且新版本被再次推送时故障会重演。"
+
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"

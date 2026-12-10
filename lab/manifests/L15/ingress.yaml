@@ -1,0 +1,45 @@
+# 故障态的 Ingress：/promotion 路径的后端写成了 promotion-service-mall。
+#
+# 这个名字看起来很像 promotion-service，但它是一个**不存在的 Service**。
+# 结果是 Ingress 控制器按这个名字去找后端，找不到任何 Endpoints，
+# 对外表现为 404。
+#
+# 注意：promotion-service-mall 这个 Service 在集群里并不存在，
+# 所以修法有两条——把后端改回 promotion-service，
+# 或者把 Service 名字改成一个真实存在的对象。
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shop-frontend
+  namespace: ecommerce-prod
+  labels:
+    app: shop-frontend
+    component: gateway
+  annotations:
+    kubernetes.io/ingress.class: nginx
+    nginx.ingress.kubernetes.io/proxy-body-size: "8m"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: shop.ecommerce.com
+      http:
+        paths:
+          - path: /promotion
+            pathType: Prefix
+            backend:
+              service:
+                # 故障点：这个名字拼错了，集群里没有这个 Service
+                name: promotion-service-mall
+                port:
+                  number: 80
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: shop-api
+                port:
+                  number: 80
+  tls:
+    - hosts:
+        - shop.ecommerce.com
+      secretName: shop-frontend-tls

@@ -1,0 +1,208 @@
+id: L01
+title: "读懂 CrashLoopBackOff：为什么 checkout-service 集体躺平"
+act: 1
+difficulty: 2
+concept: "Pod、Container 与 Deployment 的三层关系，以及如何用 kubectl 观察一个正在重启的容器"
+concepts:
+  - "Deployment 通过 ReplicaSet 控制 Pod 副本数"
+  - "CrashLoopBackOff 是 kubelet 重启失败后的退避状态，不是容器本身的错误码"
+  - "kubectl describe 的 status.lastState.terminated.exitCode 指向上一次退出的原因"
+  - "Pod phase 与 container status 是两个不同的状态维度"
+  - "容器日志属于某个具体的容器实例，历史实例的日志需要 --previous"
+tags:
+  - "crashloopbackoff"
+  - "debugging"
+  - "observability"
+  - "deployment"
+  - "act1"
+
+incident:
+  title: "checkout-service 全部副本 CrashLoopBackOff，订单提交接口持续 503"
+  timeline:
+    - "T+00m  发布平台自动触发 checkout-service 的 v1.3.0 部署，Deployment 的 env 段被流水线模板覆盖写入。"
+    - "T+04m  订单提交接口开始返回 503，错误率在两分钟内爬到 100%。"
+    - "T+06m  值班 SRE 收到 P1 告警：checkout-service 端点全部不可用。"
+    - "T+09m  第一次尝试：值班同学重启 Pod，无效，重启后仍立即退出。"
+    - "T+13m  升级为 P0 并拉起支付链路值班，订单履约团队开始逐笔核对失败订单。"
+    - "T+18m  交接给本关玩家，要求在 30 分钟 SLA 内完成止损。"
+  impact: "订单提交成功率跌至 0，履约侧每分钟约 340 笔订单无法提交；按客单价估算，30 分钟内直接损失约 24 万元，且存在下游库存被占用但订单未落库的超卖风险，需要后续对账冲正。"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "kubectl get pods -n ecommerce-prod -l app=checkout-service 的表格里两个副本都是 READY 0/1、STATUS CrashLoopBackOff、RESTARTS 6、AGE 12m。"
+    - "kubectl describe pod checkout-service-7c9d4f6b8-x2k4p -n ecommerce-prod 显示 State 为 CrashLoopBackOff，Last State 是 Terminated (Exit Code: 1, Reason: Error)，Ready: False，Restart Count: 6，QoS Class 为 Burstable。"
+    - "kubectl describe pod 的 Environment 段只有 PAYMENT_GATEWAY_URL、JAVA_OPTS、SPRING_PROFILES_ACTIVE 三个变量，没有 DATABASE_URL。"
+    - "kubectl logs checkout-service-7c9d4f6b8-x2k4p -n ecommerce-prod --tail=20 输出全是启动阶段的 INFO starting app, config loaded，最后两行是 ERROR Failed to connect to database: connection refused 与 ERROR NullPointerException at com.shop.App.main(App.java:42)，没有任何业务请求日志。"
+    - "kubectl describe deployment checkout-service -n ecommerce-prod 显示 Replicas 为 2 desired | 2 updated | 2 total | 0 ready | 0 available。"
+    - "kubectl get endpoints checkout-service -n ecommerce-prod 显示 ENDPOINTS 列为 <none>，因为两个后端 Pod 都没就绪。"
+    - "kubectl get events -n ecommerce-prod --sort-by=.lastTimestamp 只有 BackOff、Failed、Started 三类事件，Failed 的消息是 Error: application exited with exit code 1，没有任何 ErrImagePull、FailedScheduling 或内存紧张事件。"
+  red_herrings:
+    - what: "把注意力放在节点资源上。集群 node 节点显示 memory 82% usage，dashboard 上 checkout 节点 memory 91% usage，于是怀疑节点内存耗尽导致容器被杀。"
+      why_wrong: "节点的 91% 是整个节点的用量，包含系统进程和其他 Pod；而容器的内存上限由 Pod spec 的 limits.memory 单独设定，容器触顶时被 cgroup 在容器内杀掉，节点层面看不到 memory 紧张事件。另外 describe pod 里 terminated 的 reason 是 Error 而不是 OOMKilled，OOMKilled 会写明 reason 与 exit code 137，两者的判据完全不同。"
+    - what: "怀疑镜像拉不下来或镜像 tag 写错，尝试 docker pull 并核对 registry 中的 tag 列表。"
+      why_wrong: "如果镜像拉取失败，kubelet 会在 pod 事件里留下 ErrImagePull / ImagePullBackOff 事件，且容器状态的 reason 会是 ContainerCreating 而不是 CrashLoopBackOff。当前 Pod 已经完成过多次启动并退出，拉取阶段早已通过。拉取类故障根本到不了 CrashLoopBackOff 这一步。"
+    - what: "怀疑 liveness 探针配置过严导致 kubelet 杀进程，尝试调大探针超时或 initialDelaySeconds。"
+      why_wrong: "liveness 失败时 kubelet 终止容器的退出方式是 SIGTERM，容器状态里 terminated 的 reason 会被标记为 Error 且 exit code 为 143。当前 Pod 的 exit code 是 1，含义是容器内进程自己以状态码 1 退出，这是应用主动失败，与探针无关。tier 3 之前应先确认 exit code 的具体数值再决定改什么。"
+    - what: "怀疑资源不足，尝试提高 requests/limits 或加节点。"
+      why_wrong: "调度不足表现为 Pending 加 FailedScheduling 事件，内存超限表现为 OOMKilled 加 exit code 137。当前 Pod 已成功调度并启动过多次，Pod phase 从未进入 Pending，也没有 FailedScheduling 事件。改动资源参数不会让一个读取不到配置的应用启动成功。"
+    - what: "反复执行 kubectl delete pod，重启 Pod 以期自愈。"
+      why_wrong: "重启只让容器再走一遍启动流程，而故障发生在启动流程读取配置这一步。Deployment 模板里的 env 段维持错误的状态，新 Pod 就会用同样的错误配置启动，CrashLoopBackOff 照旧出现，且每次重启都会把对账窗口进一步推迟。"
+briefing:
+  theory: |
+    先把对象关系摆清楚，后面所有的推理都挂在这张图上。
+
+    一个 Pod 是 Kubernetes 里最小的调度单位，它被设计成一个"一个或多个容器"的包装：Pod 内多个容器共享同一个网络命名空间和同一个存储卷，所以它们之间可以用 localhost 通信。Pod 本身没有独立的生命周期语义，它的存在意义是"把需要一起调度的进程放在一起"，以及"作为网络与存储的边界"。这个边界很关键：Service 的 selector、监控的抓取目标、故障域的边界，都以 Pod 为单位，而不是容器。
+
+    Container 是真正跑起来执行代码的进程。每个容器有自己的镜像、文件系统、独立的资源限制和独立的状态。一个 Pod 挂掉，容器全没；一个容器反复重启，Pod 还挂着，但状态是 Running 里的 ContainerCreating/Init 之外的特殊态。
+
+    Deployment 在最上面，它自己不跑任何代码。它做三件事：声明"我要几个副本"，通过 ReplicaSet 保证这个副本数被满足，并且通过滚动更新把旧版本的 Pod 逐步替换成新版本。ReplicaSet 再往下管 Pod 的创建与删除。所以从下到上是 Container、Pod、ReplicaSet、Deployment，责任边界是：容器负责"跑起来并且别挂"，ReplicaSet 负责"有几个"，Deployment 负责"是哪个版本"。
+
+    这条链上最重要的一条推论是：修一个容器的行为，通常要改 Deployment。玩家没有权限直接改 Pod 的 spec，而且就算能改，Pod 删掉之后 ReplicaSet 会按模板重新创建一个还是错的 Pod。所以故障定位的落点永远是模板，不是运行实例。
+
+    接下来是 CrashLoopBackOff 这个状态本身。它不是一个错误码，而是 kubelet 的一种行为描述。当一个容器退出后，kubelet 会按照重启策略（Deployment 默认是 Always）把它重新拉起。如果容器起来后又立刻退出，kubelet 就再拉起，如此往复。为了避免一个持续失败的容器把节点的 CPU 和日志系统打满，kubelet 会把重启间隔按指数退避拉长：10 秒、20 秒、40 秒、80 秒，上限 5 分钟。处在"正在拉长等待间隔"这个状态的 Pod，在 kubectl 里就显示为 CrashLoopBackOff。
+
+    所以 CrashLoopBackOff 的语义是"这个容器启动失败而且已经失败了很多次"。它的根因永远在更早的一步：容器为什么会立刻退出。答案在容器自己的日志里，或者更准确地说，在它上一次退出时留下的 status.lastState 里。
+
+    这里是本关最需要留意的坑。`kubectl logs` 默认只给你当前容器实例的日志。如果容器每次都在启动后十几秒内退出，你抓到的当前实例日志只有那十几秒的内容，里面能看到启动框架打了什么、异常在哪里抛出。而真正有诊断价值的信息——为什么上一次退出——在 `kubectl describe` 的 Events 和 status.lastState.terminated 里。exit code 是这一层最精确的判据：0 是正常退出，1 是应用自身以错误码退出，137 是被 SIGKILL 杀掉（常见于 OOMKilled 或被强杀），143 是被 SIGTERM 优雅终止（常见于探针失败或滚动更新驱逐）。
+
+    再往下一层，为什么应用会在启动阶段就退出？最常见的原因是它依赖的外部配置缺失。典型的电商微服务启动序列是：读取环境变量作为配置源，连接数据库与 Redis，注册到服务发现，暴露健康检查端口。其中任何一项的必需配置缺失，都会在启动阶段直接抛出异常并以非零码退出。这个阶段的失败有一个明显特征：日志里没有任何业务请求日志，因为服务根本没走到能接请求的那一步。
+
+    最后回到本关的场景。checkout-service 是订单链路的入口，它需要 DATABASE_URL 才能连上订单库，需要 PAYMENT_GATEWAY_URL 才能初始化支付网关客户端。Deployment 里 PAYMENT_GATEWAY_URL 还在，DATABASE_URL 不见了。少了 DATABASE_URL，启动阶段连接订单库直接失败，应用抛出异常并以退出码 1 结束，kubelet 重启，再失败，再退避。故障链完整了。
+
+    为什么会缺？因为发布流水线的模板覆盖了 env 段，不是镜像问题、不是节点问题、不是探针问题。玩家要做的定位，是把"CrashLoopBackOff"这个表象，一层层收敛到"启动配置缺一项"这个具体结论。
+  mental_model: "CrashLoopBackOff 是结论不是原因。倒着问三句：exit code 是多少 → 上一次退出为什么 → 启动时缺了什么。每一问都把范围缩小一层。"
+  tools_intro:
+    - "kubectl get pods -n ecommerce-prod -l app=checkout-service"
+    - "kubectl get pods -n ecommerce-prod -l app=checkout-service -o wide"
+    - "kubectl describe pod <pod-name> -n ecommerce-prod"
+    - "kubectl logs <pod-name> -n ecommerce-prod --tail=50"
+    - "kubectl logs <pod-name> -n ecommerce-prod --previous"
+    - "kubectl describe deployment checkout-service -n ecommerce-prod"
+    - "kubectl get events -n ecommerce-prod --sort-by=.lastTimestamp"
+    - "kubectl get deployment checkout-service -n ecommerce-prod -o yaml"
+  success_criteria:
+    - "在 Pod 详情中定位到 exit code 为 1，并说明这代表应用自身启动失败，而非被系统杀死。"
+    - "在 Deployment 的 env 中发现 DATABASE_URL 缺失，锁定启动期配置缺失为根因。"
+    - "未对节点资源、镜像拉取、探针配置做出任何修改性操作。"
+    - "通过修补 Deployment 的 env 使 checkout-service 全部副本进入 Running 且 RESTARTS 稳定不再增长。"
+    - "在 30 分钟 SLA 内完成以上全部动作。"
+
+lab:
+  namespace: "ecommerce-prod"
+  manifests:
+    - path: "lab/manifests/L01/deployment.yaml"
+      purpose: "checkout-service 的 Deployment 模板，v1.3.0 版本。env 段中 DATABASE_URL 被发布流水线模板误覆盖移除，仅保留 PAYMENT_GATEWAY_URL。"
+    - path: "lab/manifests/L01/configmap.yaml"
+      purpose: "存放订单库连接串与支付网关地址的配置源，本次事故中 DATABASE_URL 从 Deployment 的 env 段漏掉。"
+    - path: "lab/manifests/L01/service.yaml"
+      purpose: "checkout-service 的 ClusterIP Service，selector 为 app=checkout-service，用于在端点为空时制造 503 现象。"
+  injected_faults:
+    - id: "missing_database_url_env"
+      description: "Deployment 的 containers[0].env 中缺少 DATABASE_URL，容器启动时连接订单库失败并抛出空指针异常，进程以退出码 1 结束。"
+      applied_where: "deployment.spec.template.spec.containers[0].env"
+      expected_symptom: "Pod 反复进入 CrashLoopBackOff，READY 恒为 0/1，RESTARTS 累积到 6，status.lastState.terminated.exitCode 为 1，reason 为 Error，当前容器日志只有启动阶段内容并以 Failed to connect to database: connection refused 与空指针异常栈结尾，Service 端点为空导致下单接口返回 503。"
+  initial_state: "集群中 ecommerce-prod 命名空间下运行 checkout-service、payment-service、inventory-service、redis-cache 等组件，除 checkout-service 外全部健康。checkout-service 的 Deployment 已更新到 v1.3.0，镜像为 registry.internal.ecommerce-prod/checkout-service:v1.3.0，2 个副本 Pod（checkout-service-7c9d4f6b8-m9z7q 与 checkout-service-7c9d4f6b8-x2k4p）均为 READY 0/1、STATUS CrashLoopBackOff、RESTARTS 6、AGE 12m；Deployment 副本状态为 2 desired | 2 updated | 2 total | 0 ready | 0 available；Service checkout-service 存在但 ENDPOINTS 显示 <none>；事件流里只有 BackOff、Failed、Started 三类记录，没有镜像拉取失败、调度失败或内存紧张事件；订单提交接口返回 503，履约侧每分钟约 340 笔订单无法提交；玩家尚未执行任何变更。"
+
+fault:
+  type: "crash_loop_backoff"
+  namespace: "ecommerce-prod"
+  target_deployment: "checkout-service"
+  target_container: "checkout-service"
+  exit_code: 1
+  restart_count: 6
+  description: "Deployment 的 containers[0].env 中缺少 DATABASE_URL，容器启动时连接订单库失败并抛出空指针异常，进程以退出码 1 结束。"
+  expected_symptom: "Pod 反复进入 CrashLoopBackOff，lastState.terminated.exitCode 为 1，reason 为 Error，当前容器日志出现 Failed to connect to database: connection refused。"
+  applied_where: "deployment.spec.template.spec.containers[0].env"
+checks:
+  - id: "pod_running"
+    description: "checkout-service 的全部副本容器恢复就绪，READY 列变为 1/1"
+    category: "fix"
+    command: "kubectl get pod -n ecommerce-prod -l app=checkout-service -o jsonpath='{.items[*].status.containerStatuses[*].ready}'"
+    expect: "not_contains:false"
+  - id: "pod_count_gte_two"
+    description: "至少两个副本在线，保证下单链路有冗余"
+    category: "fix"
+    command: "kubectl get pod -n ecommerce-prod -l app=checkout-service --no-headers -o name"
+    expect: "count_gte:2"
+  - id: "no_crashloop_pods"
+    description: "不存在处于 CrashLoopBackOff 的 checkout-service Pod"
+    category: "fix"
+    command: "kubectl get pod -n ecommerce-prod -l app=checkout-service -o jsonpath='{.items[*].status.containerStatuses[*].state.waiting.reason}'"
+    expect: "not_contains:CrashLoopBackOff"
+  - id: "restarts_stable"
+    description: "重建后的 Pod 容器处于运行状态而非等待重启，说明容器启动后保持存活而非反复退出"
+    category: "fix"
+    command: "kubectl get pod -n ecommerce-prod -l app=checkout-service -o jsonpath='{.items[*].status.containerStatuses[*].state.running.startedAt}'"
+    expect: "exists"
+  - id: "env_present"
+    description: "Deployment 模板中 DATABASE_URL 已补回"
+    category: "fix"
+    command: "kubectl get deployment checkout-service -n ecommerce-prod -o jsonpath='{.spec.template.spec.containers[0].env[*].name}'"
+    expect: "contains:DATABASE_URL"
+  - id: "endpoints_populated"
+    description: "Service 已重新拥有后端端点，下单接口不再返回 503"
+    category: "fix"
+    command: "kubectl get endpoints checkout-service -n ecommerce-prod -o jsonpath='{.subsets[*].addresses[*].ip}'"
+    expect: "exists"
+  - id: "image_unchanged"
+    description: "没有把回滚当成解法，镜像版本仍为 v1.3.0，说明修复落在配置而非代码"
+    category: "no_red_herring"
+    command: "kubectl get deployment checkout-service -n ecommerce-prod -o jsonpath='{.spec.template.spec.containers[0].image}'"
+    expect: "contains:v1.3.0"
+  - id: "diag_exit_code_is_one"
+    description: "诊断依据：Pod 上一次退出的 exit code 是 1，说明是应用自身启动失败，而不是被 SIGKILL(137) 或 SIGTERM(143) 杀掉"
+    category: "diagnosis"
+    command: "kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod"
+    expect: "contains:Exit Code: 1"
+  - id: "diag_env_missing_database_url"
+    description: "诊断依据：Deployment 的 env 列表里查不到 DATABASE_URL，配置项缺失是启动失败的直接原因"
+    category: "diagnosis"
+    command: "kubectl describe deployment checkout-service -n ecommerce-prod"
+    expect: "not_contains:DATABASE_URL"
+  - id: "diag_no_image_pull_error"
+    description: "诊断依据：事件里没有镜像拉取失败，排除了 ErrImagePull/ImagePullBackOff 这条错误方向"
+    category: "diagnosis"
+    command: "kubectl get events -n ecommerce-prod"
+    expect: "not_contains:ErrImagePull"
+  - id: "diag_no_failed_scheduling"
+    description: "诊断依据：事件里没有调度失败，排除了节点资源不足这条错误方向"
+    category: "diagnosis"
+    command: "kubectl get events -n ecommerce-prod"
+    expect: "not_contains:FailedScheduling"
+
+solution:
+  fix_command: "kubectl set env deployment/checkout-service -n ecommerce-prod DATABASE_URL='mysql://orderdb.ecommerce-prod.svc.cluster.local:3306/orders?pool_size=20'"
+  explanation: "根因是 Deployment 模板的 env 段缺少 DATABASE_URL，checkout-service 在启动阶段构造数据库连接池时拿到空地址并抛出空指针，进程以退出码 1 退出，kubelet 反复重启后进入 CrashLoopBackOff，因此 Pod 一直无法进入 Running，Service 端点为空导致下单接口 503。把 DATABASE_URL 补回 Deployment 的 env 后，Pod 模板变更会触发 ReplicaSet 创建新 Pod，新 Pod 读取到配置后正常启动，Deployment 的副本数随之恢复，Service 端点重新填充，下单接口恢复。选择修补 env 而不是回滚镜像，是因为 v1.3.0 的代码本身没有问题，缺失的是发布流水线覆盖 env 时漏掉的那一项配置；回滚到 v1.2.4 会让旧版本继续跑，但同样的模板缺陷会在下一次发布时重现，且本次事故范围内该版本还引入了其它待修复问题。需要说明的是，kubectl set env 只更新 Deployment 的模板，Pod 必须重建后才会拿到新环境变量，因此修复之后应观察新 Pod 的 READY 列变为 1/1，而不是期待原地 Pod 立刻变化。"
+hints:
+  - tier: 1
+    text: "CrashLoopBackOff 描述的是 kubelet 的重启退避行为，不是错误本身。先看 Pod 的 restartCount 和 AGE，再去看它上一次退出留下的状态。"
+  - tier: 2
+    text: "用 kubectl describe pod 看 status.lastState.terminated 里的 exit code 和 reason，再用 kubectl get deployment -o yaml 看容器的 env 段。exit code 的数值会直接排除掉一批假设。"
+  - tier: 3
+    text: "checkout-service 启动时需要 DATABASE_URL 和 PAYMENT_GATEWAY_URL 两项配置，当前 env 里只剩 PAYMENT_GATEWAY_URL。把 DATABASE_URL 用 kubectl set env 补回 deployment/checkout-service（命名空间 ecommerce-prod），Pod 会重建并正常启动。"
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "四项诊断类检查的通过比例：退出码读作 1、env 段查不到 DATABASE_URL、事件里没有镜像拉取失败、事件里没有调度失败。"
+    from: "diagnosis"
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "五项修复类检查的通过比例：容器就绪、CrashLoopBackOff 消失、容器处于运行态、DATABASE_URL 已补回、Service 端点重新填充。"
+    from: "fix"
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "镜像版本仍是 v1.3.0，说明修复落在配置上而不是用回滚掩盖问题；同时引擎会记录玩家是否对节点资源、探针、镜像等非根因对象做过修改性操作。"
+    from: "no_red_herring"
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"

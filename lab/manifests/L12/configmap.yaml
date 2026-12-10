@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: order-processor-config
+  namespace: ecommerce-prod
+  labels:
+    app: order-processor
+data:
+  application.properties: |
+    server.port=9090
+    spring.profiles.active=prod
+    # leader election：三个实例竞争这个 Lease，拿到租约的才有处理权。
+    # 租约续期失败时会出现脑裂窗口，两个实例会短暂地都认为自己是 leader。
+    leader.election.enabled=true
+    leader.election.lease-name=order-processor-leader
+    leader.election.lease-duration-seconds=15
+    leader.election.renew-deadline-seconds=10
+    leader.election.retry-period-seconds=2
+    # 幂等键：处理过的订单号会被记录下来，重复消费会被去重。
+    idempotency.key=order_id

@@ -1,0 +1,25 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: product-page-service
+  namespace: ecommerce-prod
+  labels:
+    app: product-page-service
+spec:
+  type: ClusterIP
+  # 这是"正确版本"的 selector，与 Pod 模板的标签一致。
+  #
+  # 故障由引擎在构建集群时注入：service_no_endpoints 会把 selector 的 app 值
+  # 改成 product-page-service-canary，而这个标签没有任何 Pod 在用，
+  # 于是 Service 选不中任何 Pod、Endpoints 为空、控制器不报任何错。
+  #
+  # 修复方式是 apply 这份清单——selector 恢复成能选中 Pod 的值，
+  # 故障判定随即通过，Endpoints 重新填充。
+  selector:
+    app: product-page-service
+    version: v1.3.0
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+      protocol: TCP

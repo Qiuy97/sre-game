@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: product-search-config
+  namespace: ecommerce-prod
+  labels:
+    app: product-search
+data:
+  # 搜索服务的业务背景：每 15 分钟一个大促流量波峰。
+  # 这个波动周期是配置 HPA 稳定窗口时必须参照的尺度——
+  # 缩容稳定窗口要比它长，否则缩容决策必然落在流量波峰上。
+  traffic-cycle-minutes: "15"
+  expected-peak-qps: "8200"
+  expected-trough-qps: "1400"
+  cpu-target-utilization: "70"
+  search-backend: "elasticsearch-search.ecommerce-prod.svc.cluster.local:9200"

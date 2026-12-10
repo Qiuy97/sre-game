@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: checkout-service-config
+  namespace: ecommerce-prod
+  labels:
+    app: checkout-service
+data:
+  # 订单提交链路的耗时分层，是判断优雅停机窗口该设多长的依据。
+  # 最慢的一档是支付网关对账，长达 12 秒；
+  # 加上要等在途请求自然结束、以及新副本从启动到就绪的接管时间，
+  # 优雅停机窗口至少要覆盖最慢请求的时长再加上一段富余。
+  payment-gateway-timeout-seconds: "12"
+  in-flight-request-budget: "800"
+  expected-p99-checkout-latency-ms: "1800"
+  # 期望的优雅停机窗口：>= 60 秒
+  recommended-termination-grace-seconds: "90"
+  # 期望的 preStop 等待时长：要长于负载均衡摘除后端地址的传播时间
+  recommended-prestop-sleep-seconds: "15"

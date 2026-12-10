@@ -1,0 +1,70 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: order-api
+  namespace: ecommerce-prod
+  labels:
+    app: order-api
+    version: v2.1.0
+    component: order
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app: order-api
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: order-api
+        version: v2.1.0
+        component: order
+    spec:
+      # 故障点：强制节点亲和性要求 disk=ssd。
+      # 集群里三台节点的 disk 标签全是 hdd，没有一台能满足，
+      # 所以调度器给每一个副本都记一条 FailedScheduling。
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: disk
+                    operator: In
+                    values:
+                      - ssd
+      containers:
+        - name: order-api
+          image: registry.internal.ecommerce-prod/order-api:v2.1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: ORDER_DB_URL
+              value: "mysql://orderdb.ecommerce-prod.svc.cluster.local:3306/orders?pool_size=20"
+            - name: REDIS_URL
+              value: "redis://redis-cache.ecommerce-prod.svc.cluster.local:6379"
+            - name: JAVA_OPTS
+              value: "-Xms512m -Xmx1024m"
+            - name: SPRING_PROFILES_ACTIVE
+              value: "prod"
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2

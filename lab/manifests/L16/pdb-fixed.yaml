@@ -1,0 +1,19 @@
+# 修正后的 order-api-pdb：minAvailable 从 3 降到 2。
+#
+# 3 副本的前提下，minAvailable: 2 等价于"允许同时驱逐 1 个"，
+# 这正是 maxUnavailable: 1 的含义。节点维护时驱逐能通过，
+# 发布流水线的"等待驱逐旧副本"这一步也能走完，
+# 同时任意时刻至少有 2 个副本在服务，可用性承诺没有丢。
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: order-api-pdb
+  namespace: ecommerce-prod
+  labels:
+    app: order-api
+    purpose: "订单接口的可用性下限"
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: order-api

@@ -1,0 +1,82 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: order-service
+  namespace: ecommerce-prod
+  labels:
+    app: order-service
+    version: v3.1.0
+    component: order
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app: order-service
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 25%
+      maxUnavailable: 25%
+  template:
+    metadata:
+      labels:
+        app: order-service
+        version: v3.1.0
+        component: order
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: order-service
+          # 镜像与代码都是新的 v3.1.0
+          image: registry.internal.ecommerce-prod/order-service:v3.1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            # 故障点：这一段沿用了旧版本 v3.0.2 的三项配置，
+            # 发布流水线的自拼装模板没有把 v3.1.0 新功能需要的两项带上来。
+            # 缺失的两项是：
+            #   ORDER_V2_FEATURE_FLAG —— 告诉应用启用新的订单状态机
+            #   ORDER_V2_ENDPOINT    —— 新链路的地址
+            - name: PAYMENT_GATEWAY_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: order-service-config
+                  key: payment-gateway-url
+            - name: JAVA_OPTS
+              value: "-Xms512m -Xmx1024m"
+            - name: SPRING_PROFILES_ACTIVE
+              value: "prod"
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
+          volumeMounts:
+            - name: app-config
+              mountPath: /etc/order
+              readOnly: true
+      volumes:
+        - name: app-config
+          configMap:
+            name: order-service-config

@@ -1,0 +1,311 @@
+id: L08
+title: "大促节点加了污点，checkout-service 副本再也排不上去"
+act: 3
+difficulty: 3
+concept: "污点与容忍是调度阶段的两道门：污点把节点标记为只接受特定 Pod，容忍是 Pod 侧的通行证"
+concepts:
+  - "NoSchedule 污点阻止新 Pod 调度上去，但不驱逐已在那台节点上的 Pod；NoExecute 会立刻驱逐"
+  - "toleration 是 Pod 侧的声明，与节点上的 taint 是配对的：key 与 effect 必须匹配，value 需与 toleration 一致或用 Exists"
+  - "Pending 且事件是 untolerated taint，说明调度器在所有节点上都找不到可放置的位置"
+  - "调度器逐节点过滤：污点与容忍、资源、亲和性、卷绑定，每一类约束都会留下对应的失败措辞"
+  - "污点是给特定节点组做隔离的手段，配合 nodeSelector 与亲和性构成完整的调度策略"
+tags:
+  - "taint"
+  - "toleration"
+  - "scheduling"
+  - "pending"
+  - "act3"
+
+incident:
+  title: "checkout-service 副本一直 Pending，平台已给大促节点组加了污点"
+  timeline:
+    - "T+00m  18:10 平台团队为承接大促，把 node-1 到 node-3 划为专用节点组，打上 special=true:NoSchedule 污点，只允许带对应容忍的 Pod 调度上去。"
+    - "T+12m  业务方把 checkout-service 扩容到 2 副本准备承接流量，新副本一直 Pending。"
+    - "T+18m  节点监控显示集群整体资源充裕，大促节点组也还有空闲资源。"
+    - "T+24m  值班同学申请扩了 3 个普通节点，问题依旧。"
+    - "T+31m  交接给本关玩家，SLA 40 分钟。"
+  impact: >
+    checkout-service 保持 1 副本运行，订单提交能力没有提升，
+    大促峰值到来时大概率会直接压垮单副本。
+    扩容无效导致流量准备计划落空，
+    20 分钟内已错失大促预热窗口，需要临时改用其它节点组承接，风险很高。
+  sla_deadline_minutes: 40
+  symptoms:
+    - "kubectl get pods -n ecommerce-prod -l app=checkout-service 显示两个副本都是 Pending，RESTARTS 为 0"
+    - "kubectl describe pod 显示 Status 为 Pending、IP 为 <none>、Node 为 <none>，Conditions 里 PodScheduled 的 Status 是 False"
+    - "kubectl get events -n ecommerce-prod 里有 FailedScheduling 事件，Message 是 0/1 nodes are available: 1 node(s) had untolerated taint."
+    - "kubectl get nodes 显示 node-1 的 TAINTS 列是 special=true:NoSchedule"
+    - "kubectl describe deployment checkout-service 显示 Pod 模板的 spec 上没有任何 toleration"
+    - "集群里其它普通节点 CPU 使用率不到 30%，资源看起来很充裕"
+    - "容器状态是 ContainerCreating，说明容器从未创建过"
+  red_herrings:
+    - what: "看到节点资源充裕但 Pod 排不上，怀疑是资源统计不准，申请扩了 3 个节点。"
+      why_wrong: >
+        扩节点增加的是可放置的位置数量，但污点不是资源约束。
+        新节点如果没有同样的污点，理论上确实能放下——但问题在于
+        业务要求 checkout-service 落到打了污点的大促专用节点组上，
+        而不是随便哪台节点。用扩节点绕过污点，等于放弃了专用节点的隔离，
+        把流量打到了本不该承受它的机器上，属于用错误的方式掩盖配置缺失。
+        而且事件的措辞是 untolerated taint，不是 Insufficient cpu。
+    - what: "怀疑是探针配置问题导致 Pod 起不来，去调大 readiness 的 timeoutSeconds。"
+      why_wrong: >
+        探针是 kubelet 在 Pod 已经落到节点、容器已经创建之后才执行的检查。
+        当前 Pod 的 IP 与 Node 都是空的，容器状态是 ContainerCreating，
+        说明它从未被分配到节点，探针根本还没轮到执行。
+        Pod 停在 Pending 这个阶段，唯一该看的是调度阶段的判据。
+    - what: "怀疑是 Service 的 selector 配错，流量进不去所以显示 Pending。"
+      why_wrong: >
+        这是把两个完全不同阶段的现象混为一谈。
+        Service 选不中后端，影响的是"流量进不来"，Pod 自身的状态不受影响，
+        Pod 仍然是 Running 且 READY 1/1。
+        而当前 Pod 是 Pending、READY 0/1，是调度阶段没成功，与 Service 无关。
+        区分方法很直接：Service 问题看 Endpoints，调度问题看 Pod 的 phase 与 Events。
+    - what: "反复 delete pod 让它重建，指望重建后调度到别的节点。"
+      why_wrong: >
+        重建只会得到状态完全相同的新 Pod。
+        污点对每一个新 Pod 都同样生效，除非 Pod 模板里声明了对应的容忍，
+        否则无论重建多少次都会被调度器拒绝。
+        而且反复重建会持续产生 FailedScheduling 事件，干扰后续排查。
+
+briefing:
+  theory: |
+    先把调度这件事拆成几个阶段，因为「Pod 排不上」可能发生在任何一段。
+
+    Pod 创建之后要连过三关：
+    **准入**（ResourceQuota、LimitRange 等）、
+    **调度**（挑节点）、**拉起**（kubelet 拉镜像、建容器、跑探针）。
+    Pending 说明卡在准入或调度阶段，
+    判据是 Events 里的 Reason 与 Message：
+    FailedScheduling 是调度器试过了但没找到地方，
+    而 FailedCreate 是准入被拒。
+    本关的 Message 写的是 untolerated taint，指向调度阶段的污点过滤。
+
+    接下来是污点与容忍这一对机制。
+
+    **污点（taint）**打在**节点**上，是节点对 Pod 的一种声明：
+    "我不是谁都能上的"。
+    它通常配合节点标签使用，把一批节点划成专用节点组，
+    比如大促专用机、GPU 机、离线任务机。
+
+    **容忍（toleration）**写在 **Pod** 上，是 Pod 对污点的回应：
+    "这个污点我认，让我上去"。
+    两边是配对的：Pod 侧的 toleration 要匹配节点侧 taint 的 key 与 effect，
+    value 要么一致，要么 toleration 用 operator: Exists 表示"什么值都行"。
+
+    关键在于**两种 effect 的行为差别**，这是排查时必须先看清的：
+
+    **NoSchedule** —— 调度器不放新的 Pod 上去，
+    但已经在该节点上运行的 Pod **不受影响**，不会被驱逐。
+    这是"预留"语义：这块机器留给特定用途，但已经在跑的不动。
+
+    **NoExecute** —— 除了不放新 Pod 上去，
+    还会**立刻驱逐**该节点上所有没有对应容忍的 Pod。
+    这是"隔离"语义：这块机器我要清干净。
+
+    排障时如果分不清这两种，看到 Pod 被驱逐会以为是节点故障，
+    实际上是污点在起作用。事件措辞也不同：
+    NoSchedule 场景下是 untolerated taint 导致的新 Pod 排不上；
+    NoExecute 场景下会看到 TaintManager 驱逐 Pod 的事件。
+
+    污点与容忍本身只是"准入条件"，
+    完整的调度策略通常还要加上 **nodeSelector**（硬性要求节点带某些标签）
+    与**亲和性**（软性偏好）。
+    三者配合才能表达"这个 Pod 必须去某类节点"：
+    nodeSelector 说不符合就完全不行，affinity 是倾向，toleration 是通行证。
+    只加 toleration 而不加 nodeSelector，会出现 Pod 落到污点节点上
+    但落到哪台是随机的效果。
+
+    还有一个实践上很容易忽略的点：**toleration 的存在不等于保证能调度上去**。
+    它只解除了污点这一道门。
+    如果目标节点的资源不够、或者亲和性无解、或者 PVC 绑不上，
+    Pod 依然排不上去。
+    所以加了 toleration 之后如果还在 Pending，要继续看事件里的新措辞。
+
+    修复方式有两条，取舍不同：
+
+    **给 Pod 模板加 toleration** —— 应用侧的改动，
+    快，但要确认这批 Pod 确实应该落到那批节点上。
+    注意 toleration 写在 Pod 模板的 spec 上（与 containers 同级，不是容器内）。
+
+    **去掉节点上的污点** —— 基础设施侧的改动，
+    通常要找平台团队，而且会影响该节点组上的所有其它工作负载。
+
+    选哪条取决于"业务上应不应该上去"。
+    本关的场景是 checkout-service 本来就应该用大促专用节点，
+    所以正解是补 toleration。
+
+    最后提醒一个顺序问题：改 Pod 模板会触发新 Pod 的创建，
+    但**已存在的 Pending Pod 不会被自动重建**——
+    模板变更产生新的 ReplicaSet revision，控制器按新模板创建新 Pod，
+    而旧的 Pending Pod 因为没被调度成功，控制器不会去动它。
+    所以改完 toleration 之后，可能需要把 Pending 的旧 Pod 删掉，
+    让控制器用新模板重建。
+    这一点和"改 env 之后 Pod 不会自动变"是同一个道理：
+    控制器只会创建新 Pod，不会就地修改已存在的 Pod。
+
+  mental_model: "Pending 先看 Events 的措辞定位到哪道门：exceeded quota 是准入、Insufficient cpu 是资源、untolerated taint 是污点。污点在节点侧、容忍在 Pod 侧，key 与 effect 必须配对；NoSchedule 只挡新 Pod，NoExecute 还会驱逐已在那里的 Pod。"
+  tools_intro:
+    - "kubectl get pods -n ecommerce-prod -l app=checkout-service"
+    - "kubectl describe pod <pod-name> -n ecommerce-prod"
+    - "kubectl get events -n ecommerce-prod"
+    - "kubectl get nodes"
+    - "kubectl describe deployment checkout-service -n ecommerce-prod"
+    - "kubectl get nodes -o jsonpath='{.items[*].spec.taints}'"
+  success_criteria:
+    - "定位到 Pod 排不上的原因是节点污点，而不是资源不足"
+    - "从 kubectl get nodes 的 TAINTS 列读出污点的 key、value 与 effect"
+    - "确认 Pod 模板缺少对应的 toleration"
+    - "补上 toleration 并让副本成功调度到目标节点，进入 Running 与 READY 1/1"
+    - "在 40 分钟 SLA 内完成以上全部动作"
+
+lab:
+  namespace: "ecommerce-prod"
+  manifests:
+    - path: "lab/manifests/L08/deployment.yaml"
+      purpose: "checkout-service 的 Deployment。故障点：Pod 模板的 spec 上没有任何 toleration，而大促专用节点 node-1 打了 special=true:NoSchedule 污点。"
+    - path: "lab/manifests/L08/configmap.yaml"
+      purpose: "checkout-service 的 ConfigMap，含订单库连接串与支付网关地址。"
+    - path: "lab/manifests/L08/service.yaml"
+      purpose: "checkout-service 的 ClusterIP Service，selector 为 app=checkout-service。"
+  injected_faults:
+    - id: "pending_unschedulable"
+      description: "大促专用节点 node-1 打了 special=true:NoSchedule 污点，只接受带对应容忍的 Pod；checkout-service 的 Pod 模板没有声明任何 toleration，调度器在所有节点上都找不到可放置的位置，两个副本一直 Pending。"
+      applied_where: "node/node-1.spec.taints"
+      expected_symptom: "两个副本都是 Pending，RESTARTS 为 0，IP 与 Node 均为空，容器状态 ContainerCreating；Events 里 FailedScheduling 的 Message 是 0/1 nodes are available: 1 node(s) had untolerated taint.；kubectl get nodes 显示 node-1 的 TAINTS 列是 special=true:NoSchedule；describe deployment 显示 Pod 模板没有 toleration。"
+  initial_state: >
+    ecommerce-prod 命名空间下运行着 checkout-service 的 Deployment（2 副本）、
+    同名的 ClusterIP Service、checkout-service-config ConfigMap，
+    以及 payment-service、order-service 等其它组件，其它组件一切正常。
+    集群里 node-1 被划为大促专用节点组，带 special=true:NoSchedule 污点。
+    checkout-service 的两个副本都处于 Pending，Service 端点为空。
+    集群整体 CPU 使用率不到 30%，资源充裕。
+    玩家尚未执行任何变更操作。
+fault:
+  type: "pending_unschedulable"
+  namespace: "ecommerce-prod"
+  target_deployment: "checkout-service"
+  target_node: "node-1"
+  taint_key: "special"
+  taint_value: "true"
+  taint_effect: "NoSchedule"
+  description: "大促专用节点 node-1 打了 special=true:NoSchedule 污点，只接受带对应容忍的 Pod；checkout-service 的 Pod 模板没有声明任何 toleration，两个副本一直 Pending。"
+  expected_symptom: "两个副本 Pending，FailedScheduling 的 Message 是 untolerated taint，get nodes 显示 node-1 的 TAINTS 是 special=true:NoSchedule。"
+  applied_where: "node/node-1.spec.taints"
+
+checks:
+  # ---- 诊断类：断言"故障还在时"能观察到的现象 ----
+  - id: "diag_pod_pending"
+    description: "诊断依据：副本处于 Pending，说明调度尚未成功"
+    category: "diagnosis"
+    command: "kubectl get pods -n ecommerce-prod -l app=checkout-service"
+    expect: "contains:Pending"
+  - id: "diag_never_started"
+    description: "诊断依据：RESTARTS 为 0、READY 为 0/1，容器从未创建过，排查不该往容器内部走"
+    category: "diagnosis"
+    command: "kubectl get pods -n ecommerce-prod -l app=checkout-service"
+    expect: "contains:0/1"
+  - id: "diag_untolerated_taint_event"
+    description: "诊断依据：事件里写明是 untolerated taint，指向污点而不是资源不足"
+    category: "diagnosis"
+    command: "kubectl get events -n ecommerce-prod"
+    expect: "contains:untolerated taint"
+  - id: "diag_node_taint_visible"
+    description: "诊断依据：节点上有 special=true:NoSchedule 污点"
+    category: "diagnosis"
+    command: "kubectl get nodes"
+    expect: "contains:special=true:NoSchedule"
+  - id: "diag_no_toleration_on_pod"
+    description: "诊断依据：Pod 模板上没有 toleration，对不上节点污点"
+    category: "diagnosis"
+    command: "kubectl describe deployment checkout-service -n ecommerce-prod"
+    expect: "not_contains:Tolerations"
+  - id: "diag_not_insufficient_cpu"
+    description: "诊断依据：事件里没有 Insufficient cpu，排除了节点容量不足这条方向"
+    category: "diagnosis"
+    command: "kubectl get events -n ecommerce-prod"
+    expect: "not_contains:Insufficient cpu"
+
+  # ---- 修复类：断言"修好之后"的样子 ----
+  - id: "fix_pod_running"
+    description: "两个副本都进入 Running 状态，成功调度到目标节点"
+    category: "fix"
+    command: "kubectl get pods -n ecommerce-prod -l app=checkout-service"
+    expect: "contains:Running"
+  - id: "fix_pod_ready"
+    description: "两个副本都就绪，READY 列变为 1/1"
+    category: "fix"
+    command: "kubectl get pods -n ecommerce-prod -l app=checkout-service"
+    expect: "contains:1/1"
+  - id: "fix_toleration_present"
+    description: "Pod 模板上已声明 toleration"
+    category: "fix"
+    command: "kubectl describe deployment checkout-service -n ecommerce-prod"
+    expect: "contains:Tolerations"
+  - id: "fix_endpoints_populated"
+    description: "Service 重新拥有后端端点，流量可以转发"
+    category: "fix"
+    command: "kubectl get endpoints checkout-service -n ecommerce-prod"
+    expect: "not_contains:<none>"
+  - id: "fix_no_failed_scheduling"
+    description: "事件里不再有 FailedScheduling"
+    category: "fix"
+    command: "kubectl get events -n ecommerce-prod"
+    expect: "not_contains:FailedScheduling"
+
+solution:
+  fix_command: "kubectl patch deployment/checkout-service -n ecommerce-prod -p '{\"spec\":{\"template\":{\"spec\":{\"tolerations\":[{\"key\":\"special\",\"operator\":\"Equal\",\"value\":\"true\",\"effect\":\"NoSchedule\"}]}}}}'"
+  explanation: >
+    根因是大促专用节点 node-1 打了 special=true:NoSchedule 污点，
+    而 checkout-service 的 Pod 模板没有声明对应的 toleration。
+    调度器逐节点过滤时，node-1 因为污点被排除，
+    其余节点又不在业务要求的节点组里，于是没有任何可放置的位置，
+    两个副本一直停在 Pending。
+
+    判据是 Events 的措辞：untolerated taint 而不是 Insufficient cpu，
+    这两个短语指向完全不同的约束层。
+    再用 kubectl get nodes 的 TAINTS 列读出污点的 key、value 与 effect，
+    三样东西凑齐才能写出正确的 toleration。
+
+    修复是给 Pod 模板补上 toleration，注意它写在 Pod 模板 spec 上、
+    与 containers 同级，不是在容器里面。
+    key 与 effect 必须与节点上的污点一致，
+    value 要么与污点一致，要么把 operator 写成 Exists 表示任意值都行。
+    本关用的是 Equal 加 value=true。
+
+    还有一个必须注意的顺序问题：改 Pod 模板会产生新的 ReplicaSet revision，
+    控制器按新模板创建新 Pod，而**原来那两个 Pending 的 Pod 不会被就地修改**——
+    模板变更不等于修改已存在的 Pod。所以需要把旧的 Pending Pod 删掉，
+    让控制器用带 toleration 的新模板重建。
+
+    最后说明为什么不推荐"去掉节点污点"这条路：
+    污点与 nodeSelector 配合起来是平台团队做节点组隔离的手段，
+    去掉它会影响该节点组上的所有工作负载，是基础设施侧的变更，
+    通常要找平台团队评估。本关的正解是应用侧补 toleration，
+    前提是确认这批 Pod 本来就应该落到这批节点上。
+
+    还有一点值得记住：toleration 只是解除了污点这一道门，
+    它不保证一定能调度上去。如果目标节点的资源不够、亲和性无解、
+    或者 PVC 绑不上，Pod 依然排不上。补完 toleration 后如果还在 Pending，
+    要继续看事件里的新措辞。
+  lesson: >
+    Pending 先看 Events 的措辞定位到哪道门：exceeded quota 是准入、
+    Insufficient cpu 是资源、untolerated taint 是污点。
+    污点在节点侧、容忍在 Pod 侧，key 与 effect 必须配对；
+    NoSchedule 只挡新 Pod，NoExecute 还会驱逐已在那里的 Pod。
+    改 Pod 模板不会就地修改已存在的 Pod，要删掉旧的让控制器按新模板重建。
+
+hints:
+  - tier: 1
+    text: "先看 kubectl get events -n ecommerce-prod。FailedScheduling 的 Message 写的是 untolerated taint，这个短语直接指向污点，不是资源问题。再看 kubectl get nodes，TAINTS 列会告诉你哪台节点被标了什么、key 是什么、effect 是哪一个。"
+  - tier: 2
+    text: "确认 Pod 侧的情况：kubectl describe deployment checkout-service -n ecommerce-prod，看 Pod 模板的 spec 上有没有 toleration 段。没有的话就是节点有污点、Pod 没通行证，调度器两个都满足不了。"
+  - tier: 3
+    text: "给 Pod 模板加 toleration：kubectl patch deployment/checkout-service -n ecommerce-prod，提交 spec.template.spec.tolerations，元素是 {key: special, operator: Equal, value: true, effect: NoSchedule}，key 与 effect 要和节点上的污点完全对上。注意 toleration 写在 Pod 模板 spec 上、与 containers 同级。改完之后把两个 Pending 的旧 Pod 删掉，让控制器用新模板重建。"
+
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"

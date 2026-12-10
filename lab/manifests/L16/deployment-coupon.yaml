@@ -1,0 +1,35 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: coupon-service
+  namespace: ecommerce-prod
+  labels:
+    app: coupon-service
+    version: v2.3.7
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app: coupon-service
+  template:
+    metadata:
+      labels:
+        app: coupon-service
+        version: v2.3.7
+    spec:
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: coupon-service
+          image: registry.internal.ecommerce-prod/coupon-service:v2.3.7
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"

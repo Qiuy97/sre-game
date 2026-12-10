@@ -1,0 +1,22 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: checkout-service-config
+  namespace: ecommerce-prod
+  labels:
+    app: checkout-service
+data:
+  # 订单库连接串。故障发生前，Deployment 的 env 段通过 configMapKeyRef 引用了这两个 key。
+  # 发布流水线覆盖 env 段时，DATABASE_URL 的引用被整体删除，配置本身仍然存在。
+  # 这解释了现象：ConfigMap 里查得到值，但容器里拿不到。
+  database-url: "mysql://orderdb.ecommerce-prod.svc.cluster.local:3306/orders?pool_size=20&connectTimeout=3000"
+  payment-gateway-url: "https://pay-gateway.internal.ecommerce-prod:8443"
+  # 通过 volume 挂载到 /etc/checkout 的配置项
+  feature-flags.yaml: |
+    checkout:
+      async_order_submit: true
+      retry_policy:
+        max_attempts: 3
+    payment:
+      timeout_ms: 2000
+  log-level: "INFO"

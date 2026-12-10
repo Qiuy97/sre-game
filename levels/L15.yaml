@@ -1,0 +1,353 @@
+id: L15
+title: "集群内一切正常，外部域名却 404：Ingress 后端指向了一个不存在的 Service"
+act: 4
+difficulty: 4
+concept: "Ingress 的后端解析链路，以及'集群内可访问、外部 404'这一现象形态如何把排查方向指向入口路由层"
+concepts:
+  - "Ingress 只是路由声明，真正的后端解析由 Ingress Controller 完成"
+  - "Controller 按 backend.service.name 去找同名 Service，再按 Service 的 selector 找 Endpoints"
+  - "这条解析链上任何一环断了，对外表现都是 404，而不是 502 或 503"
+  - "NoBackend 事件直接点名是哪个后端 Service 找不到可用端点"
+  - "集群内直连 Service 与从外部域名访问走的是两条不同的路径，前者通不代表后者通"
+  - "同机制的对照对象（另一条 Ingress）能把'控制器坏了'与'这条规则写错了'分开"
+tags:
+  - "ingress"
+  - "routing"
+  - "nobackend"
+  - "404"
+  - "cross-layer"
+  - "act4"
+
+incident:
+  title: "shop.ecommerce.com 的促销页全站 404，但直接访问 promotion-service 完全正常"
+  timeline:
+    - "T+00m  运维平台执行了一次网关配置同步，把 shop.frontend 这条 Ingress 的 /promotion 路径的后端从 promotion-service 改成了 promotion-service-mall，期望指向新规划的商城促销集群。"
+    - "T+03m  但商城促销集群尚未在 ecommerce-prod 落地，promotion-service-mall 这个 Service 从来没有在集群里创建过。"
+    - "T+07m  配置同步提交完成，Ingress Controller 重新加载规则，/promotion 路径的后端解析失败。"
+    - "T+09m  客服开始收到用户反馈：访问 shop.ecommerce.com 的促销页显示 404。"
+    - "T+12m  第一次尝试：值班 SRE 在集群内直连 promotion-service 的 Service，完全正常，响应码 200，促销价计算正确。"
+    - "T+15m  第二次尝试：查 promotion-service 的 Pod，三个副本全部 Running、READY 1/1、RESTARTS 0，判定应用侧健康。"
+    - "T+18m  第三次尝试：查 Endpoints，三个后端地址齐全、端口 8080，判定 Service 侧没问题。"
+    - "T+22m  值班 SRE 意识到'集群内通、外部不通'说明问题出在集群入口这一层，转去看 Ingress。"
+    - "T+25m  在 kubectl get events 里看到 NoBackend 警告，消息是 no endpoints available for backend service promotion-service-mall。"
+    - "T+29m  客服工单累积到 340 条，营销侧反馈促销页当日转化率从 4.2% 掉到 0。"
+    - "T+33m  交接给本关玩家，SLA 为 30 分钟。"
+  impact: "shop.ecommerce.com 的 /promotion 路径全站 404，促销页当日转化率从 4.2% 跌到 0，客服在 40 分钟内新增 340 条工单；按促销期日均 2.6 万单、客单价 210 元估算，30 分钟内直接损失约 10.9 万元，且促销期流量通常集中在整点前后，错过整点窗口会放大损失。更麻烦的是这类故障在集群监控上完全隐形：promotion-service 的 Pod 全绿、探针通过、QPS 正常，Prometheus 上没有任何一条告警会响，只有外部拨测能发现。"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "kubectl get pods -n ecommerce-prod 的表格里 promotion-service 三个副本与 shop-api 两个副本全部是 READY 1/1、STATUS Running、RESTARTS 0。"
+    - "kubectl get endpoints promotion-service -n ecommerce-prod 显示 ENDPOINTS 列有三个后端地址 10.244.0.4:8080、10.244.0.119:8080、10.244.0.32:8080，端点齐全。"
+    - "kubectl get svc -n ecommerce-prod 只有 promotion-service 与 shop-api 两个 Service，promotion-service-mall 不在列表里。"
+    - "kubectl get ing -n ecommerce-prod 显示 shop-frontend 的 PORTS 列是 promotion-service-mall:80,shop-api:80，而 shop-legacy 的 PORTS 列是 promotion-service:80。"
+    - "kubectl describe ing shop-frontend -n ecommerce-prod 的 Spec 段里 /promotion 路径的 backend.service.name 是 promotion-service-mall。"
+    - "kubectl describe ing shop-legacy -n ecommerce-prod 的 Spec 段里 /promotion 路径的 backend.service.name 是 promotion-service，这条 Ingress 工作正常。"
+    - "kubectl get events -n ecommerce-prod 里有三条 NoBackend 警告，消息是 no endpoints available for backend service promotion-service-mall。"
+    - "kubectl get configmap shop-frontend-config -n ecommerce-prod -o yaml 的 changelog 字段里写着 2025-12-31 10:12 gateway-config-sync 把 /promotion 的 upstream 由 promotion-service 改为 promotion-service-mall（期望指向商城促销集群，但该集群尚未在 ecommerce-prod 落地）。"
+  red_herrings:
+    - what: "集群内直连 promotion-service 完全正常，判定服务没问题，转而去查应用日志与数据库。"
+      why_wrong: "集群内直连走的是 Service ClusterIP 到 Pod 的路径，外部访问走的是 Ingress Controller 到 Service 再到 Pod 的路径，这两条路径只有最后一段是共享的。直连通只能证明后端这一段是好的，证明不了入口那一段。真正有区分度的事实是：promotion-service 的 QPS 在事故期间接近 0（正常促销期应该有流量），说明外部请求根本没进到后端。排查时要问的是'哪一段断了'，不是'后端好不好'。"
+    - what: "怀疑是 Prometheus 抓取或健康检查的问题，准备重启服务或调大副本数。"
+      why_wrong: "重启与扩副本都作用在后端 Pod 上，而断掉的是 Ingress Controller 解析后端名字这一步。新起的 Pod 带着同样的标签，Service 依然能选到它们，后端依然健康，外部访问依然是 404。容量类怀疑的排除方法是先看现象形态：404 是路由层的结果，与副本数、内存、CPU 都没有因果关系。"
+    - what: "怀疑是 nginx Ingress Controller 本身挂了或需要重启，准备去查 controller 的 Pod 与配置。"
+      why_wrong: "同一个命名空间里的 shop-legacy 这条 Ingress 工作正常——同样的控制器、同样的 ingressClassName nginx、同样的 host 路由机制、同样指向 promotion-service，只有外部访问是通的。这条对照线直接排除了控制器故障，把范围收敛到 shop-frontend 这一条规则上。控制器故障的表现应该是所有 Ingress 一起挂掉，不会只挑一条规则。"
+    - what: "怀疑是 TLS 证书过期导致握手失败，准备去看 Secret shop-frontend-tls 的有效期。"
+      why_wrong: "证书问题会让请求在握手阶段失败，客户端看到的是 TLS 握手错误或连接被重置，而不是 404。而且证书是 host 级别的，TLS 配置挂在 shop-frontend 上，如果证书坏了，shop.ecommerce.com 的 /api 路径也会一起挂，但 /api 的后端 shop-api 是正常的。现象是'只有 /promotion 这一条路径 404'，范围精确到路径级别，说明问题在路径的后端解析上。"
+    - what: "准备在集群里新建一个名叫 promotion-service-mall 的 Service 来'把它补上'。"
+      why_wrong: "这个 Service 在集群里从来没有被创建过，也没有任何 Pod 带着能被它选中的标签。新建一个空壳 Service 只会得到一个没有 Endpoints 的 Service，Ingress 依然找不到后端，404 依旧。判据是'后端 Service 必须能选到至少一个 Pod'，而不是'后端 Service 必须存在'。创建 Service 只是把问题从'名字写错'变成'服务是空的'，没有触及真正的意图——那条路径本来就应该走 promotion-service。"
+
+briefing:
+  theory: |
+    这一关要教的是**入口路由层的解析链路**，以及为什么它会产生"集群内通、外部 404"这种特殊的现象形态。
+
+    先把 Ingress 的角色说清楚。**Ingress 本身不是一个服务，不监听任何端口，也不参与任何转发。** 它只是一份**路由声明**：告诉 Ingress Controller"某个 host 的某条 path，应该交给哪个 Service 的哪个端口"。真正干活的是 Ingress Controller（这里是 nginx-ingress），它读这份声明，去解析后端，把声明翻译成 nginx 的 location 配置，然后由 nginx 承接真实流量。
+
+    所以要理解这条链路，得先画出 Controller 解析后端的两跳：
+
+    **第一跳：名字到 Service。** Controller 拿到 `backend.service.name` 这个字符串，去集群的 Service 列表里找同名的对象。找到了，才有下一步；找不到，后端解析直接失败。
+
+    **第二跳：Service 到 Endpoints。** 找到了 Service 之后，Controller 读取这个 Service 的 `selector`，用标签匹配找出对应的 Pod 集合，把它们组成一个后端池。selector 选不到任何 Pod，Endpoints 就是空的，后端池同样为空。
+
+    这两跳任意一跳断了，对外的表现都是**同一个东西：404**。这是本关最重要的知识点——为什么是 404 而不是 502、不是 503、不是超时：
+
+    - **404** 意味着"我收到了你的请求，但这个 URI 我没有可用的后端可以交给它"。Controller 找不到可用的后端池，于是直接回一个 404，请求连 Service 都没到。
+    - **502 Bad Gateway** 意味着"后端找到了，但后端处理失败了或者连接不上"。这是后端层的问题。
+    - **503 Service Unavailable** 意味着"后端池是空的，但这个 URI 是已知路由"。这种情况在 ClusterIP Service 场景下更常见（Service 有但没后端）。
+    - **超时** 意味着包出去了没回包（参见第 14 关）。
+
+    本关是 404，说明连"URI 是已知路由"这一层都没走过去——**后端根本没被找到**，而不是找到了但连不上。这个形态直接告诉你：去看 Ingress 的后端引用，不是去看后端本身。
+
+    那怎么查？路径是四步：
+
+    1. **看事件流**：`kubectl get events`。本关的关键事件是 `NoBackend`，消息是 `no endpoints available for backend service promotion-service-mall`。它直接点名了是哪个后端 Service 出的问题。这一步是决定性的。
+
+    2. **看 Ingress 的后端引用**：`kubectl describe ing shop-frontend -n ecommerce-prod`，或者 `kubectl get ing -n ecommerce-prod` 看 PORTS 列。本关的 PORTS 列会直接列出 `promotion-service-mall:80`——这个拼写就是故障点。
+
+    3. **验证这个 Service 到底存不存在**：`kubectl get svc -n ecommerce-prod`。列表里只有 promotion-service 与 shop-api，promotion-service-mall 根本不在里面。
+
+    4. **确认后端本身是好的**：`kubectl get endpoints promotion-service -n ecommerce-prod`。三个端点齐全，端口 8080。这一步是排除性证据：后端这一段完全没问题。
+
+    第 4 步里的**对照组**是本关的教学价值所在。同一命名空间里还有一条 Ingress 叫 `shop-legacy`，它指向 `promotion-service`，工作完全正常。同一个控制器、同一套规则写法、同样的 host 路由机制，唯一差别是名字拼对了。所以：
+
+    - 如果 shop-legacy 也不通 → 控制器或集群网络层有问题。
+    - 如果只有 shop-frontend 的 /promotion 不通 → 就是这条规则的后端引用有问题。
+
+    这条对照线把"控制器坏了"与"规则写错了"彻底分开。真实生产里，**先找同机制的对照对象**比逐层往下钻要快得多。
+
+    还要讲清楚**为什么这类故障在集群监控上是隐形的**。promotion-service 的 Pod 全绿、探针通过、Service 端点齐全——所有基于"后端是否健康"的告警都不会响。只有外部拨测（从集群外访问域名）能发现。这和第 13、14 关是同一类教学点：**当集群层全绿时，不要在集群层继续找**。本关还多一层：集群内直连 Service 通、只有外部域名不通，这本身就是"入口层有问题"的强信号。
+
+    最后讲修复。根因是 `backend.service.name` 写错了，有两条修法：
+
+    - **改 Ingress 指向正确的 Service**（推荐，也是本关给的解法）：把 /promotion 路径的 backend 改成 promotion-service。这是对的，因为这条路径的本意就是走 promotion-service，改配置名是改配置。
+    - **把 Service 名字改对**：如果确实有一个叫 promotion-service-mall 的 Service 且它有正确的 selector，那故障点在别处（selector 对不上 Pod 标签）。但本关的场景里这个 Service 从来不存在，正确做法是改 Ingress。
+
+    注意区分两种根因，它们修法完全不同：
+    - **名字写错**：Service 根本不存在 → 改 Ingress 的 backend 名字。
+    - **selector 对不上**：Service 存在，但 selector 选不到任何 Pod → 修 Service 的 selector，或者修 Pod 的标签。
+
+    判别方法是 `kubectl get svc <name>`：报 NotFound 就是名字写错；能列出来但 `kubectl get endpoints <name>` 是 `<none>` 就是 selector 的问题。
+
+    还有一个必须避免的错误动作：不要去重建后端 Pod、不要去扩副本、不要去重启 Ingress Controller。断掉的是"名字到 Service"这一跳，重启后端不会让一个不存在的 Service 出现，重启控制器也不会让它凭空解析出来。修复必须落在 Ingress 的 backend 引用上。
+
+  mental_model: "外部 404 = 入口层找不到可用后端，与后端健康度无关。判据是'集群内直连通 + 外部域名 404' + NoBackend 事件。解析链是两跳：backend.service.name 找到 Service（找不到 → 名字写错），Service 的 selector 找到 Pod（选不到 → selector 对不上）。修法只能落在其中一跳上：改 Ingress 的 backend 名字，或修 Service 的 selector。"
+  tools_intro:
+    - "kubectl get events -n ecommerce-prod --sort-by=.lastTimestamp"
+    - "kubectl get ing -n ecommerce-prod"
+    - "kubectl describe ing shop-frontend -n ecommerce-prod"
+    - "kubectl describe ing shop-legacy -n ecommerce-prod"
+    - "kubectl get svc -n ecommerce-prod"
+    - "kubectl get svc promotion-service-mall -n ecommerce-prod"
+    - "kubectl get endpoints promotion-service -n ecommerce-prod"
+    - "kubectl get pods -n ecommerce-prod"
+    - "kubectl get configmap shop-frontend-config -n ecommerce-prod -o yaml"
+    - "kubectl apply -f lab/manifests/L15/ingress-fixed.yaml -n ecommerce-prod"
+    - "kubectl patch ingress/shop-frontend -n ecommerce-prod -p '{\"spec\":{\"rules\":[{\"host\":\"shop.ecommerce.com\",\"http\":{\"paths\":[{\"path\":\"/promotion\",\"pathType\":\"Prefix\",\"backend\":{\"service\":{\"name\":\"promotion-service\",\"port\":{\"number\":80}}}},{\"path\":\"/api\",\"pathType\":\"Prefix\",\"backend\":{\"service\":{\"name\":\"shop-api\",\"port\":{\"number\":80}}}}]}}]}}'"
+  success_criteria:
+    - "通过 kubectl get pods 与 kubectl get endpoints promotion-service 确认后端本身完全健康，排除后端层故障。"
+    - "在 kubectl get events 里读到 NoBackend 事件，消息点名 promotion-service-mall 找不到可用端点。"
+    - "在 kubectl get ing 或 kubectl describe ing shop-frontend 里读出 /promotion 路径的后端名是 promotion-service-mall，并通过 kubectl get svc 确认这个 Service 在集群里不存在。"
+    - "通过对照 Ingress shop-legacy（后端 promotion-service）确认 Ingress Controller 与集群网络层都是好的，问题精确落在 shop-frontend 的这一条规则上。"
+    - "把 shop-frontend 的 /promotion 路径后端改回 promotion-service，或让 promotion-service-mall 这个后端真正能选到 Pod。"
+    - "没有去重建后端 Pod、没有扩副本、没有去改 Service 的 selector 或标签、没有去动 shop-legacy。"
+    - "在 30 分钟 SLA 内完成以上全部动作。"
+
+lab:
+  namespace: "ecommerce-prod"
+  manifests:
+    - path: "lab/manifests/L15/deployment.yaml"
+      purpose: "promotion-service 的 Deployment，3 个副本，容器监听 8080。它是 /promotion 路径本来应该指向的后端，事故期间它健康但收不到外部流量。"
+    - path: "lab/manifests/L15/service.yaml"
+      purpose: "promotion-service 的 ClusterIP Service，selector 为 app=promotion-service，targetPort 8080。它的 Endpoints 齐全，是排除性证据。"
+    - path: "lab/manifests/L15/deployment-shop-api.yaml"
+      purpose: "shop-api 的 Deployment，2 个副本，对应 /api 路径的后端。该路径工作正常，用来说明故障精确到路径级别而不是整个 Ingress。"
+    - path: "lab/manifests/L15/service-shop-api.yaml"
+      purpose: "shop-api 的 ClusterIP Service，是 /api 路径的正确后端。"
+    - path: "lab/manifests/L15/ingress.yaml"
+      purpose: "故障态的 shop-frontend Ingress：/promotion 路径的 backend.service.name 是 promotion-service-mall，这个 Service 在集群里并不存在。这就是要修的那个对象。"
+    - path: "lab/manifests/L15/ingress-legacy.yaml"
+      purpose: "对照组 Ingress shop-legacy：/promotion 路径的后端是真实存在的 promotion-service，一切正常。它证明 Ingress Controller 与集群网络层都在工作。"
+    - path: "lab/manifests/L15/configmap.yaml"
+      purpose: "shop-frontend 的路由配置与变更记录，写着 /promotion 的 upstream 在事故当天被同步任务从 promotion-service 改成了 promotion-service-mall。"
+  injected_faults:
+    - id: "ingress_backend_service_not_found"
+      description: "shop-frontend 这条 Ingress 的 /promotion 路径把 backend.service.name 写成了 promotion-service-mall，但集群里从来没有创建过这个 Service，Ingress Controller 解析后端失败，对外表现为 404。"
+      applied_where: "ingress/shop-frontend 的 spec.rules[0].http.paths[0].backend.service.name"
+      expected_symptom: "promotion-service 与 shop-api 的 Pod 全部 Running、READY 1/1、RESTARTS 0，promotion-service 的 Endpoints 有三个 8080 后端地址，集群内直连 promotion-service 正常；Ingress 事件里出现三条 NoBackend 警告，消息是 no endpoints available for backend service promotion-service-mall；kubectl get ing 的 PORTS 列显示 promotion-service-mall:80；kubectl get svc 里查不到 promotion-service-mall；对外访问 shop.ecommerce.com/promotion 返回 404。"
+  initial_state: "集群中 ecommerce-prod 命名空间下运行 promotion-service（3 副本）、shop-api（2 副本）以及其它电商组件，全部健康。promotion-service 的三个 Pod 与 shop-api 的两个 Pod 都是 READY 1/1、STATUS Running、RESTARTS 0、AGE 12m；Service promotion-service 的 Endpoints 列有三个后端地址 10.244.0.4:8080、10.244.0.119:8080、10.244.0.32:8080，集群内直连正常；命名空间里有两条 Ingress，shop-frontend 的 /promotion 路径后端名是 promotion-service-mall、/api 路径后端名是 shop-api，shop-legacy 的 /promotion 路径后端名是 promotion-service；Service 列表里只有 promotion-service 与 shop-api，promotion-service-mall 不存在；事件流里有三条 NoBackend 警告，消息是 no endpoints available for backend service promotion-service-mall；shop-frontend-config 的 changelog 记录了 upstream 被改名的变更；客服工单累积到 340 条；玩家尚未执行任何变更。"
+
+fault:
+  type: "ingress_no_backend"
+  namespace: "ecommerce-prod"
+  target_ingress: "shop-frontend"
+  backend_service: "promotion-service-mall"
+  target_deployment: "promotion-service"
+  description: "shop-frontend 这条 Ingress 的 /promotion 路径把 backend.service.name 写成了 promotion-service-mall，但集群里从来没有创建过这个 Service，Ingress Controller 解析后端失败，对外表现为 404。"
+  expected_symptom: "promotion-service 与 shop-api 的 Pod 全部 Running、READY 1/1、RESTARTS 0，promotion-service 的 Endpoints 有三个 8080 后端地址，集群内直连 promotion-service 正常；Ingress 事件里出现三条 NoBackend 警告，消息是 no endpoints available for backend service promotion-service-mall；kubectl get ing 的 PORTS 列显示 promotion-service-mall:80；kubectl get svc 里查不到 promotion-service-mall；对外访问 shop.ecommerce.com/promotion 返回 404。"
+  applied_where: "ingress/shop-frontend 的 spec.rules[0].http.paths[0].backend.service.name"
+
+checks:
+  - id: "diag_pods_all_healthy"
+    description: "诊断依据：所有 Pod 都是 READY 1/1、STATUS Running、RESTARTS 0，后端应用层完全健康"
+    category: "diagnosis"
+    command: "kubectl get pods -n ecommerce-prod"
+    expect:
+      - "contains:1/1"
+      - "contains:Running"
+      - "not_contains:CrashLoopBackOff"
+      - "not_contains:0/1"
+  - id: "diag_endpoints_normal"
+    description: "诊断依据：promotion-service 的端点里有三个后端地址且端口是 8080，后端这一段是好的"
+    category: "diagnosis"
+    command: "kubectl get endpoints promotion-service -n ecommerce-prod"
+    expect:
+      - "contains:10.244.0.4:8080"
+      - "contains:10.244.0.119:8080"
+      - "contains:10.244.0.32:8080"
+  - id: "diag_event_no_backend"
+    description: "诊断依据：事件流里有 NoBackend 警告，消息直接点名 promotion-service-mall 找不到可用端点——这是把'外部 404'翻译成'后端引用断了'的决定性证据"
+    category: "diagnosis"
+    command: "kubectl get events -n ecommerce-prod"
+    expect:
+      - "contains:NoBackend"
+      - "contains:no endpoints available for backend service promotion-service-mall"
+  - id: "diag_ing_table_shows_wrong_backend"
+    description: "诊断依据：kubectl get ing 的 PORTS 列显示 shop-frontend 的后端是 promotion-service-mall:80，拼错的 Service 名字一眼可见"
+    category: "diagnosis"
+    command: "kubectl get ing -n ecommerce-prod"
+    expect:
+      - "contains:promotion-service-mall:80"
+  - id: "diag_describe_shows_wrong_name"
+    description: "诊断依据：describe shop-frontend 的 /promotion 路径 backend.service.name 是 promotion-service-mall"
+    category: "diagnosis"
+    command: "kubectl describe ing shop-frontend -n ecommerce-prod"
+    expect:
+      - "contains:name: promotion-service-mall"
+  - id: "diag_backend_service_absent"
+    description: "诊断依据：kubectl get svc 的列表里只有 promotion-service 与 shop-api，promotion-service-mall 根本不在集群里——后端名字写错了，不是 selector 对不上"
+    category: "diagnosis"
+    command: "kubectl get svc -n ecommerce-prod"
+    expect:
+      - "contains:promotion-service"
+      - "not_contains:promotion-service-mall"
+  - id: "diag_control_ingress_healthy"
+    description: "诊断依据：对照组 shop-legacy 指向 promotion-service 且工作正常，说明 Ingress Controller 与集群网络层都在工作，问题精确落在 shop-frontend 这一条规则上"
+    category: "diagnosis"
+    command: "kubectl describe ing shop-legacy -n ecommerce-prod"
+    expect:
+      - "contains:name: promotion-service"
+      - "not_contains:promotion-service-mall"
+  - id: "diag_config_changelog"
+    description: "诊断依据：路由配置里记录着 /promotion 的 upstream 被同步任务从 promotion-service 改成了 promotion-service-mall，改动来源与时间点明确"
+    category: "diagnosis"
+    command: "kubectl get configmap shop-frontend-config -n ecommerce-prod -o yaml"
+    expect:
+      - "contains:gateway-config-sync"
+      - "contains:promotion-service-mall"
+  - id: "diag_api_path_backend_exists"
+    description: "诊断依据：同一条 Ingress 的 /api 路径后端 shop-api 在 Service 列表里存在，故障精确到路径级别而不是整条 Ingress 失效"
+    category: "diagnosis"
+    command: "kubectl get svc shop-api -n ecommerce-prod"
+    expect:
+      - "contains:shop-api"
+      - "contains:80/TCP"
+  - id: "fix_ing_backend_corrected"
+    description: "修复依据：shop-frontend 的后端列表里 promotion-service-mall 已经消失，说明后端引用被改成了真实存在的 Service"
+    category: "fix"
+    command: "kubectl get ing -n ecommerce-prod"
+    expect:
+      - "contains:promotion-service:80"
+      - "not_contains:promotion-service-mall"
+  - id: "fix_describe_backend_corrected"
+    description: "修复依据：describe 显示 /promotion 路径的 backend.service.name 是 promotion-service"
+    category: "fix"
+    command: "kubectl describe ing shop-frontend -n ecommerce-prod"
+    expect:
+      - "contains:name: promotion-service"
+      - "not_contains:promotion-service-mall"
+  - id: "fix_backend_reaches_pods"
+    description: "修复依据：修复后的后端 Service 能选到 Pod——这是引擎判据要求的最终状态：Ingress 的每条路径的后端都能落到实际 Pod 上"
+    category: "fix"
+    command: "kubectl get endpoints promotion-service -n ecommerce-prod"
+    expect:
+      - "contains:8080"
+  - id: "fix_no_backend_event"
+    description: "修复依据：NoBackend 事件消失，Ingress Controller 已经能为 /promotion 找到可用后端"
+    category: "fix"
+    command: "kubectl get events -n ecommerce-prod"
+    expect:
+      - "not_contains:NoBackend"
+  - id: "fix_other_path_preserved"
+    description: "修复依据：/api 路径的后端仍然是 shop-api，修复没有误伤同一条 Ingress 上的其它路由"
+    category: "fix"
+    command: "kubectl describe ing shop-frontend -n ecommerce-prod"
+    expect:
+      - "contains:name: shop-api"
+  - id: "fix_host_preserved"
+    description: "修复依据：host 仍然是 shop.ecommerce.com，对外入口没有改错"
+    category: "fix"
+    command: "kubectl get ing -n ecommerce-prod"
+    expect:
+      - "contains:shop.ecommerce.com"
+  - id: "fix_pods_still_healthy"
+    description: "修复依据：Pod 依然全部就绪，修复不是靠让后端重建实现的"
+    category: "fix"
+    command: "kubectl get pods -n ecommerce-prod"
+    expect:
+      - "contains:1/1"
+      - "not_contains:0/1"
+  - id: "no_red_herring_control_ingress_untouched"
+    description: "没有去动对照组 Ingress shop-legacy：它的后端仍然是 promotion-service、host 仍然是 legacy.ecommerce.com"
+    category: "no_red_herring"
+    command: "kubectl describe ing shop-legacy -n ecommerce-prod"
+    expect:
+      - "contains:name: promotion-service"
+      - "contains:legacy.ecommerce.com"
+  - id: "no_red_herring_service_selector_unchanged"
+    description: "没有去改 Service 的 selector 或 Pod 标签来'把后端补上'，promotion-service 的 selector 仍然是 app=promotion-service"
+    category: "no_red_herring"
+    command: "kubectl describe service promotion-service -n ecommerce-prod"
+    expect:
+      - "contains:app=promotion-service"
+  - id: "no_red_herring_image_unchanged"
+    description: "没有把回滚或换镜像当成解法，promotion-service 镜像仍是 v1.9.4，说明修复落在路由配置而非代码"
+    category: "no_red_herring"
+    command: "kubectl describe deployment promotion-service -n ecommerce-prod"
+    expect:
+      - "contains:v1.9.4"
+
+solution:
+  fix_command: 'kubectl apply -f lab/manifests/L15/ingress-fixed.yaml -n ecommerce-prod'
+  explanation: |
+    根因是入口路由层的后端引用断了，跟 promotion-service 这个应用本身没有任何关系。shop-frontend 这条 Ingress 的 /promotion 路径把 backend.service.name 写成了 promotion-service-mall，但集群里从来没有创建过这个 Service——事故当天 10:12 的网关配置同步把它从 promotion-service 改成了一个尚不存在的商城促销集群服务名。
+
+    Ingress Controller 解析后端要走两跳：先按 backend.service.name 去 Service 列表里找同名对象（本关在第一跳就断了），再按 Service 的 selector 找 Pod 组成后端池。任意一跳断了，对外都是 404 而不是 502 或 503——因为请求连 Service 都没走到，Controller 直接回了"这个 URI 没有可用后端"。这就是为什么外部访问是 404、而集群内直连 promotion-service 完全正常：这两条路径只有最后一段（Service 到 Pod）是共享的，入口那一段是断的。
+
+    修复动作是把 /promotion 路径的 backend 改回真实存在的 promotion-service。可以用 kubectl apply -f lab/manifests/L15/ingress-fixed.yaml -n ecommerce-prod，也可以用 kubectl patch ingress/shop-frontend -n ecommerce-prod 打同一份补丁（JSON 里不要有空格，引擎按空白切分命令）。改完之后 Ingress 的每条路径的后端 Service 都能选到 Pod，故障随即清除，NoBackend 事件也一并消失。
+
+    顺便把"两条修法怎么选"讲清楚。本关的正确修法是改 Ingress 的 backend 名字，因为这条路径的本意就是走 promotion-service，改配置名就是改配置。另一条修法是修 Service 的 selector，适用于 Service 存在但 selector 选不到 Pod 的情况；本关的场景里 promotion-service-mall 压根不存在，所以要么改名字，要么真的把这个 Service 建出来并让它能选到 Pod——后者只是把"名字写错"变成"服务是空的"，没有触及真正的意图，不该做。
+
+    排查这一类故障的方法值得记住，因为它和第 14 关的超时是完全不同的排查路径：外部 404 = 入口层找不到可用后端，与后端健康度无关，所以第一步就该看 Ingress 而不是先怀疑 Pod。判别两种根因的方法是 kubectl get svc <name>：报 NotFound 就是名字写错（改 Ingress），能列出来但 kubectl get endpoints <name> 是 <none> 就是 selector 对不上（修 Service 或 Pod 标签）。
+
+    这次排查里最省时间的一步是找同机制的对照对象。命名空间里的 shop-legacy 这条 Ingress 指向 promotion-service 且一切正常，同一个控制器、同样的规则写法，只有名字拼对了。有了这条对照线，就可以直接排除控制器故障与集群网络层故障，把范围收敛到 shop-frontend 这一条规则，不用逐层往集群网络方向钻。
+
+    最后要记住这类故障的隐蔽性：promotion-service 的 Pod 全绿、探针通过、Endpoints 齐全、所有基于后端健康度的告警都不会响，只有从集群外访问域名的拨测能发现。所以"集群内直连通"绝不能当成"服务没问题"的证据——当现象是"集群内通、外部不通"时，这句话本身就是最强的排查线索，它直接指向入口层。
+  lesson: |
+    Ingress 是路由声明，不是服务；Controller 解析后端要走两跳——名字找到 Service，Service 的 selector 找到 Pod——任意一跳断了对外都是 404，而 404 的语义是"这个 URI 没有可用后端"，它与后端是否健康无关。因此"集群内直连通、外部域名 404"是入口层故障的强信号，应该第一时间去看 Ingress 而不是怀疑 Pod。判别两类根因：kubectl get svc 报 NotFound 是名字写错（改 Ingress 的 backend），能列出来但 endpoints 是 <none> 是 selector 对不上（修 Service 或 Pod 标签）。排查入口层故障时，先找同机制的对照对象（另一条 Ingress、另一个域名），一条对照线就能把"控制器坏了"和"这条规则写错了"分开。同时要记住 Ingress 类故障在集群监控上是隐形的——只有外部拨测能发现。
+
+hints:
+  - tier: 1
+    text: |
+      先分清现象发生在哪一段路径上。集群内直连 Service 通、只有外部域名 404，说明断掉的是"外部请求进集群"这一段，方向应该指向 Ingress。执行 kubectl get events -n ecommerce-prod，Ingress 类故障通常会直接给出 NoBackend 这类 reason。
+  - tier: 2
+    text: |
+      用 kubectl get ing -n ecommerce-prod 看 PORTS 列，它会直接列出每条 Ingress 的后端 Service 名与端口。再用 kubectl describe ing shop-frontend -n ecommerce-prod 看清 /promotion 路径的 backend.service.name，最后用 kubectl get svc -n ecommerce-prod 确认这个 Service 在集群里到底存不存在。同时注意命名空间里的另一条 Ingress shop-legacy，它工作正常，是很有价值的对照。
+  - tier: 3
+    text: |
+      shop-frontend 的 /promotion 路径后端写成了 promotion-service-mall，但集群里没有这个 Service，Controller 解析不到后端所以回 404。修复方式是把它改回真实存在的 promotion-service：可以执行 kubectl apply -f lab/manifests/L15/ingress-fixed.yaml -n ecommerce-prod，也可以执行 kubectl patch ingress/shop-frontend -n ecommerce-prod -p '{"spec":{"rules":[{"host":"shop.ecommerce.com","http":{"paths":[{"path":"/promotion","pathType":"Prefix","backend":{"service":{"name":"promotion-service","port":{"number":80}}}},{"path":"/api","pathType":"Prefix","backend":{"service":{"name":"shop-api","port":{"number":80}}}}]}}]}}'（JSON 里不要有空格）。改完确认 PORTS 列里 promotion-service-mall 消失、NoBackend 事件也消失。
+
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "九项诊断类检查的通过比例：Pod 全绿、端点正常、事件里有 NoBackend、Ingress 表格显示拼错的后端名、describe 显示后端名、后端 Service 在集群里不存在、对照组 Ingress 正常、变更记录指向同步任务、/api 路径后端存在。"
+    from: "diagnosis"
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "七项修复类检查的通过比例：Ingress 表格里后端名已改正、describe 确认后端名已改正、后端能选到 Pod、NoBackend 事件消失、/api 路径未被误伤、host 未被改错、Pod 依然健康。"
+    from: "fix"
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "对照组 Ingress shop-legacy 的后端与 host 都没被动过，说明修复精确落在 shop-frontend 上；Service 的 selector 仍然是 app=promotion-service，说明没有靠改标签或新建空壳 Service 来凑后端；镜像版本仍是 v1.9.4，说明没有用回滚换镜像。引擎同时会记录玩家是否对后端 Pod、Ingress Controller 等非根因对象做过修改性操作。"
+    from: "no_red_herring"
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"

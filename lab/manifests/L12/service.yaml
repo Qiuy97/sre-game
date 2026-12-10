@@ -1,0 +1,25 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: order-processor
+  namespace: ecommerce-prod
+  labels:
+    app: order-processor
+spec:
+  type: ClusterIP
+  selector:
+    app: order-processor
+    version: v4.0.0
+  ports:
+    - name: http
+      port: 80
+      # 故障点：targetPort 还是旧版本的 8080，
+      # 但 v4.0.0 的容器实际监听 9090。
+      #
+      # Service 的转发规则按 targetPort 写，kube-proxy 把流量转到 8080，
+      # 而容器上根本没有这个端口，于是所有请求连接被拒绝。
+      #
+      # 这一关难在症状：Pod 是 Running 且 READY 1/1（探针直连容器端口，不经过 Service），
+      # 但流量进不来。Running 只说明容器活着，不说明它被 Service 正确寻址。
+      targetPort: 8080
+      protocol: TCP

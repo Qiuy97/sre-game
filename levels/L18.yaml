@@ -1,0 +1,297 @@
+id: L18
+title: "搜索服务副本数在 2 和 8 之间反复横跳：HPA 缩容窗口太短"
+act: 4
+difficulty: 4
+concept: "HPA 的稳定窗口决定扩缩决策的观察期；缩容窗口短于业务波动周期时，缩容必然踩在流量波峰上"
+concepts:
+  - "HPA 的 stabilizationWindowSeconds 是一个观察期：窗口内出现过的建议值会被取保守的那个，而不是取最新值"
+  - "缩容窗口太短，HPA 会在指标短暂回落的瞬间就缩容，正好落在业务流量波峰上"
+  - "扩容快、缩容慢是弹性策略的通用原则，因为缩容的代价（容量不足）比扩容的代价（多花钱）大得多"
+  - "HPA 抖动在集群层表现为 pod 数反复变化，容器本身全部健康，必须去看 HPA 对象而不是 Pod"
+  - "HPA 的 behavior 段与 metrics 段要分开看：metrics 决定目标值，behavior 决定怎么走过去"
+tags:
+  - "autoscaling"
+  - "hpa"
+  - "stabilization-window"
+  - "thundering-herd"
+  - "act4"
+
+incident:
+  title: "product-search 副本数在 2 和 8 之间来回跳，商品搜索成功率忽高忽低"
+  timeline:
+    - "T+00m  电商大促的搜索流量开始进入日常波峰，每 15 分钟一个峰谷，峰时 QPS 8200、谷时 QPS 1400。"
+    - "T+06m  搜索服务接入 HPA product-search-hpa，按 CPU 利用率 70% 作为扩缩容目标，minReplicas 2、maxReplicas 10。"
+    - "T+14m  值班同学收到告警：product-search 的副本数在 2 和 8 之间反复跳动，监控面板上的副本曲线呈锯齿状。"
+    - "T+17m  业务侧反馈：商品搜索接口的 P99 延迟在 3 秒和 800 毫秒之间来回跳，缓存命中率同步出现锯齿。"
+    - "T+21m  第一次尝试：值班同学把 CPU 阈值从 70% 调到 50%，想让它更早扩容、少在低位徘徊。抖动没有改善，反而更频繁。"
+    - "T+25m  第二次尝试：值班同学手动把副本数 scale 到 8，观察 10 分钟，确认副本本身完全健康，不是应用问题。"
+    - "T+29m  第三次尝试：值班同学怀疑是节点资源抢占导致，扩容了三个新节点，抖动依旧。"
+    - "T+33m  升级为 P1，大促主会场首页的搜索入口出现明显卡顿，转化率掉了一个百分点。"
+    - "T+37m  交接给本关玩家，SLA 为 30 分钟。"
+  impact: "搜索接口在 40 分钟内出现了 11 次完整的扩缩循环，按每次缩容到 2 副本后需要 90 秒才能重新扩回 8 副本计算，累计约有 22 分钟处于容量不足状态；这段时间里商品搜索 P99 延迟最高冲到 3.2 秒，缓存命中率从 94% 掉到 61%，大促主会场首页搜索入口的点击转化率下降 1.1 个百分点，按大促 GMV 折算直接损失约 63 万元；同时频繁的副本增删带来 Elasticsearch 连接数剧烈抖动，触发了两次连接池告警，干扰了另外两个值班同学在排查另一条告警。"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "kubectl describe hpa product-search-hpa -n ecommerce-prod 的 Spec 段落里，scaleDown 下的 stabilizationWindowSeconds 是 30，scaleUp 下的 stabilizationWindowSeconds 是 0。"
+    - "同一个 describe 输出里，scaleUp 配了两条 policies（Percent 100 和 Pods 4），selectPolicy 是 Max；而 scaleDown 只配了一条 Percent 100 的 policy，selectPolicy 是 Min。"
+    - "kubectl get hpa -n ecommerce-prod 显示 product-search-hpa 的 TARGETS 是 1、MINPODS 是 2、MAXPODS 是 10、REPLICAS 列是 2/2，说明这个 HPA 确实在管着 product-search 这个 Deployment。"
+    - "kubectl get events -n ecommerce-prod 里有多条 Normal 级别的 ScalingReplicaSet 事件，message 是 Scaled down replica set to 2，说明副本数确实在被 HPA 反复往下压。"
+    - "kubectl get pods -n ecommerce-prod -l app=product-search 的表格里两个副本全是 READY 1/1、STATUS Running、RESTARTS 0，容器层面完全健康，没有任何 CrashLoopBackOff、OOMKilled 或 Unhealthy。"
+    - "kubectl get deployment product-search -n ecommerce-prod 显示 Replicas 是 2 desired | 2 updated | 2 total | 2 ready | 2 available，副本数停在当前值而不是持续变化。"
+    - "kubectl get events -n ecommerce-prod 里除了 ScalingReplicaSet 之外没有任何 Warning 事件，没有 FailedScheduling、Unhealthy、Failed、BackOff 里的任何一种。"
+    - "kubectl describe deployment product-search -n ecommerce-prod 的 Events 段落里只有一条正常的 ScalingReplicaSet，没有任何异常记录。"
+  red_herrings:
+    - what: "看到副本数变化就怀疑是应用不稳定导致容器重启，怀疑 Pod 被驱逐，准备去查 Pod 的 ownerReferences 和节点状态。"
+      why_wrong: "副本被驱逐会在事件里留下 Evicted 记录，在 Pod 的 status 里留下 reason，而当前事件流里除了 ScalingReplicaSet 一条 Normal 事件什么都没有，Pod 的 RESTARTS 列也是 0。HPA 扩缩容走的是修改 Deployment 的 spec.replicas 这条路，ReplicaSet 照着增减 Pod，这是**正常的管理动作**，不是故障。判断依据是事件的 reason 与 type：Normal + ScalingReplicaSet 是控制器在正常工作，Warning 才是异常。"
+    - what: "怀疑是节点资源不够导致副本被抢占，把 CPU 阈值调高到 85% 让 HPA 少扩容。"
+      why_wrong: "阈值决定的是“目标副本数”，不是“副本能不能存活”。节点资源不足的表现是 Pod 被 Evicted 或者调度失败，事件里会有 Evicted 或 FailedScheduling。当前 Pod 全部 READY 1/1、RESTARTS 0，事件流干净，说明每一个副本都活得很好，HPA 只是在按指标反复调整数量而已。调高阈值能让抖动幅度变小（上限从 8 降到 5），但缩容踩波峰这个根因还在，而且业务高峰期容量不足的风险反而更大了。"
+    - what: "怀疑是 HPA 选的指标不合适，准备把 CPU 利用率指标换成 QPS 之类的自定义指标或者加上内存指标。"
+      why_wrong: "指标选择确实会影响扩缩的准确度，但它解释不了“扩了又缩、缩了又扩”这种**来回**的现象。指标不稳只会让 HPA 往一个方向持续扩或者持续缩，不会来回摆。当前 CPU 利用率指标配的是 70%，这个值本身不算离谱。真正的成因在 behavior 段：缩容的观察窗口只有 30 秒，比业务的 15 分钟波动周期短了两个数量级，所以每次流量短暂回落到阈值以下，HPA 就立刻动手缩容，缩完之后流量再次上涨又把副本扩上去——指标采样没问题，是决策的观察期太短。"
+    - what: "手动把副本数 scale 到 8 并加上一个最低副本数的保护，准备把副本数固定住就完事。"
+      why_wrong: "手动 scale 确实能让副本数暂时稳住，但它是在对抗症状而不是修掉成因。HPA 的 scaleTargetRef 依然指着这个 Deployment，下一次指标回落它照样会缩容；而且手工改 replicas 与 HPA 控制器会互相覆盖，运维状态会被搅得更乱。正确的处置是修 HPA 自己的扩缩容策略，让它在正确的时机、以正确的幅度做决策。"
+    - what: "怀疑是 Service 负载分发或会话保持有问题，准备给 Service 加 sessionAffinity。"
+      why_wrong: "Session affinity 解决的是“同一个用户请求落到同一个后端”的问题，而当前的现象是后端**数量**本身在变，Service 无论怎么分发都改变不了后端数量。退一步说，副本数变化这个事实来自 HPA 控制器写 Deployment 的 spec.replicas，与 Service 完全无关。排查顺序上，先确认是谁在改副本数（看 HPA、看 ScalingReplicaSet 事件），再去看流量分发。"
+briefing:
+  theory: |
+    这一关的故障有一个很特殊的性质：**集群层一切正常**。Pod 全部 Running、READY 1/1、RESTARTS 0，事件流里没有一条 Warning，端点正常，Deployment 的副本状态也是全绿。出问题的是那个"决定副本数应该是多少"的东西。
+
+    先把 HPA 的工作方式讲清楚。HorizontalPodAutoscaler 是 autoscaling/v2 里的一个对象，它做一件很朴素的事：每隔一段时间（默认 15 秒）从 metrics-server 拉一次指标，算出一个"我建议副本数应该是 N"的值，然后去改目标 workload（这里是 Deployment）的 `spec.replicas`。它自己不做任何业务判断，它只负责把"指标"翻译成"副本数"。
+
+    这个翻译过程有两段，必须分开看：
+
+    第一段是 **spec.metrics**，它回答"目标是什么"。本关用的是资源指标：
+
+    ```
+    metrics:
+      - type: Resource
+        resource:
+          name: cpu
+          target:
+            type: Utilization
+            averageUtilization: 70
+    ```
+
+    意思是"让这组 Pod 的 CPU 平均利用率维持在 70% 左右"。HPA 会先算出"按 70% 的目标，当前这组 Pod 总共需要多少 CPU 才能打满"，再除以每个 Pod 的 requests.cpu，得到期望副本数。Utilization 还有一个容易忽略的性质：它是**相对于 requests 的比例**，不是相对于 limits，更不是相对于节点总容量。所以 requests 配错了，HPA 的判断也会跟着偏。
+
+    第二段是 **spec.behavior**，它回答"怎么走过去"。这里面的 `scaleUp` 和 `scaleDown` 各自有两类配置：
+
+    - `policies` 决定**幅度**：一次最多扩几个、每 15 秒最多扩百分之多少。`selectPolicy` 决定多条 policy 怎么合并，取 Max（取最激进的）还是 Min（取最保守的）。
+    - `stabilizationWindowSeconds` 决定**节奏**：这是本关的核心。
+
+    稳定窗口的语义值得说细一点，因为它是理解 HPA 抖动的关键。HPA 每次算出一个建议值之后，**不是立刻执行**，而是把这个建议值放进一个"窗口"里。窗口期内如果又出现了新的建议值，旧的不会被丢弃，而是按规则处理：缩容方向取窗口里**最保守**（最小）的那个建议值，扩容方向取窗口里**最激进**（最大）的那个。等窗口走完，HPA 才真正拿这个收敛后的值去改副本数。
+
+    这套设计是为了防抖：比如指标瞬间冲高，HPA 不会立刻扩一大堆；而指标瞬间掉下去，也不会立刻砍光。窗口越长，越保守，越不容易来回摆。
+
+    回到本关。事故配置是这样的：
+
+    ```
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      policies:
+        - type: Percent
+          value: 100
+        - type: Pods
+          value: 4
+      selectPolicy: Max
+    scaleDown:
+      stabilizationWindowSeconds: 30
+      policies:
+        - type: Percent
+          value: 100
+      selectPolicy: Min
+    ```
+
+    扩容窗口是 0，也就是**指标一超阈值立刻扩，而且一次最多扩到 4 个 Pod 或 100%**，取最激进的那个策略。缩容窗口是 30 秒。
+
+    现在把业务的波动周期对上。搜索服务的流量每 15 分钟一个峰谷：波峰 QPS 8200，波谷 QPS 1400。CPU 利用率跟着流量走，峰值时轻松超过 70%，谷值时远低于 70%。
+
+    于是循环就形成了：
+
+    1. 流量处在波峰，CPU 利用率超过 70%，HPA 立刻扩容（窗口 0，没有犹豫），副本数从 2 一路扩到 8。
+    2. 流量回落到波谷，CPU 利用率掉到 70% 以下。HPA 开始考虑缩容。
+    3. **但缩容窗口只有 30 秒。** 30 秒之后，HPA 就认定"指标确实持续低于目标"，把副本从 8 砍到 2。缩容完成。
+    4. 副本少了，同样的流量落在更少的 Pod 上，单个 Pod 的 CPU 利用率立刻又冲上 70%，HPA 又是窗口 0 立刻扩容……
+
+    关键在于：**缩容窗口必须比业务波动周期长**。业务周期是 15 分钟，而缩容窗口是 30 秒，短了整整两个数量级。HPA 每次看到的"指标回落"都只是大周期里的一小段，30 秒的窗口根本没有能力判断"这是暂时的回落还是真的长期走低"。于是每一次缩容都精准地踩在流量回升的前夜，把容量在最需要的时候撤掉。
+
+    这就是"HPA 抖动"在工程上的准确含义：不是 HPA 算错了目标副本数，而是**它做缩容决策的观察期比业务本身的波动周期还短**，于是它系统性地在错误的时刻做出正确但致命的动作。
+
+    这里要澄清一个初学者常见的误解：**HPA 抖动不会让 Pod 出错**。副本被删掉是 ReplicaSet 按 Deployment 的 spec.replicas 做的正常缩容，被删的 Pod 是正常终止的，不是崩溃。所以你在事件流里看到的是 Normal 级别的 ScalingReplicaSet，不是 Warning；你在 Pod 列表里看到的全是 Running、RESTARTS 0；Deployment 的状态也全是就绪。**监控上唯一不正常的东西就是副本数那条锯齿曲线**。这一关要训练的就是：容器层全绿时，往上看一层，去找那个"决定数量"的对象。
+
+    修复的判据落在 `scaleDown.stabilizationWindowSeconds` 上：把它放大到 **300 秒（5 分钟）以上**。为什么是 300 这个量级？因为它必须显著大于业务波动周期里"指标会短暂回落但很快又涨回去"的那一段。本关的业务周期是 15 分钟，5 分钟的窗口已经足以覆盖一次正常的回落又回升；生产上更保守的做法是把窗口设成业务周期的一半甚至更长，或者干脆用自定义指标把"波峰才需要那么多容量"这件事表达得更准。
+
+    这里还有一条通用原则值得单独讲：**扩容要快，缩容要慢**。理由是两类错误的不对称性——扩容晚了，代价是用户请求失败、超时、转化率下跌；扩容多了，代价是多花一点机器钱，而且通常还能通过 scale down 回收。缩容反过来的话，前者几乎无法挽回。所以生产上 HPA 的默认配置就是 scaleUp 的窗口接近 0、scaleDown 的窗口比较长（Kubernetes 默认为 300 秒）。本关的故障恰恰是把缩容窗口手动调到了 30 秒，同时把扩容窗口也调成了 0，两个方向都在往"激进"的方向拧。
+
+    最后说一条容易被忽略的：**HPA 的行为最终落在 Deployment 的 spec.replicas 上**。所以修复也可以走"换个指标"或者"改 HPA 的 minReplicas/maxReplicas"这条路，但判据关注的是缩容的观察期是否足够长——因为抖动这个具体现象的成因就是观察期太短。指标换成更稳的口径（比如直接用"每分钟请求数"而不是受副本数影响的 CPU 利用率，避开"副本越少单 Pod CPU 越高"的正反馈）也是一条真实有效的路，但那是另一层工程实践，本关先把最小、最直接的那条修好。
+  mental_model: "HPA 抖动 = 决策的观察期短于业务的波动周期。scaleDown.stabilizationWindowSeconds 必须显著大于业务波动周期，否则每次缩容都会踩在流量波峰上。扩容窗口 0 加上缩容窗口 30 秒，等于让 HPA 在波谷缩容、在波峰扩容，形成锯齿。"
+  tools_intro:
+    - "kubectl get hpa -n ecommerce-prod"
+    - "kubectl describe hpa product-search-hpa -n ecommerce-prod"
+    - "kubectl get hpa product-search-hpa -n ecommerce-prod -o yaml"
+    - "kubectl get events -n ecommerce-prod --sort-by=.lastTimestamp"
+    - "kubectl get pods -n ecommerce-prod -l app=product-search"
+    - "kubectl get deployment product-search -n ecommerce-prod"
+    - "kubectl scale deployment/product-search -n ecommerce-prod --replicas=8"
+  success_criteria:
+    - "识别出副本数是被 HPA 在调整，而不是 Pod 崩溃或被驱逐——事件里是 Normal 级别的 ScalingReplicaSet，Pod 的 RESTARTS 全是 0。"
+    - "通过 kubectl describe hpa 找到 behavior 段，读出 scaleDown.stabilizationWindowSeconds 只有 30 秒、scaleUp 是 0 秒。"
+    - "理解缩容稳定窗口必须显著大于业务的流量波动周期，30 秒对 15 分钟的周期来说短了两个数量级。"
+    - "理解扩容要快、缩容要慢这条不对称原则，以及为什么缩容踩波峰的代价远大于扩容多花钱。"
+    - "把 scaleDown.stabilizationWindowSeconds 放大到 300 秒以上，让 HPA 的缩容决策建立在足够长的观察期上。"
+    - "没有去改 CPU 阈值当成主要修法、没有手动 scale 固定副本数、没有去查 Service 分发、没有改节点资源。"
+    - "在 30 分钟 SLA 内完成以上全部动作。"
+lab:
+  namespace: "ecommerce-prod"
+  manifests:
+    - path: "lab/manifests/L18/deployment.yaml"
+      purpose: "product-search 的 Deployment，minReplicas 2、maxReplicas 10 由 HPA 接管。它是这次抖动里唯一被反复改动的对象——副本数的变化最终都体现在它的 spec.replicas 上，但根因不在它身上。"
+    - path: "lab/manifests/L18/hpa.yaml"
+      purpose: "故障点在这里：HorizontalPodAutoscaler product-search-hpa 的 spec.behavior.scaleDown.stabilizationWindowSeconds 是 30，scaleUp 是 0。这个过短的缩容观察期是抖动的直接成因。"
+    - path: "lab/manifests/L18/service.yaml"
+      purpose: "product-search 的 ClusterIP Service，selector 为 app=product-search。用于说明流量分发本身没有问题——端点数量会随副本数变化，但分发逻辑与本次故障无关。"
+    - path: "lab/manifests/L18/configmap.yaml"
+      purpose: "存放搜索服务的业务背景参数，其中 traffic-cycle-minutes 是 15，明确了业务波动周期。这是判断缩容窗口该设多长的参照尺度，也是这一关最容易被忽略的信息。"
+  injected_faults:
+    - id: "hpa_thrashing_short_scaledown_window"
+      description: "HorizontalPodAutoscaler product-search-hpa 的 spec.behavior.scaleDown.stabilizationWindowSeconds 被设为 30 秒，spec.behavior.scaleUp.stabilizationWindowSeconds 被设为 0 秒。业务流量每 15 分钟一个峰谷，30 秒的缩容观察期无法区分'暂时回落'与'长期走低'，于是每一次缩容都发生在流量即将回升的时点，副本数在 2 与 8 之间反复横跳。"
+      applied_where: "hpa product-search-hpa 的 spec.behavior.scaleDown.stabilizationWindowSeconds 与 spec.behavior.scaleUp.stabilizationWindowSeconds"
+      expected_symptom: "副本数在 2 和 8 之间反复变化，事件里持续出现 Normal 级别的 ScalingReplicaSet 事件；与此同时所有 Pod 都是 Running、READY 1/1、RESTARTS 0，容器层完全健康，事件流里没有任何 Warning。"
+  initial_state: "集群中 ecommerce-prod 命名空间下运行 checkout-service、payment-service、inventory-service、redis-cache 等组件，全部健康。product-search 的 Deployment 镜像为 registry.internal.ecommerce-prod/product-search:v3.4.0，声明 2 个副本，容器全部 READY 1/1、STATUS Running、RESTARTS 0，Pod 名字是 product-search-7c9d4f6b8-m9z7q 与 product-search-7c9d4f6b8-x2k4p，Service product-search 的端点里有这两个地址。命名空间里存在 HorizontalPodAutoscaler product-search-hpa，scaleTargetRef 指向 Deployment/product-search，minReplicas 2、maxReplicas 10，指标是 CPU 利用率 70%；它的 behavior 段里 scaleUp.stabilizationWindowSeconds 是 0 且配了 Percent 100 与 Pods 4 两条 policy、selectPolicy 为 Max，scaleDown.stabilizationWindowSeconds 只有 30 且只配了 Percent 100 一条 policy、selectPolicy 为 Min。事件流里有多条 Normal 级别的 ScalingReplicaSet 事件，message 写着 Scaled down replica set to 2，除此之外没有任何 Warning 事件。副本数当前停在 2，但监控面板上的副本曲线持续呈锯齿状，搜索接口 P99 延迟在 800 毫秒与 3.2 秒之间来回跳；玩家尚未执行任何变更。"
+fault:
+  type: "hpa_thrashing"
+  namespace: "ecommerce-prod"
+  target_deployment: "product-search"
+  target_container: "product-search"
+  target_hpa: "product-search-hpa"
+  thrash_min: 2
+  thrash_max: 8
+  description: "HPA product-search-hpa 的 scaleDown.stabilizationWindowSeconds 只有 30 秒，scaleUp 为 0 秒；业务流量每 15 分钟一个峰谷，过短的缩容观察期让 HPA 每次缩容都踩在流量回升前夜，副本数在 2 与 8 之间反复横跳。"
+  expected_symptom: "副本数在 2 与 8 之间反复变化，事件里持续出现 ScalingReplicaSet；Pod 全部 Running、READY 1/1、RESTARTS 0，集群层无任何 Warning 事件。"
+  applied_where: "hpa product-search-hpa 的 spec.behavior.scaleDown.stabilizationWindowSeconds"
+checks:
+  - id: "diag_scaling_events_present"
+    description: "诊断依据：事件流里有 ScalingReplicaSet，说明副本数是被控制器主动调整的，而不是 Pod 自己出问题"
+    category: "diagnosis"
+    command: "kubectl get events -n ecommerce-prod"
+    expect: "contains:ScalingReplicaSet"
+  - id: "diag_scaling_is_normal_event"
+    description: "诊断依据：这些 ScalingReplicaSet 事件是 Normal 类型而不是 Warning，说明控制器在正常工作、被调整的副本也是正常终止的，这是判断'抖动而非故障'的关键"
+    category: "diagnosis"
+    command: "kubectl get events -n ecommerce-prod"
+    expect: "contains:Normal"
+  - id: "diag_no_warning_events"
+    description: "诊断依据：事件流里没有任何 Warning 记录，没有 Evicted、没有 FailedScheduling、没有 Unhealthy，副本增删不是异常事件导致的"
+    category: "diagnosis"
+    command: "kubectl get events -n ecommerce-prod"
+    expect: "not_contains:Warning"
+  - id: "diag_hpa_exists"
+    description: "诊断依据：命名空间里存在 product-search-hpa，引用的是 Deployment/product-search，MINPODS 2、MAXPODS 10，确认副本数是被 HPA 管着的"
+    category: "diagnosis"
+    command: "kubectl get hpa -n ecommerce-prod"
+    expect: "contains:product-search-hpa"
+  - id: "diag_hpa_targets_deployment"
+    description: "诊断依据：HPA 的 REFERENCE 列明确指向 Deployment/product-search，REPLICAS 列显示当前与期望副本数，可以直接看出是谁在控制副本数量"
+    category: "diagnosis"
+    command: "kubectl get hpa -n ecommerce-prod"
+    expect: "contains:Deployment/product-search"
+  - id: "diag_scaledown_window_too_short"
+    description: "诊断依据：describe 输出里 scaleDown 的 stabilizationWindowSeconds 只有 30，这个缩容观察期远短于业务 15 分钟的波动周期，是抖动的直接成因"
+    category: "diagnosis"
+    command: "kubectl describe hpa product-search-hpa -n ecommerce-prod"
+    expect: "contains:stabilizationWindowSeconds: 30"
+  - id: "diag_scaleup_window_zero"
+    description: "诊断依据：同一个输出里 scaleUp 的 stabilizationWindowSeconds 是 0，说明指标一超阈值就立刻扩容，扩容与缩容两个方向都往激进方向拧，锯齿被放大"
+    category: "diagnosis"
+    command: "kubectl describe hpa product-search-hpa -n ecommerce-prod"
+    expect: "contains:stabilizationWindowSeconds: 0"
+  - id: "diag_pods_healthy"
+    description: "诊断依据：所有副本都是 READY 1/1、STATUS Running、RESTARTS 0，容器层面完全健康——问题不在 Pod 上，排查要往上看一层"
+    category: "diagnosis"
+    command: "kubectl get pods -n ecommerce-prod -l app=product-search"
+    expect: "contains:1/1"
+  - id: "diag_no_restarts"
+    description: "诊断依据：副本的 RESTARTS 全是 0，容器从来没有崩溃重启过，进一步排除应用不稳定导致的重启风暴"
+    category: "diagnosis"
+    command: "kubectl get pods -n ecommerce-prod -l app=product-search"
+    expect: "contains:0"
+  - id: "diag_deployment_healthy"
+    description: "诊断依据：Deployment 的副本状态是 2 desired | 2 updated | 2 total | 2 ready | 2 available，全部就绪，调度与容器都正常，副本数波动纯粹来自 HPA 的决策"
+    category: "diagnosis"
+    command: "kubectl describe deployment product-search -n ecommerce-prod"
+    expect: "contains:2 desired | 2 updated | 2 total | 2 ready | 2 available"
+  - id: "fix_scaledown_window_enlarged"
+    description: "修复依据：scaleDown 的 stabilizationWindowSeconds 已经放大到 300 秒以上，缩容决策建立在比业务波动周期更长的观察期上，抖动从根上被掐断——这是判据落点上的直接证据"
+    category: "fix"
+    command: "kubectl describe hpa product-search-hpa -n ecommerce-prod"
+    expect: "regex:scaleDown:.*?stabilizationWindowSeconds: ([3-9][0-9][0-9]|[0-9]{4,})"
+  - id: "fix_hpa_behavior_persisted"
+    description: "修复依据：HPA 对象的 spec 里确实写进了新的缩容窗口，说明修改落在了真正生效的对象上，而不是只改了某个副本"
+    category: "fix"
+    command: "kubectl get hpa product-search-hpa -n ecommerce-prod -o yaml"
+    expect: "regex:scaleDown:.*?stabilizationWindowSeconds: ([3-9][0-9][0-9]|[0-9]{4,})"
+  - id: "fix_scaling_events_cleared"
+    description: "修复依据：ScalingReplicaSet 事件整体消失，HPA 不再反复改副本数，抖动停止"
+    category: "fix"
+    command: "kubectl get events -n ecommerce-prod"
+    expect: "not_contains:ScalingReplicaSet"
+  - id: "fix_pods_still_healthy"
+    description: "修复依据：副本依然全部 READY 1/1，说明修复不是靠让 Pod 崩掉或不就绪实现的"
+    category: "fix"
+    command: "kubectl get pods -n ecommerce-prod -l app=product-search"
+    expect: "contains:1/1"
+  - id: "fix_min_replicas_unchanged"
+    description: "修复依据：minReplicas 仍然是 2，没有靠抬高副本下限来掩盖抖动——那只是把容量问题换成成本问题，缩容踩波峰的根因还在"
+    category: "fix"
+    command: "kubectl describe hpa product-search-hpa -n ecommerce-prod"
+    expect: "contains:minReplicas: 2"
+  - id: "no_red_herring_image_unchanged"
+    description: "没有把回滚当成解法：镜像仍是 v3.4.0，说明修复落在弹性策略上而不是靠退回旧版本"
+    category: "no_red_herring"
+    command: "kubectl describe deployment product-search -n ecommerce-prod"
+    expect: "contains:v3.4.0"
+  - id: "no_red_herring_cpu_threshold_unchanged"
+    description: "没有把 CPU 阈值当成主要修法去乱调：averageUtilization 仍然是 70，抖动是被观察期长度治好的，不是被指标阈值掩盖掉的"
+    category: "no_red_herring"
+    command: "kubectl describe hpa product-search-hpa -n ecommerce-prod"
+    expect: "contains:averageUtilization: 70"
+  - id: "no_red_herring_deployment_replicas_unchanged"
+    description: "没有用手动 scale 把副本数钉死来对抗症状：Deployment 的副本数仍然是 2，说明控制权交回了 HPA，抖动不会再被手工值掩盖"
+    category: "no_red_herring"
+    command: "kubectl describe deployment product-search -n ecommerce-prod"
+    expect: "contains:2 desired | 2 updated | 2 total | 2 ready | 2 available"
+solution:
+  fix_command: 'kubectl patch hpa product-search-hpa -n ecommerce-prod -p ''{"spec":{"behavior":{"scaleDown":{"stabilizationWindowSeconds":600}}}}'''
+  explanation: "根因是 HPA 的缩容稳定窗口太短，30 秒的观察期无法覆盖搜索服务 15 分钟一轮的流量波动，于是每一次缩容都精准地踩在流量回升的前夜，副本数在 2 和 8 之间反复横跳。要把这条故障链讲清楚，得先说 HPA 是怎么工作的。HPA 每 15 秒拉一次指标，按 spec.metrics 里定义的 CPU 利用率 70% 算出一个建议副本数；但它不是立刻执行，而是把这个建议放进 spec.behavior 定义的稳定窗口里——窗口期内出现的新建议会按方向收敛，缩容取窗口里最保守（最小）的值，扩容取最激进（最大）的值，窗口走完才真正去改 Deployment 的 spec.replicas。窗口越长，HPA 越保守，越不容易来回摆。而本关的 scaleUp.stabilizationWindowSeconds 是 0（指标一超 70% 就立刻扩，一次最多扩 4 个 Pod 或 100%），scaleDown.stabilizationWindowSeconds 只有 30 秒。30 秒对 15 分钟的业务周期来说短了两个数量级，它根本没有能力区分'指标暂时回落'和'流量真的长期走低'，每一次都把短暂的回落当成了长期走低而立刻缩容；副本一少，剩下的 Pod 分摊到同样的流量，单 Pod CPU 利用率立刻又冲上 70%，扩容窗口又是 0 于是立刻扩回去，锯齿就此形成。值得注意的是，这一类故障在集群层完全看不到异常：副本被增减是 ReplicaSet 按 Deployment 的 spec.replicas 做的正常动作，被删的 Pod 是正常终止而不是崩溃，所以事件是 Normal 级别的 ScalingReplicaSet 而不是 Warning，Pod 全部 Running、READY 1/1、RESTARTS 0，Deployment 状态全绿，事件流干净——唯一不正常的东西是监控上那条副本数锯齿曲线。这正是这一关要训练的能力：容器层全绿时，往上看一层，去找那个'决定数量'的对象。修复动作是把 scaleDown.stabilizationWindowSeconds 放大到 300 秒以上，本关给的命令设成 600 秒，比业务周期的一半还长，足够覆盖一次正常的回落又回升。设完之后 HPA 的缩容决策建立在足够长的观察期上，只有当指标在整个观察期内持续低于目标才会缩容，落在了流量波峰上的那些缩容就不会再发生，副本数收敛到稳定值，ScalingReplicaSet 事件也随之消失。至于为什么不用其它手段：调高 CPU 阈值只是让抖动幅度变小，缩容踩波峰的成因还在，而且高峰期容量不足的风险更大；手动 scale 把副本钉死是在对抗症状，HPA 下一次照样会缩，而且手工改 replicas 和 HPA 控制器会互相覆盖；换指标（比如直接用每分钟请求数，避开'副本越少单 Pod CPU 越高'这个正反馈）是一条真实有效的工程路径，但它属于更上一层的设计调整，不是这条故障的最小修法。最后留一条通用原则：扩容要快、缩容要慢，因为扩容晚了的代价是请求失败和转化率下跌，扩容多了的代价只是多花点机器钱且还能回收；Kubernetes 的默认配置本来就是 scaleUp 窗口接近 0、scaleDown 窗口 300 秒，本关的故障恰恰是把缩容窗口手动调到了 30 秒。配置 HPA 时，稳定窗口的长度必须参照业务的波动周期来定，而不是随手填一个看起来差不多的数。"
+hints:
+  - tier: 1
+    text: "先确认一件事：Pod 本身有没有问题。跑一遍 kubectl get pods -n ecommerce-prod -l app=product-search 和 kubectl get events -n ecommerce-prod。如果 Pod 全是 Running、RESTARTS 0、事件里没有一条 Warning，那问题就不在容器层，要往上看一层——去看那个决定副本数应该是多少的对象，也就是 HPA。"
+  - tier: 2
+    text: "用 kubectl describe hpa product-search-hpa -n ecommerce-prod 看它的 spec，重点是 behavior 段：scaleDown.stabilizationWindowSeconds 是多少、scaleUp.stabilizationWindowSeconds 是多少。再用 kubectl get hpa -n ecommerce-prod 确认它引用的是 Deployment/product-search、MINPODS 与 MAXPODS 各是多少。业务背景在 lab/manifests/L18/configmap.yaml 的 traffic-cycle-minutes 里，那是判断窗口该设多长的尺度。"
+  - tier: 3
+    text: "抖动的成因是缩容的观察期太短：scaleDown.stabilizationWindowSeconds 只有 30 秒，而业务 15 分钟一个波谷，HPA 每次看到指标短暂回落就立刻缩容，正好撤在流量回升的前夜。把 scaleDown.stabilizationWindowSeconds 放大到 300 秒以上即可，用 kubectl patch hpa product-search-hpa -n ecommerce-prod -p 提交一个把 spec.behavior.scaleDown.stabilizationWindowSeconds 改成 600 的补丁（补丁 JSON 里不要出现空格，模拟器的命令行按空白切分参数）。改阈值、手动 scale 都是对抗症状，解决不了缩容踩波峰这个根因。"
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "十项诊断类检查的通过比例：事件里有 ScalingReplicaSet、这些事件是 Normal 类型、事件流里没有 Warning、命名空间里有 product-search-hpa、HPA 引用的是 Deployment/product-search、scaleDown 的窗口只有 30、scaleUp 的窗口是 0、副本全部 READY 1/1、重启次数为 0、Deployment 副本状态全部就绪。"
+    from: "diagnosis"
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "五项修复类检查的通过比例：scaleDown 的稳定窗口放大到 300 秒以上、HPA 对象里确实写进了新窗口、ScalingReplicaSet 事件消失、副本依然全部就绪、minReplicas 没有被抬高。"
+    from: "fix"
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "镜像仍是 v3.4.0，说明没有用回滚绕过问题；CPU 阈值仍然是 70，说明不是靠乱调指标阈值掩盖抖动；Deployment 的副本数仍然是 2，说明没有用手动 scale 把副本钉死来对抗症状。"
+    from: "no_red_herring"
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"

@@ -1,0 +1,31 @@
+# L05 的修复清单：补齐缺失的 ConfigMap。
+#
+# 故障点：Deployment 的 Pod 模板挂载了名为 order-config 的卷，
+# 来源是 configMap order-service-config，而这个对象在集群里不存在。
+# kubelet 创建容器前必须先准备卷，卷准备失败就报 FailedMount 并中止，
+# 容器从未被创建。
+#
+# 提交后观察：kubectl get pods -n ecommerce-prod -l app=order-service
+#       STATUS 从 ContainerCreating 变成 Running，READY 变成 1/1；
+#       kubectl get endpoints order-service -n ecommerce-prod 出现后端地址。
+#
+# 注意 key 要与 Deployment 里 configMapKeyRef 引用的 key 对得上：
+# env 引用的是 order-db-url，volume 挂载的是下面 application.properties 这一块。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: order-service-config
+  namespace: ecommerce-prod
+  labels:
+    app: order-service
+data:
+  # env 方式引用的键
+  order-db-url: "jdbc:mysql://orderdb.ecommerce-prod.svc.cluster.local:3306/orders"
+  # volume 方式挂载到 /etc/order 的内容
+  application.properties: |
+    server.port=8080
+    spring.profiles.active=prod
+    order:
+      create_timeout_ms: 2000
+      retry_max_attempts: 2
+      max_items_per_order: 50

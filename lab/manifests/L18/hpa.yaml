@@ -1,0 +1,53 @@
+# 故障点：HPA 的缩容稳定窗口被设置成 30 秒（默认值附近），
+# 而扩容窗口是 0，也就是"有多快就多快"。
+#
+# 这个组合是 HPA 抖动的经典成因：
+#   - 缩容前要在这个窗口内一直等指标低于目标值，窗口太短就等于不等；
+#   - 业务流量本身是波动的（每 15 分钟一个高峰），
+#     当缩容窗口比业务波动周期还短时，HPA 会在每一次流量回落的瞬间就缩容，
+#     缩完之后流量再次上涨，又触发扩容，于是副本数在 2 和 8 之间来回跳。
+#
+# 正确的做法是把 scaleDown.stabilizationWindowSeconds 放大到 5 分钟（300 秒）以上，
+# 让缩容决策基于一个比业务波动周期更长的观察窗口。
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: product-search-hpa
+  namespace: ecommerce-prod
+  labels:
+    app: product-search
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: product-search
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    scaleUp:
+      # 扩容窗口为 0：指标一超阈值立刻扩，这是抖动放大的一环。
+      stabilizationWindowSeconds: 0
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 15
+        - type: Pods
+          value: 4
+          periodSeconds: 15
+      selectPolicy: Max
+    scaleDown:
+      # 故障点：缩容窗口只有 30 秒，远小于业务的 15 分钟波动周期，
+      # HPA 每次看到指标短暂回落就立刻缩容，落在了流量波峰上。
+      stabilizationWindowSeconds: 30
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 15
+      selectPolicy: Min

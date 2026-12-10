@@ -1,0 +1,81 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout-service
+  namespace: ecommerce-prod
+  labels:
+    app: checkout-service
+    version: v1.3.0
+    component: checkout
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app: checkout-service
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: checkout-service
+        version: v1.3.0
+        component: checkout
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: checkout-service
+          image: registry.internal.ecommerce-prod/checkout-service:v1.3.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: PAYMENT_GATEWAY_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: checkout-service-config
+                  key: payment-gateway-url
+            - name: DATABASE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: checkout-service-config
+                  key: database-url
+            - name: JAVA_OPTS
+              value: "-Xms512m -Xmx1024m"
+            - name: SPRING_PROFILES_ACTIVE
+              value: "prod"
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              # 故障点：内存上限设得太小。
+              # 容器实际运行需要约 1.6Gi（堆 1Gi + 元空间 + 线程栈 + 直接内存），
+              # 而上限只有 1Gi，促销流量下堆涨上去就触到 cgroup 限额，
+              # 内核在容器内直接 SIGKILL 进程，Pod 变成 OOMKilled。
+              #
+              # 容易踩的坑：JAVA_OPTS 里的 -Xmx1024m 恰好等于这个上限，
+              # JVM 认为堆还能涨到 1Gi，但 cgroup 在容器总内存（堆+元空间+栈）
+              # 触到限额时就动手了——所以限制 JVM 堆必须给堆外内存留余量。
+              memory: "1Gi"
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3

@@ -1,0 +1,21 @@
+# 故障态的策略：选中 pricing-service，policyTypes 只声明 Ingress，
+# 但 ingress 规则是空的——等价于"允许零条入向流量"，也就是全部拒绝。
+#
+# 这条策略本身不会让 Pod 变成 NotReady，kubectl get pods 看上去全绿，
+# 它只是把流量挡在门外。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: ecommerce-prod
+  labels:
+    app: pricing-service
+    purpose: "入向默认拒绝"
+spec:
+  podSelector:
+    matchLabels:
+      app: pricing-service
+  policyTypes:
+    - Ingress
+  # ingress 故意留空：选中即拒绝所有入向连接
+  ingress: []

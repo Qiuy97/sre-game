@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>k8s-quest · Kubernetes 排障闯关</title>
+<link rel="stylesheet" href="/static/style.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⌘</text></svg>">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="logo">k8s-quest</span>
+    <span class="tagline">电商 SRE 排障闯关</span>
+  </div>
+  <nav class="steps-nav" id="stepsNav">
+    <span class="nav-step" data-nav="knowledge">知识库</span>
+    <span class="nav-arrow">›</span>
+    <span class="nav-step" data-nav="list">选关</span>
+    <span class="nav-arrow">›</span>
+    <span class="nav-step" data-nav="brief">原理</span>
+    <span class="nav-arrow">›</span>
+    <span class="nav-step" data-nav="play">排查</span>
+    <span class="nav-arrow">›</span>
+    <span class="nav-step" data-nav="review">复盘</span>
+  </nav>
+  <div class="topbar-right">
+    <span class="score-chip" id="scoreChip" hidden></span>
+    <button class="ghost-btn" id="btnRestart" hidden>重来本关</button>
+  </div>
+</header>
+
+<main id="app">
+
+  <!-- ==================== 关卡列表 ==================== -->
+  <section class="screen" id="screen-list">
+    <div class="hero">
+      <div class="hero-top">
+        <div>
+          <h1>你刚接到一个电商公司的告警。</h1>
+          <p class="hero-sub">
+            接下来的每一关都是一次真实形态的生产故障。你要扮演值班 SRE，
+            从原理出发，一步一步观察现场、定位根因、动手修复，最后复盘出可迁移的经验。
+          </p>
+        </div>
+        <div class="hero-cta">
+          <button class="primary-btn big" id="btnContinue">继续上一关</button>
+          <span class="hero-cta-note" id="continueNote"></span>
+        </div>
+      </div>
+      <div class="hero-stats" id="heroStats"></div>
+      <div class="hero-paths">
+        <button class="path-card" data-path="knowledge">
+          <span class="path-name">知识库</span>
+          <span class="path-desc">38 个知识点，每个四层：是什么 / 为什么这样设计 / 故障表现 / 排查判据</span>
+        </button>
+        <button class="path-card" data-path="levels">
+          <span class="path-name">全部关卡</span>
+          <span class="path-desc">19 关按四幕推进，从基础观察到可靠性与恢复</span>
+        </button>
+      </div>
+    </div>
+    <div class="act-block" id="actList"></div>
+  </section>
+
+  <!-- ==================== 原理页 ==================== -->
+  <section class="screen" id="screen-brief" hidden>
+    <div class="brief-wrap">
+      <div class="brief-main">
+        <div class="incident-card" id="incidentCard"></div>
+        <div class="panel pager-panel" id="pagerPanel"></div>
+        <div class="panel theory-panel">
+          <h2 class="panel-title">这次要搞懂的原理</h2>
+          <div class="concept-line" id="conceptLine"></div>
+          <div class="rich" id="theoryText"></div>
+        </div>
+        <div class="panel" id="archPanel"></div>
+        <div class="panel" id="conceptPanel"></div>
+        <div class="panel" id="criteriaTablePanel"></div>
+        <div class="panel" id="exclusionPanel"></div>
+        <div class="panel" id="evidencePanel"></div>
+        <div class="panel" id="toolsPanel"></div>
+      </div>
+      <aside class="brief-side">
+        <div class="panel side-panel" id="impactPanel"></div>
+        <div class="panel side-panel" id="criteriaPanel"></div>
+        <div class="panel side-panel" id="symptomPanel"></div>
+        <button class="primary-btn big" id="btnStart">开始排查</button>
+        <button class="ghost-btn block" id="btnBackToList">返回关卡列表</button>
+      </aside>
+    </div>
+  </section>
+
+  <!-- ==================== 排查页 ==================== -->
+  <section class="screen" id="screen-play" hidden>
+    <div class="play-wrap">
+      <div class="play-main">
+        <div class="panel task-panel">
+          <div class="task-head">
+            <span class="step-badge" id="stepBadge"></span>
+            <span class="task-title" id="taskTitle"></span>
+          </div>
+          <p class="task-desc" id="taskDesc"></p>
+          <div class="focus-box" id="focusBox" hidden></div>
+          <div class="choices" id="choices"></div>
+          <div class="task-foot">
+            <button class="ghost-btn" id="btnHint">看提示</button>
+            <span class="hint-box" id="hintBox" hidden></span>
+          </div>
+        </div>
+      </div>
+      <aside class="play-side">
+        <div class="panel cluster-panel">
+          <div class="term-head">
+            <span class="term-title">集群总览</span>
+            <span class="term-meta" id="clusterMeta"></span>
+          </div>
+          <div class="cluster-table-wrap">
+            <table class="cluster-table" id="clusterTable"></table>
+          </div>
+          <div class="impact-box" id="impactBox" hidden></div>
+        </div>
+        <div class="panel terminal-panel">
+          <div class="term-head">
+            <span class="term-title">集群现场</span>
+            <span class="term-meta" id="termMeta"></span>
+          </div>
+          <div class="term-context" id="termContext"></div>
+          <pre class="term-out" id="termOut"></pre>
+        </div>
+        <div class="panel side-panel">
+          <h3 class="side-title">排查进度</h3>
+          <ol class="progress-list" id="progressList"></ol>
+        </div>
+      </aside>
+    </div>
+  </section>
+
+  <!-- ==================== 知识库 ==================== -->
+  <section class="screen" id="screen-knowledge" hidden>
+    <div class="know-wrap">
+      <div class="know-head">
+        <h1>知识库</h1>
+        <p class="know-sub">
+          38 个知识点，每个都是四层：<b>是什么</b> / <b>为什么这样设计</b>（不这样设计会付出什么代价）/
+          <b>常见故障表现</b> / <b>排查路径与判据</b>，外加面试问法与答题要点。
+        </p>
+        <div class="know-search">
+          <input type="search" id="knowSearch" placeholder="搜知识点：比如 PDB、探针、污点、选主……" autocomplete="off">
+          <span class="know-count" id="knowCount"></span>
+        </div>
+      </div>
+      <div class="know-body" id="knowBody"></div>
+    </div>
+  </section>
+
+  <!-- ==================== 复盘页 ==================== -->
+  <section class="screen" id="screen-review" hidden>
+    <div class="review-wrap">
+      <div class="score-hero" id="scoreHero"></div>
+      <div class="panel">
+        <h2 class="panel-title">这次修了什么</h2>
+        <div class="fix-cmd" id="fixCmd"></div>
+        <div class="rich" id="reviewText"></div>
+      </div>
+      <div class="panel">
+        <h2 class="panel-title">可以带走的经验</h2>
+        <div class="lesson-box" id="lessonBox"></div>
+      </div>
+      <div class="panel">
+        <h2 class="panel-title">如果走错了方向</h2>
+        <div id="redHerringList" class="rh-list"></div>
+      </div>
+      <div class="review-actions">
+        <button class="primary-btn" id="btnNextLevel">下一关</button>
+        <button class="ghost-btn" id="btnReplay">再玩一次</button>
+        <button class="ghost-btn" id="btnToList">回到关卡列表</button>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<div class="toast" id="toast" hidden></div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

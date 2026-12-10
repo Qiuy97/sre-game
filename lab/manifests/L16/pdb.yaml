@@ -1,0 +1,24 @@
+# 故障态的 PDB：minAvailable 等于 Deployment 的副本数（3 == 3）。
+#
+# 语义后果：disruptionsAllowed 恒为 0——因为要保持至少 3 个副本可用，
+# 而当前正好只有 3 个，任何一个都驱逐不掉。
+#
+# 节点维护需要驱逐 Pod 时，Eviction API 会被这条预算拒绝，
+# 事件里的 reason 是 EvictionBlocked，发布流水线卡在"等待驱逐旧副本"。
+#
+# 另有一条对照 PDB：coupon-service-pdb 用的是 maxUnavailable: 1，
+# 同样的副本数下它允许驱逐一个，是很好的参照物。
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: order-api-pdb
+  namespace: ecommerce-prod
+  labels:
+    app: order-api
+    purpose: "订单接口的可用性下限"
+spec:
+  # 故障点：minAvailable 等于副本数 3，等于不允许驱逐任何一个 Pod
+  minAvailable: 3
+  selector:
+    matchLabels:
+      app: order-api

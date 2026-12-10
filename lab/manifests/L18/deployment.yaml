@@ -1,0 +1,59 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: product-search
+  namespace: ecommerce-prod
+  labels:
+    app: product-search
+    version: v3.4.0
+    component: search
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app: product-search
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: product-search
+        version: v3.4.0
+        component: search
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: product-search
+          image: registry.internal.ecommerce-prod/product-search:v3.4.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: ES_ENDPOINT
+              value: "http://elasticsearch-search.ecommerce-prod.svc.cluster.local:9200"
+            - name: REDIS_URL
+              value: "redis://redis-cache.ecommerce-prod.svc.cluster.local:6379"
+            - name: JAVA_OPTS
+              value: "-Xms1g -Xmx2g"
+            - name: SPRING_PROFILES_ACTIVE
+              value: "prod"
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2

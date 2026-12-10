@@ -1,0 +1,26 @@
+# 修正后的 default-deny 策略：保留"默认拒绝"的语义，
+# 只把 checkout-service 到 pricing-service:8080 这一条通路显式放行。
+#
+# 这是玩家 apply 的目标文件（也可以直接 kubectl patch networkpolicy/default-deny）。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: ecommerce-prod
+  labels:
+    app: pricing-service
+    purpose: "入向默认拒绝，放行 checkout-service"
+spec:
+  podSelector:
+    matchLabels:
+      app: pricing-service
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: checkout-service
+      ports:
+        - protocol: TCP
+          port: 8080

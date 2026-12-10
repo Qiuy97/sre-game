@@ -1,0 +1,19 @@
+# 对照组 PDB：coupon-service-pdb 用的是 maxUnavailable: 1。
+#
+# 在 3 副本的前提下，maxUnavailable: 1 等价于 minAvailable: 2，
+# 允许驱逐一个 Pod——这正是 order-api-pdb 本来应该有的水位。
+#
+# 它是玩家判断"是不是这类 PDB 写法有问题"的参照物。
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: coupon-service-pdb
+  namespace: ecommerce-prod
+  labels:
+    app: coupon-service
+    purpose: "优惠券服务的可用性下限"
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: coupon-service

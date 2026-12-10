@@ -1,0 +1,194 @@
+id: L02
+title: "配额不是容量：inventory-service 为什么排队排不进节点"
+act: 1
+difficulty: 3
+concept: "命名空间作为资源隔离边界，以及 ResourceQuota 对命名空间的限制机制"
+concepts:
+  - "Namespace 把资源划分到虚拟边界，ResourceQuota 是命名空间级的总量上限"
+  - "Pod 的 Pending 表示调度尚未发生，此时容器从未启动过"
+  - "配额超限与节点资源不足是两类不同故障，事件类型完全不同"
+  - "ResourceQuota 约束的是命名空间内所有 Pod 的 requests 之和"
+  - "加节点不能解决配额问题，因为配额是命名空间级对象"
+tags:
+  - "quota"
+  - "namespace"
+  - "scheduling"
+  - "act1"
+
+incident:
+  title: "inventory-service 的三个副本一直 Pending，节点明明还有空闲"
+  timeline:
+    - "T+00m  库存服务上线一条每日凌晨的批量任务，把 inventory-service 命名空间的 CPU 配额吃掉。"
+    - "T+05m  凌晨流量高峰到来，inventory-service 的三个副本全部停在 Pending，商品详情页的库存显示区域持续转圈。"
+    - "T+08m  值班 SRE 收到 P1 告警：inventory-service 可用副本数为 0。"
+    - "T+11m  第一次尝试：节点面板显示集群整体 CPU 使用率只有 38%，判断是节点容量不够，提交了扩容工单。"
+    - "T+18m  扩容完成，节点数量增加，但三个 Pod 依然 Pending，扩容工单被标注为无效操作。"
+    - "T+24m  升级为 P0，商品详情页库存区域不可用，部分下单流程因库存校验超时而被中断。"
+    - "T+28m  交接给本关玩家，SLA 为 30 分钟。"
+  impact: "商品详情页的库存与可售状态展示不可用，持续 22 分钟；下单链路的库存校验步骤同步超时，转化率下降约 1.8 个百分点，按日均 12 万单估算，对应损失约 4500 笔订单；凌晨批处理任务因无法调度新 Pod 而堆积，次日早高峰将出现库存同步延迟的二次故障。"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "kubectl get pods -n ecommerce-prod -l app=inventory-service 三个副本全部是 READY 0/1、STATUS Pending、RESTARTS 0、AGE 12m。"
+    - "kubectl describe pod <pod> -n ecommerce-prod 显示 Status 为 Pending，IP 为 <none>，Node 为 <none>，容器 State 是 ContainerCreating，Restart Count 为 0，说明容器一次都没起来过。"
+    - "kubectl get events -n ecommerce-prod --sort-by=.lastTimestamp 里三个 Pod 各有一条 FailedScheduling 事件，消息是 0/1 nodes are available: 1 exceeded quota: compute-quota。"
+    - "kubectl get nodes 显示三个节点的 CPU 都有大量余量，没有任何节点处于不可用状态。"
+    - "kubectl get resourcequota -n ecommerce-prod 显示 ecommerce-prod-quota 的 REQUEST 列是 8.0 / 8，LIMIT 列是 16.0 / 16，PODS 列是 50 / 50，requests.cpu 的用量已经等于上限。"
+    - "kubectl get deployment inventory-service -n ecommerce-prod -o yaml 显示 Pod Template 里的 requests 是 cpu 500m、memory 1Gi，三个副本合计 requests.cpu 为 1500m。"
+  red_herrings:
+    - what: "认为节点容量不够，先去提扩容工单增加节点。"
+      why_wrong: "Pod 处于 Pending 且 IP 与 Node 都是 <none>，说明调度尚未发生，调度器从未把这些 Pod 放到任何节点上；如果是节点容量不足，事件会是 FailedScheduling 且消息写明 Insufficient cpu，而当前消息写的是 exceeded quota。配额是命名空间级的总量上限，增加节点改变的是节点池容量，与命名空间配额互不影响——这次扩容因此完全没有效果，工单被标注为无效操作。"
+    - what: "怀疑 inventory-service 的镜像拉不下来，去核对 registry 的 tag 与拉取凭据。"
+      why_wrong: "镜像拉取失败时 Pod 会停在 ContainerCreating，事件里会有 ErrImagePull 或 ImagePullBackOff；而当前三个 Pod 的 STATUS 是 FailedScheduling 且事件为 FailedScheduling，说明它们连调度都没通过，压根没走到拉镜像这一步。容器从未创建，拉镜像无从谈起。"
+    - what: "怀疑节点被污点标记导致 Pod 无法落位，准备给节点打 toleration。"
+      why_wrong: "污点问题的事件消息是 node(s) had untolerated taint，当前消息是 exceeded quota，两者字面完全不同。更关键的是，打 toleration 解决的是能不能放到这台机器上的问题，而当前 Pod 的 requests 之和超过了命名空间的配额上限，这个校验发生在调度之前，容忍污点也过不去。"
+    - what: "怀疑容器探针配置有问题，准备调大 initialDelaySeconds。"
+      why_wrong: "探针只在容器已经运行之后才起作用。当前 Pod 的 Restart Count 是 0、IP 是 <none>、状态是 Pending，容器从未被创建过，谈不上探针超时。此时去调探针等于改一个从未执行过的环节。"
+    - what: "怀疑 redis-cache 占满了命名空间资源，准备把 redis-cache 扩到另一个命名空间。"
+      why_wrong: "quota 的 Used 与 Limit 都是 8，说明用量已经打满上限，但 Used 里计入的是命名空间内所有 Pod 的 requests 之和，包括 inventory-service 自己的三个副本。redis-cache 确实占了一部分，但把一个组件迁走并不能解释这三个副本为什么排不上——真正的判据是 inventory-service 自己的 requests 之和与配额上限的关系。"
+briefing:
+  theory: |
+    先说清楚 Pending 这个状态代表什么，否则后面所有判断都会错位。
+
+    Pod 的生命周期里有两个阶段：先被 API Server 接受并记账，然后由调度器为它挑一个节点。第二个阶段完成之前，Pod 的 phase 是 Pending，IP 是 <none>，Node 是 <none>，容器根本没被创建过。这个阶段里不会有镜像拉取、不会有探针执行、不会有应用日志——因为这些东西都需要容器先跑起来。Pod 一直 Pending 时去查容器日志、查探针、查镜像，是在错误的时间点花时间。
+
+    第二个阶段失败时，调度器会把失败原因写进 Pod 的事件里。常见的几类原因，各自有各自的判据：
+    "Insufficient cpu" 或 "Insufficient memory" 是节点资源不够；"node(s) had untolerated taint" 是节点有污点而 Pod 没有对应的容忍声明；"node(s) didn't match Pod's node affinity/selector" 是调度约束过严；"pod has unbound immediate PersistentVolumeClaims" 是存储卷还没绑定；而 "exceeded quota" 指向的是命名空间配额。
+
+    最后这一类需要单独讲，因为它的机制与前几类都不同。前几类都是"调度器在挑节点时挑不出来"，判据都发生在节点层面。而配额校验发生在更早的阶段：准入阶段。Kubernetes 有一个准入控制器叫 ResourceQuota，它按命名空间统计资源用量，超过上限就直接拒绝创建 Pod，Pod 甚至不会进入调度器的视野。
+
+    ResourceQuota 约束的量是**命名空间内所有 Pod 的 requests 之和**，不是单个 Pod 的量，也不是节点上的总量。这两点决定了它的行为特征。单个 Pod 看起来很小——比如三个副本每个 requests.cpu 500m，加起来才 1500m——但如果命名空间的配额上限是 8 核而批处理任务已经占了 6.5 核，那么剩下的 1.5 核就放不下这 1500m 的需求了。准入控制器看的是总和，不是逐个比较。
+
+    这也解释了为什么配额故障有一个特别迷惑人的特征：**集群整体看起来很空闲**。配额是命名空间级的，与节点池的容量完全解耦。节点上还有大半 CPU 空着，但这个命名空间只能用 8 核，用满了就是用满了，加多少节点都不改变这个数字。同理，降低 Pod 的 requests 或者调高配额的 hard 上限，都能立刻解决问题，而加节点一个都不能。
+
+    排查这类故障的正确顺序是：先看 Pod 的事件消息，确定是配额还是节点资源；再看命名空间的 quota 对象，把 Used 与 Limit 两列读出来；然后把目标 Deployment 的 requests 乘以副本数，与配额上限比一比；最后再看是哪个 workload 吃掉了配额。
+
+    顺带说一个容易被忽略的点：ResourceQuota 生效时，Pod 的创建会被拒绝，但**已经存在的 Pod 不会被驱逐**。所以配额被打满的表现是"新 Pod 起不来"，而不是"老 Pod 突然消失"。这个方向性可以帮助你快速排除其他类型的故障。
+  mental_model: "Pending 意味着容器从没跑过，先读事件消息定方向：exceeded quota 是命名空间级总量上限，加节点无效；Insufficient cpu 才是节点容量问题。配额算的是命名空间内所有 Pod 的 requests 之和。"
+  tools_intro:
+    - "kubectl get pods -n ecommerce-prod -l app=inventory-service"
+    - "kubectl describe pod <pod> -n ecommerce-prod"
+    - "kubectl get events -n ecommerce-prod --sort-by=.lastTimestamp"
+    - "kubectl get resourcequota -n ecommerce-prod"
+    - "kubectl describe resourcequota <quota> -n ecommerce-prod"
+    - "kubectl describe deployment inventory-service -n ecommerce-prod -o yaml"
+    - "kubectl get nodes"
+  success_criteria:
+    - "通过 Pod 事件确认失败原因是 exceeded quota 而不是 Insufficient cpu，把排查方向定在命名空间配额而不是节点容量。"
+    - "用 describe resourcequota 读出 Used 与 Limit 的具体数值，说清配额已被占满。"
+    - "把 inventory-service 三个副本的 requests 之和与配额上限做比较，说明放不下的算术依据。"
+    - "识别出吃掉配额的是同命名空间里的批处理任务，而不是误判为 redis-cache 或 inventory-service 自身。"
+    - "采取降低 requests 或调高配额上限的动作后，三个副本全部进入 Running 且 Service 端点填充。"
+    - "没有通过增加节点、调整探针或修改镜像来试图解决问题。"
+lab:
+  namespace: "ecommerce-prod"
+  manifests:
+    - path: "lab/manifests/L02/deployment.yaml"
+      purpose: "inventory-service 的 Deployment 模板，3 个副本，requests 为 cpu 500m、memory 1Gi。"
+    - path: "lab/manifests/L02/configmap.yaml"
+      purpose: "存放库存服务连接串与缓存地址的配置源。"
+    - path: "lab/manifests/L02/service.yaml"
+      purpose: "inventory-service 的 ClusterIP Service，selector 为 app=inventory-service。"
+    - path: "lab/manifests/L02/resourcequota.yaml"
+      purpose: "ecommerce-prod 命名空间的 ResourceQuota，requests.cpu 上限为 8，已被批处理任务与常驻服务占满。"
+  injected_faults:
+    - id: "quota_exceeded_batch_job"
+      description: "ecommerce-prod 命名空间的 requests.cpu 配额上限为 8 核已被常驻服务与凌晨批处理任务占满，inventory-service 三个副本合计 requests.cpu 1500m 无处安放，Pod 在准入阶段被拒绝创建。"
+      applied_where: "namespace ecommerce-prod 的 ResourceQuota requests.cpu"
+      expected_symptom: "三个副本全部停在 Pending，STATUS 显示 FailedScheduling，IP 与 Node 均为 <none>，容器 State 为 ContainerCreating，事件为 FailedScheduling 且消息含 exceeded quota，Service 端点为空导致商品详情页库存区域不可用。"
+  initial_state: "集群中 ecommerce-prod 命名空间下运行 checkout-service、payment-service、inventory-service、order-service、redis-cache 等组件，除 inventory-service 外全部健康。inventory-service 的 Deployment 镜像为 registry.internal.ecommerce-prod/inventory-service:v1.5.0，3 个副本 Pod 均为 READY 0/1、STATUS Pending、RESTARTS 0、AGE 12m，IP 与 Node 均为空；命名空间的 ResourceQuota ecommerce-prod-quota 的 requests.cpu 上限为 8 核且用量已达上限，PODS 列显示 50 / 50；凌晨启动的库存批量任务把配额吃掉后一直没能启动新的 Pod，堆积待调度；事件流里三个 Pod 各有一条 FailedScheduling 记录，消息是 exceeded quota: compute-quota，没有任何 ErrImagePull 或 Liveness probe failed 事件；商品详情页的库存区域持续不可用，下单链路的库存校验随之超时；玩家尚未执行任何变更。"
+fault:
+  type: "quota_exceeded"
+  namespace: "ecommerce-prod"
+  target_deployment: "inventory-service"
+  request_limit_cpu: "8"
+  description: "ecommerce-prod 命名空间的 requests.cpu 配额上限为 8 核已被常驻服务与凌晨批处理任务占满，inventory-service 三个副本合计 requests.cpu 1500m 无处安放，Pod 在准入阶段被拒绝创建。"
+  expected_symptom: "Pod 停在 Pending，STATUS 显示 FailedScheduling，事件消息含 exceeded quota，Service 端点为空。"
+  applied_where: "namespace ecommerce-prod 的 ResourceQuota requests.cpu"
+checks:
+  - id: "diag_event_quota_exceeded"
+    description: "诊断依据：Pod 事件里写的是 exceeded quota，指向命名空间配额而不是节点资源"
+    category: "diagnosis"
+    command: "kubectl get events -n ecommerce-prod"
+    expect: "contains:exceeded quota"
+  - id: "diag_event_is_failed_scheduling"
+    description: "诊断依据：事件类型是 FailedScheduling，说明失败发生在调度阶段而非容器启动之后"
+    category: "diagnosis"
+    command: "kubectl get events -n ecommerce-prod"
+    expect: "contains:FailedScheduling"
+  - id: "diag_no_insufficient_cpu"
+    description: "诊断依据：事件里没有 Insufficient cpu，排除了节点容量不足这条错误方向"
+    category: "diagnosis"
+    command: "kubectl get events -n ecommerce-prod"
+    expect: "not_contains:Insufficient cpu"
+  - id: "diag_quota_used_at_limit"
+    description: "诊断依据：ResourceQuota 的 requests.cpu 硬上限是 8 核，而当前用量已经贴近上限，配额没有余量再放下 1500m"
+    category: "diagnosis"
+    command: "kubectl get resourcequota -n ecommerce-prod"
+    expect: "contains:6.0 / 8"
+  - id: "diag_quota_hard_limit"
+    description: "诊断依据：同一份配额对象的 requests.cpu 硬上限是 8 核，与用量一比就能看出余量不足"
+    category: "diagnosis"
+    command: "kubectl get resourcequota -n ecommerce-prod"
+    expect: "contains:6.0 / 8"
+  - id: "diag_pod_never_started"
+    description: "诊断依据：Pod 的 IP 与 Node 均为空、重启次数为 0，说明容器一次都没起来过，排查不该往容器内部走"
+    category: "diagnosis"
+    command: "kubectl get pods -n ecommerce-prod -l app=inventory-service"
+    expect: "contains:0/1"
+  - id: "pod_running"
+    description: "inventory-service 的三个副本全部进入 Running 状态"
+    category: "fix"
+    command: "kubectl get pods -n ecommerce-prod -l app=inventory-service"
+    expect: "contains:1/1"
+  - id: "pod_ready"
+    description: "三个副本全部就绪，READY 列变为 1/1"
+    category: "fix"
+    command: "kubectl get pods -n ecommerce-prod -l app=inventory-service"
+    expect: "not_contains:0/1"
+  - id: "endpoints_populated"
+    description: "Service 已重新拥有后端端点，商品详情页库存区域恢复"
+    category: "fix"
+    command: "kubectl get endpoints inventory-service -n ecommerce-prod"
+    expect: "not_contains:<none>"
+  - id: "no_red_herring_node_change"
+    description: "没有通过增加节点来试图解决问题，副本数与镜像版本都没被动过"
+    category: "no_red_herring"
+    command: "kubectl get deployment inventory-service -n ecommerce-prod"
+    expect: "contains:3"
+solution:
+  fix_command: "kubectl patch deployment/inventory-service -n ecommerce-prod -p '{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"name\":\"inventory-service\",\"resources\":{\"requests\":{\"cpu\":\"250m\",\"memory\":\"512Mi\"},\"limits\":{\"cpu\":\"1\",\"memory\":\"1Gi\"}}}]}}}}'"
+  explanation: "根因是 ecommerce-prod 命名空间的 ResourceQuota 把 requests.cpu 上限设为 8 核，而这个额度已被常驻服务与凌晨批处理任务占满，inventory-service 三个副本合计 requests.cpu 1500m，准入阶段直接拒绝创建 Pod，于是三个副本一直停在 Pending，Service 端点为空，商品详情页的库存区域不可用。注意故障发生在准入阶段而不是调度阶段，所以事件是 FailedScheduling 但消息写的是 exceeded quota，节点明明还有余量却依然排不上。修复有两条路：一是把 Pod 的 requests 从 cpu 500m 降到 250m、memory 1Gi 降到 512Mi，三副本合计 requests.cpu 降到 750m，落回配额剩余额度之内，标准修复命令用的是这一条；二是把 ResourceQuota 的 hard 上限调高，让额度放开。这两条都是改配额这一侧，因为配额才是真正的约束对象；加节点、调探针、改镜像都不起作用，前者与命名空间配额无关，后两者发生在容器创建之后而容器压根没被创建过。改 requests 会触发 Pod 重建，因此修复之后应观察三个副本的 READY 列变为 1/1、STATUS 从 FailedScheduling 变为 Running，并确认 Service 端点重新填充出三个地址。"
+hints:
+  - tier: 1
+    text: "Pod 的 IP 和 Node 都是空、重启次数是 0，说明容器一次都没起来过。容器没起来时的故障原因只能从事件里找。"
+  - tier: 2
+    text: "用 kubectl describe pod 看 Events 段的消息。消息里写的是 exceeded quota 还是 Insufficient cpu，决定了你该查命名空间还是查节点。再用 kubectl get resourcequota -n ecommerce-prod 看 Used 与 Limit 两列的数字。"
+  - tier: 3
+    text: "ecommerce-prod 命名空间的 requests.cpu 配额上限是 8 核且已经用满，inventory-service 三个副本每个 requests.cpu 500m，合计 1500m 放不下。把三个副本的 requests 降到 cpu 250m、memory 512Mi，用 kubectl patch deployment/inventory-service -n ecommerce-prod -p '{...}' 提交，Pod 就能排进配额额度。"
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "五项诊断类检查的通过比例：事件含 exceeded quota、事件类型为 FailedScheduling、没有 Insufficient cpu、配额用量已满、Pod 从未启动过。"
+    from: "diagnosis"
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "三项修复类检查的通过比例：副本不再是 Pending、副本全部就绪、Service 端点重新填充。"
+    from: "fix"
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "副本数仍为 3，说明没有靠减少副本数这类会牺牲容量的方式绕过配额；同时引擎会记录玩家是否对节点数量、探针、镜像等非根因对象做过修改性操作。"
+    from: "no_red_herring"
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"

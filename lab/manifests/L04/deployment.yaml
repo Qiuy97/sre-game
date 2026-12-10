@@ -1,0 +1,94 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payment-service
+  namespace: ecommerce-prod
+  labels:
+    app: payment-service
+    version: v2.1.0
+    component: payment
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app: payment-service
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: payment-service
+        version: v2.1.0
+        component: payment
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: payment-service
+          image: registry.internal.ecommerce-prod/payment-service:v2.1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            # 故障点：发布流水线的模板覆盖了 env 段，DNS_RESOLVER_CONF 被整体漏掉。
+            # 应用启动时需要用这个配置项指定的上游解析器去解析 order-db 的地址，
+            # 配置缺失后容器按一个不存在的上游地址发起解析，得到 no such host。
+            # DNS_RESOLVER_CONF 原本单独列在 env 里，随覆盖一起消失。
+            - name: PAYMENT_GATEWAY_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: payment-service-config
+                  key: payment-gateway-url
+            - name: ORDER_DB_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: payment-service-config
+                  key: order-db-url
+            # 缺失项：DNS_RESOLVER_CONF
+            #   name: DNS_RESOLVER_CONF
+            #   valueFrom:
+            #     configMapKeyRef:
+            #       name: payment-service-config
+            #       key: dns-resolver-conf
+            - name: JAVA_OPTS
+              value: "-Xms512m -Xmx1024m"
+            - name: SPRING_PROFILES_ACTIVE
+              value: "prod"
+          envFrom:
+            - configMapRef:
+                name: payment-service-config
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
+          volumeMounts:
+            - name: app-config
+              mountPath: /etc/payment
+              readOnly: true
+      volumes:
+        - name: app-config
+          configMap:
+            name: payment-service-config

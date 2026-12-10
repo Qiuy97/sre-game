@@ -1,0 +1,22 @@
+# L02 的修复清单：把命名空间的 CPU 配额上限提高，
+# 让 inventory-service 的三个副本能够通过准入。
+#
+# 判据：kubectl get quota -n ecommerce-batch 中 used 与 hard 不再相等，
+# 且三个 Pod 进入 Running、Service 端点重新填充。
+#
+# 生产环境更推荐的做法是把批处理任务挪到独立命名空间，
+# 让两类负载各自持有配额，避免下一次批处理跑满时重演同样的故障。
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: ecommerce-batch-quota
+  namespace: ecommerce-batch
+  labels:
+    app: inventory-service
+spec:
+  hard:
+    requests.cpu: "12"
+    requests.memory: "24Gi"
+    limits.cpu: "24"
+    limits.memory: "48Gi"
+    pods: "40"

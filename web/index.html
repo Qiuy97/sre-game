@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>k8s-quest · Kubernetes 故障排查闯关</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<!-- 顶部导航 -->
+<header class="topbar">
+  <div class="brand" onclick="location.hash='#/levels'">
+    <span class="logo">k8s</span><span class="logo2">-quest</span>
+  </div>
+  <nav class="topnav">
+    <a href="#/levels" data-nav="levels">关卡地图</a>
+    <a href="#/learn" data-nav="learn">知识体系</a>
+    <a href="#/exam" data-nav="exam">面试自测</a>
+    <a href="#/checklist" data-nav="checklist">排障清单</a>
+  </nav>
+  <div class="progress-chip" id="progressChip">
+    <span class="pbar"><i id="pbarFill"></i></span>
+    <span id="progressText">0 / 12</span>
+  </div>
+</header>
+
+<!-- 关卡地图页 -->
+<main id="view-levels" class="view">
+  <div class="hero">
+    <h1>Kubernetes 故障排查闯关</h1>
+    <p class="sub">你扮演一家电商公司的 SRE。每一关都是一次真实形态的生产故障：故障已经发生，处置窗口有限。先讲清机制，再观察现场、定位根因、执行修复。</p>
+    <div class="hero-stats" id="heroStats"></div>
+  </div>
+  <div class="acts" id="actList"></div>
+</main>
+
+<!-- 闯关页 -->
+<main id="view-play" class="view hidden">
+  <div class="play-wrap">
+
+    <!-- 左栏：任务与原理 -->
+    <aside class="panel panel-left">
+      <div class="level-head">
+        <div class="lvl-id" id="playLevelId">L01</div>
+        <div>
+          <h2 id="playLevelTitle">—</h2>
+          <div class="lvl-meta" id="playLevelMeta"></div>
+        </div>
+      </div>
+
+      <nav class="tabs" id="leftTabs">
+        <button class="tab active" data-tab="brief">事故简报</button>
+        <button class="tab" data-tab="theory">背景原理</button>
+        <button class="tab" data-tab="criteria">通关标准</button>
+        <button class="tab" data-tab="trap">错误线索</button>
+      </nav>
+
+      <div class="tab-body" id="tabBrief"></div>
+      <div class="tab-body hidden" id="tabTheory"></div>
+      <div class="tab-body hidden" id="tabCriteria"></div>
+      <div class="tab-body hidden" id="tabTrap"></div>
+
+      <div class="sla-box" id="slaBox"></div>
+    </aside>
+
+    <!-- 右栏：终端 -->
+    <section class="panel panel-right">
+      <div class="term-head">
+        <div class="term-title">
+          <span class="dot"></span><span class="dot"></span><span class="dot"></span>
+          <span class="term-name" id="termName">kubectl</span>
+        </div>
+        <div class="term-actions">
+          <button class="tbtn" id="btnReset" title="重建故障现场">重置现场</button>
+          <button class="tbtn" id="btnHint" title="逐级揭示提示">提示</button>
+          <button class="tbtn primary" id="btnSubmit" title="提交答案并判定">提交判定</button>
+          <button class="tbtn ghost" id="btnExit">退出</button>
+        </div>
+      </div>
+
+      <div class="terminal" id="terminal"></div>
+
+      <form class="cmd-row" id="cmdForm">
+        <span class="prompt" id="cmdPrompt">k8s-quest[L01]&gt;</span>
+        <input type="text" id="cmdInput" autocomplete="off" spellcheck="false"
+               placeholder="输入 kubectl 命令，例如：kubectl get pods -n ecommerce-prod">
+        <button type="submit" class="run">执行</button>
+      </form>
+
+      <div class="cmds-suggest" id="cmdSuggest"></div>
+    </section>
+
+    <!-- 判定结果 -->
+    <aside class="panel panel-result hidden" id="resultPanel">
+      <div class="result-head">
+        <div class="score-ring" id="scoreRing"><span id="scoreValue">0</span></div>
+        <div>
+          <h3 id="resultTitle">判定结果</h3>
+          <div class="result-sub" id="resultSub"></div>
+        </div>
+      </div>
+      <div class="result-body" id="resultBody"></div>
+    </aside>
+
+  </div>
+</main>
+
+<!-- 知识体系页 -->
+<main id="view-learn" class="view hidden">
+  <div class="doc-wrap">
+    <h1>知识体系</h1>
+    <p class="sub">按主题阅读 Kubernetes 的机制、故障表现与排查判据。每一关的理论底稿在这里。</p>
+    <div id="learnContent" class="doc-content">加载中…</div>
+  </div>
+</main>
+
+<!-- 面试自测页 -->
+<main id="view-exam" class="view hidden">
+  <div class="doc-wrap">
+    <h1>面试自测</h1>
+    <p class="sub">选择题考"判据"，场景题考"排查顺序"。</p>
+    <div id="examContent" class="doc-content">加载中…</div>
+  </div>
+</main>
+
+<!-- 排障清单页 -->
+<main id="view-checklist" class="view hidden">
+  <div class="doc-wrap">
+    <h1>现场排障自查清单</h1>
+    <p class="sub">症状 → 原因 → 判据 → 下一步。</p>
+    <div id="checklistContent" class="doc-content">加载中…</div>
+  </div>
+</main>
+
+<div id="toast" class="toast"></div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

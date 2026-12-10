@@ -1,0 +1,16 @@
+# 集群节点。故障的成因就在这些标签上：
+# 集群里三台节点的 disk 标签全是 hdd，没有一台是 ssd，
+# 而 order-api 的强制节点亲和性要求 disk=ssd，于是副本全都排不上。
+# 玩家必须能通过 kubectl get nodes 直接看到这些标签，
+# 才能自己得出"没有任何节点能满足这个条件"的结论。
+apiVersion: v1
+kind: Node
+metadata:
+  name: node-1
+  labels:
+    kubernetes.io/hostname: node-1
+    node-role: worker
+    disk: hdd
+    zone: zone-a
+spec:
+  providerID: ecs://cn-hangzhou-i-ecs-001

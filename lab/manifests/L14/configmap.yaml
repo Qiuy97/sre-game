@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pricing-service-config
+  namespace: ecommerce-prod
+  labels:
+    app: pricing-service
+data:
+  server.port: "8080"
+  spring.profiles.active: "prod"
+  pricing-cache-ttl-seconds: "300"
+  # 服务注册与依赖拓扑：谁在调用 pricing-service
+  pricing.consumers: "checkout-service,recommendation-service,coupon-service"
+  # 网络策略约定的入向端口
+  pricing.ingress-port: "8080"

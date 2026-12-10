@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: order-processor-config
+  namespace: ecommerce-prod
+  labels:
+    app: order-processor
+data:
+  # leader election 的四个参数
+  lease-name: "order-processor-leader"
+  lease-duration-seconds: "15"
+  renew-deadline-seconds: "7"
+  retry-period-seconds: "2"
+  # 业务配置
+  kafka-brokers: "kafka-0.kafka.ecommerce-prod.svc.cluster.local:9092,kafka-1.kafka.ecommerce-prod.svc.cluster.local:9092"
+  application.properties: |
+    server.port=8080
+    spring.profiles.active=prod
+    consumer.group=order-processor-group

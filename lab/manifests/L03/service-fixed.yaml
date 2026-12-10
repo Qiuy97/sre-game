@@ -1,0 +1,29 @@
+# L03 的修复清单：把 Service 的 selector 与 Pod 模板的标签对齐。
+#
+# 故障点：原清单里 selector.version 写成了 v1.3，而 Pod 模板的标签是
+# version=v1.3.0。选择器做精确字符串比较，两者不等，Service 选不中任何 Pod，
+# Endpoints 为空，kube-proxy 没有规则可写。
+#
+# 这里改的是 Service 而不是 Pod 标签：v1.3.0 是与镜像版本一致的期望值，
+# 是升级有意产生的结果；是 Service 的 selector 没跟着升级走。
+# 改 Pod 标签去迁就 selector 会让标签与镜像版本脱节。
+#
+# 判据：kubectl get endpoints product-page-service -n ecommerce-prod
+#       从 <none> 变成三个后端地址，NoEndpoints 事件消失。
+apiVersion: v1
+kind: Service
+metadata:
+  name: product-page-service
+  namespace: ecommerce-prod
+  labels:
+    app: product-page-service
+spec:
+  type: ClusterIP
+  selector:
+    app: product-page-service
+    version: v1.3.0
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+      protocol: TCP

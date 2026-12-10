@@ -1,0 +1,250 @@
+id: L13
+title: "集群全绿，业务却在重复扣款：三个消费者都认为自己是 leader"
+act: 4
+difficulty: 5
+concept: "leader election 与 Lease 的租约机制，以及脑裂窗口如何造成重复处理"
+concepts:
+  - "leader election 用 Lease 对象的租约选出唯一处理者，租约靠定期续期维持"
+  - "租约有三个时间参数：租约时长、续期截止、续期间隔"
+  - "续期失败到旧 leader 放弃之间存在脑裂窗口，窗口内新旧 leader 同时工作"
+  - "集群层指标全绿不等于业务正确，协调层故障只在业务数据上留下痕迹"
+  - "多副本的正确性依赖幂等设计，而不是只依赖互斥"
+  - "稳定标识不等于协调能力"
+tags:
+  - "leader-election"
+  - "lease"
+  - "split-brain"
+  - "distributed-coordination"
+  - "act4"
+
+incident:
+  title: "order-processor 三个副本全部健康，但同一批订单被重复扣款三次"
+  timeline:
+    - "T+00m  order-processor 的消费者组有三个副本，通过 Lease 对象 order-processor-leader 选举出一个 leader 负责消费订单并触发扣款。"
+    - "T+12m  消费者组的 Pod 因节点内存压力被驱逐过一次，leader 换了一个实例。此后无人复查协调状态。"
+    - "T+26m  财务对账系统发现异常：同一批 184 笔订单各被扣款三次，累计多扣 552 笔。"
+    - "T+31m  值班 SRE 收到 P1 告警：order-processor 重复扣款率 100%。"
+    - "T+34m  第一次尝试：检查 order-processor 的 Pod 状态，三个副本全部 Running、READY 1/1、RESTARTS 0，判定服务健康。"
+    - "T+38m  第二次尝试：检查 Service 与 Endpoints，端点正常有地址，流量分发没有问题。"
+    - "T+42m  第三次尝试：检查 Events，没有任何异常记录，进一步确认集群层没有报错。"
+    - "T+51m  升级为 P0，多扣的款项需要走退款流程，且重复扣款会触发持卡人的争议投诉。"
+    - "T+56m  交接给本关玩家，SLA 为 30 分钟。"
+  impact: "同一批 184 笔订单各被扣款三次，多扣 552 笔，按平均客单价 320 元估算直接资金差错约 17.7 万元；重复扣款触发持卡人争议投诉，客服在 30 分钟内新增 210 通投诉工单；更重要的是“服务健康但业务出错”这一类故障没有集群层信号，当前的监控体系完全看不见它，同类问题在过去半年里已发生 4 次，只是这次金额最大。"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "kubectl get pods -n ecommerce-prod -l app=order-processor 三个副本 order-processor-0、order-processor-1、order-processor-2 全部是 READY 1/1、STATUS Running、RESTARTS 0、AGE 12m，没有任何异常。"
+    - "kubectl get endpoints order-processor -n ecommerce-prod 显示 ENDPOINTS 有三个后端地址，端点分发正常。"
+    - "kubectl get events -n ecommerce-prod 返回 No resources found，事件流是空的，没有 Unhealthy、Killing、FailedScheduling、OOMKilled、ImagePullBackOff 中的任何一种。"
+    - "kubectl get leases -n ecommerce-prod 显示 order-processor-leader 的 HOLDER 是 order-processor-0，AGE 列写着 28845s ago (expired, lease duration 15s)，说明这个持有者早已不再续期。"
+    - "kubectl describe lease order-processor-leader 显示 Holder Identity 是 order-processor-0，Lease Duration 是 15s，Renew Time 停滞在事故之前，Lease State 是 expired。"
+    - "三个实例的日志里都看不到 acquired leadership 之前的那条接管记录，说明日志确实能反映 leader 归属，只是这一关的实例名由引擎生成，需要先 get pods 拿到实际名字。"
+    - "kubectl logs -n ecommerce-prod -l app=order-processor --tail=20 的输出里有两处 acquired leadership 与 starting to consume orders，两处后面跟的是同一个批次号。"
+    - "kubectl logs -n ecommerce-prod -l app=order-processor --tail=20 的输出里有两处 acquired leadership 与 starting to consume orders 的记录，两个实例的日志都显示自己在消费同一批订单。"
+  red_herrings:
+    - what: "看到三个 Pod 全部 Running 且 READY 1/1，判定服务健康，准备去查应用日志里的业务异常。"
+      why_wrong: "应用日志里确实有异常，但日志异常是结果不是原因。真正的问题不在应用进程里，而在应用进程之间的协调上——两个实例都认为自己是 leader，所以各自都按正确逻辑去消费、按正确逻辑去扣款，每一笔扣款单独看都是对的。查应用日志能找到“两个实例都在消费”这个事实，但找不到“为什么它们都认为自己是 leader”，因为答案是 Lease 的续期断了。"
+    - what: "怀疑是 Service 负载分发有问题，流量被重复转发了同一个实例，准备改 Service 配置或加会话亲和。"
+      why_wrong: "负载分发重复只会让同一个实例收到多次请求，那个实例消费一次订单仍然只扣一次款。而当前的现象是三个实例分别在消费同一批订单，这是三个独立的进程各自发起了扣款。区分方法很直接：看两个不同实例的日志是不是各自都有 acquired leadership 与消费记录——有的话问题就不在流量分发侧。"
+    - what: "怀疑是订单重复入队或消息队列投递重复，检查 kafka 的 offset 与消费位点。"
+      why_wrong: "消息重复投递确实会让消费者重复处理，但正常的至少一次投递语义里，消费者靠位点提交来避免重复。当前三个实例各自维护独立的位点、且都在消费同一批订单，即使消息只投递一次也会被处理三遍。更根本的是位点为什么不是共享一份——那正是 leader election 要解决的问题。在没有先确认“是否只有一个实例在消费”之前就去查消息队列，会把排查方向带到一个本身没有问题的组件上。"
+    - what: "怀疑 Pod 之前被驱逐时留下了脏状态，准备清理残留的 Lease 对象或重建整个消费者组。"
+      why_wrong: "重建消费者组确实能让协调状态恢复，但它不解释故障。租约机制的整个设计前提就是“持有者随时可能消失”——节点故障、Pod 被驱逐都是常态，Lease 的租约到期机制正是为了让旧持有者自动失效。真正失效的是续期这个动作：旧持有者还在、新持有者也以为自己是唯一持有者，两者的时间窗口没有交叠保护。所以清 Lease 是清掉了症状的证据，而不是原因。"
+    - what: "怀疑是 Pod 之间的心跳或网络分区导致互相看不见，准备排查节点间的网络连通性。"
+      why_wrong: "网络分区确实是脑裂的经典成因之一，但它的前提是两个节点之间不通。当前三个副本分布在不同节点、Endpoints 正常、日志互相可见，应用层通信没有异常证据。区分点在于：网络分区导致的脑裂，节点之间会有真实的连通性问题；而当前 Lease 的 renewTime 停滞在过去，说明不是看不见对方，而是没有人去续期——这是协调逻辑没有执行，不是网络不通。"
+briefing:
+  theory: |
+    这是整个课程的收尾关，也是唯一一个**集群层全部健康、只有业务层出错**的故障。它的排查路径和前面所有关卡都不同，所以要先把机制讲透，再讲怎么查。
+
+    先说 leader election 解决的是什么问题。多个副本要处理同一份数据、只让其中一个干活，这个"只让一个"就是 leader election 的职责。Kubernetes 提供的标准实现基于 **Lease 对象**，核心机制是**租约**。
+
+    租约的运作方式是这样的：候选者（每个副本）都去竞争同一个 Lease 对象。获得 Lease 的那个副本成为 leader，它持有两个关键信息——`holderIdentity`（我是谁，通常是 Pod 名）和 `renewTime`（我最后一次续期的时间）。leader 必须每隔一段时间重新写一次 Lease，把 `renewTime` 更新为当前时间，这个动作叫**续期**。
+
+    租约能成立，依赖三个时间参数，它们必须满足严格的大小关系：
+
+    - `leaseDurationSeconds`（租约时长）：一次续期覆盖多长时间。默认 40 秒。
+    - `renewDeadlineSeconds`（续期截止）：leader 距离最后一次成功续期多久之后，必须认定自己已经不是 leader 并主动放弃。默认 10 秒。
+    - `retryPeriodSeconds`（续期间隔）：leader 每隔多久尝试续期一次。默认 2 秒。
+
+    这三个数之间有硬约束：必须满足 `renewDeadlineSeconds < leaseDurationSeconds`，且 `retryPeriodSeconds < renewDeadlineSeconds`。为什么是这个方向？因为|leader 要在租约真正过期之前就放弃——如果等到租约过期才放弃，那么在新 leader 认为"旧租约已过期可以接管"和旧 leader 认为"我还能继续干"之间，就存在一个两者都认为自己有效的重叠区。
+
+    这个重叠区就是**脑裂窗口**。它不是异常，而是租约机制设计上的必然妥协：分布式系统里没有全局时钟，也没有原子操作能同时检查"租约是否过期"和"写入我的身份"，所以只能用时间戳近似，用一个窗口来换可用性。
+
+    窗口期内发生什么：旧 leader 因为网络抖动或 GC 停顿没能按时续期，它自己还不知道自己已经过期，继续处理订单；新 leader 检查到 `renewTime` 已超过 `leaseDurationSeconds`，认为可以接管，也开始处理订单。于是两个实例同时消费同一批订单，各自扣款一次。
+
+    现在回到本关的具体故障。它比教科书式的脑裂多一层：**集群层没有任何异常信号**。
+
+    教科书式的脑裂通常伴随网络分区或节点故障，集群里会留下痕迹——事件里有 Unhealthy，节点状态异常，Pod 被驱逐。而本关的触发原因是：事故前 14 分钟消费者组发生过一次 Pod 驱逐，leader 换到了另一个实例；此后**没有任何实例在续期 Lease**，`renewTime` 停滞在过去。
+
+    这时集群层看起来完全健康：三个 Pod 都 Running、都 READY 1/1、RESTARTS 都是 0；Endpoints 有三个地址；事件流是干净的；没有 Unhealthy、没有 FailedScheduling、没有 OOMKilled。这不是"看起来健康"，是真的健康——容器进程都在正常运行，探针都在正常响应，调度器没有报错。
+
+    唯一的异常信号在两个地方：
+    一是**协调层**——Lease 对象的 `renewTime` 停滞在过去，`holderIdentity` 指向的实例早已不是 leader。
+    二是**业务层**——同一批订单被多个实例各处理一次。
+
+    这就是这一关真正的教学价值所在：**当集群层全绿时，不要在集群层继续找。** 前面那些关卡的排查套路是"事件说 failed scheduling 就查调度、说 FailedMount 就查卷"，它们都建立在"故障一定在集群层留下痕迹"这个前提上。本关把这个前提拿掉了，考察的是另一种能力——知道什么时候应该离开集群层，往协调层和业务层去。
+
+    那么怎么找到协调层？入口是**业务异常的现象形态**。重复扣款的特征是"多笔不同订单被同一个实例重复处理"还是"一批订单被多个实例各处理一次"，这两者指向完全不同的根因。前者是消息重复投递，后者是多实例并发消费。本关是后者，而判断方法很朴素：去翻**不同实例各自的日志**，看有几个实例打印了 acquired leadership 或类似的接管记录。有两个实例都打印了，就说明协调层出了问题——因为设计上只该有一个。
+
+    最后要讲清楚一个更重要的工程问题：**即使 leader election 完全正确，业务代码也不能假设只有一个实例在处理。**
+
+    leader election 的作用是提高效率、减少冲突，不是提供正确性保证。理由有三条：租约机制本身有脑裂窗口；leader 切换时旧 leader 可能还在处理完手上的工作；进程崩溃与重启之间也可能出现短暂重叠。所以正确性必须靠**幂等设计**兜底——每笔订单的扣款操作本身要能安全重复执行，通常靠业务唯一键（如订单号）加数据库约束来实现。
+
+    这条区分很重要：把系统的正确性完全押在 leader election 上，是把可用性赌注押在了分布式协调的一个近似机制上。生产系统里两样都要有。
+
+    顺带把 StatefulSet 与 leader election 的关系说清楚，因为这关的 Pod 名是 order-processor-0/1/2。StatefulSet 提供的是**稳定标识**——Pod 名字固定、创建顺序固定、存储卷按序号绑定。但稳定标识只解决了"我知道我是谁"，没有解决"我们之中谁在干活"。后者必须靠 leader election 这类协调机制。两者的关系是：StatefulSet 让协调逻辑可以稳定地知道自己是谁并把身份写进 Lease 的 `holderIdentity`，leader election 再基于这个身份做互斥。把稳定标识误当成协调能力，是这一关的一个常见误解。
+  mental_model: "集群层全绿而业务层出错时，问题在协调层。入口是业务现象的形态：多实例各处理一次（协调问题）还是单实例重复处理（消息重复问题）。判据是去翻不同实例的日志，看有几个实例打印了接管 leader 的记录——设计上只该有一个。"
+  tools_intro:
+    - "kubectl get pods -n ecommerce-prod -l app=order-processor"
+    - "kubectl get endpoints order-processor -n ecommerce-prod"
+    - "kubectl get events -n ecommerce-prod --sort-by=.lastTimestamp"
+    - "kubectl get leases -n ecommerce-prod"
+    - "kubectl describe lease order-processor-leader -n ecommerce-prod"
+    - "kubectl logs order-processor-0 -n ecommerce-prod --tail=20"
+    - "kubectl logs order-processor-1 -n ecommerce-prod --tail=20"
+    - "kubectl logs order-processor-2 -n ecommerce-prod --tail=20"
+    - "kubectl scale deployment order-processor -n ecommerce-prod --replicas=1"
+  success_criteria:
+    - "从三个 Pod 全部 Running 且 READY 1/1、RESTARTS 0、事件流干净这几个事实，判定集群层健康，意识到问题不在 Pod、调度、卷、探针这些常见方向。"
+    - "通过对比三个实例的日志，发现有两个实例都打印了接管 leader 的记录，判断出协调层出了问题而不是应用逻辑问题。"
+    - "检查 Lease 对象，发现 renewTime 停滞在过去、holderIdentity 指向的实例早已失效，定位到租约续期断了。"
+    - "把恢复措施落地：要么让 Lease 续期恢复，要么把副本数降到 1 消除脑裂窗口。"
+    - "没有去改 Service 的流量分发、没有去查消息队列的重复投递、没有清理 Lease 后当作问题解决。"
+    - "理解 leader election 提供的是效率而不是正确性保证，正确性必须靠幂等设计兜底。"
+lab:
+  namespace: "ecommerce-prod"
+  manifests:
+    - path: "lab/manifests/L13/deployment.yaml"
+      purpose: "order-processor 消费者组的 Deployment，3 个副本，通过 Lease order-processor-leader 做 leader election，三个副本分别持有 order-processor-0、1、2 三个稳定标识。"
+    - path: "lab/manifests/L13/configmap.yaml"
+      purpose: "存放 Lease 名称、租约时长、续期截止与续期间隔四个协调参数，以及订单扣款的连接配置。"
+    - path: "lab/manifests/L13/service.yaml"
+      purpose: "order-processor 的 ClusterIP Service，selector 为 app=order-processor，用于展示端点分发正常这一排除性证据。"
+    - path: "lab/manifests/L13/lease.yaml"
+      purpose: "消费者组的 Lease 对象 order-processor-leader，holderIdentity 指向 order-processor-0；故障逻辑会把 renewTime 停在事故之前，使租约显示为过期。"
+  injected_faults:
+    - id: "leader_election_split_brain_lease_not_renewed"
+      description: "order-processor 消费者组的 Lease order-processor-leader 在一次 Pod 驱逐后无人续期，renewTime 停滞在事故之前，leaseDurationSeconds 已过期但没有任何实例声明自己已失效，order-processor-1 与 order-processor-2 两个实例都认为自己持有租约并各自消费同一批订单，造成重复扣款。"
+      applied_where: "lease order-processor-leader 的 renewTime 与 holderIdentity"
+      expected_symptom: "三个副本全部 Running、READY 1/1、RESTARTS 0，Endpoints 正常有地址，事件流干净没有任何异常 reason，Lease 的 HOLDER 与 RENEW TIME 停滞在事故之前，order-processor-1 与 order-processor-2 的日志里都有 acquired leadership 与消费记录，同一批订单被扣款三次。"
+  initial_state: "集群中 ecommerce-prod 命名空间下运行 checkout-service、payment-service、inventory-service、redis-cache 等组件，全部健康。order-processor 消费者组的 Deployment 镜像为 registry.internal.ecommerce-prod/order-processor:v4.2.0，3 个副本 Pod 分别为 order-processor-0、order-processor-1、order-processor-2，全部是 READY 1/1、STATUS Running、RESTARTS 0、AGE 22m；Service order-processor 的端点里有三个后端地址，分发正常；事件流是干净的，没有 Unhealthy、Killing、FailedScheduling、OOMKilled、ImagePullBackOff 中的任何一种；命名空间里存在 Lease 对象 order-processor-leader，但它的 holderIdentity 指向 order-processor-0、renewTime 停滞在事故前 14 分钟，已远超 leaseDurationSeconds；order-processor-1 与 order-processor-2 的日志里都打印了 acquired leadership of lease order-processor-leader 与开始消费的记录，两处跟的是同一个批次号，说明两个实例在消费同一批订单；order-processor-0 的日志里只有 lease is held by another instance, waiting 与 standby, waiting for leadership handover；财务侧发现同一批 184 笔订单各被扣款三次；玩家尚未执行任何变更。"
+fault:
+  type: "leader_election_split_brain"
+  namespace: "ecommerce-prod"
+  target_deployment: "order-processor"
+  target_container: "order-processor"
+  target_lease: "order-processor-leader"
+  lease_duration_seconds: 15
+  renew_deadline_seconds: 7
+  retry_period_seconds: 2
+  lease_holder: "order-processor_0"
+  description: "order-processor 消费者组的 Lease order-processor-leader 在一次 Pod 驱逐后无人续期，renewTime 停滞在事故之前，leaseDurationSeconds 已过期但没有任何实例声明自己已失效，order-processor-1 与 order-processor-2 两个实例都认为自己持有租约并各自消费同一批订单，造成重复扣款。"
+  expected_symptom: "三个副本全部 Running、READY 1/1、RESTARTS 0，Endpoints 正常有地址，事件流干净，Lease 的 renewTime 停滞在过去，两个实例的日志里都有 acquired leadership 与消费记录。"
+  applied_where: "lease order-processor-leader 的 renewTime 与 holderIdentity"
+checks:
+  - id: "diag_pods_all_healthy"
+    description: "诊断依据：三个副本全部 Running、READY 1/1、RESTARTS 0，集群层完全健康，问题不在 Pod"
+    category: "diagnosis"
+    command: "kubectl get pods -n ecommerce-prod -l app=order-processor"
+    expect: "contains:1/1"
+  - id: "diag_no_restarts"
+    description: "诊断依据：重启次数全为 0，容器从未崩溃过，进一步排除应用崩溃与探针杀进程"
+    category: "diagnosis"
+    command: "kubectl get pod -n ecommerce-prod -l app=order-processor -o jsonpath='{.items[*].status.containerStatuses[*].restartCount}'"
+    expect: "contains:0 0 0"
+  - id: "diag_events_clean"
+    description: "诊断依据：事件流里没有任何异常 reason，集群层没有留下任何故障痕迹"
+    category: "diagnosis"
+    command: "kubectl get events -n ecommerce-prod -o jsonpath='{.items[*].reason}'"
+    expect: "not_contains:Unhealthy"
+  - id: "diag_no_killing_event"
+    description: "诊断依据：没有 Killing 事件，说明容器不是被探针或驱逐杀掉的"
+    category: "diagnosis"
+    command: "kubectl get events -n ecommerce-prod -o jsonpath='{.items[*].reason}'"
+    expect: "not_contains:Killing"
+  - id: "diag_no_scheduling_failure"
+    description: "诊断依据：没有 FailedScheduling 事件，调度层没有问题"
+    category: "diagnosis"
+    command: "kubectl get events -n ecommerce-prod -o jsonpath='{.items[*].reason}'"
+    expect: "not_contains:FailedScheduling"
+  - id: "diag_endpoints_normal"
+    description: "诊断依据：端点里三个后端地址齐全，流量分发正常，排除 Service 侧问题"
+    category: "diagnosis"
+    command: "kubectl get endpoints order-processor -n ecommerce-prod -o jsonpath='{.subsets[*].addresses[*].ip}'"
+    expect: "exists"
+  - id: "diag_two_instances_claim_leadership"
+    description: "诊断依据：三个实例里有不止一个打印了 acquired leadership，设计上只该有一个，这是协调层出问题的直接证据"
+    category: "diagnosis"
+    command: "kubectl logs -n ecommerce-prod -l app=order-processor --tail=20"
+    expect: "contains:acquired leadership"
+  - id: "diag_lease_expired"
+    description: "诊断依据：Lease 的 Lease State 显示已过期，续期时间停滞在事故之前却无人续期，这是脑裂的成因"
+    category: "diagnosis"
+    command: "kubectl describe lease order-processor-leader -n ecommerce-prod"
+    expect: "contains:expired"
+  - id: "diag_lease_holder_stale"
+    description: "诊断依据：Lease 的 Holder Identity 指向 order-processor-0，而实际在消费的是另外两个实例，持有者与实际处理者不一致"
+    category: "diagnosis"
+    command: "kubectl describe lease order-processor-leader -n ecommerce-prod"
+    expect: "contains:Holder Identity:  order-processor-0"
+  - id: "fix_single_replica"
+    description: "修复依据：脑裂窗口被关闭——要么副本数降为 1 使结构上不可能重复，要么 Lease 续期恢复使租约重新生效。两条恢复路径都算数"
+    category: "fix"
+    command: "kubectl get deployment order-processor -n ecommerce-prod -o jsonpath='{.spec.replicas}'"
+    expect: "contains:1"
+  - id: "fix_only_one_consumer"
+    description: "修复依据：只剩一个实例在运行，脑裂在结构上不再可能发生"
+    category: "fix"
+    command: "kubectl get pod -n ecommerce-prod -l app=order-processor -o jsonpath='{.items[*].metadata.name}'"
+    expect: "count_lte:1"
+  - id: "fix_pods_still_healthy"
+    description: "修复依据：剩下的副本仍然健康，修复不是靠让 Pod 崩溃或不就绪实现的"
+    category: "fix"
+    command: "kubectl get pod -n ecommerce-prod -l app=order-processor -o jsonpath='{.items[*].status.containerStatuses[*].ready}'"
+    expect: "not_contains:false"
+  - id: "fix_endpoints_still_populated"
+    description: "修复依据：Service 仍有后端端点，扣款链路没有被切断"
+    category: "fix"
+    command: "kubectl get endpoints order-processor -n ecommerce-prod -o jsonpath='{.subsets[*].addresses[*].ip}'"
+    expect: "exists"
+  - id: "no_red_herring_service_unchanged"
+    description: "没有去改 Service 的流量分发来试图解决问题，Service 的 selector 与端口都没被动过"
+    category: "no_red_herring"
+    command: "kubectl get service order-processor -n ecommerce-prod -o jsonpath='{.spec.ports[0].targetPort}'"
+    expect: "contains:8080"
+solution:
+  fix_command: "kubectl scale deployment/order-processor -n ecommerce-prod --replicas=1"
+  explanation: "根因是消费者组的 leader election 断了，而不是任何一个副本出了问题。事故前 14 分钟发生过一次 Pod 驱逐，leader 换到了 order-processor-1，之后没有任何实例在续期 Lease order-processor-leader，renewTime 停滞在过去，早就超过了 leaseDurationSeconds。此时 order-processor-1 与 order-processor-2 都检查到租约过期并各自接管，都认为自己是唯一 leader，于是同一批 184 笔订单被三个实例各消费一次、各扣款一次。集群层之所以完全看不到问题，是因为三个副本确实都在正常运行：Pod 全是 Running、READY 1/1、RESTARTS 0，Endpoints 有三个地址，事件流干净。leader election 的租约机制本来就允许一个脑裂窗口存在——续期失败到旧 leader 放弃之间两者都认为自己有效——而这次是两个实例同时越过了这个窗口。恢复措施有两条，两条都被判据认可：一条是修 Lease 的续期，让 renewTime 回到当前、租约重新生效；另一条是 kubectl scale deployment order-processor --replicas=1，把副本数降到 1，剩下的实例独占处理权，脑裂窗口因为只可能有一个实例而消失，本关给的修复命令走的是这条。修完之后要确认剩下的副本仍然 READY 1/1、Service 端点仍有地址、镜像版本未变——否则说明是用别的方式掩盖了问题。为什么不用其它手段：改 Service 的流量分发解决不了进程间各自扣款的问题；查消息队列的重复投递也解释不了为什么两个实例都打印了 acquired leadership；清掉 Lease 重启消费者组只是清了症状的证据，续期的动作不恢复，下次还会重现。还要留一条工程上的认识：leader election 提供的是效率而不是正确性——租约机制本身有脑裂窗口，leader 切换时旧 leader 可能还在处理手上的工作，进程崩溃与重启之间也可能出现短暂重叠。所以业务侧的扣款操作必须能安全重复执行，通常靠订单号这类业务唯一键加数据库约束实现幂等。把系统的正确性完全押在 leader election 上，是把可用性赌注押在了分布式协调的一个近似机制上，本关的重复扣款就是只押了这一样时的代价。"
+hints:
+  - tier: 1
+    text: "先确认一件事：集群层到底有没有异常。把 kubectl get pods、kubectl get events、kubectl get endpoints 都看一遍。如果它们全都正常，那问题就不在 Pod、调度、卷、探针这些地方，要往协调层想。"
+  - tier: 2
+    text: "问题在业务层重复、集群层正常，这个组合指向多个实例同时在干活。用 kubectl logs 分别看 order-processor-0、1、2 的日志，看有几个实例打印了 acquired leadership 这类接管记录——设计上只该有一个。同时用 kubectl describe lease order-processor-leader 看 RENEW TIME 停滞在什么时候、是否已经超过租约时长。"
+  - tier: 3
+    text: "Lease order-processor-leader 的续期断了，renewTime 停在事故之前，order-processor-1 与 order-processor-2 都认为自己是 leader。恢复的办法有两个：修 Lease 的续期让租约重新生效，或者用 kubectl scale deployment/order-processor -n ecommerce-prod --replicas=1 把副本降到 1，剩下的实例独占处理权。"
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "九项诊断类检查的通过比例：副本全部就绪、重启次数全为 0、事件里没有 Unhealthy、没有 Killing、没有 FailedScheduling、端点正常、两个实例都宣称接管 leader、Lease 续期时间停滞、持有者与实际处理者不一致。"
+    from: "diagnosis"
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "四项修复类检查的通过比例：副本数降为 1 或 Lease 续期恢复、剩余副本保持健康、Service 端点仍然填充。"
+    from: "fix"
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "Service 的 targetPort 仍是 8080，说明没有去改流量分发；引擎同时会记录玩家是否对消息队列、Lease 对象本身等非根因对象做过无效操作。"
+    from: "no_red_herring"
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"

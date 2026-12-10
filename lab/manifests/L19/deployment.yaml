@@ -1,0 +1,66 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout-service
+  namespace: ecommerce-prod
+  labels:
+    app: checkout-service
+    version: v1.3.0
+    component: checkout
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app: checkout-service
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: checkout-service
+        version: v1.3.0
+        component: checkout
+    spec:
+      # 故障点之二：优雅停机窗口只有 30 秒（Kubernetes 的默认值）。
+      #
+      # 订单提交链路上有慢查询（支付网关对账最长要 12 秒），
+      # 30 秒的窗口在高峰期是够用的，但发布高峰期再叠加流量尖峰就不够了。
+      # 而且这里没有任何 preStop 钩子，容器收到 SIGTERM 之后要靠应用自己
+      # 立刻停止接收新请求——而应用在这之前并不会主动摘掉自己的就绪状态，
+      # 所以在"还在处理请求"和"已经不再接单"之间存在一个空窗。
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: checkout-service
+          image: registry.internal.ecommerce-prod/checkout-service:v1.3.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: DATABASE_URL
+              value: "mysql://orderdb.ecommerce-prod.svc.cluster.local:3306/orders?pool_size=20"
+            - name: PAYMENT_GATEWAY_URL
+              value: "https://pay-gateway.internal.ecommerce-prod:8443"
+            - name: JAVA_OPTS
+              value: "-Xms1g -Xmx2g"
+            - name: SPRING_PROFILES_ACTIVE
+              value: "prod"
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2

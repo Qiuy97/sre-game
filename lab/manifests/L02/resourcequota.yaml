@@ -1,0 +1,22 @@
+# ecommerce-prod 命名空间的 ResourceQuota。
+#
+# 故障点：requests.cpu 上限 8，已被批处理任务与常驻服务占满。
+# 于是 inventory-service 的新副本在准入阶段就被挡住，
+# 停在 Pending，事件里写的是 FailedScheduling + exceeded quota。
+#
+# 判据：kubectl get quota -n ecommerce-prod 能看到用量与上限的关系；
+#       Pod 的 Events 里 Message 含 exceeded quota 而不是 Insufficient cpu。
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: ecommerce-prod-quota
+  namespace: ecommerce-prod
+  labels:
+    app: inventory-service
+spec:
+  hard:
+    requests.cpu: "8"
+    requests.memory: "16Gi"
+    limits.cpu: "16"
+    limits.memory: "32Gi"
+    pods: "40"

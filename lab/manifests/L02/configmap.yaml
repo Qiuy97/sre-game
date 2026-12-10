@@ -1,0 +1,18 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: inventory-service-config
+  namespace: ecommerce-prod
+  labels:
+    app: inventory-service
+data:
+  # 库存库连接串
+  inventory-db-url: "jdbc:mysql://inventorydb.ecommerce-prod.svc.cluster.local:3306/inventory"
+  # 库存缓存地址
+  cache-url: "redis://redis-cache.ecommerce-prod.svc.cluster.local:6379"
+  # 盘点任务的批大小，通过 volume 挂载生效
+  batch.properties: |
+    inventory:
+      batch_size: 500
+      scan_interval_ms: 2000
+      max_concurrency: 4

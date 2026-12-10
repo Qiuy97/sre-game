@@ -1,0 +1,21 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: shop-frontend-config
+  namespace: ecommerce-prod
+  labels:
+    app: shop-frontend
+data:
+  # 对外域名与路由表
+  external.host: "shop.ecommerce.com"
+  route.promotion.path: "/promotion"
+  route.promotion.upstream: "promotion-service.ecommerce-prod.svc.cluster.local:80"
+  route.api.path: "/api"
+  route.api.upstream: "shop-api.ecommerce-prod.svc.cluster.local:80"
+  ingress.class: "nginx"
+  # 事故前后的路由表说明：/promotion 原本指向 promotion-service，
+  # 一次网关配置变更把它改成了 promotion-service-mall。
+  changelog: |
+    2025-12-31 10:12  gateway-config-sync  /promotion 的 upstream 由
+    promotion-service 改为 promotion-service-mall（期望指向商城促销集群，
+    但该集群尚未在 ecommerce-prod 落地）。

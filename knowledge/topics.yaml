@@ -1,0 +1,1584 @@
+meta:
+  version: 1
+  updated: '2026-12-10'
+topics:
+- id: obj-pod-container
+  group: 对象模型
+  title: Pod 与 Container 的关系
+  levels:
+  - L01
+  what: 'Pod 是 Kubernetes 里最小的调度单位，它本身不执行代码，而是作为一个容器或多个容器的包装。
+
+    同一个 Pod 内的容器共享网络命名空间（可以用 localhost 互相访问）和共享的存储卷，
+
+    但各自拥有独立的文件系统、镜像、资源限制与进程生命周期。
+
+    '
+  why: 'Kubernetes 把"需要一起调度和一起销毁的进程"抽象成 Pod，而不是抽象成容器，
+
+    是因为容器解决了镜像与运行环境的一致性问题，但解决不了"这几个进程必须同生共死"的编排问题。
+
+    如果只提供容器，调度器就必须为每个容器单独做放置决策，无法表达"主容器和日志采集sidecar必须落在一起"。
+
+    共享网络命名空间也是关键设计：Pod 内容器之间不需要暴露端口，
+
+    Service 只面向 Pod 转发，Pod 的 IP 在集群内生命周期内保持稳定。
+
+    '
+  failure_signs:
+  - Pod 处于 CrashLoopBackOff，但容器内的应用逻辑本身没有任何错误
+  - 多容器 Pod 中一个 sidecar 反复重启，导致主容器流量正常但整体 Pod 就绪状态异常
+  - Pod 被删除重建后 IP 变化，硬编码 Pod IP 的调用方间歇性失败
+  diagnostics:
+  - kubectl get pod -o wide：确认 Pod 是否 Running，RESTARTS 是否持续增长，IP 是否在变
+  - kubectl describe pod：看 Containers 段落里每个容器的独立状态与 Last State
+  - 理解结论：状态永远挂在容器上，Pod 只是容器状态的汇总视图
+  interview:
+  - question: Pod 和 Container 到底是什么关系？一个 Pod 里能有几个容器？
+    answer: 'Pod 是调度单位，Container 是进程单位。一个 Pod 可以有一个或多个容器，它们共享网络命名空间和卷，
+
+      但有独立的文件系统与生命周期。共享网络意味着容器间用 localhost 通信，不需要暴露端口。
+
+      设计目的是让"必须一起调度的进程组"成为一等公民，同时让 Service 的后端模型可以统一落在 Pod IP 上。
+
+      '
+  - question: 为什么服务发现要基于 Pod IP 而不是容器 IP？
+    answer: '因为 Pod 是调度和生命周期管理的边界，容器没有独立网络身份。
+
+      Pod IP 在 Pod 存续期间稳定，容器重启不改变 Pod IP，所以 Service 转发到 Pod IP 是可靠的；
+
+      而 Pod 被替换后 IP 会变，Endpoints 控制器会自动更新转发目标，这就是"Service + Endpoints"解耦的必要性。
+
+      '
+- id: obj-deployment-replicaset
+  group: 对象模型
+  title: Deployment、ReplicaSet 与 Pod 三层控制关系
+  levels:
+  - L01
+  - L11
+  what: 'Deployment 不运行任何代码。它声明期望的副本数与目标镜像版本，
+
+    通过管理 ReplicaSet 来保证副本数被满足，并通过滚动更新策略逐步替换旧版本 Pod。
+
+    ReplicaSet 再向下负责 Pod 的创建与删除。
+
+    '
+  why: '把"期望状态"（Deployment）与"实际调谐"（ReplicaSet）与"实例"（Pod）分开，
+
+    是声明式 API 的核心。每一层只关心自己的那部分事实：
+
+    Deployment 不知道 Pod 怎么起来，ReplicaSet 不知道镜像怎么滚。
+
+    这样任何一层重建，控制器都能重新收敛到期望状态——这是自愈能力的来源。
+
+    '
+  failure_signs:
+  - 改了 Deployment 模板但 Pod 没有变化（需要触发重建，或模板没真正变更）
+  - kubectl rollout undo 之后副本数正确但版本不回到预期
+  - 同一 Deployment 下出现两组不同版本 Pod 且比例不符合 maxSurge/maxUnavailable 设定
+  diagnostics:
+  - kubectl describe deployment：看 Replicas、StrategyType、RollingUpdate 配置
+  - kubectl get rs：确认 ReplicaSet 版本与副本分布
+  - 关键推论：修容器行为要改 Deployment 模板，改 Pod 本身无效，因为 Pod 会被重建覆盖
+  interview:
+  - question: Deployment 和 ReplicaSet 到底什么关系？为什么现在很少直接用 ReplicaSet？
+    answer: 'Deployment 包装 ReplicaSet，提供声明式版本管理与滚动更新/回滚能力。
+
+      直接用 ReplicaSet 就失去了 rollout history 和 undo。
+
+      另外要注意 Deployment 默认 maxSurge 25%、maxUnavailable 25%，意味着更新期间总 Pod 数会临时超过期望值，
+
+      这在节点资源紧张时可能导致新的 Pod 排不上队。
+
+      '
+  - question: 为什么改 Deployment 的 env 之后正在运行的 Pod 没变化？
+    answer: '因为 Deployment 控制的是 Pod 模板，env 是模板的一部分。
+
+      模板变更会产生新的 ReplicaSet revision，控制器创建新 Pod 并逐步删除旧 Pod，
+
+      旧 Pod 在删除前不会重新读取模板。所以改 env 必然伴随 Pod 重建，
+
+      也因此环境变量的变更无法做到热生效——这与 ConfigMap 挂载成 volume 的行为不同。
+
+      '
+- id: lifecycle-crashloopbackoff
+  group: 生命周期与状态
+  title: CrashLoopBackOff 的真实含义
+  levels:
+  - L01
+  what: 'CrashLoopBackOff 不是错误码，而是 kubelet 的一种行为描述。
+
+    容器退出后 kubelet 按重启策略（Deployment 默认 Always）重新拉起，
+
+    如果反复立刻退出，kubelet 为避免打满节点资源，会把重启间隔按指数退避拉长（10s、20s、40s、80s，上限 5 分钟）。
+
+    '
+  why: '这套退避机制存在的意义是防止一个必然失败的容器形成热循环，
+
+    把节点的 CPU、日志、事件系统全部拖垮。
+
+    理解这一点，就知道 CrashLoopBackOff 的信息量等价于"这个容器已经失败很多次了"，
+
+    根因一定在更早的一步，而不在退避行为本身。
+
+    '
+  failure_signs:
+  - kubectl get pods 显示 CrashLoopBackOff，READY 列为 0/N，RESTARTS 持续增长，AGE 远小于发布时长
+  - kubectl logs 只能看到十几秒的启动日志，看不到任何业务请求日志
+  diagnostics:
+  - kubectl describe pod：看 status.lastState.terminated.exitCode 与 reason，这是最精确的判据
+  - exit code 判读：0 正常退出；1 应用自身失败；137 被 SIGKILL（常见 OOMKilled 或强杀）；143 被 SIGTERM（探针失败或优雅驱逐）
+  - kubectl logs --previous：拿上一次实例的日志，当前实例日志可能只有残缺信息
+  - 反向排除：ImagePullBackOff 会带 ErrImagePull 事件且 reason 是 ContainerCreating，拉不到镜像根本走不到 CrashLoopBackOff
+  interview:
+  - question: CrashLoopBackOff 的根因在哪一步？怎么快速定位？
+    answer: '根因在"容器为什么立刻退出"，不在退避行为本身。
+
+      定位顺序是：先 describe pod 看 status.lastState.terminated 的 exit code 和 reason，
+
+      再用 logs --previous 拿上一次实例日志，
+
+      然后回到 Deployment 模板检查启动期依赖的配置、命令、探针参数。
+
+      exit code 是分诊的关键：1 指向应用自身逻辑或配置；137 指向被 SIGKILL（查 OOMKilled）；
+
+      143 指向被 SIGTERM（查探针与驱逐）；如果是 ErrImagePull/ImagePullBackOff 则是拉取问题。
+
+      '
+- id: lifecycle-oomkilled
+  group: 生命周期与状态
+  title: OOMKilled 与容器资源上限
+  levels:
+  - L07
+  what: '当容器内进程占用的内存超过 limits.memory，cgroup 的内存控制器会直接 SIGKILL 该进程。
+
+    Kubernetes 把这个状态标记为 OOMKilled，exit code 为 137。
+
+    '
+  why: '内存不可压缩也无法换出，所以内核只能在超限时立即杀掉进程，这是唯一保证节点不整体失控的手段。
+
+    关键在于：OOM 发生在容器的 cgroup 限额上，与节点整体内存水位是两件事。
+
+    requests 决定调度（集群据此决定 Pod 落在哪台机器），limits 决定被杀（超限即终止）。
+
+    把这两件事分开理解，才不会在节点水位 91% 的误导下去查节点资源。
+
+    '
+  failure_signs:
+  - 容器状态 reason 为 OOMKilled，exit code 137
+  - 重启次数增长但节点层面没有 memory pressure 事件
+  - 同一 Pod 内存用量曲线呈锯齿状：涨到限额被杀掉，重启后重新涨
+  diagnostics:
+  - kubectl describe pod：看 state.lastState.terminated.reason 是否为 OOMKilled、exitCode 137
+  - kubectl top pod：看当前用量与 limits 的比值
+  - kubectl get pod -o jsonpath='{.spec.containers[*].resources}':核对 requests 与 limits 的比值是否过低
+  interview:
+  - question: OOMKilled 和节点内存不足是一回事吗？
+    answer: '不是。OOMKilled 指容器内进程触到了自身 cgroup 的 limits.memory 被内核杀死，
+
+      exit code 137 是 SIGKILL；节点内存不足是调度与驱逐层面的问题，
+
+      表现为 Pending 加 FailedScheduling，或节点 memory pressure 触发驱逐。
+
+      排查时以 describe pod 的 reason 为准：OOMKilled 明确写出来且 exit code 是 137，
+
+      此时去查容器 limit 设置，而不是去查节点水位。
+
+      '
+- id: net-service-endpoints
+  group: 网络与 DNS
+  title: Service 与 Endpoints 的解耦代价
+  levels:
+  - L03
+  - L12
+  what: 'Service 提供一个稳定的虚拟 IP 与 DNS 名，把流量转发到一组 Pod。
+
+    Service 本身不持有后端，它靠 selector 找到 Pod，由 Endpoints 或 EndpointSlice 控制器记录真实后端地址。
+
+    '
+  why: '这一层间接带来的代价是：Service 存在不等于有后端。
+
+    当 selector 与 Pod 标签不匹配、或 Pod 未通过就绪探针时，
+
+    Service 仍然有 IP、仍然能解析，但后端列表为空，连接会被直接拒绝。
+
+    这是 Kubernetes 里最反直觉的一类故障——看起来一切正常的资源，实际不转发任何流量。
+
+    '
+  failure_signs:
+  - Service 有 ClusterIP，DNS 能解析，但访问返回 connection refused 或 503
+  - kubectl get endpoints 返回空
+  - 升级后 Pod 都是 Running，但流量仍全部打到旧 Pod
+  diagnostics:
+  - kubectl get endpoints <svc> -n <ns>：空就是根因所在
+  - kubectl get svc <svc> -o jsonpath='{.spec.selector}' 与 kubectl get pod --show-labels 对比 selector 与标签
+  - kubectl describe svc：看 Endpoints 段落
+  interview:
+  - question: Service 存在但访问不通，有哪些可能原因？排查顺序是什么？
+    answer: '排查顺序是先看 Endpoints 再看 selector 最后看 Pod 状态：
+
+      Endpoints 为空说明后端没被选中或都没就绪；
+
+      selector 与标签不匹配是最常见根因（label 有笔误、版本标签写法不一致）；
+
+      Pod 未就绪则检查 readiness 探针配置。
+
+      Service 有 IP 只能证明"转发规则存在"，不能证明"有规则可写"。
+
+      '
+- id: net-dns-resolution
+  group: 网络与 DNS
+  title: 集群内 DNS 解析与 ndots 行为
+  levels:
+  - L04
+  what: '集群内 DNS 由 CoreDNS 提供，服务名通过 <service>.<namespace>.svc.cluster.local 解析。
+
+    Pod 的 resolv.conf 里带 ndots 选项与 search 域列表，解析器对不含点或点数少于 ndots 的名字会先拼接 search 域逐个尝试。
+
+    '
+  why: '这套设计让 Pod 内可以用短名（如 order-service）访问同命名空间服务，
+
+    代价是解析不是"唯一答案"而是"按顺序尝试"。
+
+    当服务名里含横杠且 search 域中恰好存在同名条目时，
+
+    短名会被拼成另一个合法域名并成功解析，导致请求打到了错误的实例。
+
+    理解解析顺序，才能解释"重启后好一次"这类间歇性故障。
+
+    '
+  failure_signs:
+  - 同一应用在不同 Pod 里解析行为不一致，重启后好一次又坏
+  - 报错 no such host，但完整 FQDN 可以正常解析
+  - 跨命名空间访问偶发命中同名服务
+  diagnostics:
+  - kubectl exec <pod> -- cat /etc/resolv.conf：看 ndots 与 search 列表
+  - kubectl exec <pod> -- nslookup <name>：分别试短名与 FQDN，对比结果
+  - kubectl get svc -A：确认短名在其它命名空间是否存在同名对象
+  interview:
+  - question: 为什么建议在集群内使用完整的 FQDN 而不是短名？
+    answer: '因为短名会按 resolv.conf 的 search 域列表和 ndots 规则依次拼接尝试，
+
+      结果取决于哪些命名空间恰好存在同名 Service，存在命中错误后端的风险。
+
+      FQDN 无歧义，且排查时能区分"解析失败"与"解析到了错误对象"。
+
+      短名的便利性在多团队共用集群、命名空间之间存在同名服务时会变成故障源。
+
+      '
+- id: cfg-env-vs-volume
+  group: 配置
+  title: ConfigMap 注入的两种方式与生效时机
+  levels:
+  - L05
+  what: 'ConfigMap 可以通过 env/envFrom 注入为环境变量，也可以通过 volume 挂载为文件。
+
+    环境变量在容器创建时一次性注入，改 ConfigMap 不会影响已运行的容器；
+
+    volume 挂载由 kubelet 定期同步，ConfigMap 更新后文件内容会跟着变（有同步延迟）。
+
+    '
+  why: '这两种方式的差异直接决定了"改完配置要不要重启 Pod"这个问题有确定答案。
+
+    env 方式适合启动期一次性读取、不需要动态变更的参数；
+
+    volume 方式适合需要热更新的大块配置（如 nginx 证书、前端静态配置）。
+
+    选错方式最典型的症状是"配置明明改了却没生效"。
+
+    '
+  failure_signs:
+  - 灰度后部分请求返回旧提示语，且比例稳定在某个百分比
+  - 改了 ConfigMap，Pod 内文件内容没变
+  - 改了 ConfigMap，env 变量仍是旧值
+  diagnostics:
+  - kubectl get pod -o yaml：看配置来自 env 还是 volume，两种方式的排查手法完全不同
+  - volume 方式：kubectl exec <pod> -- cat <挂载路径>，并注意 kubelet 同步延迟
+  - env 方式：确认必须重建 Pod（改 Deployment 模板触发滚动更新）
+  interview:
+  - question: ConfigMap 更新后应用没生效，怎么定位？
+    answer: '先确认注入方式：env 注入只在容器创建时读取一次，必须重建 Pod 才生效；
+
+      volume 挂载会由 kubelet 同步，但有最长约 1 分钟的同步延迟，且某些应用对文件变更不主动重载。
+
+      其次确认 Pod 模板确实引用了该 ConfigMap（名称、namespace 是否正确）。
+
+      最后确认应用自身是否实现了配置热加载——很多框架需要额外的 reload 机制。
+
+      '
+- id: probe-liveness-readiness
+  group: 配置
+  title: liveness、readiness 与 startup 探针的分工
+  levels:
+  - L06
+  what: 'liveness 探针失败时 kubelet 认为容器已死，会杀掉并重启容器（exit code 143，SIGTERM）；
+
+    readiness 探针失败时 kubelet 只把 Pod 从 Service 的后端列表摘掉，不重启容器；
+
+    startup 探针用于慢启动应用，在其成功之前 liveness 与 readiness 不生效。
+
+    '
+  why: '三种探针对应三种不同的处置策略，混淆它们是生产事故的常见来源：
+
+    用 liveness 去表达"暂时接不了流量"会导致流量高峰时容器被连环杀死，
+
+    而正确做法是让 readiness 失败把流量摘走，容器保留继续恢复。
+
+    '
+  failure_signs:
+  - 流量高峰后容器周期性重启，节点资源充足
+  - 重启原因是 exit code 143 而不是 137
+  - Pod Running 但不在 Service 后端列表里
+  diagnostics:
+  - kubectl describe pod：看 Liveness/Readiness 探针配置与 Events 里的探针失败记录
+  - kubectl logs：找被探针杀掉前最后一行日志
+  - kubectl get pod -o jsonpath 看 status.containerStatuses[*].lastState.terminated.exitCode：143 指向探针
+  interview:
+  - question: readiness 和 liveness 探针分别在什么场景用？配错会怎样？
+    answer: 'readiness 表达"这个实例现在能否承接流量"，失败只摘流量不重启，适合依赖未就绪、临时过载；
+
+      liveness 表达"这个实例已经死了需要重启"，失败会杀容器，必须保守设置，
+
+      阈值过严会在流量高峰引发连环重启，把局部问题放大成全站故障。
+
+      排查上：exit code 143 提示是探针发的 SIGTERM，137 才是被 SIGKILL（OOM 或强杀）。
+
+      '
+- id: sched-resource-requests
+  group: 调度与资源
+  title: requests 与 limits 的职责分离
+  levels:
+  - L07
+  what: 'requests 是调度器为 Pod 预留的资源量，决定 Pod 能否被放到某节点、QoS 等级；
+
+    limits 是容器运行时的硬上限，CPU 超限被限流，内存超限被 OOMKilled。
+
+    '
+  why: 'requests 保证"承诺的可用性"，limits 保证"故障隔离域"。
+
+    两者混为一谈就会出现典型误判：把容器内存超限当成节点内存不足去查，
+
+    或者把调度失败当成应用故障去改代码。
+
+    QoS（Guaranteed/Burstable/BestEffort）也是由这两者共同决定，
+
+    而 QoS 又决定了节点资源紧张时谁先被驱逐。
+
+    '
+  failure_signs:
+  - Pod 一直 Pending，事件显示 Insufficient cpu/memory
+  - Pod 运行一段时间后 OOMKilled，但节点整体水位不高
+  - 大促时新副本长时间 Pending，扩容节点也排不上
+  diagnostics:
+  - kubectl describe pod：Pending 看 Events 的 FailedScheduling，Running 看 OOMKilled
+  - kubectl get node -o custom-columns 或 kubectl describe node：看 Allocatable 与 Allocated
+  - kubectl get pod -o jsonpath='{.spec.containers[*].resources}'
+  interview:
+  - question: requests 和 limits 分别在什么时候起作用？配比怎么定？
+    answer: 'requests 在调度期起作用，调度器保证节点剩余可分配资源不少于 Pod 的 requests 之和；
+
+      limits 在运行期起作用，CPU 超限触发 CFS 限流（表现为延迟升高而非被杀），内存超限触发 cgroup OOM 杀进程。
+
+      实践上用线上 P99 用量定 requests 作为调度基准，limits 留出足够余量避免被误杀，
+
+      内存尤其不能设成刚好等于 requests。
+
+      '
+- id: sched-pending-quota
+  group: 调度与资源
+  title: Pending 与配额、污点、亲和性的排查区分
+  levels:
+  - L02
+  - L08
+  - L09
+  what: 'Pod 长时间 Pending 表示调度器没有找到可放置的节点。原因分几类：
+
+    节点资源不足（Insufficient cpu/memory）、命名空间配额耗尽（quota）、节点污点未被容忍、
+
+    亲和性/反亲和性约束无解、存储卷绑定不上（PVC Pending）。
+
+    '
+  why: 'Pending 和 CrashLoopBackOff 是完全不同阶段的故障，混淆会导致完全错误的排查方向。
+
+    Pending 时调度器还没成功放置 Pod，容器根本没启动过，
+
+    所以去查容器日志、查镜像、查应用代码都是在错误的时间点消耗时间。
+
+    '
+  failure_signs:
+  - Pod Pending 且 Events 为空或只有 Insufficient cpu
+  - 节点资源明明充足但 Pod 仍排不上
+  - 扩节点无效，因为瓶颈是命名空间配额而非节点容量
+  diagnostics:
+  - kubectl describe pod <pod>：先看 Events，FailedScheduling 会写明具体原因
+  - kubectl describe quota -n <ns>：看配额上限与当前用量（配额问题常常不在 Pod 事件里体现）
+  - kubectl get node -o custom-columns='NAME:.metadata.name,TAINTS:.spec.taints'
+  - kubectl describe pvc：存储类绑定失败会卡在 Pending
+  interview:
+  - question: Pod 一直 Pending，你的排查顺序是什么？
+    answer: '第一步看 Pod Events，FailedScheduling 会直接写明是资源不足、亲和性约束还是污点问题；
+
+      第二步看节点是否有污点而 Pod 没有对应 toleration；
+
+      第三步看命名空间 ResourceQuota，因为配额是命名空间级对象，
+
+      它的用量统计有时不会出现在 Pod 事件里，需要单独 describe quota 确认；
+
+      第四步看 PVC 是否绑定成功、storageClass 是否可用。
+
+      关键区分：Pending 说明调度未成功，容器从未启动，此时查容器日志没有意义。
+
+      '
+- id: scal-hpa-pdb
+  group: 弹性与可用性
+  title: HPA 与 PDB 的职责边界
+  levels:
+  - L11
+  what: 'HPA 根据指标调整副本数；PDB（PodDisruptionBudget）声明自愿中断时必须保留的最小可用副本数。
+
+    PDB 只约束自愿中断（voluntary disruption），例如 cluster-autoscaler 缩容节点、
+
+    kubectl drain、节点升级。节点硬件故障导致的驱逐属于非自愿中断，PDB 不参与。
+
+    '
+  why: '把 PDB 当成"节点故障保护"是常见误解，它保护的是变更过程而不是硬件故障。
+
+    另一个后果是：对紧急缩容场景设了较高的 minAvailable，
+
+    autoscaler 会因为凑不出可驱逐的 Pod 而卡住，扩容也一并停摆。
+
+    '
+  failure_signs:
+  - autoscaler 触发缩容后节点一直 Terminating，集群扩容同时停止
+  - 节点被驱逐时业务副本数短暂低于期望
+  - HPA 不生效，events 里出现 FailedGetResourceMetric
+  diagnostics:
+  - kubectl describe hpa：看 Targets 与 Events，确认 metrics-server 是否可用
+  - kubectl get pdb -o yaml：看 minAvailable 与当前 allowed disruptions
+  - kubectl get endpoints：确认驱逐后端端点数量
+  interview:
+  - question: PDB 能保护节点故障吗？给 PDB 设 minAvailable 有什么副作用？
+    answer: '不能。PDB 只约束自愿中断，节点宕机、硬件故障这类非自愿中断会直接驱逐 Pod，PDB 不参与。
+
+      设 minAvailable 的副作用是：缩容时 autoscaler 必须找到足够多可驱逐的 Pod 才能腾出节点，
+
+      凑不齐就会卡在缩容状态，同时因为扩容流程被阻塞，集群整体失去弹性。
+
+      因此 minAvailable 应该按"变更期间的最低可服务能力"来定，而不是按"节点坏了也不掉"来定。
+
+      '
+- id: release-rollout
+  group: 发布与回滚
+  title: 滚动更新的流量分布与回滚边界
+  levels:
+  - L11
+  what: '滚动更新期间新旧版本 Pod 同时存在并同时接收流量。
+
+    maxSurge 控制超出期望副本数的上限，maxUnavailable 控制可不可用副本数的下限，
+
+    两者共同决定更新期间的实际流量比例，而不是简单的"一半一半"。
+
+    '
+  why: '"坏版本只影响一半流量"这个直觉在 maxSurge 存在时不成立：
+
+    新 Pod 已经就绪并进入 Service 后端列表就开始接流量，
+
+    而旧 Pod 要等新版本足够多才下线，这个窗口里流量比例可能远偏离 50%。
+
+    更关键的是，回滚只能恢复代码，不能恢复被新版本写入的错误数据。
+
+    '
+  failure_signs:
+  - 灰度期间成功率跌落幅度与预期偏差大
+  - rollout history 中 revision 数量异常
+  - 回滚后错误率不降，因为脏数据已写入下游
+  diagnostics:
+  - kubectl rollout history deployment/<name>
+  - kubectl rollout undo deployment/<name> --to-revision=<n>
+  - kubectl get pods -l app=<name> -o custom-columns='NAME:.metadata.name,IMAGE:.spec.containers[0].image,READY:.status.containerStatuses[0].ready'
+  interview:
+  - question: 滚动更新时新旧版本各承接多少流量？怎么精确控制？
+    answer: '由 maxSurge 与 maxUnavailable 决定的稳态窗口决定，不是简单对半。
+
+      新 Pod 一旦 Ready 就进入 Service 后端开始接流量，旧 Pod 直到新副本足够多才被删除。
+
+      要精确控制灰度比例，通常用两个 Deployment  加 Service 权重或独立 Ingress 路由来做，而不是依赖 Deployment 自身的更新参数。
+
+      另外要清楚回滚的边界：回滚恢复代码路径，不恢复已写入的数据。
+
+      '
+- id: coord-leader-election
+  group: 分布式协调
+  title: 领导者选举与租约续期
+  levels:
+  - L12
+  what: '多个副本通过基于 Lease 对象的领导者选举选出唯一持有处理权的实例。
+
+    leader 需要在租约有效期内周期性续期，续期失败则其他实例可以接管。
+
+    '
+  why: '稳定标识不等于协调。StatefulSet 给每个 Pod 稳定名字（pod-0、pod-1），
+
+    但"谁来做这件事"必须靠显式的选举协议解决。
+
+    租约续期失败到其他实例接管的窗口内可能出现两个 leader，
+
+    这就是脑裂窗口，重复处理和重复扣款都是这个窗口的直接后果。
+
+    '
+  failure_signs:
+  - 同一批订单被多个实例重复处理
+  - Lease 对象存在但 leader 频繁切换
+  - 实例重启后短暂出现双写
+  diagnostics:
+  - kubectl get lease -n <ns>：看 holderIdentity 与 renewTime
+  - kubectl logs <pod>：找 leader election 的 acquire/renew 日志
+  - kubectl get sts <name>：确认副本与稳定标识
+  interview:
+  - question: 重复消费同一个消息是怎么发生的？如何保证只有一个消费者处理？
+    answer: '根本原因是多个副本都认为自己是 leader。典型成因是租约续期失败但旧 leader 未被真正停止，
+
+      加上接管方未等待旧 leader 的存活确认，形成脑裂窗口。
+
+      防范手段：使用 leader election 并依赖 Lease 的续期与过期机制；
+
+      处理侧做幂等（业务唯一键去重）；
+
+      消费侧用 fence token 或租约版本号，让旧 leader 的写入被下游拒绝。
+
+      '
+- id: obs-events-logs
+  group: 可观测性
+  title: Kubernetes 自带的三个诊断数据源
+  levels:
+  - L01
+  - L04
+  - L10
+  what: '不接外部监控时，Kubernetes 本身提供三个数据源：
+
+    kubectl get（当前状态快照）、kubectl describe（单个对象的完整细节，含 Events 与 lastState）、
+
+    kubectl logs（容器标准输出）。describe 的 Events 记录了调度、镜像、探针、挂载等控制面决策。
+
+    '
+  why: '很多故障在 get 的输出里看不出区别——两个 Pod 都 Running 但一个不接流量、
+
+    一个 Pod CrashLoopBackOff 但容器日志为空。
+
+    describe 把"当前状态"和"历史状态"以及"控制面的决策记录"放在一起，
+
+    是判断故障发生在哪个阶段的核心工具。
+
+    '
+  diagnostics:
+  - kubectl get events -n <ns> --sort-by=.lastTimestamp：按时间看控制面说了什么
+  - kubectl describe pod：Status、Containers、Conditions、Events 四段依次读
+  - kubectl logs --previous：拿上一个容器实例的日志
+  - kubectl get events --field-selector type=Warning：只看告警类事件
+  interview:
+  - question: 排查一个 CrashLoopBackOff，你的命令顺序是什么？每一步看什么？
+    answer: '先 kubectl get pods 确认范围（是全部副本还是个别副本）和 RESTARTS 增长趋势；
+
+      再 kubectl describe pod 看 lastState.terminated 的 exit code 与 reason，这是分诊点；
+
+      然后 kubectl logs --previous 看上次退出的日志找到异常栈；
+
+      再 kubectl get events --sort-by 看控制面有无 FailedScheduling、ErrImagePull、探针失败等事件；
+
+      最后回到 Deployment 模板核对启动依赖的配置、命令与探针参数。
+
+      整个过程是按"现象 -> 阶段 -> 证据 -> 模板"收敛，不是无序试命令。
+
+      '
+- id: core-declarative-vs-imperative
+  group: 核心思维
+  title: 声明式与命令式的思维切换
+  levels:
+  - L03
+  - L11
+  what: '命令式思维是直接改变系统状态：docker run 启动、docker stop 停止。
+
+    声明式思维只声明期望状态：kubectl apply -f 写明"三个副本、跑 nginx、监听 80"，
+
+    如何达成由控制器决定。控制器是一个持续运行的 reconcile loop，
+
+    每一轮比对期望状态与实际状态，不一致就计算差异并执行，执行结果由下一轮再次校验。
+
+    '
+  why: '声明式换来两个性质：幂等，反复 apply 同一份文件结果一致，不会出现"再 apply 一次就多起一个"；
+
+    自愈，控制器不停比对并修正实际状态。代价是收敛需要时间，
+
+    故障的表现形式从"明确的报错"变成"期望与实际的差"。
+
+    execute 之后不检查是否成功，是因为下一轮循环会再检查——这是最终一致性的来源，
+
+    Kubernetes 里所有的"等一下就好了"都是这个机制，而不是某个人在盯着。
+
+    '
+  failure_signs:
+  - 改了 Deployment 却没生效，原因是改的不是 spec.template
+  - 反复 apply 后副本数异常增长
+  - 把期望与实际的差当成故障，而实际是控制器正在收敛
+  diagnostics:
+  - kubectl get deployment <dep> -o yaml：确认改的是 spec.template 而不是别的段
+  - kubectl describe deployment <dep>：Replicas 行的 desired/updated/total/ready/available 差值就是收敛量
+  - kubectl get rs -n <ns>：确认控制器是否已经派生了新的 ReplicaSet
+  interview:
+  - question: 声明式和命令式的区别是什么？Kubernetes 为什么选声明式？
+    answer: '命令式直接改变系统状态，声明式只声明期望状态、由控制器持续比对并修正。
+
+      选声明式换来幂等与自愈，代价是状态收敛需要时间，问题表现为"期望与实际的差"而不是明确报错。
+
+      控制器的 reconcile loop 每轮算出差异并执行，执行失败不立即报错而是下一轮重试，因此是最终一致而非强一致。
+
+      '
+- id: core-object-relations
+  group: 核心思维
+  title: Deployment、ReplicaSet、Pod、Service 五大对象的关系
+  levels:
+  - L01
+  - L03
+  - L12
+  what: 'Deployment 管副本数与版本切换，通过 ReplicaSet 保证副本数并管理 Pod 生命周期；
+
+    Pod 是承载容器的调度单位，spec 不可变；Service 通过 label selector 选中 Pod，
+
+    对外提供稳定 VIP 与 DNS 名；PVC 提供存储，ConfigMap 与 Secret 提供配置与密钥。
+
+    '
+  why: '每条边都对应一个具体问题的解法。Service 存在是因为 Pod IP 会随重建而变，
+
+    客户端不能记住 Pod IP；Deployment 存在是因为用户不想手工管理 ReplicaSet 与具体版本；
+
+    Pod 设计成不可变，是因为不可变才能安全地做"用新模板建新的、杀掉旧的"这种替换操作——
+
+    如果 Pod 可以被就地修改，控制器就无法判断哪些 Pod 需要替换。
+
+    '
+  failure_signs:
+  - Service 选不到 Pod，根因在标签这一层没对上
+  - 滚动更新时新旧版本混存，问题出在 Deployment 与 ReplicaSet 的模板交接
+  - PVC 里的数据在 Pod 重建后消失，卷与 Pod 生命周期绑定不正确
+  diagnostics:
+  - kubectl get deploy,rs,pod,svc -n <ns>：按层级看副本数，定位断层发生在哪一层
+  - kubectl get svc <svc> -o jsonpath='{.spec.selector}'：与 Pod labels 逐项比对
+  - kubectl get pvc -n <ns>：确认每个 Pod 是否绑定了独立且预期的卷
+  interview:
+  - question: Deployment、ReplicaSet、Pod、Service 之间是什么关系？
+    answer: 'Deployment 管副本数与版本切换，ReplicaSet 保证副本数并管理 Pod 生命周期，
+
+      Pod 是承载容器的调度单位，Service 为一组 Pod 提供稳定地址与负载均衡。
+
+      四层之间的连接是 Deployment 到 ReplicaSet 的直接管理、ReplicaSet 到 Pod 的直接管理、
+
+      Pod 到 Service 的标签选择器匹配——最后一条是弱连接，没有控制器校验，
+
+      不匹配时不会报错只是静默失效，这是最反直觉的一类故障。
+
+      '
+- id: net-kube-proxy-forwarding
+  group: 网络与 DNS
+  title: kube-proxy 与 iptables/ipvs 的转发原理
+  levels:
+  - L12
+  what: 'kube-proxy 监听 Service 与 EndpointSlice 变化，在每个节点上配置数据面规则。
+
+    iptables 模式为每对"Service + 后端"生成一条规则链，线性匹配；IPVS 模式用内核哈希表做到 O(1) 查找；
+
+    eBPF 模式（Calico、Cilium）用 eBPF 程序在内核里转发。
+
+    '
+  why: '实现方式决定了规模瓶颈所在。iptables 规则数量随服务与 Pod 数量膨胀且是线性匹配的，
+
+    因此大集群转向 IPVS 或 eBPF。理解这一点才能解释"同一套配置在小集群跑得好、上到千 Pod 就变慢"。
+
+    转发发生在调用方所在节点，被 DNAT 到的后端若在别的节点会形成跨节点流量，
+
+    这也是大集群引入会话亲和与拓扑感知路由的原因。
+
+    '
+  failure_signs:
+  - 跨节点访问超时但同节点正常
+  - 大集群里 Service 转发性能随 Pod 数量下降
+  - 节点上的 iptables 规则数量异常膨胀
+  - 启用 sessionAffinity 后负载分布明显不均
+  diagnostics:
+  - kubectl get pods -o wide：对比后端 Pod 的 spec.nodeName 与调用方所在节点
+  - kubectl get svc <svc> -n <ns>：确认 VIP 与端口映射
+  - 节点侧：查看转发表条目数与规则条数
+  interview:
+  - question: kube-proxy 有哪些实现模式？各自适合什么场景？
+    answer: 'iptables 是默认模式，实现简单但规则线性匹配、规模大时性能下降；
+
+      IPVS 用内核哈希表做到 O(1) 查找，规则数不随后端数线性增长，需要 ip_vs 内核模块；
+
+      eBPF 模式由 Cilium 等 CNI 提供，性能最好且支持 L7 可编程策略。
+
+      还要说明转发发生在调用方所在节点，后端若在别的节点会形成跨节点流量。
+
+      '
+- id: net-pod-network-model
+  group: 网络与 DNS
+  title: Pod 网络模型的四个要求与 NetworkPolicy 的默认拒绝语义
+  levels:
+  - L04
+  - L12
+  what: '网络模型四条要求：每个 Pod 有独立 IP；同一网络内任意 Pod 间可直接通信不需要 NAT；
+
+    应用应把 IP 当作 Pod 的唯一标识；访问别的 Pod 直接用对方 IP 而不论是否同节点。
+
+    NetworkPolicy 不写 policyTypes 时默认只管 ingress。
+
+    '
+  why: '不要求 NAT 是为了让 Pod 间通信与 Pod 对外通信在网络层面保持一致，应用不必感知自己被 NAT 了。
+
+    实现需要两个机制：CNI 给 Pod 分配 IP 并配置路由；跨节点 Pod IP 路由靠 Overlay 隧道
+
+    （Flannel VXLAN，有封装开销）或 BGP 路由（Calico，无封装但要求底层网络支持 BGP）。
+
+    NetworkPolicy 的语义陷阱在于：默认是全部允许，一旦存在策略选中某类 Pod，
+
+    该类 Pod 就变成默认拒绝加白名单放行。
+
+    '
+  failure_signs:
+  - Pod 间 ping 不通但各自访问外网正常
+  - 同节点 Pod 互通而跨节点不通
+  - 加了一条 NetworkPolicy 后某类服务的跨服务调用全断
+  - 策略创建成功却不生效，因为底层 CNI 不支持 NetworkPolicy
+  diagnostics:
+  - kubectl get pod -o wide：对比 IP 与节点归属，同节点通跨节点不通则问题在跨节点路由
+  - kubectl get networkpolicy -n <ns>：看 podSelector 与 policyTypes
+  - kubectl describe networkpolicy <np>：PolicyTypes 行显示实际生效方向
+  interview:
+  - question: Kubernetes 的网络模型有哪几条要求？为什么不要求 NAT？NetworkPolicy 的默认语义是什么？
+    answer: '四条要求是 Pod 独立 IP、Pod 间直连无需 NAT、应用把 IP 当唯一标识、访问别的 Pod 直接用其 IP。
+
+      不要求 NAT 是为了让 Pod 间通信与对外通信在网络层保持一致，应用不必感知 NAT 带来的端口映射差异。
+
+      实现依赖 CNI 分配 IP 与配置路由，跨节点靠 Overlay 或 BGP 两条路线。
+
+      NetworkPolicy 默认全部允许，一旦存在策略选中某类 Pod 就转为默认拒绝加白名单，
+
+      所以加一条策略会让此前依赖默认放行的流量中断，这是生产事故的常见来源。
+
+      '
+- id: cfg-subpath-mount
+  group: 配置
+  title: subPath 挂载为什么不随 ConfigMap 更新
+  levels:
+  - L05
+  what: 'kubelet 同步 volume 时创建一个带时间戳的目录 ..2026_12_10_11_40_00.123456789/，
+
+    写好文件后原子切换软链接 ..data 指向新目录。
+
+    subPath 挂载把单个文件路径直接 bind 进容器，绕过了软链接层。
+
+    '
+  why: '软链接切换是原子的，保证容器读到的文件要么是完整旧版本要么是完整新版本，不会读到写了一半的文件。
+
+    subPath 绕过软链接层就失去了这个更新能力——这是 kubelet 用 bind mount 实现 subPath 的必然结果，
+
+    不是配置错误。把这个机制搞清楚，才能解释"为什么换了 ConfigMap 但内容不变"。
+
+    '
+  failure_signs:
+  - ConfigMap 已更新但应用读到的还是旧值
+  - 反复重启 Pod 发现依然不生效
+  - 以为 subPath 是更精确的挂载因而优先使用它
+  diagnostics:
+  - kubectl exec <pod> -- ls -l /etc/<dir>：能看到 ..data 软链接指向时间戳目录
+  - kubectl exec <pod> -- cat /etc/<dir>/<file>：subPath 挂载的文件是普通 bind 挂载，不经软链接
+  - kubectl get configmap <cm> -o yaml：确认 ConfigMap 本身已经更新
+  interview:
+  - question: 为什么 subPath 挂载的 ConfigMap 不会热更新？
+    answer: 'kubelet 更新 volume 时创建新的时间戳目录写好文件，再原子切换 ..data 软链接指向新目录。
+
+      subPath 是把单个文件 bind 进容器，绕过了软链接层，路径被固定在旧目录上，因此永远读不到新内容。
+
+      规避方式是挂整个目录、应用自己 watch 软链接并重读、或用控制器触发滚动更新。
+
+      '
+- id: stor-reclaim-policy
+  group: 存储
+  title: ReclaimPolicy 与 PVC 删除后的数据命运
+  levels:
+  - L09
+  what: 'ReclaimPolicy 决定 PVC 被删除时 PV 与后端存储如何处理。
+
+    Retain 保留 PV 并置为 Released，数据还在，需手工清理 claimRef 才能重新绑定；
+
+    Delete 同时删除后端存储，数据彻底消失。
+
+    '
+  why: '两种策略对应两类数据。Retain 用于有状态服务的重要数据，"删 PVC"是停用而非销毁；
+
+    Delete 用于可重建的临时数据，声明式系统里资源删除后底层资源应一并回收，否则留下无法追踪的孤儿存储。
+
+    '
+  failure_signs:
+  - 删除 PVC 后数据意外丢失，根因是 ReclaimPolicy 是 Delete
+  - PV 卡在 Released 状态无法被新的 PVC 绑定
+  - 手工把 claimRef 置空后 PV 被任意 PVC 抢占绑定
+  - 删掉正在被 Pod 使用的 PVC，Pod 表面正常，直到重启才报错
+  diagnostics:
+  - kubectl get pv：看 RECLAIM POLICY 与 STATUS 两列
+  - kubectl describe pv <pv>：看 claimRef 与绑定状态
+  - 最隐蔽的坑：删除正在被使用的 PVC 时挂载已建立、内核文件仍在，Pod 不会立刻失败，数据要等 Pod 重启才消失
+  interview:
+  - question: 删除 PVC 之后数据什么时候真正消失？为什么删了 PVC Pod 还能继续读写？
+    answer: '数据命运取决于 ReclaimPolicy，Delete 会一并删后端存储、Retain 保留 PV 并置为 Released。
+
+      正在被 Pod 使用的 PVC 被删时，因为挂载已建立、内核文件仍在，Pod 不会立刻报错，
+
+      数据要等到 Pod 重启、重新挂载时才发现丢失——这个延迟爆炸让故障看起来与删除操作无关，
+
+      排查时容易被带偏，因此删除 PVC 属于高危操作。
+
+      '
+- id: sched-topology-spread
+  group: 调度与资源
+  title: Topology Spread Constraints 与反亲和性的区别
+  levels:
+  - L08
+  what: '拓扑分布约束规定在 topologyKey 划分的每个域里，带指定标签的 Pod 数量差异不能超过 maxSkew，
+
+    由 whenUnsatisfiable 决定不满足时是硬性拒绝（DoNotSchedule）还是软性接受（ScheduleAnyway）。
+
+    '
+  why: '反亲和性是二元关系，表达"不要和谁在一起"；拓扑分布是比例关系，表达"各故障域之间数量要均衡"。
+
+    当故障域是可用区这种可能不足以容纳全部副本的层级时，比例约束比二元禁止更实用。
+
+    maxSkew 一般取 1 而非 0，因为域数量通常不能整除 Pod 数量，允许 1 的差异是现实的。
+
+    '
+  failure_signs:
+  - 设了 DoNotSchedule 但域数量少于副本数，多出的副本一直 Pending
+  - '期望跨可用区打散却设成 topologyKey: kubernetes.io/hostname，实际只在节点间打散'
+  - maxSkew 设为 0 导致永远无法满足
+  diagnostics:
+  - kubectl get pods -o custom-columns=NAME:.metadata.name,ZONE:.metadata.labels.topology\.kubernetes\.io/zone
+  - 按域统计副本数，最大值与最小值之差就是当前实际 maxSkew
+  - kubectl describe deployment <dep>：确认 whenUnsatisfiable 取值
+  interview:
+  - question: Topology Spread Constraints 和 podAntiAffinity 有什么区别？
+    answer: '反亲和性是二元关系，表达"不要和谁在一起"；拓扑分布是比例关系，
+
+      表达"各故障域之间数量差异不超过 maxSkew"，还多一个 whenUnsatisfiable
+
+      决定不满足时是硬性拒绝还是软性接受。跨可用区场景下拓扑分布更实用，
+
+      因为它在域数量不足时仍可表达诉求。maxSkew 一般取 1，因为域数量通常不能整除副本数。
+
+      '
+- id: sched-cpu-units-throttle
+  group: 调度与资源
+  title: CPU 单位换算与 CFS 节流
+  levels:
+  - L07
+  what: 'CPU 资源单位是核，1 等于 1000m。内存单位里 Mi 是 1024 平方、Gi 是 1024 立方，
+
+    而 M 与 G 是十进制。CPU limit 通过 cgroup v2 的 CFS 配额实现：
+
+    limit 为 500m 相当于每 100ms 周期给 50ms CPU 时间，容器在周期内用满就被 throttle 到下一周期。
+
+    '
+  why: 'CFS 配额保证单个容器不长期占用超出份额的 CPU 时间，即使节点整体不忙也不让容器突破自身上限。
+
+    代价是超限表现为延迟升高而不是容器退出——所以"节点 CPU 不忙但 P99 飙升"这类现象
+
+    必须靠 throttled periods 指标才能发现，只看平均使用率会漏判。
+
+    '
+  failure_signs:
+  - 节点整体 CPU 使用率不高但 P99 延迟飙升
+  - 内存 limit 写 1G 而不是 1Gi，实际比预期少约 7%
+  - '把 cpu: "1" 与 memory: "1Gi" 混着理解导致算错资源需求'
+  diagnostics:
+  - kubectl top pod <pod> 与 kubectl top node <node>：看用量分布，看不出节流周期数
+  - 容器级指标 container_cpu_cfs_throttled_periods_total：被 throttle 的周期数
+  - 容器级指标 container_cpu_cfs_throttled_seconds_total：被 throttle 的总时长
+  interview:
+  - question: 为什么 CPU limit 设太小会让 P99 延迟升高，但节点 CPU 看起来并不忙？
+    answer: 'CPU limit 通过 cgroup 的 CFS 配额实现，容器在一个周期内用满配额就被 throttle 到下一个周期，
+
+      即使节点整体空闲。节流不体现为 CPU 使用率升高，而体现为请求排队延迟上升，
+
+      所以只看节点或容器的平均 CPU 使用率会漏判，必须看 throttled periods 这类指标。
+
+      '
+- id: sched-node-allocatable
+  group: 调度与资源
+  title: Capacity 与 Allocatable 的差别
+  levels:
+  - L02
+  - L07
+  what: 'Capacity 是节点物理拥有的资源，Allocatable 是扣除系统组件占用后可分配给 Pod 的资源。
+
+    系统组件包括 kubelet、kube-proxy、容器运行时，以及为每个 Pod 预留的 Pod CIDR 段。
+
+    pods 字段是节点能承载的最大 Pod 数，受 kubelet 配置与 Pod CIDR 大小限制。
+
+    '
+  why: '调度器必须用 Allocatable 而不是 Capacity，否则会把系统自身需要的资源分配出去，
+
+    导致节点上真正留给业务的资源不足，表现为 Pod 在最后时刻放不下。
+
+    预留 Pod CIDR 是为了让每个 Pod 都有稳定的 IP 段，这部分空间无法让给业务。
+
+    '
+  failure_signs:
+  - 节点面板显示 CPU 8 核内存充足，但 Pod 仍然调度不上
+  - 把 Capacity 当成可用量做容量规划导致资源超卖
+  - 忽略 pods 上限，节点上 Pod 数量到顶后新 Pod 一律 Pending 而事件里没有资源不足提示
+  diagnostics:
+  - kubectl describe node <node>：对比 Capacity 与 Allocatable 两行，差额就是系统占用
+  - Allocated resources 段：已分配 requests 与 limits 及其占 Allocatable 的百分比
+  - 注意单位不一致：CPU 是核数，内存是 Ki
+  interview:
+  - question: Capacity 和 Allocatable 有什么区别？为什么调度器用后者？
+    answer: 'Capacity 是节点物理资源，Allocatable 是扣除 kubelet、kube-proxy、容器运行时与
+
+      Pod CIDR 预留后可分配给 Pod 的部分，调度器只能用 Allocatable，
+
+      否则会把系统自身要用的资源分给业务，表现为 Pod 在最后时刻放不下。
+
+      另外 pods 字段是节点可承载的最大 Pod 数，是独立于 CPU 内存的硬限制。
+
+      '
+- id: sec-pod-security-admission
+  group: 安全
+  title: Pod Security Admission 的三个级别
+  levels:
+  - L13
+  what: 'K8s 1.25 起内置的准入控制器，按命名空间标签 enforce/audit/warn 生效，分三级：
+
+    privileged 不加限制；baseline 禁止特权容器、hostNetwork/hostPID/hostIPC、hostPath 与危险 capabilities；
+
+    restricted 在 baseline 基础上要求非 root 用户、必须设 seccomp、禁止提权 capabilities。
+
+    '
+  why: '把安全基线从"文档里的建议"变成"集群强制执行的策略"，避免单个团队绕过规范引入高风险 Pod。
+
+    它作用于准入阶段，所以策略收紧后未合规的 Pod 会被直接拒绝创建而不是静默运行，
+
+    这一点与运行时策略的职责划分不同。
+
+    '
+  failure_signs:
+  - 给命名空间打上 restricted 标签后，之前正常创建的 Pod 全部创建失败
+  - Pod 事件里出现 violates PodSecurity "restricted:latest"
+  - 以为 PSA 是持续监控，困惑于存量 Pod 仍然不合规
+  diagnostics:
+  - kubectl get ns <ns> --show-labels：看 pod-security.kubernetes.io/enforce 的取值
+  - kubectl describe pod <pod>：Events 里说明违反了哪一级的哪些要求
+  - PSA 是准入时一次性检查，已存在的 Pod 不受影响
+  interview:
+  - question: Pod Security Admission 是怎么工作的？它和运行时安全策略有什么区别？
+    answer: 'PSA 是准入阶段的一次性检查，按命名空间标签 enforce/audit/warn 三个级别执行，
+
+      级别分 privileged、baseline、restricted，不合规的 Pod 直接被拒绝创建，
+
+      事件里显示违反了哪一版。它不是持续监控，已有 Pod 不受影响，
+
+      所以与运行时策略（如 Cilium 的网络策略）职责不同——
+
+      一个管"能不能进来"，一个管"进来之后能干什么"。
+
+      '
+- id: release-bluegreen-canary-gitops
+  group: 发布与回滚
+  title: 蓝绿、金丝雀与 GitOps 的适用场景
+  levels:
+  - L10
+  - L11
+  what: '蓝绿部署两套完整环境，验证通过后把入口切到新环境，异常时切回，切流是秒级的。
+
+    金丝雀把少量流量导向新版本，观察指标后逐步扩大比例。
+
+    GitOps 把期望状态存在 Git 仓库，由控制器持续把集群收敛到 Git 的内容。
+
+    '
+  why: '滚动更新是单一机制，改换版本粒度较粗且新旧版本必然同时接流量。
+
+    蓝绿用双份环境换回滚速度，金丝雀用分比例放量换爆炸半径控制，
+
+    GitOps 用声明式单一事实源换变更可追溯与免凭据下发。三者可以叠加使用。
+
+    '
+  failure_signs:
+  - 蓝绿切流后忘记清理旧环境导致资源翻倍
+  - 金丝雀比例按 Pod 数切分而非流量切分
+  - GitOps 同步机器人权限过大导致越权变更
+  - GitOps 与 Helm 双写造成状态冲突反复覆盖
+  diagnostics:
+  - kubectl get svc -n <ns> 与 kubectl get endpoints <svc>：看切流是否生效
+  - kubectl get pods --show-labels：看金丝雀两侧后端与标签
+  - 同步机器人的事件日志与仓库变更历史：定位 GitOps 冲突
+  interview:
+  - question: 蓝绿、金丝雀、滚动更新分别适合什么场景？GitOps 解决什么问题？
+    answer: '滚动更新适合常规迭代，改换版本粒度较粗且新旧版本同时接流量；
+
+      蓝绿适合大版本切换，用双份环境换取秒级回滚，代价是资源翻倍；
+
+      金丝雀适合高风险变更，用分比例放量把爆炸半径控制住，代价是观测周期长。
+
+      GitOps 把期望状态存进 Git、由控制器持续收敛，解决的是变更可追溯与凭据下发问题，
+
+      不解决发布策略本身的选择。
+
+      '
+- id: obs-prometheus-scrape
+  group: 可观测性
+  title: Prometheus 抓取 Kubernetes 应用指标的标准方式
+  levels:
+  - L11
+  what: '应用侧暴露 /metrics 端点，Prometheus 按固定周期抓取并存储时间序列。
+
+    目标声明有两种：ServiceMonitor 资源按标签选择 Service 并指定端口与路径，
+
+    或在 Pod 上加注解 prometheus.io/scrape、prometheus.io/port、prometheus.io/path。
+
+    '
+  why: '把采集配置与被采集对象解耦，ServiceMonitor 用标签选择 Service，Prometheus Operator 负责生成抓取配置；
+
+    注解方式更轻量，适合快速接入但缺少多目标管理能力。
+
+    采集与存储分离，是因为指标数据量大且保留期有限，必须有独立的存储与清理机制。
+
+    '
+  failure_signs:
+  - Prometheus 抓取目标列表里没有该服务
+  - 抓取失败但应用 /metrics 端点正常，原因是 Service 端口名与 ServiceMonitor 的 port 不匹配
+  - Pod IP 每次重启都变导致基于 Pod IP 的抓取配置失效
+  - 抓取间隔过长使告警明显滞后于故障
+  diagnostics:
+  - kubectl exec <pod> -- curl -s localhost:<port>/metrics | head：先确认应用侧正常
+  - kubectl get servicemonitor -A：看 selector 与 endpoints 的 port 是否与 Service 对齐
+  - kubectl get pods --show-labels：确认 Pod 在目标命名空间内
+  interview:
+  - question: Prometheus 怎么采集 Kubernetes 里的应用指标？抓不到怎么排查？
+    answer: '应用暴露 /metrics 端点，Prometheus 按周期抓取。目标声明有 ServiceMonitor
+
+      （标签选择 Service，指定端口名与路径）和 Pod 注解两种方式。
+
+      排查顺序是先在 Pod 内直接访问 /metrics 确认应用侧正常，
+
+      再看 ServiceMonitor 的 selector 是否匹配 Service 标签、
+
+      endpoints 的 port 是否与 Service 端口名一致、Pod 是否在目标命名空间内。
+
+      '
+- id: workload-daemonset-job-cronjob
+  group: 其他工作负载
+  title: DaemonSet、Job 与 CronJob 的语义差异
+  levels:
+  - L08
+  what: 'DaemonSet 保证每个符合条件的节点上运行一个 Pod；Job 创建一个 Pod 完成任务后结束；
+
+    CronJob 按 cron 表达式周期性创建 Job。
+
+    '
+  why: 'DaemonSet 的"每个节点一个"是覆盖语义，与 Deployment 的"总共几个"伸缩语义不同。
+
+    Job 与 CronJob 分开，是因为一次性任务与周期任务的重启策略、完成判定、并发策略都不同，
+
+    混在一个控制器里会让两套语义互相妥协。
+
+    '
+  failure_signs:
+  - DaemonSet 在部分节点缺失，因为控制面节点有 NoSchedule 污点而 DaemonSet 默认不调度过去
+  - Job 一直不完成，因为完成判定条件写错或任务在等待外部输入
+  - CronJob 调度表达式写错导致不触发
+  - Job 并发策略不当导致同一批数据被多个 Job 同时处理
+  diagnostics:
+  - kubectl get daemonset -n <ns>：DESIRED 与 CURRENT 之差就是缺失的节点数
+  - kubectl get jobs -n <ns>：COMPLETIONS 与 DESIRED 对比看是否卡住
+  - kubectl get cronjob -n <ns>：SCHEDULE 与 LAST SCHEDULE 判断表达式与触发情况
+  - '覆盖全节点需同时加 tolerations [{operator: Exists}] 与 hostNetwork true'
+  interview:
+  - question: DaemonSet 和 Deployment 有什么区别？Job 一直不完成怎么查？
+    answer: 'Deployment 管总副本数并支持伸缩，DaemonSet 保证每个符合条件的节点上有一个 Pod，
+
+      用于必须全节点覆盖的 agent 部署，且默认不会调度到带控制面污点的节点，
+
+      需要加 tolerations 与 hostNetwork。
+
+      Job 卡住时先看 COMPLETIONS 与 DESIRED 的差值，再看 Pod 的状态与日志，
+
+      确认是完成判定条件写错、任务在等待外部输入，还是镜像与依赖问题。
+
+      '
+- id: workload-fieldref
+  group: 其他工作负载
+  title: fieldRef 注入 Pod 自身信息
+  levels:
+  - L13
+  what: 'fieldRef 允许把 Pod 自身的元信息以环境变量注入容器。可用路径包括 metadata.name、
+
+    metadata.namespace、metadata.uid、metadata.labels[''key'']、metadata.annotations[''key'']、
+
+    spec.nodeName、status.hostIP、status.podIP、status.podIPs。
+
+    '
+  why: '容器启动时需要知道自己是谁、自己在哪个命名空间、在哪个节点、IP 是多少。
+
+    这些信息在 Pod 编排完成前并不存在，只有 Pod 创建后由 kubelet 注入。
+
+    这个机制是 StatefulSet 实现"知道自己是谁"的基础——MySQL 集群靠它判断自己是主库还是从库。
+
+    '
+  failure_signs:
+  - 应用不知道自己是主还是从而写出重复数据
+  - 日志里没有 Pod 名导致多副本日志无法区分
+  - 想读自定义标签却写错 key 路径导致变量为空
+  diagnostics:
+  - kubectl exec <pod> -- env：变量为空说明 fieldPath 写错或对应字段为空
+  - kubectl get pod <pod> -o jsonpath='{.metadata.labels}'：与 describe 的 Labels 行比对
+  interview:
+  - question: 怎么让容器知道自己运行的 Pod 名字和节点？
+    answer: '用 valueFrom.fieldRef.fieldPath 注入，可用的路径包括 metadata.name、metadata.namespace、
+
+      metadata.uid、metadata.labels[''key'']、metadata.annotations[''key'']、spec.nodeName、
+
+      status.hostIP、status.podIP、status.podIPs。
+
+      这个机制是 StatefulSet 实现"知道自己是谁"的基础，MySQL 集群靠它判断自己该是主库还是从库。
+
+      '
+- id: troubleshoot-layered-method
+  group: 排障方法论
+  title: 从现象到分层定位的排障路径
+  levels:
+  - L03
+  - L11
+  - L12
+  what: '排障按五层自上而下：第 0 层用户视角（通吗、返回什么），
+
+    第 1 层 Service（端点非空吗、selector 对吗），第 2 层 Pod 状态（Running/Ready/Pending/CrashLoop），
+
+    第 3 层容器内（进程在吗、监听端口吗），第 4 层节点（资源够吗、网络通吗、磁盘满吗），
+
+    第 5 层控制面（调度器/kubelet/apiserver 有异常吗）。
+
+    '
+  why: '自上而下的价值在于每一层都能证伪下层的假设：第 0 层不通可能只是 Service 没端点，
+
+    第 1 层端点正常但不通才轮到网络，第 2 层状态不对就不用往下看容器内部。
+
+    跳过层次直接进容器 exec，等于在错误的空间里找答案。
+
+    排障能力的分水岭不在命令熟练度，而在能不能几步之内定位到正确的层。
+
+    '
+  failure_signs:
+  - 一上来就 kubectl get pods 然后逐个 exec 试命令
+  - 在容器里找不到问题后回头怀疑网络
+  - 把 DNS 问题当网络问题查
+  - 把节点磁盘满当成应用问题
+  diagnostics:
+  - 每层都有一个明确的通过标志：第 0 层返回成功、第 1 层端点非空、第 2 层 READY 为 1/1、第 3 层进程在监听端口
+  - 哪一层的标志不成立，故障就在那一层或它上面
+  - kubectl get pods -o wide / kubectl get svc / kubectl get endpoints 作为前三层的检查
+  interview:
+  - question: 拿到一个'服务不通'的工单，你的排查顺序是什么？
+    answer: '按五层自上而下。用户视角确认现象是超时还是拒绝；
+
+      Service 层看端点是否非空、selector 是否匹配；
+
+      Pod 层看状态是 Pending、CrashLoop 还是 NotReady；容器层确认进程与端口；
+
+      节点层看资源与网络；最后才看控制面。
+
+      关键是每层都有明确的通过标志，标志不成立的那一层就是故障所在，避免在错误的空间里试命令。
+
+      '
+- id: troubleshoot-state-branching
+  group: 排障方法论
+  title: 按 Pod 状态分支的标准排查流程
+  levels:
+  - L01
+  - L05
+  - L06
+  - L08
+  - L09
+  - L12
+  what: 'Pending 看 Events 段的 FailedScheduling 具体原因；
+
+    CrashLoopBackOff 与 OOMKilled 用 logs --previous 取上次退出的日志，
+
+    再看 describe 的 Last State 的 Reason、Exit Code 与 Limit；
+
+    Running 但 NotReady 看 readiness 探针或容器内健康端点；
+
+    ContainerCreating 卡住看 Events，FailedMount 是存储问题、FailedCreatePodSandBox 是 CNI 或网络问题；
+
+    Service 不通按端点、selector、Pod IP 直连、Service VIP 四步走。
+
+    '
+  why: '不同状态对应完全不同的根因空间，用状态做第一层分流能把搜索空间压缩一个数量级。
+
+    Exit code 的取值把 CrashLoopBackOff 这一大类再拆成内存、探针、应用自身三条互斥路径。
+
+    '
+  failure_signs:
+  - 把 ContainerCreating 当镜像问题查，实际是存储挂载失败
+  - 把 Pending 当应用问题查，实际调度还没发生
+  - NotReady 时去改代码，实际是探针配置问题
+  diagnostics:
+  - kubectl describe pod <pod> -n <ns>：Events 给控制面的失败原因
+  - kubectl logs <pod> -n <ns> --previous：容器自己给出的死因
+  - 两者结合才能定性，只看其中一个容易得出错误结论
+  interview:
+  - question: Pod 有几种常见状态，各自先看什么？
+    answer: 'Pending 先看 Events 的 FailedScheduling 原因；
+
+      CrashLoopBackOff 与 OOMKilled 先看 lastState 的 exit code 与 reason，
+
+      再用 logs --previous 取崩溃前日志；
+
+      Running 但 NotReady 看 readiness 探针与容器内健康端点；
+
+      ContainerCreating 卡住看 Events，FailedMount 是存储、FailedCreatePodSandBox 是 CNI；
+
+      Service 不通从端点与 selector 开始查。
+
+      '
+- id: troubleshoot-exit-code-table
+  group: 排障方法论
+  title: 容器退出码的完整对照
+  levels:
+  - L01
+  - L06
+  - L07
+  what: '0 正常退出（Job 完成）；1 应用通用错误，看日志；2 命令行用法错误，看启动参数；
+
+    126 命令无法执行，看权限与格式；127 命令找不到，看镜像内容与 PATH；
+
+    137 是 SIGKILL（128+9），OOMKilled 或 liveness 失败被强杀；
+
+    139 是 SIGSEGV（128+11），段错误；143 是 SIGTERM（128+15），滚动更新或删除导致的正常终止。
+
+    '
+  why: '退出码把死因从日志文本里独立出来，成为可被脚本判定的信号。
+
+    137 是最高频的故障码，必须区分是 OOM 还是 liveness——
+
+    这两种原因在日志里可能长得一样，但处置方式完全相反。
+
+    '
+  failure_signs:
+  - 把 137 当成应用 bug 去翻代码，实际是内存超限
+  - 把 1 当成环境问题去加资源，实际是应用自身抛异常
+  - 忽略 143 因而错改探针超时
+  diagnostics:
+  - kubectl get pod <pod> -o jsonpath='{.status.containerStatuses[0].lastState.terminated.reason}'
+  - kubectl get pod <pod> -o jsonpath='{.status.containerStatuses[0].lastState.terminated.exitCode}'
+  - reason 与 exit code 必须成对读：OOMKilled 配 137，liveness 与驱逐配 143，应用自身异常配 1
+  interview:
+  - question: 137 为什么最高频？怎么区分它是 OOM 还是探针？
+    answer: '137 是 128+9 即 SIGKILL，容器内最常见原因是触及内存 cgroup 上限被 OOM killer 杀掉，
+
+      其次是 liveness 探针失败被 kubelet 强杀。
+
+      区分方法是读 lastState.terminated.reason：OOMKilled 说明是内存限额，
+
+      Error 说明是别的强杀来源，再结合 Events 里有没有 "Liveness probe failed" 定论。
+
+      '
+- id: troubleshoot-node-conditions
+  group: 排障方法论
+  title: 节点四个 Condition 与 Pod 被驱逐的判读
+  levels:
+  - L08
+  what: 'Ready 为 False 时节点上 Pod 在宽限期后被驱逐；MemoryPressure 触发 kubelet 按 QoS 顺序主动驱逐 Pod；
+
+    DiskPressure 通常导致镜像拉取失败与容器写入失败；PIDPressure 表示进程数接近上限。
+
+    '
+  why: '这四个条件是节点健康度与资源压力的标准信号，由 kubelet 持续上报并驱动控制面动作。
+
+    它们让"Pod 莫名消失"这类现象有了确定的解释路径——
+
+    否则这类故障只能靠猜，排查成本极高。
+
+    '
+  failure_signs:
+  - Pod 莫名消失且没有人为操作，根因是 MemoryPressure 触发的驱逐
+  - 节点磁盘满导致新 Pod 拉镜像失败
+  - 节点 NotReady 后 Pod 被批量驱逐
+  diagnostics:
+  - kubectl describe node <node>：Conditions 段每行的 Status 与 Reason
+  - kubectl get events --field-selector reason=Evicted：被驱逐的 Pod 记录在此，驱逐消息写明触发原因
+  - 没有任何 Evicted 事件则更可能是人为删除或节点失联
+  interview:
+  - question: Pod 突然消失了，怎么判断是被驱逐还是被删了？
+    answer: '先用 kubectl get events --field-selector reason=Evicted 找驱逐记录，
+
+      驱逐消息里会写明是哪个 Condition 触发的。
+
+      再 kubectl describe node 看四个 Condition 的 Status 与 Reason：
+
+      MemoryPressure 触发的是按 QoS 顺序的驱逐，DiskPressure 通常伴随镜像拉取失败，
+
+      Ready 为 False 会导致节点上 Pod 在宽限期后被驱逐。
+
+      没有任何 Evicted 事件则更可能是人为删除或节点失联。
+
+      '
+- id: troubleshoot-pattern-lookup
+  group: 排障方法论
+  title: 常见故障模式速查表
+  levels:
+  - L01
+  - L02
+  - L03
+  - L04
+  - L05
+  - L06
+  - L07
+  - L08
+  - L09
+  - L10
+  - L11
+  - L12
+  what: '现象到最可能原因与第一条命令的对照表：
+
+    Pending 查 Events；CrashLoopBackOff 用 logs --previous；OOMKilled 看 Last State；
+
+    ImagePullBackOff 看 Events；Running 但 NotReady 看 Readiness；
+
+    Service 无 Endpoints 查 endpointslice；节点 NotReady 查 node；
+
+    Pod 突然消失查 Evicted 事件；访问超时但 Pod 正常则对比 Pod IP 与 Service IP；
+
+    部署成功但没生效则查 current-context。
+
+    '
+  why: '排障失败最常见的原因不是不会查，而是不知道该先查哪条命令。
+
+    这张表把"现象到第一条命令"这一步变成肌肉记忆，
+
+    把有限的注意力留给真正的推理环节，而不是花在选命令上。
+
+    '
+  failure_signs:
+  - 最后一行是最贵的错误：把资源部署到了错误的集群或命名空间，排查半天发现东西根本没在查的那个地方
+  - 在没有判据的情况下逐条试命令，时间耗尽仍未定位
+  diagnostics:
+  - kubectl config current-context：应该是每次操作前的肌肉记忆
+  - 先用速查表定第一条命令，再用对应知识点的判据做定性
+  - 每一步都要写下判据，判据不成立才进入下一层
+  interview:
+  - question: Service 无 Endpoints 和 Pod 一直 Pending，第一条命令分别是什么？
+    answer: 'Service 无 Endpoints 先 kubectl get endpointslice 看后端列表，
+
+      为空则去比对 Service 的 selector 与 Pod 的 labels，或看 Pod 是否 Ready；
+
+      Pod 一直 Pending 先 kubectl describe pod 看 Events 里的 FailedScheduling 原因，
+
+      再按资源不足、污点未容忍、亲和性不匹配、PVC 未绑定逐项排除。
+
+      另外要强调任何操作前先确认 current-context，避免排查错集群。
+
+      '
+- id: lifecycle-image-pull
+  group: 生命周期与状态
+  title: ImagePullBackOff 与镜像拉取流程
+  levels:
+  - L10
+  what: '容器启动的第一步是拉取镜像。kubelet 先看本地缓存，没有就去镜像仓库拉；
+
+    拉取失败后按指数退避重试，Pod 的 waiting.reason 依次是 ErrImagePull 与 ImagePullBackOff。
+
+    失败原因分几类：镜像名或 tag 写错、仓库不存在、私有仓库认证缺失、网络不通、仓库限流。
+
+    '
+  why: '这类故障的特点是"容器一次都没起来"，所以症状与 CrashLoopBackOff 完全不同——
+
+    后者是容器起来后又退出。判断依据是 reason 与事件：ErrImagePull 与 ImagePullBackOff
+
+    指向镜像，FailedMount 指向卷，FailedScheduling 指向调度。
+
+    需要特别记住的是：在 ImagePullBackoff 这个故障类型里，**换镜像就是正解**，
+
+    回滚不是弯路——因为拉不到镜像时唯一能做的就是换成一个能拉到的镜像。
+
+    '
+  failure_signs:
+  - Pod 卡在 ContainerCreating 或 ErrImagePull，RESTARTS 为 0
+  - describe pod 的 Events 里有 Failed to pull image 或 pull access denied
+  - 事件消息写明是哪个镜像、哪个仓库、什么原因失败
+  diagnostics:
+  - kubectl describe pod <pod> -n ecommerce-prod：看 Events 段的 Failed to pull image 消息，镜像名与失败原因都在里面
+  - kubectl get pod -n ecommerce-prod -o jsonpath='{.items[*].status.containerStatuses[*].state.waiting.reason}'：区分
+    ErrImagePull 与 ImagePullBackOff
+  - kubectl get secret -n ecommerce-prod：确认 imagePullSecret 存在且被 Pod 引用
+  - 私有仓库场景核对 secret 的类型是否为 docker-registry、registry 地址是否匹配
+  interview:
+  - question: Pod 一直 ImagePullBackOff 怎么排查？回滚算不算正确的处理方式？
+    answer: '先用 describe pod 看 Events 段的 Failed to pull image 消息，镜像名、仓库、失败原因都在里面。
+
+      常见原因是 tag 写错、仓库地址错、私有仓库的 imagePullSecret 缺失或类型不对、网络不通。
+
+      要注意回滚的语义：在镜像拉取失败这个场景里，换镜像就是唯一的解法，
+
+      回滚到上一个能跑的版本是标准的止血手段，不算掩盖问题。
+
+      但要讲清楚回滚修不了什么：它只改镜像与代码，不改配置、不改数据，
+
+      配置缺失或数据被写坏的故障回滚没有帮助。
+
+      '
+- id: release-rollback-boundary
+  group: 发布与回滚
+  title: 回滚能修什么、不能修什么
+  levels:
+  - L10
+  - L11
+  what: '回滚是把 Deployment 恢复到上一个 revision，有两条路径：改镜像的 set image，
+
+    或改模板的 rollout undo。它改变的只有 Deployment 的 spec.template 也就是代码与镜像版本。
+
+    '
+  why: '回滚的边界由"声明式系统里一个对象包含什么"决定。Deployment 模板里包含镜像、
+
+    环境变量引用、资源配置、探针配置，但不包含 ConfigMap 与 Secret 对象本身，
+
+    更不包含已经写入数据库的数据。
+
+    所以三类故障的回滚效果完全不同：镜像问题回滚立刻见效；配置问题回滚无效，
+
+    因为缺的还是那个 ConfigMap；数据问题回滚甚至更糟，因为新版本写坏的数据还在。
+
+    另一层边界是回滚的代价：它是一次变更，同样触发滚动更新与副本重建，
+
+    在故障未定位时用它只是止血，不是修好。
+
+    '
+  failure_signs:
+  - 回滚后故障现象完全没变，说明根因不在镜像上
+  - 回滚到上一个版本后 Pod 仍然 CrashLoopBackOff
+  - 回滚掩盖了问题但没有解决，下次同样的变更会再次触发
+  diagnostics:
+  - kubectl rollout history deployment <dep> -n ecommerce-prod：看有哪些 revision 可选
+  - kubectl rollout status deployment <dep> -n ecommerce-prod：确认当前 revision 与就绪情况
+  - kubectl get deployment <dep> -n ecommerce-prod -o yaml：比对当前模板与上一 revision 的差异，差异项就是回滚会改的东西
+  - 如果模板没变而现象不变，根因就不在模板里
+  interview:
+  - question: 回滚能解决哪些问题、解决不了哪些问题？
+    answer: '回滚只改变 Deployment 的 spec.template，也就是镜像与代码版本。
+
+      它能解决镜像问题（版本本身有 bug、镜像推错了）与模板配置问题（探针参数写错、资源限制设错）。
+
+      它解决不了配置对象缺失（缺的是 ConfigMap 本身，回滚后模板引用的还是同一个不存在的名字），
+
+      也解决不了数据问题（已经写进数据库的坏数据不在模板里）。
+
+      另外要讲代价：回滚是一次变更，同样触发滚动更新与副本重建，
+
+      在根因未定位时它只是止血手段而不是修好，正确的顺序是先止血再定位再根治。
+
+      '
+
+- id: coord-lease-timeouts
+  group: "分布式协调"
+  title: "租约的三个时间参数与脑裂窗口"
+  levels:
+  - L13
+  what: |
+    leader election 基于 Lease 对象的租约实现。候选者竞争同一个 Lease，获胜者写入
+    holderIdentity 与 renewTime，并必须定期续期。三个时间参数决定租约的行为：
+    leaseDurationSeconds（一次续期覆盖多久）、renewDeadlineSeconds（超过多久必须放弃）、
+    retryPeriodSeconds（每隔多久续期一次）。三者必须满足
+    renewDeadlineSeconds < leaseDurationSeconds 且 retryPeriodSeconds < renewDeadlineSeconds。
+  why: |
+    方向不能反的原因是：leader 必须在租约真正过期之前就放弃。等到过期才放弃的话，
+    在新 leader 认为"旧租约已过期可以接管"与旧 leader 认为"我还能继续干"之间，
+    存在一段两者都认为自己有效的重叠区。这段重叠区就是脑裂窗口——
+    它不是缺陷，而是分布式系统里没有全局时钟、也没有原子操作能同时检查
+    "租约是否过期"和"写入我的身份"时必然要付的代价。用时间戳近似，换来的是可用性。
+  failure_signs:
+    - "多个实例同时打印 acquired leadership 并消费同一批订单"
+    - "Lease 的 renewTime 停滞在过去，Lease State 显示 expired"
+    - "集群层完全健康：Pod 全 Running、READY 1/1、事件流干净、端点正常"
+  diagnostics:
+    - "kubectl get leases -n <ns>：看 HOLDER 与 AGE，AGE 列带 expired 就是租约已失效"
+    - "kubectl describe lease <name> -n <ns>：看 Holder Identity、Lease Duration、Renew Time 与 Lease State 四项"
+    - "kubectl logs <pod> -n <ns>：数一下有几个实例打印了 acquired leadership，设计上只该有一个"
+  interview:
+    - question: "leader election 的三个时间参数分别是什么？必须满足什么关系？为什么？"
+      answer: |
+        leaseDurationSeconds 是租约时长，renewDeadlineSeconds 是续期截止，retryPeriodSeconds 是续期间隔。
+        必须满足 renewDeadlineSeconds < leaseDurationSeconds 且 retryPeriodSeconds < renewDeadlineSeconds。
+        原因是 leader 必须在租约真正过期之前就放弃——否则在新 leader 认为可以接管与旧 leader
+        认为还能继续干之间，会出现一段两者都认为自己有效的重叠区，也就是脑裂窗口。
+        这是分布式系统没有全局时钟、无法原子地检查过期并写入身份所必然要付的代价。
+
+- id: coord-idempotency-backstop
+  group: "分布式协调"
+  title: "幂等设计是正确性的兜底"
+  levels:
+  - L13
+  what: |
+    幂等设计指同一个操作执行一次与执行多次的结果相同。实现方式通常是业务唯一键
+    （订单号、消息 ID）加数据库唯一约束，或者用幂等表记录已处理的操作 ID。
+  why: |
+    leader election 提供的是效率而不是正确性保证。理由有三条：
+    租约机制本身有脑裂窗口；leader 切换时旧 leader 可能还在处理完手上的工作；
+    进程崩溃与重启之间也可能出现短暂重叠。
+    所以把系统的正确性完全押在 leader election 上，等于把可用性赌注押在
+    分布式协调的一个近似机制上。幂等设计是最后一道防线，
+    它让"重复执行"这件事在业务层无害，从而不依赖协调层不出错。
+  failure_signs:
+    - "同一批数据被多个实例各处理一次，业务出现重复副作用"
+    - "协调机制看起来正常，但偶尔仍有重复写入"
+    - "重试逻辑被当作“重复处理就重试”的证据，实际是幂等缺失"
+  diagnostics:
+    - "查业务唯一约束是否覆盖了这个副作用的标识"
+    - "查消费位点与副作用写入是否在同一事务里"
+    - "对比实例日志里的批次号：批次号相同说明处理的是同一批数据"
+  interview:
+    - question: "leader election 能不能保证业务不重复？还需要什么？"
+      answer: |
+        不能。leader election 提供的是效率而不是正确性保证：租约机制本身有脑裂窗口，
+        leader 切换时旧 leader 可能还在处理完手上的工作，进程崩溃与重启之间也可能出现短暂重叠。
+        正确性必须靠幂等设计兜底——用订单号这类业务唯一键加数据库唯一约束，
+        让重复执行在业务层无害。生产系统里两样都要有：
+        leader election 减少冲突，幂等设计保证即使冲突发生也不会出错。
+
+- id: net-port-mismatch
+  group: "网络与 DNS"
+  title: "Service 端口与容器监听端口的错配"
+  levels:
+  - L12
+  what: |
+    Service 的 port 是对外暴露的端口，targetPort 是转发到后端容器的端口，
+    容器实际监听的端口写在 containerPort 与应用的监听配置里。
+    三者对不上时，流量会被转到一个没有进程监听的端口上，连接被直接拒绝。
+  why: |
+    这一类故障危险在于它把探针也一起骗过了：健康检查通常直连容器端口，
+    不经过 Service 的端口映射，所以探针全部通过、Pod 全部 READY 1/1，
+    而外部流量一个都进不来。
+    判据是 describe service 的 targetPort 与 describe deployment 的 containerPort
+    这两个数字对不上——它们是两个不同对象上的字段，必须并排比对才能发现。
+  failure_signs:
+    - "Pod 全部 Running 且 READY 1/1，但所有请求返回 connection refused"
+    - "Endpoints 里有地址，但访问不通"
+    - "describe service 的 targetPort 与 describe deployment 的 containerPort 不一致"
+  diagnostics:
+    - "kubectl describe service <svc> -n <ns>：读 targetPort"
+    - "kubectl describe deployment <dep> -n <ns>：读 containerPort"
+    - "两个数字并排比对，这是唯一的判据"
+    - "kubectl get endpoints <svc> -n <ns>：端点里的端口号也要看，端点会显示映射后的端口"
+  interview:
+    - question: "Service 有 ClusterIP、Endpoints 也有地址、Pod 全是 Ready，为什么请求还是 connection refused？"
+      answer: |
+        典型原因是 Service 的 targetPort 与容器实际监听的端口对不上。
+        流量被 DNAT 到一个没有进程监听的端口上，内核直接拒绝连接。
+        危险之处在于探针也一起被骗过了——健康检查直连容器端口，不经过 Service 的端口映射，
+        所以探针全部通过、Pod 全部 Ready，而外部流量一个都进不来。
+        判据是把 describe service 的 targetPort 和 describe deployment 的 containerPort
+        这两个数字并排比对，它们分属两个对象，不比对看不出来。

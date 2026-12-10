@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: payment-service-config
+  namespace: ecommerce-prod
+  labels:
+    app: payment-service
+data:
+  payment-gateway-url: "https://pay-gateway.internal"
+  application.properties: |
+    server.port=8080
+    spring.profiles.active=prod
+    # 应用真实的存活检查接口。
+    # 注意：故障不是这里少了什么，而是 livenessProbe 的 path 指向了 /healthz，
+    # 与这个应用实际提供的 /actuator/health/liveness 不一致。
+    management.endpoints.web.exposure.include: health,info

@@ -1,0 +1,71 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: order-service
+  namespace: ecommerce-prod
+  labels:
+    app: order-service
+    version: v3.2.0
+    component: order
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app: order-service
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: order-service
+        version: v3.2.0
+        component: order
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: order-service
+          image: registry.internal.ecommerce-prod/order-service:v3.2.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: SPRING_PROFILES_ACTIVE
+              value: "prod"
+            - name: ORDER_DB_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: order-service-config
+                  key: order-db-url
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          volumeMounts:
+            - name: order-config
+              mountPath: /etc/order
+              readOnly: true
+      volumes:
+        - name: order-config
+          configMap:
+            # 故障点：这个 ConfigMap 在集群里不存在。
+            # kubelet 在挂载卷之前会先确认 ConfigMap 存在，
+            # 找不到就卡在 MountVolume.SetUp failed，容器永远创建不出来。
+            # 注意这与"env 引用了缺失的 ConfigMap"是两种不同表现：
+            # env 方式是容器能起来但拿不到值，volume 方式是容器根本起不来。
+            name: order-service-config

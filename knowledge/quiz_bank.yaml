@@ -1,0 +1,196 @@
+# 选择题题库
+#
+# 出题原则：题目考的是"判据"，不是"术语"。每道题的干扰项都对应一个真实的误判方向，
+# 与关卡里的红鲱鱼同源。答错不是记不住，而是诊断思路里的某个分支没排除掉。
+
+questions:
+  - id: Q01
+    topic: "lifecycle-crashloopbackoff"
+    question: "一个 Pod 处于 CrashLoopBackOff，describe 显示 status.lastState.terminated.exitCode 为 1。最直接的结论是什么？"
+    options:
+      - "容器被 kubelet 因内存超限杀死，需要调大 limits.memory"
+      - "容器内进程自身以状态码 1 退出，属于应用启动或运行失败"
+      - "镜像拉取失败，需要核对 registry 中的 tag"
+      - "存活探针超时，需要调大 initialDelaySeconds"
+    answer: B
+    explanation: |
+      exit code 1 是应用进程主动以失败状态码退出，这是应用自身的问题。
+      调大内存 limit 只能在 exit code 为 137（SIGKILL）时才需要考虑；
+      探针导致的终止是 SIGTERM，exit code 为 143；
+      镜像拉取失败根本到不了 CrashLoopBackOff——那会停在 ImagePullBackOff 并带 ErrImagePull 事件。
+    interview_note: "这个 exit code 判读是排障分诊的第一道闸门，能在 30 秒内砍掉大部分假设。"
+
+  - id: Q02
+    topic: "net-service-endpoints"
+    question: "kubectl get svc 显示 checkout-service 有 ClusterIP，DNS 也能解析，但所有请求返回 connection refused。应该先查什么？"
+    options:
+      - "Service 的 type 是否为 NodePort"
+      - "该 Service 的 Endpoints 是否为空"
+      - "Pod 的 CPU limit 是否设置过低"
+      - "集群 CoreDNS 的内存占用"
+    answer: B
+    explanation: |
+      Service 只提供稳定的虚拟 IP 与转发规则的存在性，不持有后端。
+      Endpoints 为空时 kube-proxy 没有规则可写，连接被直接拒绝，这是"Service 存在但没有后端"的典型表现。
+      端点为空通常是 selector 与 Pod 标签不匹配，或者所有 Pod 都没通过就绪探针。
+    interview_note: "Service 有 IP 只证明转发规则存在，不证明有规则可写——这是 Service/Endpoints 解耦的代价。"
+
+  - id: Q03
+    topic: "sched-resource-requests"
+    question: "节点 dashboard 显示 memory 91% usage，Pod 状态是 OOMKilled。这两件事的关系是什么？"
+    options:
+      - "是同一件事，节点内存不足导致了容器被杀"
+      - "无关，OOMKilled 指的是容器进程触到了自身 limits.memory 被 cgroup 杀掉"
+      - "有关但方向相反，是容器限制了节点内存使用"
+      - "无法判断，需要先看节点是否 Ready"
+    answer: B
+    explanation: |
+      OOMKilled 的判据是容器的 cgroup 限额，与节点整体水位是两件事。
+      节点水位 91% 包含了系统进程和其他 Pod，不构成容器的限额。
+      容器触顶时内核在容器 cgroup 内直接 SIGKILL 该进程，节点层面看不到 memory pressure 事件。
+      真正的节点内存不足表现为 Pending + FailedScheduling，或节点 memory pressure 触发驱逐。
+    interview_note: "这个混淆是排障里最常见的无效耗时来源，判据是 describe pod 里的 reason 字段。"
+
+  - id: Q04
+    topic: "cfg-env-vs-volume"
+    question: "改了 ConfigMap 的内容，应用行为没有任何变化。修改 ConfigMap 后 env 注入和 volume 挂载两种方式的生效时机分别是什么？"
+    options:
+      - "两者都立即生效，kubelet 会主动通知容器"
+      - "env 在容器创建时一次性注入必须重建 Pod；volume 挂载会由 kubelet 同步但有延迟"
+      - "env 立即生效，volume 挂载必须重建 Pod"
+      - "两者都必须重建 Pod 才会生效"
+    answer: B
+    explanation: |
+      环境变量在容器创建时被注入进程环境，之后不会变化，所以必须重建 Pod（改 Deployment 模板触发滚动更新）；
+      volume 挂载由 kubelet 周期性同步到容器内文件，ConfigMap 更新后文件内容会跟着变，但存在同步延迟，
+      而且应用自身可能需要实现文件热加载才会真正生效。
+    interview_note: "选型规则：启动期一次性读取的参数用 env，需要热更新的用 volume 挂载。"
+
+  - id: Q05
+    topic: "probe-liveness-readiness"
+    question: "payment-service 在流量高峰后开始周期性重启。restartCount 增长且 lastState.terminated.exitCode 为 143。这说明什么？"
+    options:
+      - "容器内存超限被 OOMKilled"
+      - "存活探针失败，kubelet 发了 SIGTERM 终止容器"
+      - "节点磁盘写满导致进程崩溃"
+      - "Deployment 滚动更新正在进行"
+    answer: B
+    explanation: |
+      143 = 128 + 15，对应 SIGTERM。kubelet 在 liveness 探针连续失败时对容器发 SIGTERM，
+      容器随后被重启，因此表现为周期性重启。
+      内存超限是 137（SIGKILL）；滚动更新导致的驱逐同样是 SIGTERM，
+      但滚动更新是持续过程而不是周期性重启，且能通过 rollout status 观察到。
+      根因通常是 liveness 探针阈值配得太严，流量高峰时响应变慢就触发误杀。
+    interview_note: "正确做法是让 readiness 失败摘流量，而不是让 liveness 失败杀进程。"
+
+  - id: Q06
+    topic: "sched-pending-quota"
+    question: "Pod 长时间 Pending，Events 里只有一条 'Insufficient cpu'，但集群里明显还有空闲节点。最需要额外确认什么？"
+    options:
+      - "镜像是否拉取成功"
+      - "命名空间的 ResourceQuota 用量"
+      - "Pod 是否配置了 liveness 探针"
+      - "Service 是否存在"
+    answer: B
+    explanation: |
+      命名空间 ResourceQuota 是独立的准入控制对象，它的用量统计通常不出现在 Pod 的 Events 里，
+      需要 kubectl describe quota 单独确认。
+      配额是命名空间级上限，加节点不会改变它——这是"扩节点无效"的典型场景。
+      镜像拉取、探针、Service 都发生在调度成功之后，与 Pending 阶段无关。
+    interview_note: "Pending 说明调度未成功，容器从未启动，去查容器日志是错误的时间点。"
+
+  - id: Q07
+    topic: "scal-hpa-pdb"
+    question: "cluster-autoscaler 触发缩容后节点一直卡在 Terminating，同时集群也不再扩容。此时最可能的原因是？"
+    options:
+      - "PDB 的 minAvailable 设得过高，凑不出可驱逐的 Pod"
+      - "HPA 的 metrics-server 不可用"
+      - "节点的 CNI 插件版本过低"
+      - "Service 的 sessionAffinity 未设置"
+    answer: A
+    explanation: |
+      PDB 约束的是自愿中断。autoscaler 缩容节点属于自愿中断，
+      必须找到足够多可驱逐的 Pod 才能腾空节点，minAvailable 设得过高就会一直凑不齐，
+      节点卡在 Terminating，扩容流程同时被阻塞。
+      HPA 与 metrics-server 的问题会导致副本数不变化，不会让节点卡在 Terminating。
+    interview_note: "顺带记住：节点硬件故障导致的驱逐是非自愿中断，PDB 根本不参与。"
+
+  - id: Q08
+    topic: "coord-leader-election"
+    question: "三个 Kafka 消费者实例同时处理同一批订单，造成重复扣款。最根本的原因是？"
+    options:
+      - "Kafka 的分区数设置过多"
+      - "leader election 的租约续期失败导致出现脑裂窗口，两个实例同时认为自己是 leader"
+      - "消费者的 max.poll.interval.ms 设置过小"
+      - "StatefulSet 的副本数配置过多"
+    answer: B
+    explanation: |
+      重复处理的根因是出现了两个 leader。leader election 依赖 Lease 对象的租约续期，
+      续期失败后其他实例可以接管，但接管方无法确认旧 leader 是否真的已停止，
+      这个窗口内两个实例同时认为自己持有处理权，重复处理直接发生。
+      修复要在选举机制之外加幂等：业务唯一键去重，或用 fence token 让旧 leader 的写入被拒。
+    interview_note: "稳定标识（pod-0/pod-1）不等于协调，StatefulSet 解决的是前者。"
+
+  - id: Q09
+    topic: "obj-deployment-replicaset"
+    question: "用 kubectl set env 给 Deployment 补了一个环境变量，已经运行的 Pod 里该变量仍然没有值。为什么？"
+    options:
+      - "set env 命令有语法错误，实际没有生效"
+      - "环境变量在容器创建时注入，Pod 模板变更会触发新 Pod 创建，旧 Pod 不会被就地修改"
+      - "Deployment 的副本数是 0"
+      - "需要先删除 Endpoints"
+    answer: B
+    explanation: |
+      Deployment 控制的是 Pod 模板，模板变更会产生新的 ReplicaSet revision 并创建新 Pod，
+      旧 Pod 在被删除前不会重新读取模板，也不会重新注入环境变量。
+      所以改 env 必然伴随 Pod 重建，修复后应观察新 Pod 的 READY 列变化，而不是期待原地 Pod 立刻改变。
+    interview_note: "这个行为也解释了为什么 env 方式无法热更新，而 volume 挂载可以。"
+
+  - id: Q10
+    topic: "net-dns-resolution"
+    question: "应用在 Pod 内用短名 order-service 访问服务，重启后偶发连到了错误的服务实例。最可能的原因是？"
+    options:
+      - "CoreDNS 的 Corefile 配置语法错误"
+      - "resolv.conf 的 ndots 与 search 域规则导致短名被拼接后命中另一个命名空间的同名 Service"
+      - "Service 的 ClusterIP 被重新分配"
+      - "应用没有设置连接超时"
+    answer: B
+    explanation: |
+      Pod 的 resolv.conf 带 ndots 与 search 域列表，对点数少于 ndots 的名字会先拼接 search 域逐个尝试。
+      如果其它命名空间恰好存在同名 Service，短名就会被解析到那个对象上，
+      表现就是"重启后好一次又坏"这种间歇性现象。
+      规避办法是使用完整 FQDN，或者把集群内同名服务收敛到统一命名规范。
+    interview_note: "短名的便利在多团队共用集群时会变成故障源，这不是配置问题而是设计取舍问题。"
+
+  - id: Q11
+    topic: "obs-events-logs"
+    question: "排查一个 CrashLoopBackOff 时，kubectl logs 只能看到十几秒的启动日志，业务请求日志一条都没有。这个现象说明什么？"
+    options:
+      - "日志采集组件（sidecar）有问题"
+      - "容器在启动阶段就退出了，从未进入能处理请求的状态"
+      - "日志被日志采集组件过滤了"
+      - "需要把日志级别调到 DEBUG"
+    answer: B
+    explanation: |
+      服务在启动阶段失败（典型是必需配置缺失导致抛异常并以非零码退出），
+      根本走不到能接请求的那一步，所以业务请求日志自然为空。
+      这是一条重要的分诊线索：没有业务日志 + 有启动日志 = 启动期失败，应该去看启动序列依赖了什么。
+      真正的日志丢失问题通常表现为有业务日志但中间有断档，或日志采集组件自身异常。
+    interview_note: "这条线索把排查范围从'运行时'直接收敛到'启动期配置'。"
+
+  - id: Q12
+    topic: "release-rollout"
+    question: "滚动更新期间坏版本实际接到的流量比例远超预期的一半。原因是？"
+    options:
+      - "Service 只会把流量平均分给所有 Pod，与版本无关"
+      - "新 Pod 一旦就绪就进入后端列表开始接流量，旧 Pod 要等新副本足够多才下线，比例由 maxSurge 与 maxUnavailable 共同决定"
+      - "Ingress 路由规则配置错误"
+      - "客户端缓存了旧的响应"
+    answer: B
+    explanation: |
+      "坏版本只影响一半流量"这个直觉在 maxSurge 存在时不成立。
+      稳态窗口内的实际比例由 maxSurge（允许超出期望副本数的比例）与
+      maxUnavailable（允许不可用副本数的比例）共同决定。
+      要精确控制灰度比例，常规做法是用两个 Deployment 配合 Service 权重或独立 Ingress 路由，
+      而不是依赖 Deployment 自身的更新参数。
+    interview_note: "另一个边界：回滚恢复代码路径，不恢复已经被新版本写入的错误数据。"

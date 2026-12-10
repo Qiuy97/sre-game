@@ -1,0 +1,274 @@
+id: L05
+title: "订单服务起不来：卷引用的 ConfigMap 不存在，容器连创建的机会都没有"
+act: 2
+difficulty: 3
+concept: "ConfigMap 的两种注入方式（env 与 volume）的失败表现完全不同，volume 方式下容器根本创建不出来"
+concepts:
+  - "volume 挂载 ConfigMap 时，kubelet 必须在容器创建前把卷准备出来，ConfigMap 缺失会卡在 MountVolume.SetUp"
+  - "env 引用缺失的 ConfigMap 与 volume 挂载缺失的 ConfigMap，症状完全不同：前者容器能起来但拿不到值，后者容器起不来"
+  - "Pod 停在 ContainerCreating 且 Restart Count 为 0，说明容器从未启动过，不要往容器日志方向查"
+  - "FailedMount 事件的 Message 里直接写明了缺哪个对象的名字，这是最直接的判据"
+  - "Secret 与 ConfigMap 在挂载机制上完全一致，区别只在敏感数据的保护方式"
+tags:
+  - "configmap"
+  - "secret"
+  - "volume"
+  - "mount"
+  - "act2"
+
+incident:
+  title: "order-service 两个副本卡在 ContainerCreating，下单接口无法创建订单"
+  timeline:
+    - "T+00m  14:22 发布平台执行 order-service 的配置变更，把大促相关配置从配置中心迁移到集群内的 ConfigMap。"
+    - "T+03m  迁移脚本报告完成，但只更新了 Deployment 模板，没有把 ConfigMap 对象本身创建出来。"
+    - "T+05m  新建 Pod 一直没有就绪，Service 端点始终为空。"
+    - "T+08m  值班同学重启 Pod、重新 apply Deployment，均无效果。"
+    - "T+12m  业务方反馈下单接口创建订单超时，订单履约链路中断，转 P1。"
+    - "T+16m  交接给本关玩家，SLA 30 分钟。"
+  impact: >
+    下单接口无法创建订单，订单履约链路整体中断。
+    16 分钟内约 1.1 万次下单请求失败，直接损失订单约 840 单；
+    支付链路已扣款但订单未落库的部分，需要后续按对账文件做冲正。
+    大促前的压测数据也无法采集，因为压测流量同样打不进来。
+  sla_deadline_minutes: 30
+  symptoms:
+    - "kubectl get pods -n ecommerce-prod -l app=order-service 显示两个副本的 STATUS 是 ContainerCreating，READY 为 0/1"
+    - "RESTARTS 列是 0，说明容器从来没有启动过，也没有被重启过"
+    - "kubectl describe pod 显示 State 是 ContainerCreating，Message 是 MountVolume.SetUp failed for volume \"order-config\""
+    - "kubectl get events -n ecommerce-prod 里有 FailedMount 事件，Message 写明 configmap \"order-service-config\" not found"
+    - "kubectl get endpoints order-service -n ecommerce-prod 显示后端为空"
+    - "kubectl logs order-service-7c9d4f6b8-m9z7q -n ecommerce-prod 没有任何输出，容器根本没有运行过"
+    - "kubectl describe deployment order-service 显示 Pod 模板里挂载了名为 order-config 的卷，来源是 configMap order-service-config"
+  red_herrings:
+    - what: "认为是镜像问题，尝试重新拉取镜像并核对 registry 里的 tag。"
+      why_wrong: >
+        镜像拉取失败会留下 ErrImagePull 或 ImagePullBackOff 事件，
+        容器状态也会是 ContainerCreating——单看状态确实像，
+        所以必须去看事件的 Reason 才能区分。
+        当前事件的 Reason 是 FailedMount，Message 直接写了 MountVolume.SetUp failed，
+        说明 kubelet 卡在"准备卷"这一步，根本还没走到拉镜像。
+    - what: "尝试给容器加一个 command 覆盖入口参数，认为是启动命令有问题。"
+      why_wrong: >
+        启动命令要等容器真正创建之后才被执行。
+        当前容器连创建都没发生——kubelet 在创建容器之前必须先把所有卷挂载好，
+        挂载准备失败就直接中止，容器进程从未被创建。
+        改启动命令对这一步没有影响。
+    - what: "怀疑是 ConfigMap 里有某个 key 缺失，而不是整个对象缺失。"
+      why_wrong: >
+        这两种情况的症状是可以区分的。
+        整个 ConfigMap 对象不存在时，kubelet 连挂载都做不了，
+        事件是 FailedMount 加 not found；
+        而 ConfigMap 存在但某个 key 缺失时，挂载能成功，
+        容器能正常启动，只是读那个 key 的地方拿到空值。
+        当前事件明确写的是对象 not found，不是 key not found。
+    - what: "反复 delete pod 让它重建，指望重建时 kubelet 能拉到配置。"
+      why_wrong: >
+        重建只会得到状态完全相同的 Pod。
+        缺失的是集群里的一个对象，不是某个 Pod 上的临时状态，
+        重建多少次都是同一个 MountVolume.SetUp failed。
+        正确动作是让缺失的对象存在起来。
+
+briefing:
+  theory: |
+    先把 ConfigMap 的两种注入方式讲清楚，因为它们的失败表现完全不同，
+    走错方向就会浪费整段排查时间。
+
+    **env / envFrom 方式**：环境变量在容器创建时被注入进程环境。
+    如果引用的 ConfigMap 不存在，kubelet 拿不到值，
+    但它通常不会因此阻止容器启动——容器照样起来，只是那个环境变量是空的。
+    这类故障的表现是"应用起来了但行为不对"，往往要到应用日志里才能看出来。
+
+    **volume 挂载方式**：ConfigMap 的内容被挂载成容器里的文件。
+    关键区别在于**时机**：kubelet 必须在创建容器之前把所有卷准备出来。
+    卷准备的第一步就是确认来源对象存在——ConfigMap 不存在，这一步就失败，
+    kubelet 报 FailedMount 并中止。
+    容器进程从头到尾没有被创建过，所以没有日志、没有重启、没有 IP。
+
+    这就带来了本关最关键的一条判据：
+    **Pod 停在 ContainerCreating 且 Restart Count 为 0，说明容器从未启动过。**
+    这时候去翻容器日志是没有意义的，日志文件根本不存在。
+    该看的是 Events 和 Pod 的 status.message，
+    它们由 kubelet 记录，写的正是卡在哪一步。
+
+    顺着这条因果链往下：
+    kubelet 准备卷 → 检查来源对象是否存在 → 不存在 → 报 FailedMount → 放弃创建容器。
+    Events 的 Message 会直接写出对象名和它期望的类型，
+    格式大致是 MountVolume.SetUp failed for volume "<volume名>" :
+    configmap "<configmap名>" not found。
+    这条消息已经把根因说得很明确了，不需要再猜。
+
+    再说 volume 与 env 的一个常见误解。
+    很多人以为"配置都是从 ConfigMap 来的，缺了就都缺了"，
+    于是在两种症状之间分不清。
+    实际上必须区分两种缺失：
+    **对象缺失**（整个 ConfigMap 不存在）和 **key 缺失**（对象在，但某个 key 没有）。
+    对象缺失时挂载失败，容器起不来，事件是 FailedMount；
+    key 缺失时挂载成功，文件挂上去了，只是那个键是空的，
+    容器能起来，症状要靠应用日志暴露。
+    看事件里写的是 not found 还是别的措辞，就能分清是哪一种。
+
+    修复方式很直接：把缺失的对象创建出来。
+    kubectl apply 一份 ConfigMap 清单即可，
+    命名空间要跟 Pod 一致。
+    需要注意两点：
+    一是 volume 挂载的 ConfigMap 内容更新后，
+    kubelet 会同步到容器里的文件，但有延迟，
+    而 env 方式的环境变量只在容器创建时注入一次，改了必须重建 Pod；
+    二是 ConfigMap 与 Secret 在挂载机制上完全一样，
+    区别只在于 Secret 有额外的访问控制与静态加密，
+    且可以通过 ServiceAccount 挂载，而 ConfigMap 不能。
+    所以"卷引用的对象不存在"这类故障，ConfigMap 和 Secret 的排查路径是同一条。
+
+    最后提醒一个安全侧的常识：Secret 只是 Base64 编码，不是加密，
+    任何能读 Secret 的人都能拿到明文。
+    集群里 RBAC 权限的边界要划到 Secret 级别，
+    不要因为它叫 Secret 就假定它是安全的。
+  mental_model: "Pod 卡在 ContainerCreating 且 Restart Count 为 0 = 容器从未启动，去看 Events 与 status.message，不要翻容器日志。ConfigMap 缺失要分'对象不存在'（挂载失败，容器起不来）与'key 不存在'（挂载成功，值是空的）两种。"
+  tools_intro:
+    - "kubectl get pods -n ecommerce-prod -l app=order-service"
+    - "kubectl describe pod <pod-name> -n ecommerce-prod"
+    - "kubectl get events -n ecommerce-prod"
+    - "kubectl describe deployment order-service -n ecommerce-prod"
+    - "kubectl get configmaps -n ecommerce-prod"
+    - "kubectl get endpoints order-service -n ecommerce-prod"
+  success_criteria:
+    - "定位到容器卡在卷挂载阶段，缺失的是 order-service-config 这个 ConfigMap"
+    - "确认 ConfigMap 对象整体不存在，而不是某个 key 缺失"
+    - "把缺失的 ConfigMap 创建出来，使容器能正常创建并就绪"
+    - "Service 端点重新填充，下单接口恢复"
+    - "在 30 分钟 SLA 内完成以上全部动作"
+
+lab:
+  namespace: "ecommerce-prod"
+  manifests:
+    - path: "lab/manifests/L05/deployment.yaml"
+      purpose: "order-service 的 Deployment。Pod 模板挂载了一个名为 order-config 的卷，来源是 configMap order-service-config，而该 ConfigMap 在集群里不存在。"
+    - path: "lab/manifests/L05/service.yaml"
+      purpose: "order-service 的 ClusterIP Service，selector 为 app=order-service。"
+  injected_faults:
+    - id: "configmap_missing"
+      description: "卷 order-config 引用的 ConfigMap order-service-config 在集群里不存在，kubelet 在创建容器之前准备卷时失败，Pod 卡在 ContainerCreating，容器从未启动。"
+      applied_where: "configmap/order-service-config 不存在"
+      expected_symptom: "两个 Pod 的 STATUS 是 ContainerCreating，READY 为 0/1，RESTARTS 为 0；describe pod 的 State 是 ContainerCreating，Message 是 MountVolume.SetUp failed；Events 里有 FailedMount 且 Message 含 configmap \"order-service-config\" not found；Service 端点为空；容器没有任何日志输出。"
+  initial_state: >
+    ecommerce-prod 命名空间下运行着 order-service 的 Deployment（2 副本）、
+    同名的 ClusterIP Service，以及 checkout-service、payment-service 等其它组件，
+    其它组件一切正常。
+    order-service 的两个 Pod 都停在 ContainerCreating，
+    容器从未启动，Service 端点为空，
+    Events 里有两条 FailedMount 记录。
+    集群里不存在名为 order-service-config 的 ConfigMap。
+    玩家尚未执行任何变更操作。
+fault:
+  type: "configmap_missing"
+  namespace: "ecommerce-prod"
+  target_configmap: "order-service-config"
+  target_deployment: "order-service"
+  target_container: "order-service"
+  description: "卷 order-config 引用的 ConfigMap order-service-config 在集群里不存在，kubelet 在创建容器之前准备卷时失败，Pod 卡在 ContainerCreating，容器从未启动。"
+  expected_symptom: "两个 Pod 的 STATUS 是 ContainerCreating，READY 为 0/1，RESTARTS 为 0；describe pod 的 State 是 ContainerCreating，Message 是 MountVolume.SetUp failed；Events 里有 FailedMount 且 Message 含 configmap \"order-service-config\" not found；Service 端点为空；容器没有任何日志输出。"
+  applied_where: "configmap/order-service-config 不存在"
+
+checks:
+  # ---- 诊断类：断言"故障还在时"能观察到的现象 ----
+  - id: "diag_container_creating"
+    description: "诊断依据：Pod 停在 ContainerCreating，说明容器还没被创建出来"
+    category: "diagnosis"
+    command: "kubectl get pods -n ecommerce-prod -l app=order-service"
+    expect: "contains:ContainerCreating"
+  - id: "diag_never_restarted"
+    description: "诊断依据：RESTARTS 为 0，容器一次都没启动过，排查不该往容器内部走"
+    category: "diagnosis"
+    command: "kubectl get pods -n ecommerce-prod -l app=order-service"
+    expect: "contains:0/1"
+  - id: "diag_failed_mount_event"
+    description: "诊断依据：事件里有 FailedMount，Reason 直接指出是挂载失败"
+    category: "diagnosis"
+    command: "kubectl get events -n ecommerce-prod"
+    expect: "contains:FailedMount"
+  - id: "diag_missing_configmap_name"
+    description: "诊断依据：事件消息里写明了缺哪个对象，是 configmap order-service-config"
+    category: "diagnosis"
+    command: "kubectl get events -n ecommerce-prod"
+    expect: "contains:order-service-config"
+  - id: "diag_configmap_absent"
+    description: "诊断依据：命名空间里确实查不到 order-service-config 这个 ConfigMap"
+    category: "diagnosis"
+    command: "kubectl get configmaps -n ecommerce-prod"
+    expect: "not_contains:order-service-config"
+
+  # ---- 修复类：断言"修好之后"的样子 ----
+  - id: "fix_configmap_exists"
+    description: "缺失的 ConfigMap 已经创建出来"
+    category: "fix"
+    command: "kubectl get configmaps -n ecommerce-prod"
+    expect: "contains:order-service-config"
+  - id: "fix_pod_running"
+    description: "两个副本都进入 Running 状态"
+    category: "fix"
+    command: "kubectl get pods -n ecommerce-prod -l app=order-service"
+    expect: "contains:Running"
+  - id: "fix_pod_ready"
+    description: "两个副本都就绪，READY 列变为 1/1"
+    category: "fix"
+    command: "kubectl get pods -n ecommerce-prod -l app=order-service"
+    expect: "contains:1/1"
+  - id: "fix_endpoints_populated"
+    description: "Service 重新拥有后端端点，下单接口恢复"
+    category: "fix"
+    command: "kubectl get endpoints order-service -n ecommerce-prod"
+    expect: "not_contains:<none>"
+  - id: "fix_no_failed_mount"
+    description: "事件里不再有 FailedMount"
+    category: "fix"
+    command: "kubectl get events -n ecommerce-prod"
+    expect: "not_contains:FailedMount"
+
+solution:
+  fix_command: "kubectl apply -f lab/manifests/L05/configmap.yaml"
+  explanation: >
+    根因是 Pod 模板里卷 order-config 引用的 ConfigMap order-service-config
+    在集群里根本不存在。
+    kubelet 创建容器之前必须先准备卷，第一步就是确认来源对象存在，
+    这步失败就报 MountVolume.SetUp failed 并中止，
+    所以容器进程从未被创建——表现为 STATUS 停在 ContainerCreating、
+    RESTARTS 为 0、没有任何容器日志。
+
+    修复方式是把缺失的 ConfigMap 创建出来。
+    提交之后 kubelet 会在下一次同步时完成挂载，容器随即被创建并进入 Running，
+    Service 端点重新填充，下单接口恢复。
+    注意端点是异步填充的，观察时以 get endpoints 出现地址为准。
+
+    这里要点明一个容易混淆的区分：
+    如果 ConfigMap 对象存在、只是缺了某个 key，
+    挂载是能成功的，容器也会正常启动，
+    症状要靠应用日志暴露，而不是 FailedMount。
+    当前事件明确写的是对象 not found，所以是对象级缺失。
+
+    另外有一个安全侧的事实要记住：
+    Secret 在挂载机制上与 ConfigMap 完全一致，
+    "卷引用的对象不存在"这类故障两者排查路径相同；
+    但 Secret 只是 Base64 编码而非加密，
+    任何能读 Secret 的主体都能拿到明文，
+    所以 RBAC 的边界要划到 Secret 这一级。
+  lesson: >
+    Pod 卡在 ContainerCreating 且 Restart Count 为 0，说明容器从未启动，
+    该看 Events 与 status.message 而不是容器日志。
+    ConfigMap 缺失要分两种：对象不存在则挂载失败、容器起不来，
+    key 不存在则挂载成功、值是空的——前者看 FailedMount 事件即可定性。
+
+hints:
+  - tier: 1
+    text: "先注意 STATUS 列是 ContainerCreating 而不是 CrashLoopBackOff，RESTARTS 是 0。容器一次都没起来过，所以 kubectl logs 不会有任何输出，这条路是走不通的。看 kubectl get events -n ecommerce-prod，事件里的 Reason 会告诉你 kubelet 卡在哪一步。"
+  - tier: 2
+    text: "事件里有一条 FailedMount，Message 写着 MountVolume.SetUp failed for volume ... not found。kubelet 创建容器前要先准备卷，卷的来源对象不存在就中止。确认一下缺的是哪个对象：kubectl get configmaps -n ecommerce-prod，以及 kubectl describe deployment order-service -n ecommerce-prod 里 volumes 段的配置。"
+  - tier: 3
+    text: "缺的是 ConfigMap order-service-config。用 kubectl apply 提交一份补齐它的 ConfigMap 清单（lab/manifests/L05/configmap.yaml），命名空间 ecommerce-prod。key 要和 Deployment 里 configMapKeyRef 引用的 key 对得上（order-db-url），volume 挂载的内容放 data 里。"
+
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"

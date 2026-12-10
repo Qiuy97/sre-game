@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: checkout-service-config
+  namespace: ecommerce-prod
+  labels:
+    app: checkout-service
+data:
+  database-url: "mysql://orderdb.ecommerce-prod.svc.cluster.local:3306/orders?pool_size=20&connectTimeout=3000"
+  payment-gateway-url: "https://pay-gateway.internal.ecommerce-prod:8443"
+  feature-flags.yaml: |
+    checkout:
+      async_order_submit: true
+      retry_policy:
+        max_attempts: 3
+    payment:
+      timeout_ms: 2000

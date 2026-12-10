@@ -1,0 +1,84 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout-service
+  namespace: ecommerce-prod
+  labels:
+    app: checkout-service
+    version: v1.3.0-rc1
+    component: checkout
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app: checkout-service
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: checkout-service
+        version: v1.3.0-rc1
+        component: checkout
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: checkout-service
+          # 故障点：灰度版本的镜像 tag 写错了。
+          #
+          # 发布平台推的是 v1.3.0-rc1，CI 在构建时把它打成了 v1.3.0-rc1-build.7，
+          # 于是这个 tag 在 registry 里根本不存在，kubelet 拉不到镜像，
+          # Pod 停在 ImagePullBackOff。
+          #
+          # 这一关的关键不在镜像本身，而在处置方式的选择：
+          #   rollback（rollout undo）能立刻让 Pod 恢复，但那是"撤销这次发布"，
+          #   不是"完成这次发布"——如果这次发布里还有别的、必要的变更，
+          #   回滚会把它们一起撤掉；而且回滚只恢复代码路径，
+          #   无法恢复被新版本写入的错误数据。
+          #
+          # 正解是把镜像换成 registry 里真实存在的 tag。
+          image: registry.internal.ecommerce-prod/checkout-service:v1.3.0-rc1-build.7
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: PAYMENT_GATEWAY_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: checkout-service-config
+                  key: payment-gateway-url
+            - name: DATABASE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: checkout-service-config
+                  key: database-url
+            - name: JAVA_OPTS
+              value: "-Xms512m -Xmx1024m"
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
