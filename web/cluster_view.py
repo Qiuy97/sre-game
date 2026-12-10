@@ -191,7 +191,16 @@ def event_summary(ns_data: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 def cluster_snapshot(ns: str = cluster_base.NS,
                      cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """集群总览面板的完整数据。"""
+    """集群总览面板的完整数据。
+
+    非 k8s 的关卡（stack: linux / mysql / redis / kafka / jvm / net）
+    没有 Kubernetes 集群，**改用模拟世界**：
+    Linux 主机、数据库实例这些照样要出现在同一张总览表里，
+    否则玩家在"环境总览"面板上什么也看不到。
+    """
+    snapshot = _sim_snapshot()
+    if snapshot is not None:
+        return snapshot
     ns_data = fakek8s.load_namespace(ns)
     if cfg is None:
         meta = fakek8s.load_meta()
@@ -215,6 +224,25 @@ def cluster_snapshot(ns: str = cluster_base.NS,
         "impact": impact,
         "events": events,
     }
+
+
+def _sim_snapshot() -> Optional[Dict[str, Any]]:
+    """模拟世界的环境总览。没有模拟世界就返回 None。
+
+    形状与 k8s 的 cluster_snapshot **完全一致**——
+    前端那套表格渲染代码因此不用分叉。
+    """
+    try:
+        import sim.state
+    except ImportError:  # pragma: no cover - sim 包缺失
+        return None
+    try:
+        world = sim.state.load_world()
+    except Exception:
+        return None
+    if not world or not world.get("hosts") and not world.get("services"):
+        return None
+    return sim.state.snapshot(world)
 
 
 def catalog_list() -> List[Dict[str, Any]]:

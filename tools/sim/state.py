@@ -241,6 +241,15 @@ def snapshot(world: Dict[str, Any]) -> Dict[str, Any]:
         })
 
     unhealthy = [r["name"] for r in rows if r["health"] != "healthy"]
+    catalog = []
+    for name, host in sorted(world.get("hosts", {}).items()):
+        catalog.append({"name": name, "role": host.get("role", ""),
+                        "replicas": 1, "depends": _depends_of(world, name),
+                        "kind": "Host"})
+    for name, svc in sorted(world.get("services", {}).items()):
+        catalog.append({"name": name, "role": svc.get("role", ""),
+                        "replicas": 1, "depends": _depends_of(world, name),
+                        "kind": str(svc.get("kind") or "Service")})
     return {
         "namespace": world.get("stack", ""),
         "services": rows,
@@ -260,7 +269,7 @@ def snapshot(world: Dict[str, Any]) -> Dict[str, Any]:
             "indirect_impact": [],
         },
         "events": [],
-        "catalog": [],
+        "catalog": catalog,
     }
 
 

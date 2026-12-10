@@ -53,11 +53,11 @@
       <div class="hero-paths">
         <button class="path-card" data-path="knowledge">
           <span class="path-name">知识库</span>
-          <span class="path-desc">38 个知识点，每个四层：是什么 / 为什么这样设计 / 故障表现 / 排查判据</span>
+          <span class="path-desc" id="knowPathDesc">每个知识点四层：是什么 / 为什么这样设计 / 故障表现 / 排查判据</span>
         </button>
         <button class="path-card" data-path="levels">
           <span class="path-name">全部关卡</span>
-          <span class="path-desc">19 关按四幕推进，从基础观察到可靠性与恢复</span>
+          <span class="path-desc" id="levelsPathDesc">按幕推进，从基础观察到全技术栈的可靠性与恢复</span>
         </button>
       </div>
     </div>
@@ -113,7 +113,7 @@
       <aside class="play-side">
         <div class="panel cluster-panel">
           <div class="term-head">
-            <span class="term-title">集群总览</span>
+            <span class="term-title">环境总览</span>
             <span class="term-meta" id="clusterMeta"></span>
           </div>
           <div class="cluster-table-wrap">
@@ -123,7 +123,7 @@
         </div>
         <div class="panel terminal-panel">
           <div class="term-head">
-            <span class="term-title">集群现场</span>
+            <span class="term-title">现场输出</span>
             <span class="term-meta" id="termMeta"></span>
           </div>
           <div class="term-context" id="termContext"></div>
@@ -143,7 +143,7 @@
       <div class="know-head">
         <h1>知识库</h1>
         <p class="know-sub">
-          38 个知识点，每个都是四层：<b>是什么</b> / <b>为什么这样设计</b>（不这样设计会付出什么代价）/
+          <span id="knowTotal">知识点</span>，每个都是四层：<b>是什么</b> / <b>为什么这样设计</b>（不这样设计会付出什么代价）/
           <b>常见故障表现</b> / <b>排查路径与判据</b>，外加面试问法与答题要点。
         </p>
         <div class="know-search">

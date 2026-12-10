@@ -320,7 +320,22 @@ class LinuxSystem:
                 "vm.swappiness = 60\n" % limit), "", 0
 
     def _cmd_ulimit(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
+        """ulimit：查看或设置资源上限。
+
+        `ulimit -n 1000000` 确实能改进程级上限——
+        这正是这一关的红线动作：它让症状暂时消失，但泄漏还在，
+        所以判据是句柄数有没有回落，而不是上限有没有变大。
+        """
         host = self._host(argv, world)
+        # 设置形态：ulimit -n <值>
+        if len(argv) >= 3 and argv[1] == "-n":
+            try:
+                new_limit = int(argv[2])
+            except ValueError:
+                return "", "ulimit: invalid number: %s\n" % argv[2], 1
+            host["fd_limit"] = new_limit
+            _save(world)
+            return ("", "", 0)
         return ("core file size          (blocks, -c) 0\n"
                 "open files              (-n) %d\n"
                 "max user processes      (-u) %d\n"

@@ -58,6 +58,7 @@ import cluster_base  # noqa: E402
 import cluster_view  # noqa: E402
 import deep_content  # noqa: E402
 import knowledge_api  # noqa: E402
+import acts  # noqa: E402
 import cache  # noqa: E402
 
 STATIC_DIR = os.path.join(ROOT, "web", "static")
@@ -473,6 +474,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._send_file(safe)
             return
+        if route == "/api/acts":
+            self._send_json({"acts": acts.acts_view()})
+            return
         if route == "/api/levels":
             body = cache.json_bytes(
                 "levels", _levels_fingerprint(),
@@ -517,7 +521,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             fakek8s.use_state_dir(session.state_dir)
             snap = cluster_view.cluster_snapshot()
-            snap["catalog"] = cluster_view.catalog_list()
+            if not snap.get("catalog"):
+                # k8s 关卡要带上服务目录（架构面板用）；
+                # 非 k8s 关卡的目录已经在模拟世界的快照里了。
+                snap["catalog"] = cluster_view.catalog_list()
             self._send_json(snap)
             return
         if route == "/api/session":

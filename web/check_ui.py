@@ -110,10 +110,18 @@ def main() -> int:
             n_levels = len(_json.loads(_r.read().decode())["levels"])
     except Exception:
         n_levels = 13
+    # 幕的数量由服务端给，不写死——扩展到十幕之后写死就会误报。
+    try:
+        with _u.urlopen(BASE + "api/acts", timeout=20) as _r:
+            n_acts = len(_json.loads(_r.read().decode())["acts"])
+    except Exception:
+        n_acts = 4
     n_cards = len(re.findall(r'class="level-card"', html))
     check(n_cards == n_levels,
           "%d 张关卡卡片与服务端一致" % n_levels, "实际 %d" % n_cards)
-    check(len(re.findall(r'class="act-title"', html)) == 4, "四幕分组")
+    check(len(re.findall(r'class="act-title"', html)) == n_acts,
+          "%d 幕分组" % n_acts,
+          "实际 %d" % len(re.findall(r'class="act-title"', html)))
     check(visible(html, "list"), "列表页可见")
 
     # ---- 原理页 ----

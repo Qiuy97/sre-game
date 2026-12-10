@@ -13,10 +13,12 @@
 const state = {
   screen: 'list',
   levels: [],
+  acts: [],         // 幕的分组定义，由 /api/acts 给
   level: null,       // 当前关卡摘要
   brief: null,       // 原理页数据
   session: null,     // 后端会话
   levelsDone: {},    // 已通关的关卡 id -> 分数
+  topicTotal: 0,     // 知识点总数
 };
 
 const $ = (id) => document.getElementById(id);
@@ -151,6 +153,27 @@ function showScreen(name) {
 async function loadLevels() {
   const data = await api('/api/levels');
   state.levels = data.levels;
+  // 幕的分组定义与知识点总数都从服务端取，不在前端写死。
+  // 写死的话新增技术栈的关卡在页面上就分组错乱，而且不报错。
+  const [actsData, knowData] = await Promise.all([
+    api('/api/acts').catch(() => ({ acts: [] })),
+    api('/api/knowledge').catch(() => ({ total: 0 })),
+  ]);
+  state.acts = actsData.acts || [];
+  state.topicTotal = knowData.total || 0;
+  // 首页两处文案里的数字也从接口取，不写死。
+  const knowTotal = $('knowTotal');
+  if (knowTotal) knowTotal.textContent = state.topicTotal + ' 个知识点';
+  const levelsDesc = $('levelsPathDesc');
+  if (levelsDesc && state.acts.length) {
+    levelsDesc.textContent = state.levels.length + ' 关按 ' +
+      state.acts.length + ' 幕推进，从基础观察到全技术栈的可靠性与恢复';
+  }
+  const knowDesc = $('knowPathDesc');
+  if (knowDesc) {
+    knowDesc.textContent = state.topicTotal +
+      ' 个知识点，每个四层：是什么 / 为什么这样设计 / 故障表现 / 排查判据';
+  }
   renderLevels();
   showScreen('list');
 }
@@ -178,8 +201,8 @@ function renderLevels() {
   const stats = [
     ['关卡', state.levels.length],
     ['已通关', done],
-    ['知识点', 38],
-    ['模式', '离线模拟集群'],
+    ['知识点', state.topicTotal || 0],
+    ['模式', '离线模拟环境'],
   ];
   for (const [k, v] of stats) {
     const sp = el('span');
@@ -190,22 +213,20 @@ function renderLevels() {
 
   const wrap = $('actList');
   wrap.innerHTML = '';
-  const acts = [
-    [1, '第一幕 · 基础观察', '读懂集群状态，分清 Pod、容器与 Deployment'],
-    [2, '第二幕 · 网络与配置', '流量为何到达、配置从哪来、探针如何杀进程'],
-    [3, '第三幕 · 调度与资源', 'Pod 为何跑不动、资源为何被杀'],
-    [4, '第四幕 · 可靠性与恢复', '控制变更风险，在依赖失效时保持业务'],
-  ];
-  for (const [no, title, desc] of acts) {
+  // 幕的定义由 /api/acts 给，不写死在这里——
+  // 写死的话新加一幕，页面上就会少一组关卡，而且不报错。
+  for (const act of state.acts) {
+    const no = Number(act.no);
+    const inAct = state.levels.filter((lv) => Number(lv.act) === no);
+    if (!inAct.length) continue;
     const block = el('div', 'act-block');
     const head = el('div', 'act-head');
-    head.appendChild(el('span', 'act-title', title));
-    head.appendChild(el('span', 'act-desc', desc));
+    head.appendChild(el('span', 'act-title', act.title));
+    head.appendChild(el('span', 'act-desc', act.desc));
     block.appendChild(head);
 
     const grid = el('div', 'level-grid');
-    for (const lv of state.levels) {
-      if (Number(lv.act) !== no) continue;
+    for (const lv of inAct) {
       const card = el('button', 'level-card');
       const top = el('div', 'level-card-top');
       top.appendChild(el('span', 'level-id', lv.id));

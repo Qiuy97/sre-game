@@ -38,7 +38,7 @@ from __future__ import annotations
 
 import os
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import engine
 from engine import Check, Level
@@ -119,6 +119,207 @@ COMMON_CHOICES: Dict[str, List[str]] = {
 }
 
 
+# --------------------------------------------------------------------------
+# 技术栈档案（stack profile）
+#
+# 步骤顺序、候选动作、"看哪里"提示、修复选项——这四样都跟技术栈有关：
+# k8s 的排查路径是"看 Pod → 看事件 → describe 对象"，
+# Linux 的排查路径是"看水位 → 看 /proc → 定位进程"。
+#
+# 所以这里按技术栈各有一套，k8s 的那套就是原来写死的那些表。
+# 新增技术栈时在这里加一份档案即可，不必改 build_steps 的流程。
+# --------------------------------------------------------------------------
+
+LINUX_COMMANDS = (
+    "top", "free", "vmstat", "iostat", "mpstat", "uptime", "df", "du",
+    "ps", "ss", "netstat", "dmesg", "journalctl", "sysctl", "ulimit",
+    "lsof", "cat", "lsblk", "kill", "systemctl", "ping", "curl",
+    "ls", "wc", "grep", "head", "tail", "sort", "uniq", "awk", "cut",
+)
+
+# Linux 的诊断顺序：先看水位（排除资源类原因），再看 /proc 精确定位。
+LINUX_DIAGNOSIS_ORDER = [
+    ("top", 10), ("uptime", 12), ("free", 20), ("df", 25), ("vmstat", 30),
+    ("iostat", 35), ("mpstat", 36), ("dmesg", 40), ("journalctl", 42),
+    ("ps", 45), ("lsof", 50), ("cat_proc", 55), ("ls_proc", 56),
+    ("ulimit", 58), ("sysctl", 60), ("ss", 62), ("du", 63),
+    ("cat_log", 64), ("grep", 66), ("wc", 67),
+    ("cat", 68), ("ls", 69), ("other", 90),
+]
+
+LINUX_FIX_ORDER = [
+    ("systemctl", 10), ("kill", 20), ("sysctl", 30), ("other", 90),
+]
+
+LINUX_COMMON_CHOICES: Dict[str, List[str]] = {
+    "top": ["top -bn1", "uptime", "vmstat 1 3"],
+    "uptime": ["uptime", "top -bn1", "cat /proc/loadavg"],
+    "free": ["free -m", "cat /proc/meminfo", "top -bn1"],
+    "df": ["df -h", "du -sh /data", "lsblk"],
+    "vmstat": ["vmstat 1 3", "iostat -x 1 2", "top -bn1"],
+    "iostat": ["iostat -x 1 2", "vmstat 1 3", "df -h"],
+    "mpstat": ["mpstat -P ALL 1 1", "top -bn1", "vmstat 1 3"],
+    "dmesg": ["dmesg -T | tail -50", "journalctl -k | tail -50", "free -m"],
+    "journalctl": ["journalctl -u order-service | tail -50", "dmesg -T | tail -50", "ps aux"],
+    "ps": ["ps aux | grep java", "ps -ef | grep order-service", "top -bn1"],
+    "lsof": ["lsof -p 3871", "ls /proc/3871/fd | wc -l", "cat /proc/sys/fs/file-nr"],
+    "cat": ["cat /proc/sys/fs/file-nr", "cat /proc/meminfo", "cat /proc/loadavg"],
+    "ls": ["ls /proc/3871/fd | wc -l", "ls /proc/ | head", "ls /proc/3871/"],
+    "ulimit": ["ulimit -n", "sysctl fs.file-max", "cat /proc/sys/fs/file-nr"],
+    "sysctl": ["sysctl fs.file-max", "ulimit -n", "cat /proc/sys/fs/file-nr"],
+    "ss": ["ss -tanp", "netstat -s", "ping -c 3 10.20.3.44"],
+    "du": ["du -sh /data", "df -h", "ls -lh /data"],
+    "grep": ["grep -c ERROR /var/log/app/order-service.log", "wc -l /var/log/app/order-service.log"],
+    "wc": ["wc -l /var/log/app/order-service.log", "grep -c ERROR /var/log/app/order-service.log"],
+    "ping": ["ping -c 3 10.20.3.44", "ss -tanp", "curl -s http://127.0.0.1:8080/health"],
+    "curl": ["curl -s http://127.0.0.1:8080/health", "ss -tanp", "ping -c 3 10.20.3.44"],
+}
+
+# "看哪里"：每类命令要盯住哪个字段、哪几个数字。
+LINUX_FOCUS: Dict[str, str] = {
+    "top": "看 %Cpu(s) 那一行的 id 列：id 高说明 CPU 没在跑满；再把 load average 与核数对上",
+    "uptime": "看 load average 三个数，并与 CPU 核数对比",
+    "free": "看 available 那一列——它比 free 更接近真实可用内存",
+    "df": "看 Use% 列，不要只看 Used 的绝对值",
+    "vmstat": "看 r（运行队列）与 wa（IO 等待）：r 大 wa 小是 CPU 瓶颈，r 小 wa 大是 IO 瓶颈",
+    "iostat": "看 %util 与 await：%util 接近 100 且 await 很大，说明磁盘被打满",
+    "mpstat": "看 %iowait 与 %idle",
+    "dmesg": "看有没有 OOM killer 或 IO 错误的记录",
+    "journalctl": "看应用自己打的 ERROR 行",
+    "ps": "看进程的 RSS 与 CPU 占用，找出异常的那一个",
+    "lsof": "看哪个进程打开的文件多",
+    "cat_proc": "看 /proc/sys/fs/file-nr 的三个数字：已分配、空闲、上限",
+    "cat_log": "看日志里的错误原文",
+    "ls_proc": "数一数 /proc/<pid>/fd 下的条目数——那就是这个进程持有的句柄数",
+    "cat": "看这个文件里的关键计数",
+    "ls": "看这个路径下有什么",
+    "ulimit": "看进程级 fd 上限是多少",
+    "sysctl": "看系统级的 fd 总上限",
+    "ss": "看 Send-Q 与重传率",
+    "du": "看哪个目录占了空间",
+    "grep": "看匹配到的行数与内容",
+    "wc": "看行数",
+    "ping": "看丢包率与时延",
+    "curl": "看返回码与响应体里的错误原文",
+    "other": "看输出里与故障直接相关的那几行",
+}
+
+# 会改变现场的 Linux 命令（能当修复选项）。
+LINUX_MUTATING = ("systemctl", "kill", "sysctl -w", "ulimit", "rm", "truncate")
+
+LINUX_REPAIR_ALTERNATIVES: Dict[str, List[str]] = {
+    "systemctl": ["systemctl restart {name}", "systemctl stop {name}"],
+    "kill": ["kill -9 {pid}", "systemctl restart {name}"],
+}
+
+LINUX_FALLBACK_DISTRACTORS = [
+    "systemctl restart {name}",
+    "ulimit -n 1000000",
+    "kill -9 {pid}",
+]
+
+# 每类命令对应的步骤标题（给玩家看的一句话）。
+LINUX_TITLES: Dict[str, str] = {
+    "top": "看整体负载与 CPU 水位",
+    "uptime": "看 load average",
+    "free": "看内存水位",
+    "df": "看磁盘水位",
+    "vmstat": "看运行队列与 IO 等待",
+    "iostat": "看磁盘 IO 饱和度",
+    "mpstat": "看各核的 CPU 分布",
+    "dmesg": "看内核报错",
+    "journalctl": "看应用自己打的日志",
+    "ps": "看进程列表",
+    "lsof": "看哪个进程打开着大量文件",
+    "cat_proc": "读 /proc 里的精确计数",
+    "cat_log": "看应用日志里的错误原文",
+    "ls_proc": "数一数这个进程持有多少句柄",
+    "cat": "读这个文件里的关键计数",
+    "ls": "看这个路径下有什么",
+    "ulimit": "看句柄上限是多少",
+    "sysctl": "看系统级的 fd 总上限",
+    "ss": "看网络连接与重传",
+    "du": "看哪个目录占了空间",
+    "grep": "在日志里筛出错误行",
+    "wc": "数一数错误行有多少",
+    "ping": "看网络通不通、丢不丢包",
+    "curl": "看接口的报错原文",
+    "other": "继续观察",
+}
+
+
+def _linux_classify(command: str) -> str:
+    """给一条 Linux 命令归类。
+
+    有些命令要按**参数**细分：`cat /proc/...` 读的是内核计数，
+    `cat /var/log/...` 读的是应用日志——两者要盯的东西完全不同，
+    所以分类时把路径也看进去。
+    """
+    c = (command or "").strip()
+    parts = c.split()
+    if not parts:
+        return "other"
+    head = parts[0]
+    if head not in LINUX_COMMANDS:
+        return "other"
+    if head == "cat":
+        target = parts[1] if len(parts) > 1 else ""
+        if target.startswith("/proc"):
+            return "cat_proc"
+        if target.startswith("/var/log"):
+            return "cat_log"
+        return "cat"
+    if head == "ls":
+        target = parts[1] if len(parts) > 1 else ""
+        if target.startswith("/proc"):
+            return "ls_proc"
+        return "ls"
+    return head
+
+
+# 技术栈档案表在文件末尾定义（STACK_PROFILES）——
+# 它引用了上面那些表，放前面会因为定义顺序取不到。
+
+
+def _stack_of(level: Level) -> str:
+    """这一关属于哪个技术栈。不填就是 k8s。"""
+    raw = getattr(level, "raw", {}) or {}
+    return str(raw.get("stack") or "k8s").strip().lower()
+
+
+def _profile(level: Level) -> Dict[str, Any]:
+    """取这一关的技术栈档案。未知的技术栈回落到 k8s。"""
+    return STACK_PROFILES.get(_stack_of(level), STACK_PROFILES["k8s"])
+
+
+def _linux_is_mutating(command: str) -> bool:
+    """这条 Linux 命令会不会改变现场。"""
+    c = (command or "").strip()
+    if not c:
+        return False
+    for token in LINUX_MUTATING:
+        if c.startswith(token + " ") or c == token:
+            return True
+    return False
+
+
+def _linux_is_wellformed(command: str) -> bool:
+    """Linux 命令的语法完整性检查。
+
+    只做最基本的形式检查——命令名存在、参数不为空——
+    ���则候选动作里会出现看起来就不该存在的命令。
+    """
+    c = (command or "").strip()
+    if not c:
+        return False
+    parts = c.split()
+    if parts[0] not in LINUX_COMMANDS:
+        return False
+    if parts[0] in ("kill", "systemctl", "sysctl") and len(parts) < 2:
+        return False
+    return True
+
+
 def _classify(command: str) -> str:
     """给一条 kubectl 命令归类，用于排序与挑选候选动作。"""
     c = (command or "").strip()
@@ -155,8 +356,9 @@ def _classify(command: str) -> str:
     return "other"
 
 
-def _order_of(command: str, table: List[Tuple[str, int]]) -> int:
-    kind = _classify(command)
+def _order_of(command: str, table: List[Tuple[str, int]],
+              classify: Optional[Callable[[str], str]] = None) -> int:
+    kind = (classify or _classify)(command)
     for name, rank in table:
         if name == kind:
             return rank
@@ -177,9 +379,20 @@ def _dedupe(items: List[str]) -> List[str]:
 def _red_herring_commands(level: Level) -> List[str]:
     """把关卡里声明的红鲱鱼转成"玩家可能会敲的"命令。
 
-    红鲱鱼在 YAML 里是自然语言（"以为 Pod 有问题，重启 Pod、重建 Deployment"），
-    这里为每条配一个对应的命令形态，让它成为一个可点的、真的能跑的动作。
+    **显式声明优先**：非 k8s 技术栈的候选命令没法从中文描述里猜出来
+    （"以为内存不够，去加内存"猜不出具体该敲哪条命令），
+    所以关卡可以在顶层写 `red_herring_commands:` 直接列出。
     """
+    declared = (getattr(level, "raw", {}) or {}).get("red_herring_commands")
+    if isinstance(declared, list):
+        out = [str(c).strip() for c in declared if str(c).strip()]
+        if out:
+            return _dedupe(out)
+    if _stack_of(level) != "k8s":
+        # 非 k8s 关卡没有通用猜测逻辑——kubectl 形态对它们不适用。
+        # 关卡没写 red_herring_commands 时就没有干扰项，
+        # 这比硬凑几条不相关的命令要好。
+        return []
     raw = level.raw.get("incident", {}).get("red_herrings") or []
     ns = level.raw.get("lab", {}).get("namespace", "ecommerce-prod")
     out: List[str] = []
@@ -236,6 +449,8 @@ def build_steps(level: Level) -> List[Dict[str, Any]]:
     每个只差一点，纯属噪音。
     """
     ns = level.raw.get("lab", {}).get("namespace", "ecommerce-prod")
+    profile = _profile(level)
+    classify = profile["classify"]
     rh_cmds = _red_herring_commands(level)
     hints = level.raw.get("hints") or {}
     hint_texts = []
@@ -249,17 +464,19 @@ def build_steps(level: Level) -> List[Dict[str, Any]]:
     steps: List[Dict[str, Any]] = []
 
     diag_groups = _group_by_command(
-        [c for c in level.checks if c.category == "diagnosis"], DIAGNOSIS_ORDER)
+        [c for c in level.checks if c.category == "diagnosis"],
+        profile["diagnosis_order"], classify)
     for idx, (command, checks) in enumerate(diag_groups):
         steps.append({
             "id": "d%d" % idx,
             "kind": "diagnosis",
-            "title": _diagnosis_title(checks[0]),
+            "title": _diagnosis_title(checks[0], profile, classify),
             "command": command,
             "description": "\n".join(c.description or c.name for c in checks),
             "check_ids": [c.id for c in checks],
-            "choices": _choices_for(command, rh_cmds, ns),
-            "focus": FOCUS.get(_classify(command), FOCUS["other"]),
+            "choices": _choices_for(command, rh_cmds, ns, profile),
+            "focus": profile["focus"].get(classify(command),
+                                          profile["focus"].get("other", "")),
             "hint": hint_texts[0] if idx == 0 and hint_texts else "",
         })
 
@@ -287,7 +504,10 @@ def build_steps(level: Level) -> List[Dict[str, Any]]:
             "command": fix_cmd,
             "description": "定位到根因之后，选择一个修复动作。",
             "check_ids": [c.id for c in fix_checks],
-            "choices": _repair_choices(fix_cmd, rh_cmds, ns, _level_deployment_name(level)),
+            "choices": _repair_choices(fix_cmd, rh_cmds, ns,
+                                       _level_deployment_name(level)
+                                       or _level_service_name(level),
+                                       profile),
             "focus": FIX_FOCUS,
             "hint": hint_texts[1] if len(hint_texts) > 1 else "",
         })
@@ -336,36 +556,41 @@ REPAIR_ALTERNATIVES: Dict[str, List[str]] = {
 
 
 def _repair_choices(correct: str, red_herrings: List[str], ns: str,
-                     dep_name: str = "") -> List[Dict[str, Any]]:
+                     dep_name: str = "",
+                     profile: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """为修复步骤生成候选修复动作。
 
-    候选只从**真的会改动集群**的动作里挑（set/patch/apply/scale/rollout）。
-    观察类命令（get/logs）不能作为修复选项——
-    那是"查"，不是"改"，放在这里会让玩家以为自己修了却什么都没发生。
+    候选只从**真的会改动现场**的动作里挑（k8s 是 set/patch/apply/scale/rollout，
+    Linux 是 systemctl/kill/sysctl -w）。观察类命令（get/logs/free/top）不能作为
+    修复选项——那是"查"，不是"改"，放在这里会让玩家以为自己修了却什么都没发生。
     """
+    profile = profile or STACK_PROFILES["k8s"]
+    is_mutating = profile.get("mutating") or _is_mutating
+    is_wellformed = _is_wellformed if profile.get("mutating") is None \
+        else _linux_is_wellformed
     choices: List[Dict[str, Any]] = [{
         "command": correct,
         "label": _short_label(correct),
         "correct": True,
     }]
-    kind = _classify(correct)
+    kind = profile["classify"](correct)
     name = _target_name(correct) or dep_name
     if name in ("app", ""):
         name = dep_name or "app"
     container = _container_name(correct) or "app"
     picked: List[str] = []
-    for tmpl in REPAIR_ALTERNATIVES.get(kind, []):
-        cmd = tmpl.format(ns=ns, name=name, container=container)
+    for tmpl in profile["repair_alternatives"].get(kind, []):
+        cmd = tmpl.format(ns=ns, name=name, container=container, pid=_repair_pid(correct))
         if cmd == correct or cmd in picked:
             continue
-        if not _is_mutating(cmd) or not _is_wellformed(cmd):
+        if not is_mutating(cmd) or not is_wellformed(cmd):
             continue
         picked.append(cmd)
-    # 红鲱鱼里只有"确实会改动集群"的命令才配当修复选项
+    # 红鲱鱼里只有"确实会改动现场"的命令才配当修复选项
     for cmd in red_herrings:
         if cmd == correct or cmd in picked:
             continue
-        if not _is_mutating(cmd) or not _is_wellformed(cmd):
+        if not is_mutating(cmd) or not is_wellformed(cmd):
             continue
         picked.append(cmd)
         if len(picked) >= 3:
@@ -379,8 +604,9 @@ def _repair_choices(correct: str, red_herrings: List[str], ns: str,
     # 至少给两个干扰项：只有一个干扰项会让"选错"变成送分题，
     # 玩家不需要理解任何东西，随便挑一个就有 50% 概率对。
     if len(choices) < 3:
-        for tmpl in FALLBACK_DISTRACTORS:
-            cmd = tmpl.format(ns=ns, name=name, container=container)
+        for tmpl in profile["fallback_distractors"]:
+            cmd = tmpl.format(ns=ns, name=name, container=container,
+                              pid=_repair_pid(correct))
             if cmd == correct or any(c["command"] == cmd for c in choices):
                 continue
             choices.append({
@@ -391,6 +617,12 @@ def _repair_choices(correct: str, red_herrings: List[str], ns: str,
             if len(choices) >= 3:
                 break
     return choices
+
+
+def _repair_pid(command: str) -> str:
+    """从修复命令里认出目标 pid（Linux 的 kill 需要它）。"""
+    m = re.search(r"\b(\d{2,6})\b", command or "")
+    return m.group(1) if m else "3871"
 
 
 # 兜底的干扰项：这些动作在任何一关里都是"改了但没用"的，
@@ -445,6 +677,27 @@ def _is_mutating(command: str) -> bool:
     ))
 
 
+def _level_service_name(level: Level) -> str:
+    """这一关要处置的服务名（非 k8s 关卡用）。
+
+    非 k8s 关卡的修复动作长这样：`systemctl restart order-service`，
+    里面的服务名要从关卡的模拟环境里找——
+    故障针对的那台主机上跑着哪个服务，就是哪个。
+    """
+    raw = getattr(level, "raw", {}) or {}
+    fault = raw.get("fault") or {}
+    host = str(fault.get("target_host") or "")
+    for svc in (raw.get("environment") or {}).get("services") or []:
+        if not isinstance(svc, dict):
+            continue
+        name = str(svc.get("name") or "")
+        if not name:
+            continue
+        if host and str(svc.get("host") or "") == host:
+            return name
+    return str(fault.get("target_service") or "")
+
+
 def _level_deployment_name(level: Level) -> str:
     """取出关卡主 Deployment 的名字，用于生成候选修复命令。"""
     name = level.raw.get("target_deployment") or ""
@@ -474,7 +727,9 @@ def _container_name(command: str) -> str:
 
 
 def _group_by_command(checks: List[Check],
-                      table: List[Tuple[str, int]]) -> List[Tuple[str, List[Check]]]:
+                      table: List[Tuple[str, int]],
+                      classify: Optional[Callable[[str], str]] = None
+                      ) -> List[Tuple[str, List[Check]]]:
     """按命令把断言聚合成组，并按教学顺序排序。
 
     组内保留断言的原有顺序；排序用组内第一条断言的命令类型决定。
@@ -488,7 +743,7 @@ def _group_by_command(checks: List[Check],
             order.append(key)
         buckets[key].append(c)
     pairs = [(cmd, buckets[cmd]) for cmd in order]
-    pairs.sort(key=lambda p: _order_of(p[0], table))
+    pairs.sort(key=lambda p: _order_of(p[0], table, classify))
     return pairs
 
 
@@ -516,8 +771,18 @@ FOCUS: Dict[str, str] = {
 FIX_FOCUS = "确认这条动作是否真的改到了根因所在的那一层。改完再观察一次现象是否消失——没消失说明改错地方了。"
 
 
-def _diagnosis_title(check: Check) -> str:
-    """给一条诊断断言起一个人话标题。"""
+def _diagnosis_title(check: Check, profile: Optional[Dict[str, Any]] = None,
+                     classify: Optional[Callable[[str], str]] = None) -> str:
+    """给一条诊断断言起一个人话标题。
+
+    技术栈不同，标题也不同：k8s 的"看 Pod 现在的状态"对 Linux 关卡没有意义，
+    所以每个技术栈档案自带一张标题表。
+    """
+    if profile is not None:
+        titles = profile.get("titles") or {}
+        if titles:
+            kind = (classify or profile["classify"])(check.command)
+            return titles.get(kind, titles.get("other", "继续观察"))
     cmd = check.command
     if "get pods" in cmd:
         return "看 Pod 现在的状态"
@@ -559,8 +824,10 @@ def _fix_title(check: Check) -> str:
     return "执行修复动作"
 
 
-def _choices_for(correct: str, red_herrings: List[str], ns: str) -> List[Dict[str, Any]]:
+def _choices_for(correct: str, red_herrings: List[str], ns: str,
+                 profile: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """为一步生成候选动作：1 个正确 + 若干个真实的误判方向。"""
+    profile = profile or STACK_PROFILES["k8s"]
     choices: List[Dict[str, Any]] = []
     choices.append({
         "command": correct,
@@ -569,8 +836,8 @@ def _choices_for(correct: str, red_herrings: List[str], ns: str) -> List[Dict[st
     })
     pool = list(red_herrings)
     # 再补两条同阶段的常见动作，让选项不至于只有 3 个、也不至于太多
-    kind = _classify(correct)
-    for extra in COMMON_CHOICES.get(kind, []):
+    kind = profile["classify"](correct)
+    for extra in profile["common_choices"].get(kind, []):
         pool.append(extra.format(ns=ns))
     picked: List[str] = []
     for cmd in pool:
@@ -714,3 +981,37 @@ def level_review(level: Level) -> Dict[str, Any]:
         "lesson": level.raw.get("lesson", ""),
         "red_herrings": level.raw.get("incident", {}).get("red_herrings", []) or [],
     }
+
+
+# --------------------------------------------------------------------------
+# 技术栈档案表
+#
+# 放在文件末尾是因为它引用了上面那些表（DIAGNOSIS_ORDER、COMMON_CHOICES、
+# FOCUS、REPAIR_ALTERNATIVES……），放前面会因为定义顺序取不到。
+#
+# 新增技术栈时在这里加一份档案即可，不必改 build_steps 的流程。
+# --------------------------------------------------------------------------
+
+STACK_PROFILES: Dict[str, Dict[str, Any]] = {
+    "k8s": {
+        "classify": lambda c: _classify(c),
+        "diagnosis_order": DIAGNOSIS_ORDER,
+        "fix_order": FIX_ORDER,
+        "common_choices": COMMON_CHOICES,
+        "focus": FOCUS,
+        "mutating": None,          # 用 k8s 那套 _is_mutating
+        "repair_alternatives": REPAIR_ALTERNATIVES,
+        "fallback_distractors": FALLBACK_DISTRACTORS,
+    },
+    "linux": {
+        "classify": _linux_classify,
+        "diagnosis_order": LINUX_DIAGNOSIS_ORDER,
+        "fix_order": LINUX_FIX_ORDER,
+        "common_choices": LINUX_COMMON_CHOICES,
+        "focus": LINUX_FOCUS,
+        "titles": LINUX_TITLES,
+        "mutating": _linux_is_mutating,
+        "repair_alternatives": LINUX_REPAIR_ALTERNATIVES,
+        "fallback_distractors": LINUX_FALLBACK_DISTRACTORS,
+    },
+}

@@ -17,6 +17,14 @@ tags:
   - "排除法"
   - "act5"
 
+# 显式声明每条红鲱鱼对应的命令。
+# 非 k8s 技术栈的候选命令没法从中文描述里猜出来
+# （"以为内存不够，去加内存"猜不出该敲哪条命令），所以直接写明。
+red_herring_commands:
+  - "ulimit -n 1000000"
+  - "systemctl restart nginx"
+  - "kill -9 3291"
+
 incident:
   title: "订单服务接口大面积返回 500，错误日志里是 Too many open files"
   timeline:
