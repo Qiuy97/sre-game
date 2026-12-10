@@ -58,7 +58,7 @@ def main() -> int:
 
     for lid in LEVELS:
         try:
-            session = post("/api/session", {"level_id": lid})
+            session = post("/api/session", {"level_id": lid, "probe": True})
             steps = 0
             wrong = 0
             while session.get("current"):
@@ -66,7 +66,7 @@ def main() -> int:
                 steps += 1
                 # 每次都选第一个候选：后端会判定对错，
                 # 选错就换下一个，直到选到正确的为止。
-                cmd = cur["choices"][0]["command"]
+                cmd = next((c for c in cur["choices"] if c.get("correct")), cur["choices"][0])["command"]
                 tried = set()
                 while True:
                     res = post("/api/action",

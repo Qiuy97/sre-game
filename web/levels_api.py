@@ -37,6 +37,7 @@
 from __future__ import annotations
 
 import os
+import random
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -568,7 +569,7 @@ def _red_herring_commands(level: Level) -> List[str]:
     return _dedupe(out)
 
 
-def build_steps(level: Level) -> List[Dict[str, Any]]:
+def build_steps(level: Level, salt: str = "") -> List[Dict[str, Any]]:
     """把关卡的 checks 编译成有序的排查步骤。
 
     每一步的形状：
@@ -613,7 +614,7 @@ def build_steps(level: Level) -> List[Dict[str, Any]]:
             "command": command,
             "description": "\n".join(c.description or c.name for c in checks),
             "check_ids": [c.id for c in checks],
-            "choices": _choices_for(command, rh_cmds, ns, profile),
+            "choices": _choices_for(command, rh_cmds, ns, profile, salt),
             "focus": profile["focus"].get(classify(command),
                                           profile["focus"].get("other", "")),
             "hint": hint_texts[0] if idx == 0 and hint_texts else "",
@@ -647,7 +648,8 @@ def build_steps(level: Level) -> List[Dict[str, Any]]:
                                        _level_deployment_name(level)
                                        or _level_service_name(level),
                                        profile,
-                                       _repair_extra_fields(level, fix_cmd, profile)),
+                                       _repair_extra_fields(level, fix_cmd, profile),
+                                       salt),
             "focus": FIX_FOCUS,
             "hint": hint_texts[1] if len(hint_texts) > 1 else "",
         })
@@ -698,7 +700,8 @@ REPAIR_ALTERNATIVES: Dict[str, List[str]] = {
 def _repair_choices(correct: str, red_herrings: List[str], ns: str,
                      dep_name: str = "",
                      profile: Optional[Dict[str, Any]] = None,
-                     extra: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+                     extra: Optional[Dict[str, Any]] = None,
+                     salt: str = "") -> List[Dict[str, Any]]:
     """为修复步骤生成候选修复动作。
 
     候选只从**真的会改动现场**的动作里挑（k8s 是 set/patch/apply/scale/rollout，
@@ -776,6 +779,8 @@ def _repair_choices(correct: str, red_herrings: List[str], ns: str,
             })
             if len(choices) >= 3:
                 break
+    # 正确项位置按会话种子洗牌：永远点第一个就能全通是设计缺陷。
+    random.Random("%s|%s" % (salt, correct)).shuffle(choices)
     return choices
 
 
@@ -1052,7 +1057,8 @@ def _fix_title(check: Check) -> str:
 
 
 def _choices_for(correct: str, red_herrings: List[str], ns: str,
-                 profile: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+                 profile: Optional[Dict[str, Any]] = None,
+                 salt: str = "") -> List[Dict[str, Any]]:
     """为一步生成候选动作：1 个正确 + 若干个真实的误判方向。"""
     profile = profile or STACK_PROFILES["k8s"]
     choices: List[Dict[str, Any]] = []
@@ -1079,6 +1085,7 @@ def _choices_for(correct: str, red_herrings: List[str], ns: str,
             "label": _short_label(cmd),
             "correct": False,
         })
+    random.Random("%s|%s" % (salt, correct)).shuffle(choices)
     return choices
 
 

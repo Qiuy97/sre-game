@@ -95,6 +95,7 @@ class GameSession:
         self.hints_used: List[int] = []
         self.wrong_choices: List[str] = []
         self.finished = False
+        self.probe = False
         self.outcome: Optional[Dict[str, Any]] = None
         self._reset_cluster()
 
@@ -324,7 +325,8 @@ def _public_step(step: Dict[str, Any], session: GameSession) -> Dict[str, Any]:
         "hint": step.get("hint", ""),
         "focus": step.get("focus", ""),
         "choices": [
-            {"label": c["label"], "command": c["command"]}
+            {"label": c["label"], "command": c["command"],
+             **({"correct": c["correct"]} if session.probe else {})}
             for c in step["choices"]
         ],
     }
@@ -582,6 +584,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"error": str(exc)}, 400)
                 return
             session = GameSession(lid)
+            session.probe = bool(body.get("probe"))
             with SESSION_LOCK:
                 SESSIONS[session.id] = session
             self._send_json(self._session_state(session))
@@ -628,7 +631,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- 动作处理 ------------------------------------------------------
     def _current_step(self, session: GameSession) -> Dict[str, Any]:
-        steps = levels_api.build_steps(session.level)
+        steps = levels_api.build_steps(session.level, session.id)
         if session.step_index >= len(steps):
             return {}
         return steps[session.step_index]
@@ -665,7 +668,7 @@ class Handler(BaseHTTPRequestHandler):
         if chosen.get("correct"):
             # 选对了：进入下一步
             session.step_index += 1
-            steps = levels_api.build_steps(session.level)
+            steps = levels_api.build_steps(session.level, session.id)
             if session.step_index >= len(steps):
                 # 所有步骤都走完了——这是修复步骤，说明修好了
                 session.finished = True
@@ -684,7 +687,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- 会话状态 ------------------------------------------------------
     def _session_state(self, session: GameSession) -> Dict[str, Any]:
-        steps = levels_api.build_steps(session.level)
+        steps = levels_api.build_steps(session.level, session.id)
         current = steps[session.step_index] if session.step_index < len(steps) else None
         elapsed = time.time() - session.started_at
         state: Dict[str, Any] = {

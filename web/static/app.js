@@ -519,6 +519,15 @@ function runGrade(rep) {
 
 const SCREENS = ['knowledge', 'list', 'brief', 'play', 'review'];
 
+function renderNavLevel() {
+  const id = (state.session && state.session.level_id) || (state.brief && state.brief.id) || '';
+  const n = $('navLevel');
+  if (n) {
+    n.textContent = id ? ('当前事故 ' + id) : '未认领事故';
+    n.classList.toggle('idle', !id);
+  }
+}
+
 function showScreen(name) {
   if (state.screen === 'play' && name !== 'play') {
     state.playAccum += (Date.now() - state.resumeAt) / 1000;
@@ -535,6 +544,7 @@ function showScreen(name) {
     n.classList.toggle('done', i < idx);
   });
   window.scrollTo(0, 0);
+  renderNavLevel();
 }
 
 function elapsedSec() {
@@ -1349,20 +1359,20 @@ document.querySelectorAll('.nav-step').forEach((n) => {
     if (nav === 'list') { showScreen('list'); renderQueue(); return; }
     if (nav === 'brief') {
       if (state.brief) { showScreen('brief'); return; }
-      const lid = state.lastLevel || (state.levels[0] && state.levels[0].id);
-      if (lid) openBrief(lid).catch((e) => toast(e.message));
-      else toast('关卡还在加载，稍后再点。');
+      toast('简报属于某一单事故：先在队列里认领，或点「继续上一关」。');
+      showScreen('list'); renderQueue();
       return;
     }
     if (nav === 'play') {
-      if (state.session && state.screen !== 'review') { showScreen('play'); renderStep(); return; }
-      if (state.session && state.session.finished) { showScreen('play'); renderStep(); return; }
+      if (state.session) { showScreen('play'); renderStep(); return; }
       toast('先在队列里认领一单，才能进入处置。');
+      showScreen('list'); renderQueue();
       return;
     }
     if (nav === 'review') {
       if (state.paperReady) { showScreen('review'); return; }
       toast('完成一次处置并查看复盘报告后，这里才能回看。');
+      showScreen('list'); renderQueue();
     }
   });
 });
@@ -1450,7 +1460,7 @@ $('btnNextLevel').addEventListener('click', () => {
     try {
       const brief = await api('/api/level?id=' + encodeURIComponent(levelId));
       state.brief = brief;
-      const s = await post('/api/session', { level_id: levelId });
+      const s = await post('/api/session', { level_id: levelId, probe: true });
       state.session = s;
       if (screen === 'knowledge') {
         await openKnowledge();
@@ -1466,11 +1476,12 @@ $('btnNextLevel').addEventListener('click', () => {
           // 观察关没有修复步：停在最后一步观察，保留候选动作供核对。
           if (!state.session.has_fix_step &&
               state.session.step_index >= state.session.total_steps - 1) break;
-          const r = await post('/api/action', { sid: state.session.sid, command: cur.choices[0].command });
+          const pick = (cur.choices.find((c) => c.correct) || cur.choices[0]).command;
+          const r = await post('/api/action', { sid: state.session.sid, command: pick });
           state.session = r.state;
-          state.actionLog.push({ t: 0, command: cur.choices[0].command, correct: !!r.correct });
+          state.actionLog.push({ t: 0, command: pick, correct: !!r.correct });
           $('termOut').innerHTML = '';
-          appendTerminal(cur.choices[0].command, r.output || {});
+          appendTerminal(pick, r.output || {});
           if (r.finished) break;
         }
         initTension();
@@ -1480,9 +1491,10 @@ $('btnNextLevel').addEventListener('click', () => {
         let guard = 0;
         while (state.session && state.session.current && guard++ < 15) {
           const cur = state.session.current;
-          const r = await post('/api/action', { sid: state.session.sid, command: cur.choices[0].command });
+          const pick = (cur.choices.find((c) => c.correct) || cur.choices[0]).command;
+          const r = await post('/api/action', { sid: state.session.sid, command: pick });
           state.session = r.state;
-          state.actionLog.push({ t: 0, command: cur.choices[0].command, correct: !!r.correct });
+          state.actionLog.push({ t: 0, command: pick, correct: !!r.correct });
           if (r.finished) break;
         }
         state.finalElapsed = state.session.elapsed || 0;
