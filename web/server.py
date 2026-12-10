@@ -336,6 +336,18 @@ class Handler(BaseHTTPRequestHandler):
     # 回归脚本 web/regress_web.py 会逐关跑一遍来守住这条。
     protocol_version = "HTTP/1.1"
 
+    # 关掉 Nagle 算法。
+    #
+    # BaseHTTPRequestHandler 的 wbufsize=0，响应头和响应体是**两次 write**，
+    # 也就是两个 TCP 段。开着 Nagle 时，第二个段要等第一个段的 ACK 才发，
+    # 而客户端的 delayed ACK 最长可以等 40ms——于是一次请求凭空多出
+    # 一个 RTT。线上实测：req→响应头要 25ms，而一个 RTT 只有 13ms，
+    # 多出来的 12ms 就是白等的。
+    #
+    # 关掉之后两个段立刻发出去，一次请求省一个 RTT。
+    # 一关要发 15 个请求，省下来的是 180ms。
+    disable_nagle_algorithm = True
+
     def log_message(self, fmt: str, *args: Any) -> None:
         sys.stderr.write("[web] %s\n" % (fmt % args))
 
