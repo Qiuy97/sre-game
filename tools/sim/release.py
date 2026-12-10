@@ -513,8 +513,9 @@ class ReleaseSystem:
                             for i in (rel.get("instances") or [])]
         # 回滚切的是应用版本：运行时真正加载的依赖跟着回到那一版
         if target.get("model_version"):
+            artifact = str(rel.get("artifact") or "com.ecommerce:common-model")
             rel["runtime_model_version"] = str(target["model_version"])
-            rel["effective_dependency"] = str(target["model_version"])
+            rel["effective_dependency"] = "%s:%s" % (artifact, target["model_version"])
             rel["classpath"] = ["BOOT-INF/lib/common-model-%s.jar"
                                 % str(target["model_version"])]
         if target.get("event_format"):
@@ -611,8 +612,8 @@ def _storm_back(rel: Dict[str, Any]) -> None:
         return
     maxconn = int(storm.get("max_connections") or 150)
     demand = int(storm.get("peak_demand") or 0)
-    storm["established"] = min(demand, maxconn)
-    storm["rejected"] = max(0, demand - maxconn)
+    storm["established"] = min(demand, max(0, maxconn - 2))
+    storm["rejected"] = max(0, demand - storm["established"])
     storm["reconnect_rate"] = "1420/s"
     storm["rebuild_alignment"] = "0.95"
 
@@ -669,8 +670,8 @@ def _recompute(rel: Dict[str, Any]) -> None:
         storm["reconnect_rate"] = "41/s"
         storm["rebuild_alignment"] = "0.12"
     else:
-        storm["established"] = min(demand, maxconn)
-        storm["rejected"] = max(0, demand - maxconn)
+        storm["established"] = min(demand, max(0, maxconn - 2))
+        storm["rejected"] = max(0, demand - storm["established"])
         storm["reconnect_rate"] = "1420/s"
         storm["rebuild_alignment"] = "0.95"
 
@@ -767,12 +768,13 @@ def _inject_dependency_conflict(fault: Dict[str, Any], world: Dict[str, Any]) ->
     rel = host.setdefault("release", {})
     rel["name"] = str(params.get("app") or "order-service")
     rel["revision"] = str(params.get("revision") or "13")
-    rel["baseline_revision"] = str(params.get("base_revision") or "12")
+    rel["baseline_revision"] = str(params.get("revision") or "13")
     rel["instance_prefix"] = str(params.get("instance_prefix")
                                  or "order-service-7c9d4f6b8")
     rel["instance_count"] = int(params.get("instances") or 3)
     rel["config_hash"] = "a1b2c3"
     rel["canary_count"] = 0
+    rel["artifact"] = "com.ecommerce:common-model"
     _rebuild_instances(rel)
 
     runtime = str(params.get("runtime_model_version") or "2.4.1")
@@ -994,6 +996,7 @@ def _inject_rollback(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     rel["instance_count"] = int(params.get("instances") or 3)
     rel["config_hash"] = "a1b2c3"
     rel["canary_count"] = 0
+    rel["artifact"] = "com.ecommerce:common-model"
     _rebuild_instances(rel)
     runtime = str(params.get("runtime_model_version") or "2.4.1")
     declared = str(params.get("model_version") or "2.9.0")
@@ -1112,9 +1115,9 @@ def _inject_storm(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
         "release_event": str(params.get("release_event")
                              or "2026-12-10 15:22:08 order-service revision 13 rollout"),
         "max_connections": maxconn,
-        "established": min(demand, maxconn),
+        "established": min(demand, max(0, maxconn - 2)),
         "peak_demand": demand,
-        "rejected": max(0, demand - maxconn),
+        "rejected": max(0, demand - min(demand, max(0, maxconn - 2))),
         "reconnect_rate": str(params.get("reconnect_rate") or "1420/s"),
         "rebuild_alignment": str(params.get("rebuild_alignment") or "0.95"),
         "rebuild_jitter": str(params.get("rebuild_jitter") or "0%"),

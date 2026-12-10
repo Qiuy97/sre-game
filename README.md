@@ -1,6 +1,10 @@
-# k8s-quest — Kubernetes 故障排查学习游戏
+# k8s-quest — 全栈 SRE 故障排查学习游戏
 
 你扮演一家电商公司的 SRE。每一关是一次真实形态的生产故障：先讲清原理，再观察现场、定位根因、执行修复，最后复盘出一条可迁移的经验。
+
+**技术栈覆盖**：Kubernetes、Linux 主机、网络与接入、MySQL、Redis、Kafka、JVM 运行时、发布与变更。
+这不是「Kubernetes 排障教程加几节别的」——每一栈都有自己**可观察的现场**（真实的命令输出形态）、
+自己的**排查顺序**与自己的**判据**，判定内核与 Kubernetes 关卡完全一致。
 
 目标是练出**排查思路**，不是背命令。判定不看玩家敲了什么，只看集群状态是否恢复了——这正是真实工作的判据。
 
@@ -14,7 +18,7 @@
 
 **http://<deploy-host>:5001/**
 
-浏览器打开就能玩，19 关全通。服务跑在一台常开的机器上，由 systemd 托管，
+浏览器打开就能玩，全部关卡全通。服务跑在一台常开的机器上，由 systemd 托管，
 崩了会自动拉起，机器重启也会自动恢复。
 
 ### 玩法：三段式
@@ -25,7 +29,7 @@
 | **排查** | 左侧任务与候选动作（带"看哪里"提示），右侧是**集群总览**与**集群现场**的实时输出 | 每一步从候选动作里挑一条去查，**选错不隐藏输出**——你看到的是"这个方向查下去现场就是这样" |
 | **复盘** | 分数明细 + 修了什么 + 可迁移的经验 + 如果走错了方向 | 把这次的教训固化下来 |
 
-另有独立的**知识库**（38 个知识点，每个四层：是什么 / 为什么这样设计 /
+另有独立的**知识库**（每个知识点四层：是什么 / 为什么这样设计 /
 常见故障表现 / 排查判据，外加面试问法），可搜索、可跳到相关关卡。
 
 ### 代入感是怎么做的
@@ -67,7 +71,7 @@ K8S_QUEST_PORT=9000 python3 web/server.py   # 换端口
 
 ```bash
 python3 web/check_ui.py      # 无头 Chrome 逐屏核对渲染结果
-python3 web/regress_web.py   # 19 关各走一遍 HTTP 接口，确认都能满分
+python3 web/regress_web.py   # 全部关卡各走一遍 HTTP 接口，确认都能满分
 ```
 
 ### Web 层架构
@@ -112,7 +116,7 @@ Python 3.8+ / `pyyaml` / 标准库。不需要 Docker、kubectl、FastAPI 或任
 
 ---
 
-## 一、为什么完全不需要真实 K8s 环境
+## 一、为什么完全不需要真实环境
 
 本机环境实测结果决定了整个架构：
 
@@ -135,6 +139,35 @@ Python 3.8+ / `pyyaml` / 标准库。不需要 Docker、kubectl、FastAPI 或任
 - **排障训练的核心是可重复**——同一个故障要能重放十遍，每遍都得到同样的观察结果，才形成肌肉记忆。
 
 模拟集群还带来一个真集群给不了的好处：`describe` 输出里的每个细节都能对齐真实 kubelet 的形态（`Last State: Terminated (Exit Code: 1, Reason: Error)`、`QoS Class`、`back-off 5m0s restarting failed container`），所以练出来的判读能力是通用的。
+
+### 多技术栈怎么模拟的
+
+Kubernetes 只是其中一栈。其它栈走同一套机制（`tools/sim/`）：
+
+```
+tools/sim/
+├── __init__.py   技术栈注册表 + 命令路由
+├── state.py      模拟世界：主机、实例、依赖、故障
+├── faults.py     故障判定注册表（按 fault.type 分派）
+├── linux.py      top/free/vmstat/iostat/dmesg//proc、进程、句柄
+├── net.py        dig/openssl/curl、502 与 504 的分层
+├── mysql.py      PROCESSLIST、INNODB STATUS、锁等待、连接数
+├── redis.py      INFO/SLOWLOG/--bigkeys、内存淘汰
+├── kafka.py      消费组滞后、重平衡、分区倾斜
+├── jvm.py        jstat/jstack/jcmd、GC、堆外、死锁
+└── release.py    发布历史、配置差异、依赖树、回滚边界
+```
+
+三条设计约束：
+
+1. **输出必须与真实现场同形**。`SHOW FULL PROCESSLIST` 的 Time 列、
+   `jstat` 的累计计数、`iostat` 的 %util 与 await——判别力全在字段上，
+   字段不真实，练习就练不到东西。
+2. **判定内核完全共用**。`checks` 还是 `command` + `expect`，
+   引擎不区分技术栈；`diagnosis` 回看历史、`fix` 看当前状态这两条语义
+   在所有栈上一致。所以 k8s 关卡与 MySQL 关卡的分数是同一把尺子量出来的。
+3. **路由按关卡声明的 stack 优先**。`curl` 这条命令 Linux 与网络都关心，
+   先问关卡自己声明的栈，再回落到其它栈，不会串味。
 
 **想练真集群怎么办？** `docs/ROADMAP.md` 第 1.2 节写了完整的本机搭建步骤，包括 Colima 镜像加速、残留 `credsStore` 清理等实测踩坑点。
 
@@ -207,41 +240,57 @@ k8s-quest/
 ├── levels/               关卡定义，一个 YAML 一关
 │   ├── L01-example.yaml  参考关卡，完整可玩，同时是 schema 模板
 │   ├── L01-solution.md   导师解答：命令序列、每步该看到什么、推理过程
-│   ├── L02.yaml ~ L19.yaml 已完成的关卡
-│   ├── README.md         关卡 schema 规范与编写指引
-│   └── L0x.manifests.md  关卡附带的清单内容说明
+│   ├── L02.yaml ~ L59.yaml 已完成的关卡
+│   ├── README.md         k8s 关卡的 schema 规范与编写指引
+│   └── SIM-LEVEL-GUIDE.md 非 k8s 技术栈关卡的 schema 规范（另见 docs/）
 ├── lab/
 │   ├── manifests/L0x/    各关卡的 k8s 清单（注入故障前的"正确"版本）
 │   └── state/            运行时状态（模拟集群的 JSON）
 ├── web/                  浏览器版
 │   ├── index.html        页面骨架
 │   ├── server.py         HTTP 后端（标准库，零外部依赖）
+│   ├── cache.py          响应缓存：静态文件与关卡内容按内容指纹缓存
+│   ├── acts.py           幕的定义（数据驱动，不在前端写死）
 │   ├── static/style.css  样式
 │   ├── static/app.js     前端逻辑（原生 JS，无框架）
 │   ├── levels_api.py     关卡步骤模型：checks 编译成有序步骤 + 候选动作
+│   ├── stack_profiles.py 各技术栈的步骤顺序、候选动作与"看哪里"提示
 │   ├── regress_web.py    Web 层回归（每关走一遍 HTTP 接口）
 │   └── check_ui.py       headless Chrome 端到端渲染核对
 ├── tools/                引擎（终端版与浏览器版共用）
 │   ├── game.py           主入口：list/play/check/hint/reset/status/doctor
 │   ├── engine.py         核心：关卡加载与形状规范化、断言匹配、计分、进度持久化
-│   ├── fakek8s.py        模拟 kubectl（18 种故障类型的确定性集群模拟器）
-│   ├── validate_levels.py 关卡 schema 校验器
-│   ├── selftest.py       引擎自测（285 条断言）
+│   ├── fakek8s.py        模拟 kubectl（确定性集群模拟器）
+│   ├── sim/              多技术栈模拟器
+│   │   ├── __init__.py   技术栈注册表与命令路由（按关卡声明的 stack 优先）
+│   │   ├── state.py      模拟世界：主机、实例、依赖、故障
+│   │   ├── faults.py     故障判定注册表（按 fault.type 分派）
+│   │   ├── linux.py      Linux 主机：水位、/proc、进程、句柄
+│   │   ├── net.py        网络与接入：DNS、TLS、502/504、丢包
+│   │   ├── mysql.py      MySQL：锁等待、慢查询、连接数、主从延迟
+│   │   ├── redis.py      Redis：大 key、内存淘汰、慢日志
+│   │   ├── kafka.py      Kafka：消费滞后、重平衡、分区倾斜
+│   │   ├── jvm.py        JVM：GC、堆外、线程池、死锁
+│   │   └── release.py    发布与变更：配置漂移、依赖冲突、回滚边界
+│   ├── validate_levels.py 关卡 schema 校验器（按 stack 分派规则）
+│   ├── selftest.py       引擎自测
+│   ├── bench.py          性能基准：量服务端单请求处理耗时
 │   ├── regress.sh        全关卡回归（终端路径）
 │   ├── doctor.sh         环境体检
 │   └── README.md         引擎说明与命令覆盖矩阵
 ├── knowledge/            知识体系与面试自测
 │   ├── index.py          知识点索引（list/topic/by-level/gaps）
-│   ├── topics.yaml       35 个知识点：机制、故障表现、排查判据、面试问法
-│   ├── quiz_bank.yaml    12 道选择题
-│   ├── scenarios.yaml    8 道场景题（含参考排查路径与评分要点）
+│   ├── topics.yaml       知识点：机制、故障表现、排查判据、面试问法
+│   ├── quiz_bank.yaml    选择题
+│   ├── scenarios.yaml    场景题（含参考排查路径与评分要点）
 │   └── exam.py           自测模式入口
 ├── progress/             玩家进度
 └── docs/
     ├── ROADMAP.md        系统学习路线图（从入口到精通的完整知识地图）
-    ├── CURRICULUM.md     故障排查导向的完整知识体系（15 个分类）
-    ├── INTERVIEW-GUIDE.md 面试复习指南（20 题带完整答案要点）
-    └── CHECKLIST.md      SRE 排障自查清单
+    ├── CURRICULUM.md     故障排查导向的完整知识体系
+    ├── INTERVIEW-GUIDE.md 面试复习指南
+    ├── CHECKLIST.md      SRE 排障自查清单
+    └── SIM-LEVEL-GUIDE.md 非 k8s 技术栈关卡的编写规范
 ```
 
 ---
@@ -252,7 +301,7 @@ k8s-quest/
 
 **路径一：闯关**（`./k8s.sh play L01`）
 
-19 关，按四幕推进，每一关都是一次真实形态的生产故障：
+全部关卡按十幕推进，每一关都是一次真实形态的生产故障：
 
 | 关卡 | 幕 | 故障 | 教的核心机制 |
 |---|---|---|---|
@@ -275,11 +324,18 @@ k8s-quest/
 | L17 | 四 | 副本全排不上 | 节点亲和性是硬约束；与污点容忍方向相反 |
 | L18 | 四 | 副本数反复横跳 | HPA 缩容稳定窗口太短；抖动是窗口问题不是指标问题 |
 | L19 | 四 | 发布时大量 502 | 优雅停机要同时配 preStop 钩子与足够的停机窗口 |
+| L20 | 五 | 接口大面积报 Too many open files | 句柄是"名额"不是"资源"；先排除 CPU/内存/磁盘再顺着 /proc 找进程 |
+| L21 | 五 | load 高但 CPU 空闲 | load 统计的是等调度的任务；r 大 wa 小与 r 小 wa 大指向不同的瓶颈 |
+| L34 | 七 | 一条长事务把整张表锁住 | 行锁属于事务；CPU 空闲 + 慢查询日志为空 = 锁等待 |
+| L55 | 十 | 同一服务三个实例三种配置 | 配置漂移；revision 相同不代表 config_hash 相同 |
+
+后面六幕（主机与系统、网络与接入、数据库与缓存、消息与中间件、运行时与性能、
+发布与变更）的关卡与上面同样的三段式：讲原理 → 观察现场 → 定位根因 → 修复 → 复盘。
 
 每关都是一次真实形态的生产故障：讲原理 → 观察现场 → 定位根因 → 修复 → 复盘出可迁移的原则。
 
 **路径二：系统学习**（浏览器版的「知识体系」标签页，或 `./k8s.sh learn`）
-`knowledge/topics.yaml` 里 35 个知识点，每个包含四层：是什么 / 为什么这样设计（不这样设计会付出什么代价）/ 常见故障表现 / 排查路径与判据，外加面试问法与答题要点。
+`knowledge/topics.yaml` 里的知识点，每个包含四层：是什么 / 为什么这样设计（不这样设计会付出什么代价）/ 常见故障表现 / 排查路径与判据，外加面试问法与答题要点。
 
 `./k8s.sh gaps` 可以查知识点与关卡之间的覆盖缺口。
 
@@ -333,7 +389,7 @@ fix 类断言的是"修好之后"的样子。写反了照样判不过。
 
 ---
 
-## 七、和「看文档学 k8s」的区别
+## 七、和「看文档学技术栈」的区别
 
 - **先讲原理再看现象。** 每关动手前先把机制讲透，因为排障能力建立在因果链推理上，不是命令记忆。
 - **红鲱鱼是必需品。** 真实排障最大的成本是在错的方向上耗时间。每关都埋了合理但错误的线索，并明确说明为什么错——训练的是"排除"的能力。

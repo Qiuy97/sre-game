@@ -565,7 +565,7 @@ class NetSystem:
                 "upstream timed out (110: Connection timed out) while reading "
                 "response header from upstream, upstream: \"http://%s:%d%s\""
                 % (state["ip"], state["port"], path))
-        return self._host_response(world, upstream, state["port"], path)
+        return self._host_response(world, upstream, state["port"], path, source)
 
     def _gateway_error(self, mode: str, detail: str) -> Tuple[str, str, List[str], str]:
         if mode == "gateway_timeout":
@@ -675,15 +675,17 @@ class NetSystem:
             net = net_of(peer)
             listen = list(net.get("listen_ports") or [])
             if port in listen:
-                return ("", "Connection to %s %d port [tcp] succeeded!\n" % (target, port), "", 0)
+                return ("", "Connection to %s %d port [tcp] succeeded!\n"
+                        % (target, port), 0)
             external = port in (net.get("drop_ports") or []) \
                 and peer.get("name") != source.get("name")
             if external:
                 return ("", "nc: connect to %s port %d (tcp) failed: "
-                            "Connection timed out\n" % (target, port), "", 1)
+                            "Connection timed out\n" % (target, port), 1)
             return ("", "nc: connect to %s port %d (tcp) failed: "
-                        "Connection refused\n" % (target, port), "", 1)
-        return ("", "nc: connect to %s port %d (tcp) succeeded!\n" % (target, port), "", 0)
+                        "Connection refused\n" % (target, port), 1)
+        return ("", "nc: connect to %s port %d (tcp) succeeded!\n"
+                % (target, port), 0)
 
     def _cmd_telnet(self, argv: List[str], world: Dict[str, Any],
                     host: Optional[Dict[str, Any]] = None) -> Tuple[str, str, int]:

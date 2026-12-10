@@ -251,7 +251,7 @@ class LinuxSystem:
                 "\nCPU    %%usr   %%nice   %%sys %%iowait    %%irq %%soft  %%steal  %%guest  %%gnice   %%idle\n"
                 "all   %5.1f    %5.1f   %5.1f    %5.1f    %5.1f   %5.1f    %5.1f    %5.1f    %5.1f  %5.1f\n"
                 % (host.get("name") or "app-node-03", cores,
-                   cpu * 0.8, 0.0, cpu * 0.2, iowait, 0.0, 0.0, 0.0, 0.0,
+                   cpu * 0.8, 0.0, cpu * 0.2, iowait, 0.0, 0.0, 0.0, 0.0, 0.0,
                    max(100 - cpu - iowait, 0))), "", 0
 
     def _cmd_df(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
