@@ -53,6 +53,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -74,6 +75,9 @@ STATE_DIR_ENV = "FAKEK8S_STATE_DIR"
 
 # 模拟时刻基准点（UTC）。所有时间戳都由它加固定偏移得到，保证输出确定性。
 SIM_EPOCH = 1767225600.0  # 2026-01-01T00:00:00Z
+
+# now_stamp 的结果缓存。偏移量 -> 时间戳字符串。
+_STAMP_CACHE: Dict[float, str] = {}
 
 RESOURCE_KINDS = (
     "pods",
@@ -150,8 +154,80 @@ DEFAULT_NAMESPACE = "default"
 # 状态读写
 # --------------------------------------------------------------------------
 
+# 当前线程使用的状态目录。
+#
+# 为什么不用环境变量：状态目录之前靠进程级的 os.environ 传递，
+# 而 HTTP 服务是多线程的——两个玩家同时玩同一关时，
+# 后一个请求把 os.environ 指走，前一个请求就读到了别人的集群。
+# 原来的解法是一把**全局锁**把所有涉及集群读写的操作串起来，
+# 代价是所有玩家排队。
+#
+# 改成线程局部之后，每个请求线程各自持有自己的状态目录，
+# 互不干扰，全局锁就不需要了。
+#
+# 命令行版（tools/game.py）不设这个值，走环境变量或默认目录，行为不变。
+_STATE_DIR_LOCAL = threading.local()
+
+# 内存状态存储。
+#
+# 为什么要它：状态每次变更都要落盘，而落盘里的 fsync 极贵。
+# 实测（本地）：写一个 88KB 的命名空间 JSON + fsync 要 5.9ms，
+# 建一次会话要落盘两次（meta + namespace），光落盘就 6.3ms——
+# 占了整个建会话耗时的 70%。而一条命令只是把状态读出来、改一改、写回去。
+#
+# 网页版是"每个会话一份状态、状态只活在内存里"的场景：
+# 进程重启就清空本来就是刻意的（README 里写了"这是练习工具，不是账号系统"）。
+# 所以网页版把状态放内存，命令行版继续落盘——
+# 命令行版的 lab/state/L01/ 这些文件是要给人看的，行为不变。
+#
+# 存的是 **JSON 文本**而不是 Python 对象：
+# 这样 load 就是 json.loads、save 就是 json.dumps，
+# 与落盘路径的语义完全一致（读出来是新对象，改了要显式 save），
+# 不会出现"内存模式改一下就自动生效、落盘模式改一下就丢"的行为分叉。
+# （实测 deepcopy 比 json.loads 慢 4 倍，所以这里必须存文本而不是对象。）
+_MEMORY_STATES: Dict[str, Dict[str, Any]] = {}
+_MEMORY_LOCK = threading.Lock()
+
+
+def use_state_dir(path: Optional[str]) -> None:
+    """把当前线程的状态目录设为 path。传 None 表示回到默认行为。"""
+    _STATE_DIR_LOCAL.path = path
+
+
+def enable_memory_state(path: str) -> None:
+    """让某个状态目录改用内存存储，不再落盘。
+
+    与 use_state_dir 分开是因为两件事的时机不同：
+    目录是**每个请求**都要设的（长连接下同一线程会处理多个请求），
+    而内存存储是**每个会话建一次**就固定的。
+    """
+    with _MEMORY_LOCK:
+        _MEMORY_STATES.setdefault(os.path.abspath(path), {
+            "meta": None, "namespaces": {}})
+
+
+def _memory_store() -> Optional[Dict[str, Any]]:
+    """返回当前状态目录对应的内存存储；没开内存模式就返回 None。"""
+    local = getattr(_STATE_DIR_LOCAL, "path", None)
+    if not local:
+        return None
+    return _MEMORY_STATES.get(os.path.abspath(local))
+
+
+def is_memory_state(path: str) -> bool:
+    """这个状态目录是不是走内存存储。"""
+    with _MEMORY_LOCK:
+        return os.path.abspath(path) in _MEMORY_STATES
+
+
 def state_root() -> str:
-    """返回状态根目录。"""
+    """返回状态根目录。
+
+    优先级：线程局部 > 环境变量 > 默认目录 lab/state。
+    """
+    local = getattr(_STATE_DIR_LOCAL, "path", None)
+    if local:
+        return os.path.abspath(local)
     env = os.environ.get(STATE_DIR_ENV)
     if env:
         return os.path.abspath(env)
@@ -171,6 +247,15 @@ def _ns_path(namespace: str) -> str:
 
 def load_meta() -> Dict[str, Any]:
     """读取全局元数据（含 fault 声明）。"""
+    store = _memory_store()
+    if store is not None:
+        text = store.get("meta")
+        if not text:
+            return {"fault": {}, "namespaces": [], "created_at": SIM_EPOCH}
+        try:
+            return json.loads(text)
+        except ValueError:
+            return {"fault": {}, "namespaces": [], "created_at": SIM_EPOCH}
     path = _meta_path()
     if not os.path.isfile(path):
         return {"fault": {}, "namespaces": [], "created_at": SIM_EPOCH}
@@ -183,12 +268,26 @@ def load_meta() -> Dict[str, Any]:
 
 def save_meta(meta: Dict[str, Any]) -> None:
     """写入全局元数据（原子写）。"""
+    store = _memory_store()
+    if store is not None:
+        with _MEMORY_LOCK:
+            store["meta"] = json.dumps(meta, ensure_ascii=False)
+        return
     os.makedirs(state_root(), exist_ok=True)
     _atomic_write_json(_meta_path(), meta)
 
 
 def load_namespace(namespace: str) -> Dict[str, Any]:
     """读取某个命名空间的所有资源。"""
+    store = _memory_store()
+    if store is not None:
+        text = store.get("namespaces", {}).get(namespace)
+        if not text:
+            return {"namespace": namespace, "resources": {}}
+        try:
+            return json.loads(text)
+        except ValueError:
+            return {"namespace": namespace, "resources": {}}
     path = _ns_path(namespace)
     if not os.path.isfile(path):
         return {"namespace": namespace, "resources": {}}
@@ -201,6 +300,12 @@ def load_namespace(namespace: str) -> Dict[str, Any]:
 
 def save_namespace(namespace: str, data: Dict[str, Any]) -> None:
     """写入某个命名空间的所有资源（原子写）。"""
+    store = _memory_store()
+    if store is not None:
+        with _MEMORY_LOCK:
+            store.setdefault("namespaces", {})[namespace] = json.dumps(
+                data, ensure_ascii=False)
+        return
     os.makedirs(state_root(), exist_ok=True)
     _atomic_write_json(_ns_path(namespace), data)
 
@@ -218,6 +323,12 @@ def list_namespaces() -> List[str]:
     """列出状态里出现过的所有命名空间。"""
     meta = load_meta()
     names = list(meta.get("namespaces", []))
+    store = _memory_store()
+    if store is not None:
+        for ns in store.get("namespaces", {}):
+            if ns not in names:
+                names.append(ns)
+        return names
     root = state_root()
     if os.path.isdir(root):
         for entry in sorted(os.listdir(root)):
@@ -245,8 +356,19 @@ def now_stamp(offset_seconds: float = 0.0) -> str:
     否则"重放十遍形成肌肉记忆"就不成立。SIM_EPOCH 是一个固定的模拟时刻，
     所有偏移量都是相对于它的常数。
     """
+    # 结果按偏移量缓存。
+    # 一次 `kubectl get pods` 要给 39 个 Pod 各算一次 AGE，
+    # 连同事件流一共要调 400 次上下——每次都是 strftime + gmtime。
+    # 偏移量取自有限的常数集合，缓存命中率接近 100%，
+    # 而这个函数是纯函数，缓存不改变任何结果。
+    key = round(offset_seconds, 3)
+    hit = _STAMP_CACHE.get(key)
+    if hit is not None:
+        return hit
     base = SIM_EPOCH + offset_seconds
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(base))
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(base))
+    _STAMP_CACHE[key] = stamp
+    return stamp
 
 
 def _lease_age_text(renew_time: str, duration_seconds: int) -> str:
@@ -2226,16 +2348,28 @@ def _service_target_port(svc: Dict[str, Any]) -> int:
 
 
 def write_cluster(cluster: Dict[str, Any]) -> None:
-    """把构建好的集群状态写入磁盘。"""
+    """把构建好的集群状态写入状态存储。
+
+    内存模式下写内存，落盘模式下写磁盘——语义一致，只是快得多。
+    """
+    meta = cluster.get("meta", {})
+    namespaces = cluster.get("namespaces", {}) or {}
+    # 记录命名空间清单，便于 get namespaces 列出
+    meta["namespaces"] = list(namespaces.keys()) or meta.get("namespaces", [])
+    store = _memory_store()
+    if store is not None:
+        with _MEMORY_LOCK:
+            store["meta"] = json.dumps(meta, ensure_ascii=False)
+            store["namespaces"] = {
+                ns: json.dumps(ns_data, ensure_ascii=False)
+                for ns, ns_data in namespaces.items()
+            }
+        return
     root = state_root()
     os.makedirs(root, exist_ok=True)
-    meta = cluster.get("meta", {})
     save_meta(meta)
-    for namespace, ns_data in cluster.get("namespaces", {}).items():
+    for namespace, ns_data in namespaces.items():
         save_namespace(namespace, ns_data)
-    # 记录命名空间清单，便于 get namespaces 列出
-    meta["namespaces"] = list(cluster.get("namespaces", {}).keys()) or meta.get("namespaces", [])
-    save_meta(meta)
 
 
 def load_manifests_from_paths(paths: Sequence[str]) -> List[Dict[str, Any]]:

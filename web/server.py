@@ -42,7 +42,7 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse, parse_qs
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -58,17 +58,26 @@ import cluster_base  # noqa: E402
 import cluster_view  # noqa: E402
 import deep_content  # noqa: E402
 import knowledge_api  # noqa: E402
+import cache  # noqa: E402
 
 STATIC_DIR = os.path.join(ROOT, "web", "static")
 
 SESSIONS: Dict[str, "GameSession"] = {}
 SESSION_LOCK = threading.Lock()
 
-# fakek8s 的状态目录是通过**进程级环境变量**传递的，
-# 所以同一时刻只能有一个会话"占有"集群状态。
-# HTTP 是多线程的，两个玩家同时操作会互相把对方的状态指走。
-# 所有涉及集群读写的操作都要先拿这把锁。
-CLUSTER_LOCK = threading.RLock()
+# fakek8s 的状态目录是**线程局部**的（见 fakek8s.use_state_dir），
+# 每个请求线程各自指向自己那个会话的状态目录。
+#
+# 之前这里是进程级的 os.environ + 一把全局 CLUSTER_LOCK：
+# 两个玩家同时操作时，后一个请求把环境变量指走，
+# 前一个请求就读到了别人的集群——只能靠全局锁把所有集群操作串起来，
+# 代价是所有玩家排队。
+#
+# 改成线程局部之后，不同会话的状态天然隔离，
+# 全局锁就不需要了：多玩家可以真正并发。
+#
+# 注意：HTTP/1.1 长连接下，同一个线程会连续处理同一个连接的多个请求，
+# 所以状态目录要在**每个请求的开头**重新设置一次，不能只在建连接时设。
 
 
 class GameSession:
@@ -104,15 +113,15 @@ class GameSession:
         再把关卡自己的清单盖上去。这样故障服务是"集群里出问题的那个"，
         而不是"集群里唯一的服务"——这是代入感的地基。
 
-        注意：状态目录通过环境变量传给 fakek8s，而环境变量是**进程级全局**的。
-        所以这里设了之后要一直保持指向本会话，直到下一次 reset。
+        状态目录通过 fakek8s.use_state_dir 设成**线程局部**，
+        所以重建与后续的集群操作都在当前请求线程里指向本会话的目录，
+        多个玩家同时玩不会互相污染，也不需要全局锁。
         """
-        with CLUSTER_LOCK:
-            self._reset_cluster_locked()
+        self._reset_cluster_locked()
 
     def _reset_cluster_locked(self) -> None:
-        """真正地重建集群。调用方必须已持有 CLUSTER_LOCK。"""
-        if os.path.isdir(self.state_dir):
+        """真正地重建集群。"""
+        if not fakek8s.is_memory_state(self.state_dir) and os.path.isdir(self.state_dir):
             shutil.rmtree(self.state_dir, ignore_errors=True)
         os.makedirs(self.state_dir, exist_ok=True)
 
@@ -128,8 +137,6 @@ class GameSession:
             manifests.extend(fakek8s.load_manifests_from_paths([path]))
 
         cluster = fakek8s.build_cluster(manifests, self.level.fault)
-        os.environ[fakek8s.STATE_DIR_ENV] = self.state_dir
-        fakek8s.write_cluster(cluster)
         inline = self.level.raw.get("objects")
         if isinstance(inline, list):
             extra = fakek8s.build_cluster(inline, self.level.fault)
@@ -140,7 +147,17 @@ class GameSession:
                 for kind, bucket in (ns_data.get("resources", {}) or {}).items():
                     target.setdefault("resources", {}).setdefault(kind, {}).update(bucket)
             cluster["meta"]["namespaces"] = list(cluster["namespaces"].keys())
-            fakek8s.write_cluster(cluster)
+        # 只写一次。
+        # 之前合并 inline 对象之后又整体写了一遍，
+        # 而 _atomic_write_json 带 fsync——同一份集群落盘两次。
+        #
+        # 内存模式：网页版的状态本来就只活在进程里
+        # （"这是练习工具，不是账号系统"，进程重启即清空），
+        # 落盘只是白白付出 fsync 的代价。命令行版仍然落盘，
+        # 那些 lab/state/L01/ 的文件是要给人看的。
+        fakek8s.enable_memory_state(self.state_dir)
+        fakek8s.use_state_dir(self.state_dir)
+        fakek8s.write_cluster(cluster)
         self.history = []
         self.step_index = 0
         self.wrong_choices = []
@@ -154,9 +171,8 @@ class GameSession:
         """
         runner = game.ClusterRunner()
         try:
-            with CLUSTER_LOCK:
-                os.environ[fakek8s.STATE_DIR_ENV] = self.state_dir
-                result = runner.run(command)
+            fakek8s.use_state_dir(self.state_dir)
+            result = runner.run(command)
             stdout = result.stdout or ""
             stderr = result.stderr or ""
             code = result.returncode
@@ -203,11 +219,10 @@ def _score_session(session: GameSession) -> Dict[str, Any]:
         # engine.execute_checks 要的是一个**可调用对象**（接收命令返回结果），
         # 不是 runner 实例本身。
         runner = game.ClusterRunner()
-        with CLUSTER_LOCK:
-            os.environ[fakek8s.STATE_DIR_ENV] = session.state_dir
-            outcomes = engine.execute_checks(
-                session.level, runner=runner.run,
-                history_lookup=session.history_lookup)
+        fakek8s.use_state_dir(session.state_dir)
+        outcomes = engine.execute_checks(
+            session.level, runner=runner.run,
+            history_lookup=session.history_lookup)
         elapsed = time.time() - session.started_at
         result = engine.compute_score(
             session.level, outcomes,
@@ -251,6 +266,44 @@ def _level_list() -> List[Dict[str, Any]]:
     return out
 
 
+def _levels_fingerprint() -> Tuple[Any, ...]:
+    """关卡列表的内容指纹：所有关卡文件的 (路径, mtime, size)。
+
+    有任何一个关卡文件被改动，指纹就变，缓存自动失效。
+    """
+    parts = []
+    for path in sorted(engine.list_level_files()):
+        fp = cache.file_fingerprint(path)
+        if fp is not None:
+            parts.append(fp)
+    return tuple(parts)
+
+
+def _level_fingerprint(level: Any) -> Any:
+    """单个关卡的内容指纹：关卡文件 + 它引用的清单文件。
+
+    清单也要算进去——证据层（evidence_blocks）读的是清单内容，
+    改了清单，原理页的"现场配置"就该跟着变。
+    """
+    parts = []
+    path = getattr(level, "path", None)
+    if path:
+        fp = cache.file_fingerprint(path)
+        if fp is not None:
+            parts.append(fp)
+    raw = getattr(level, "raw", {}) or {}
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for entry in (raw.get("lab", {}) or {}).get("manifests", []) or []:
+        mpath = entry.get("path") if isinstance(entry, dict) else None
+        if not mpath:
+            continue
+        full = mpath if os.path.isabs(mpath) else os.path.join(root, mpath)
+        fp = cache.file_fingerprint(full)
+        if fp is not None:
+            parts.append(fp)
+    return tuple(parts)
+
+
 def _public_step(step: Dict[str, Any], session: GameSession) -> Dict[str, Any]:
     """给前端的步骤数据——不泄露哪个选项是对的。"""
     return {
@@ -269,6 +322,19 @@ def _public_step(step: Dict[str, Any], session: GameSession) -> Dict[str, Any]:
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "k8s-quest/1.0"
+
+    # HTTP/1.1 打开长连接。
+    #
+    # BaseHTTPRequestHandler 默认是 HTTP/1.0，每个响应都带 Connection: close，
+    # 浏览器于是每个请求都要重新走一次 TCP 握手。线上机器 RTT 12ms，
+    # 一次完整的通关要发 15 个请求——光握手就多花 180ms，
+    # 比所有服务端计算加起来还多。
+    #
+    # 用 HTTP/1.1 的前提是**每个响应都有正确的 Content-Length**，
+    # 否则客户端会一直等 body 末尾。当前所有响应路径都设了
+    # （_send_json / _send_json_bytes / _send_file / 304 分支），
+    # 回归脚本 web/regress_web.py 会逐关跑一遍来守住这条。
+    protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         sys.stderr.write("[web] %s\n" % (fmt % args))
@@ -298,7 +364,31 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_file(self, path: str) -> None:
+    def _send_json_bytes(self, body: bytes, status: int = 200) -> None:
+        """直接发已经序列化好的 JSON 字节。
+
+        给缓存层用：/api/levels 与 /api/level 的内容只跟关卡文件有关，
+        指纹没变就复用上次的序列化结果，连 json.dumps 都不再跑。
+        """
+        gz = gzip.compress(body)
+        use_gzip = self._accepts_gzip() and len(gz) < len(body)
+        if use_gzip:
+            body = gz
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_file(self, path: str, body_only: bool = True) -> None:
+        """发静态文件。
+
+        走缓存：原始字节与 gzip 字节各存一份，文件改了自动重算。
+        带 ETag，客户端拿着 If-None-Match 来时回 304，**不传响应体**。
+        """
         if not os.path.isfile(path):
             self._send_json({"error": "not found"}, 404)
             return
@@ -309,23 +399,31 @@ class Handler(BaseHTTPRequestHandler):
             ctype = "text/css; charset=utf-8"
         elif path.endswith(".svg"):
             ctype = "image/svg+xml"
-        with open(path, "rb") as fh:
-            body = fh.read()
-        gz = gzip.compress(body)
+        try:
+            body, gz, etag = cache.file_entry(path)
+        except OSError:
+            self._send_json({"error": "not found"}, 404)
+            return
+        if self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         use_gzip = self._accepts_gzip() and len(gz) < len(body)
-        if use_gzip:
-            body = gz
+        payload = gz if use_gzip else body
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         if use_gzip:
             self.send_header("Content-Encoding", "gzip")
-        self.send_header("Content-Length", str(len(body)))
-        # 静态资源必须禁止缓存：前端改动后如果浏览器拿着旧文件，
-        # 排查起来会非常费劲（我在这上面浪费了几轮）。
-        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
-        self.send_header("Pragma", "no-cache")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("ETag", etag)
+        # no-cache 的意思是"每次都要回来问一次，但可以用 304 换 0 字节响应体"。
+        # 这样作者改了 CSS/JS 刷新就能看到，同时重复访问不再传一遍 38KB。
+        self.send_header("Cache-Control", "no-cache")
         self.end_headers()
-        self.wfile.write(body)
+        if body_only:
+            self.wfile.write(payload)
 
     def _body(self) -> Dict[str, Any]:
         length = int(self.headers.get("Content-Length") or 0)
@@ -353,7 +451,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send_file(safe)
             return
         if route == "/api/levels":
-            self._send_json({"levels": _level_list()})
+            body = cache.json_bytes(
+                "levels", _levels_fingerprint(),
+                lambda: {"levels": _level_list()})
+            self._send_json_bytes(body)
             return
         if route == "/api/level":
             lid = (query.get("id") or [""])[0]
@@ -362,10 +463,16 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self._send_json({"error": str(exc)}, 404)
                 return
-            self._send_json(deep_content.deep_briefing(lv))
+            body = cache.json_bytes(
+                "level:%s" % lid, _level_fingerprint(lv),
+                lambda: deep_content.deep_briefing(lv))
+            self._send_json_bytes(body)
             return
         if route == "/api/knowledge":
-            self._send_json(knowledge_api.index_view())
+            body = cache.json_bytes(
+                "knowledge", cache.file_fingerprint(knowledge_api.TOPICS_PATH),
+                knowledge_api.index_view)
+            self._send_json_bytes(body)
             return
         if route == "/api/knowledge/topic":
             tid = (query.get("id") or [""])[0]
@@ -385,9 +492,8 @@ class Handler(BaseHTTPRequestHandler):
             if not session:
                 self._send_json({"error": "会话不存在或已过期"}, 404)
                 return
-            with CLUSTER_LOCK:
-                os.environ[fakek8s.STATE_DIR_ENV] = session.state_dir
-                snap = cluster_view.cluster_snapshot()
+            fakek8s.use_state_dir(session.state_dir)
+            snap = cluster_view.cluster_snapshot()
             snap["catalog"] = cluster_view.catalog_list()
             self._send_json(snap)
             return
@@ -399,6 +505,27 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"error": "会话不存在或已过期"}, 404)
                 return
             self._send_json(self._session_state(session))
+            return
+        self._send_json({"error": "not found"}, 404)
+
+    def do_HEAD(self) -> None:
+        """只回响应头，不回响应体。
+
+        有了它，`curl -I` 能直接看到 ETag 与 Content-Length，
+        不用为了看响应头先下载一遍整个文件。
+        """
+        parsed = urlparse(self.path)
+        route = parsed.path
+        if route in ("/", "/index.html"):
+            self._send_file(os.path.join(STATIC_DIR, "index.html"), body_only=False)
+            return
+        if route.startswith("/static/"):
+            rel = route[len("/static/"):]
+            safe = os.path.normpath(os.path.join(STATIC_DIR, rel))
+            if not safe.startswith(STATIC_DIR):
+                self._send_json({"error": "forbidden"}, 403)
+                return
+            self._send_file(safe, body_only=False)
             return
         self._send_json({"error": "not found"}, 404)
 

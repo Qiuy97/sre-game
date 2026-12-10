@@ -40,8 +40,7 @@ import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-import yaml
-
+import engine
 from engine import Check, Level
 
 # 观察阶段的教学顺序：先看现象，再看事件，然后逐层深入。
@@ -632,8 +631,7 @@ def _original_doc(level: Level) -> Dict[str, Any]:
     if not path or not os.path.isfile(path):
         return {}
     try:
-        with open(path, "r", encoding="utf-8") as fh:
-            data = yaml.safe_load(fh)
+        data = engine.load_yaml_file(path)
     except Exception:
         return {}
     return data if isinstance(data, dict) else {}

@@ -46,7 +46,14 @@ from __future__ import annotations
 
 import copy
 import os
+import sys
 from typing import Any, Dict, List, Optional, Set, Tuple
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if os.path.join(_ROOT, "tools") not in sys.path:
+    sys.path.insert(0, os.path.join(_ROOT, "tools"))
+
+import engine  # noqa: E402
 
 # 命名空间
 NS = "ecommerce-prod"
@@ -359,6 +366,10 @@ def level_service_names(level: Any) -> set:
     """从关卡自己的清单里取出它定义了哪些服务。
 
     这些服务要从底座里排除，让关卡的定义生效。
+
+    清单解析走 engine.load_yaml_file_all（按 mtime+size 缓存）：
+    之前每次调用都 open + safe_load_all，而建会话时每关都要调一次，
+    是 /api/session 的固定开销。
     """
     names = set()
     raw = getattr(level, "raw", {}) or {}
@@ -377,9 +388,7 @@ def level_service_names(level: Any) -> set:
             continue
         full = path if os.path.isabs(path) else os.path.join(root, path)
         try:
-            import yaml
-            with open(full, "r", encoding="utf-8") as fh:
-                docs = list(yaml.safe_load_all(fh))
+            docs = engine.load_yaml_file_all(full)
         except Exception:
             continue
         for doc in docs:
@@ -418,11 +427,23 @@ def cluster_overview() -> Dict[str, Any]:
     return {"namespace": NS, "services": rows}
 
 
+_CATALOG_CACHE: Optional[Dict[str, Dict[str, Any]]] = None
+
+
 def service_catalog() -> Dict[str, Dict[str, Any]]:
-    """按名字索引的服务目录，供关卡查询（比如算影响面）。"""
+    """按名字索引的服务目录，供关卡查询（比如算影响面）。
+
+    结果缓存：底座是静态的，但这个函数被每次 /api/cluster 调用好几次
+    （service_health 一次、impact_graph 一次、impact_section 一次），
+    每次都重建整张字典纯属浪费。
+    """
+    global _CATALOG_CACHE
+    if _CATALOG_CACHE is not None:
+        return _CATALOG_CACHE
     catalog: Dict[str, Dict[str, Any]] = {}
     for svc in SERVICES + STATEFUL + SUPPORT:
         catalog[svc["name"]] = svc
+    _CATALOG_CACHE = catalog
     return catalog
 
 

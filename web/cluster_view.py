@@ -107,15 +107,21 @@ def service_health(ns_data: Dict[str, Any], cfg: Dict[str, Any]) -> List[Dict[st
     return rows
 
 
-def impact_graph(ns_data: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[str, Any]:
+def impact_graph(ns_data: Dict[str, Any], cfg: Dict[str, Any],
+                 rows: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     """谁坏了、谁会跟着坏。
 
     "坏"从两个来源判断：
       1. 集群里真的不健康的服务（健康总览算出来的）；
       2. 故障声明里的 target_deployment（即使它表现为静默故障，
          比如端点为空，Pod 层面还是绿的，但业务上它就是坏的）。
+
+    rows 是已经算好的健康总览。传入它可以避免把 service_health
+    重算一遍——之前 cluster_snapshot 调 service_health 一次、
+    impact_graph 内部又调一次，整套遍历要跑两趟。
     """
-    rows = service_health(ns_data, cfg)
+    if rows is None:
+        rows = service_health(ns_data, cfg)
     by_name = {r["name"]: r for r in rows}
     unhealthy = {r["name"] for r in rows if r["health"] != "healthy"}
 
@@ -191,7 +197,7 @@ def cluster_snapshot(ns: str = cluster_base.NS,
         meta = fakek8s.load_meta()
         cfg = meta.get("fault", {}) or {}
     rows = service_health(ns_data, cfg)
-    impact = impact_graph(ns_data, cfg)
+    impact = impact_graph(ns_data, cfg, rows)
     events = event_summary(ns_data)
 
     healthy = sum(1 for r in rows if r["health"] == "healthy")

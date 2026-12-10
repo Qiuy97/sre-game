@@ -34,11 +34,18 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
 
-import cluster_base
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if os.path.join(_ROOT, "tools") not in sys.path:
+    sys.path.insert(0, os.path.join(_ROOT, "tools"))
+
+import engine  # noqa: E402
+
+import cluster_base  # noqa: E402
 
 
 def _root() -> str:
@@ -46,12 +53,18 @@ def _root() -> str:
 
 
 def _original_doc(level: Any) -> Dict[str, Any]:
+    """读出关卡 YAML 的原始文档。
+
+    走 engine.load_yaml_file —— 它按 (路径, mtime, size) 缓存解析结果。
+    之前这里每次都自己 open + yaml.safe_load，而一次 /api/level 请求会调用
+    本函数 4 次（deep_briefing / exclusion_table / concept_list / evidence_blocks），
+    于是同一个文件被解析 4 遍。实测这是 /api/level 慢到 194ms 的主因。
+    """
     path = getattr(level, "path", None)
     if not path or not os.path.isfile(path):
         return {}
     try:
-        with open(path, "r", encoding="utf-8") as fh:
-            data = yaml.safe_load(fh)
+        data = engine.load_yaml_file(path)
     except Exception:
         return {}
     return data if isinstance(data, dict) else {}
@@ -262,8 +275,7 @@ def evidence_blocks(level: Any) -> List[Dict[str, Any]]:
         if not os.path.isfile(full):
             continue
         try:
-            with open(full, "r", encoding="utf-8") as fh:
-                docs = [d for d in yaml.safe_load_all(fh) if isinstance(d, dict)]
+            docs = [d for d in engine.load_yaml_file_all(full) if isinstance(d, dict)]
         except Exception:
             continue
         for d in docs:

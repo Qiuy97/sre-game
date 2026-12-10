@@ -233,7 +233,7 @@ def make_temp_env(tmpdir: str) -> None:
 def test_yaml_and_minimal_parser(t: TestRunner) -> None:
     """YAML 后端与内置最小解析器。"""
     T.section("YAML 解析")
-    T.check("pyyaml 可用", engine.yaml_backend_name() == "pyyaml",
+    T.check("pyyaml 可用", engine.yaml_backend_name() in ("pyyaml", "pyyaml-c"),
             "实际后端=%s" % engine.yaml_backend_name())
     minimal = engine.parse_minimal_yaml(
         "a: 1\n"
