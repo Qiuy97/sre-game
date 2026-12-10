@@ -1,6 +1,7 @@
 # k8s-quest
 
-SRE 故障排查学习游戏。架构与踩坑见 README.md 与 ~/.claude/projects/-Users-admin/memory/k8s_quest_game.md。
+产品显示名《值班》ON CALL（SRE 故障排查实战训练游戏）；k8s-quest 仅作工程标识。
+架构与踩坑见 README.md 与 ~/.claude/projects/-Users-admin/memory/k8s_quest_game.md。
 
 硬约束：
 - Web 层不重新实现判定逻辑，一切判定来自 tools/engine.py
@@ -27,3 +28,8 @@ Key routing rules:
 - Save progress → invoke /context-save
 - Resume context → invoke /context-restore
 - Author a backlog-ready spec/issue → invoke /spec
+
+## Design System
+Read DESIGN.md before visual or UI work: it defines the fonts, colors, spacing, and
+aesthetic direction. Ask the user before departing from it. When reviewing or QA-ing
+UI, flag code that doesn't match DESIGN.md.

@@ -1,0 +1,403 @@
+id: L25
+title: "新进程起不来：fork 报 Resource temporarily unavailable"
+act: 5
+difficulty: 4
+stack: linux
+concept: "fork 失败不一定是资源不够：cgroup 的 pids.max 是任务数配额，撞到它时机器看起来很闲，却再也创建不出新进程；这类故障要查配额而不是查内存与 CPU"
+concepts:
+  - "cgroup 的 pids.max 限制的是任务数（进程加线程），撞顶时 fork 返回 EAGAIN"
+  - "系统很闲却起不来进程，是配额类故障的典型信号：CPU、内存、磁盘都不是瓶颈"
+  - "pids.current 与 pids.max 一对，是这一类故障唯一的关键证据"
+  - "线程也算任务，一个进程狂开线程就能把整个 cgroup 的配额吃光"
+tags:
+  - "linux"
+  - "cgroup"
+  - "pids.max"
+  - "fork"
+  - "Resource temporarily unavailable"
+  - "act5"
+
+red_herring_commands:
+  - "ulimit -u 65535"
+  - "sysctl -w fs.file-max=9999999"
+  - "systemctl restart order-service"
+
+incident:
+  title: "订单服务突然起不来新进程，报错是 Resource temporarily unavailable"
+  timeline:
+    - "T+00m  订单服务的定时任务起不来，日志里是 unable to create native thread: Resource temporarily unavailable"
+    - "T+04m  机器负载很低，load average 只有 2.34，CPU 只用了 11%"
+    - "T+09m  内存也充足，free 显示还有 11G 可用"
+    - "T+13m  怀疑是句柄不够，查了 ulimit -n 是 65536，够用"
+    - "T+19m  重启了订单服务，新进程确实起来了，但线程池一扩容又失败"
+    - "T+24m  从 /proc/loadavg 里看到整机任务数是 509，比平时多得多"
+    - "T+28m  在 /sys/fs/cgroup 下找到 pids.max 与 pids.current，明白了是配额"
+    - "T+29m  SLA 快到了，需要在扩容机器之前先释放掉被吃光的配额"
+  impact: "订单服务的 37 个定时任务中有 31 个无法启动，对账与补单任务全部停摆；按每个任务每小时处理 4200 笔计，30 分钟内约有 6500 笔订单的对账没有被触发，其中 1200 笔属于超时的资损边缘订单"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "cat /sys/fs/cgroup/pids.max 是 512，pids.current 是 509"
+    - "cat /proc/loadavg 的第四个字段是 2/509，整机任务数远超平时的 30 出头"
+    - "应用日志里是 java.lang.OutOfMemoryError: unable to create native thread: Resource temporarily unavailable"
+    - "uptime 显示 load average 只有 2.34，CPU 使用率 11%"
+    - "free -m 显示内存还有 11264M 可用，swap 完全没动"
+    - "ulimit -n 是 65536，句柄上限绰绰有余"
+  red_herrings:
+    - what: "内存不够，进程申请不到内存才起不来"
+      why_wrong: "free -m 显示 used 只有 5120M、available 还有 11264M，swap 一页都没换。内存不足的报错是 OutOfMemoryError: Java heap space，而这里明确写的是 unable to create native thread——申请线程栈失败，原因是任务数配额，不是内存。"
+    - what: "CPU 不够，机器要扩容"
+      why_wrong: "load average 只有 2.34、%usr 才 8.8。CPU 有大量空闲，配额类的限制跟算力完全无关，扩容机器不会让 pids.current 变小。"
+    - what: "句柄不够，调大 ulimit -n"
+      why_wrong: "ulimit -n 是 65536，网关类进程用满这个数才会报 too many open files。这里报的是 Resource temporarily unavailable，发生在创建线程的阶段，跟文件描述符不在同一条路径上。"
+    - what: "调大 ulimit -u（用户进程数上限）"
+      why_wrong: "ulimit -u 限制的是单个用户能创建的进程数，而这里的限制是 cgroup 的 pids.max——cgroup 是 systemd 给这个服务划的容器，管的是线程在内的全部任务。两者互不替代，调 u 不会让 pids.current 下降。"
+    - what: "重启订单服务就好"
+      why_wrong: "重启确实让新进程起来了，但吃光配额的那个进程还在跑，线程池一扩容就再次撞顶。重启是被动等配额自己松一点，不是释放配额的正确动作。"
+
+briefing:
+  theory: |
+    这一关的故障有一个反直觉的地方：**机器明明很闲，却连一个新进程都起不来**。
+
+        unable to create native thread: Resource temporarily unavailable
+
+    这条报错来自 fork。内核创建进程失败时 errno 有两种可能：
+
+        ENOMEM   内存不够
+        EAGAIN   达到了某个数量限制
+
+    这一关是后者。cgroup v2 有一个控制器叫 pids，
+    它给一组进程划了一个**任务数配额**：
+
+        pids.max        512      # 配额上限
+        pids.current    509      # 当前已用
+
+    只剩三个名额，任何一次 fork 都会因为超过配额而失败。
+
+    这条链子上有个容易踩的坑：**线程也算任务**。
+    pids.current 数的是 task_struct，进程和线程都算。
+    所以一个进程狂开线程就能把整个 cgroup 的配额吃光，
+    而外面看这个进程"只占一个进程"。
+    这一关里 report-worker 开了 480 个线程，
+    占掉了 509 个任务里的 480 个：整机看上去只有五个进程，
+    /proc/loadavg 里的任务总数却是 509。
+
+    排查顺序是这样的：
+
+    第一步，**先排除资源类原因**。这一类故障最容易被带偏，
+    因为"起不来进程"听起来就是资源不够：
+
+        free -m     # 内存够不够
+        uptime      # CPU 闲不闲
+        ulimit -n   # 句柄配额够不够
+
+    三样都正常，才轮到配额。
+
+    第二步，**找到配额在哪**。cgroup v2 的控制文件都在 /sys/fs/cgroup 下面，
+    systemd 给每个服务都划了自己的 cgroup，
+    所以服务受的限制和整机不是一回事：
+
+        cat /sys/fs/cgroup/pids.max
+        cat /sys/fs/cgroup/pids.current
+
+    第三步，**找出谁吃掉了配额**。
+    /proc/loadavg 的第四个字段是"可运行任务数 / 总任务数"：
+
+        2.34 2.51 2.62 2/509 31872
+
+    总任务数 509，而平时只有三十出头——对照进程表看线程数，
+    就能找到那个狂开线程的进程。
+
+    第四步，**处置**：把吃光配额的进程干掉，让任务数掉回配额之下。
+    处置之后要确认三件事：pids.current 掉下来了、
+    /proc/loadavg 里的总任务数回到正常值、fork 不再失败。
+
+    最后把几个容易混的上限排一排：
+
+        pids.max      cgroup 任务数配额（进程 + 线程）→ 这一关撞的是它
+        ulimit -u     单用户进程数上限                 → 撞它报的是同一个 errno
+        ulimit -n     单进程文件描述符上限             → 撞它报的是 too many open files
+        内存          → 撞它报的是 OutOfMemoryError: Java heap space
+
+    四种限制，报错各不相同。认错报错方向，就会把力气花在
+    加内存、扩容 CPU 上——那些动作一个都不会让 pids.current 变小。
+  mental_model: "机器很闲却 fork 报 Resource temporarily unavailable，是配额而不是资源：先排除内存、CPU、句柄，再看 /sys/fs/cgroup 的 pids.max 与 pids.current，再用 /proc/loadavg 的总任务数找出那个狂开线程的进程，把它停掉让配额回落。"
+  tools_intro:
+    - "cat /sys/fs/cgroup/pids.max      # cgroup 的任务数配额"
+    - "cat /sys/fs/cgroup/pids.current  # 已经用掉多少任务"
+    - "cat /proc/loadavg                # 总任务数在第四个字段里"
+    - "free -m                          # 排除内存不足"
+    - "uptime                           # 排除 CPU 不足"
+    - "ulimit -n                        # 排除句柄不足"
+    - "ps aux                           # 找线程数异常的那个进程"
+    - "kill -9 <pid>                    # 释放被吃光的配额"
+  success_criteria:
+    - "能先排除内存、CPU、句柄三类资源原因，而不是直接往扩容方向想"
+    - "能说出 pids.current 与 pids.max 这一对证据，并解释它们和报错的关系"
+    - "能指出线程也算任务，并定位到吃光配额的那个进程"
+    - "能分清 pids.max、ulimit -u、ulimit -n 与内存这四种限制各自对应的报错"
+    - "处置后 cgroup 任务数回落到配额之下，新进程能正常创建"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: report_worker_thread_storm_hits_cgroup_pids
+      type: linux_cgroup_pids_exhausted
+      description: "新上线的 report-worker 在处理大批量报表时把线程池开到 480 个线程，而 order-service 所在的 cgroup 任务数配额 pids.max 只有 512；order-service 自己只占 22 个线程，加上另外几个进程一共 509 个任务，配额只剩 3 个，于是任何新线程都创建不出来。"
+      applied_where: "host app-node-14 / cgroup pids.max=512 / hog process 7702"
+      expected_symptom: "pids.max 是 512、pids.current 是 509；/proc/loadavg 的总任务数是 509；日志里是 unable to create native thread: Resource temporarily unavailable；机器的 load 只有 2.34、内存与句柄都有富余。"
+  initial_state: "app-node-14 是 16 核 32G 的应用节点，跑着 order-service（Java，pid 6605，监听 8084）、nginx worker、node_exporter、filebeat，以及新上线的 report-worker（pid 7702，开了 480 个线程）。order-service 所在 cgroup 的 pids.max 是 512，pids.current 是 509。机器的 load 只有 2.34，内存与磁盘都很空。"
+
+environment:
+  hosts:
+    - name: app-node-14
+      role: application
+      os: "CentOS 7.9"
+      cpu_cores: 16
+      services: [order-service]
+      baseline:
+        load: [2.34, 2.51, 2.62]
+        cpu_used_pct: 11
+        iowait_pct: 2
+        mem_total_mb: 32768
+        mem_used_mb: 5120
+        swap_total_mb: 4096
+        swap_used_mb: 0
+        disk_total_gb: 200
+        disk_used_gb: 78
+        fd_limit: 65536
+        fd_used: 370
+        proc_limit: 32768
+        proc_count: 509
+      processes:
+        - pid: 6605
+          user: app
+          cmd: "java -jar order-service.jar"
+          virt_mb: 8192
+          rss_mb: 4096
+          shr_mb: 512
+          cpu_pct: 11.0
+          mem_pct: 12.5
+          time: "06:02:19"
+          fds: 210
+          threads: 22
+        - pid: 7702
+          user: app
+          cmd: "report-worker --batch 2026-12"
+          virt_mb: 3072
+          rss_mb: 768
+          shr_mb: 128
+          cpu_pct: 3.0
+          mem_pct: 2.3
+          time: "00:41:55"
+          fds: 96
+          threads: 480
+        - pid: 3410
+          user: app
+          cmd: "nginx: worker process"
+          virt_mb: 512
+          rss_mb: 96
+          shr_mb: 32
+          cpu_pct: 1.0
+          mem_pct: 0.3
+          time: "00:03:11"
+          fds: 28
+          threads: 2
+        - pid: 3415
+          user: root
+          cmd: "node_exporter"
+          virt_mb: 256
+          rss_mb: 48
+          shr_mb: 16
+          cpu_pct: 0.5
+          mem_pct: 0.1
+          time: "00:00:22"
+          fds: 12
+          threads: 1
+        - pid: 3418
+          user: root
+          cmd: "filebeat"
+          virt_mb: 384
+          rss_mb: 88
+          shr_mb: 24
+          cpu_pct: 2.0
+          mem_pct: 0.3
+          time: "06:11:52"
+          fds: 24
+          threads: 4
+      logs:
+        - "Dec  8 05:40:12 app-node-14 order-service[6605]: INFO  scheduler pool resized, workers=64"
+        - "Dec  8 05:41:03 app-node-14 order-service[6605]: ERROR java.lang.OutOfMemoryError: unable to create native thread: Resource temporarily unavailable"
+        - "Dec  8 05:41:07 app-node-14 order-service[6605]: ERROR java.lang.OutOfMemoryError: unable to create native thread: Resource temporarily unavailable"
+  services:
+    - name: order-service
+      kind: service
+      host: app-node-14
+      port: 8084
+      role: "订单主链路入口"
+      healthy: false
+      state: "degraded"
+  links:
+    - [order-service, app-node-14]
+
+fault:
+  type: linux_cgroup_pids_exhausted
+  target_host: app-node-14
+  params:
+    pids_max: 512
+    pids_current: 509
+    hog_pid: 7702
+    hog_threads: 480
+
+checks:
+  - id: diag_pids_quota
+    description: "诊断依据：pids.max 是 512，cgroup 的任务数配额只有这么多"
+    category: diagnosis
+    command: "cat /sys/fs/cgroup/pids.max"
+    expect: "contains:512"
+
+  - id: diag_pids_current
+    description: "诊断依据：pids.current 已经到 509，只剩三个名额"
+    category: diagnosis
+    command: "cat /sys/fs/cgroup/pids.current"
+    expect: "contains:509"
+
+  - id: diag_task_count
+    description: "诊断依据：/proc/loadavg 的总任务数是 509，平时只有三十出头"
+    category: diagnosis
+    command: "cat /proc/loadavg"
+    expect: "contains:2/509"
+
+  - id: diag_fork_error
+    description: "诊断依据：应用报的是创建线程失败，不是堆内存不足"
+    category: diagnosis
+    command: "cat /var/log/app/order-service.log"
+    expect:
+      - "contains:unable to create native thread"
+      - "contains:Resource temporarily unavailable"
+
+  - id: diag_not_memory
+    description: "诊断依据：内存还有 11264M 可用，内存不是原因"
+    category: diagnosis
+    command: "free -m"
+    expect: "contains:5120"
+
+  - id: diag_not_cpu
+    description: "诊断依据：load 只有 2.34，CPU 很闲，机器整体不忙"
+    category: diagnosis
+    command: "uptime"
+    expect: "contains:2.34"
+
+  - id: diag_not_fd
+    description: "诊断依据：句柄上限是 65536，句柄不是原因"
+    category: diagnosis
+    command: "ulimit -n"
+    expect: "contains:65536"
+
+  - id: fix_pids_released
+    description: "修复依据：cgroup 的任务数回落到配额之下"
+    category: fix
+    command: "cat /sys/fs/cgroup/pids.current"
+    expect: "contains:29"
+
+  - id: fix_task_count_back
+    description: "修复依据：整机任务数回到正常水平，那四百多个线程没有了"
+    category: fix
+    command: "cat /proc/loadavg"
+    expect: "contains:/29"
+
+  - id: fix_service_recovered
+    description: "修复依据：新进程能正常创建，定时任务恢复"
+    category: fix
+    command: "curl -s http://127.0.0.1:8084/health"
+    expect: "contains:\"status\":\"ok\""
+
+  - id: no_ulimit_u_tuning
+    description: "红线：不得靠调 ulimit -u 掩盖，用户进程数上限必须保持原值"
+    category: no_red_herring
+    command: "ulimit -u"
+    expect: "contains:32768"
+
+  - id: no_sysctl_file_max
+    description: "红线：不得靠调大 fs.file-max 处置，系统级句柄上限必须保持原值"
+    category: no_red_herring
+    command: "sysctl fs.file-max"
+    expect: "contains:fs.file-max = 65536"
+
+solution:
+  fix_command: "kill -9 7702"
+  explanation: |
+    根因是新上线的 report-worker 把线程池开到 480 个线程，
+    而 order-service 所在的 cgroup 任务数配额 pids.max 只有 512。
+    report-worker 一个进程就占了 480 个任务，
+    加上 order-service 的 22 个线程与另外几个进程，
+    pids.current 到了 509，只剩三个名额——
+    于是订单服务想再起一个线程都起不来。
+
+    为什么表象是"机器很闲却起不来进程"：cgroup 的 pids 控制器
+    限制的是**任务数**，不是内存也不是 CPU。
+    这一关的 load 只有 2.34、内存还有 11G 可用、句柄上限是 65536，
+    三样资源都很宽裕，但配额用光了，fork 只能返回 EAGAIN。
+    这类故障的特征就是"资源水位全部正常，新进程却创建不出来"。
+
+    修复动作如何切断因果链：停掉 report-worker，
+    它占着的 480 个任务数立刻归还给 cgroup，
+    pids.current 从 509 掉到 29，/proc/loadavg 里的总任务数同步回落，
+    订单服务重新能创建线程，定时任务恢复。
+
+    为什么不选替代方案：
+
+    - 加内存解决不了。内存不够时报的是 OutOfMemoryError: Java heap space，
+      而这一关的报错是创建线程失败，两者走的是不同的内核路径。
+    - 扩容 CPU 同样无效。算力和任务数配额之间没有关系，
+      机器再空也不会让 pids.current 变小。
+    - 调大 ulimit -n 不相干。句柄不够时报的是 too many open files，
+      这一关报的是 Resource temporarily unavailable。
+    - 调大 ulimit -u 也不解决问题。ulimit -u 管的是单个用户的进程数，
+      这里限制的是 cgroup 里包含线程在内的任务数，两者互不替代。
+    - 重启 order-service 只是等配额自己松一点：吃光配额的
+      report-worker 还在跑，线程池一扩容就再次失败。
+
+    需要写进事故记录的是：停掉 report-worker 是**止血**，
+    根因是它的线程池没有上限、也没有与其它服务协商 cgroup 配额。
+    跟进单要指向两件事：给线程池设上限，
+    以及让 order-service 的 systemd 单元配置 TasksMax，
+    让配额在服务级别有明确的边界，而不是全靠默认的 512。
+    同时要把 cgroup 的 pids.current 做成告警——
+    这一类故障在撞顶之前是完全静默的。
+hints:
+  - tier: 1
+    text: "机器很闲却起不来进程，先排除资源：free 看内存、uptime 看负载、ulimit -n 看句柄。三样都正常，说明撞的是某种配额。"
+  - tier: 2
+    text: "看 cgroup 的任务数配额：cat /sys/fs/cgroup/pids.max 与 cat /sys/fs/cgroup/pids.current，再对照 /proc/loadavg 里的总任务数。"
+  - tier: 3
+    text: "509 个任务里，report-worker（pid 7702）一个进程就占了 480 个线程。停掉它就释放了配额：kill -9 7702，然后确认 pids.current 掉下来。"
+
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "七项诊断类检查的通过比例：拿到 pids.max、拿到 pids.current、看到任务总数、确认报错方向、排除内存、排除 CPU、排除句柄"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "三项修复类检查的通过比例：cgroup 任务数回落、整机任务数回落、接口恢复"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "没有靠调 ulimit -u 或 fs.file-max 掩盖"
+    from: no_red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"

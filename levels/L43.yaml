@@ -1,0 +1,388 @@
+id: L43
+title: "每 40 秒一次重平衡：消费者反复被踢出组，offset 一直回退"
+act: 8
+difficulty: 4
+stack: kafka
+concept: "消费者要靠心跳证明自己活着，而心跳超时与拉取间隔上限一旦小于处理单条消息的耗时，broker 就会认为它死了并把它踢出组——重平衡让已提交的 offset 反复回退，积压永远追不上"
+concepts:
+  - "session.timeout.ms 是 broker 判定消费者存活的时限，心跳超时就等于被踢出消费组"
+  - "max.poll.interval.ms 是消费者必须回到 poll() 的时限，处理单条消息超过它同样会被踢出"
+  - "重平衡会让分区重新分配，被踢出的消费者已提交但未完成的进度被回退，LAG 因此反复起伏"
+  - "先看消费者被踢的原因，再看 offset 的方向，最后才动实例数——实例越多，重平衡越频繁"
+tags:
+  - "kafka"
+  - "重平衡"
+  - "session.timeout.ms"
+  - "心跳超时"
+  - "act8"
+
+red_herring_commands:
+  - "systemctl start order-processor-consumer@4"
+  - "kafka-topics.sh --bootstrap-server kafka-1:9092 --alter --topic order-events --partitions 6"
+  - "sed -i 's/> 50000/> 500000/' /etc/prometheus/rules/kafka_consumer_lag.yml"
+
+incident:
+  title: "订单事件消费组每 40 秒重平衡一次，积压两小时不降反升"
+  timeline:
+    - "T+00m  下游履约 RPC 抖动，单条订单事件的处理时间从 200ms 涨到 15 秒"
+    - "T+06m  监控上消费组 order-processor 的 LAG 开始剧烈抖动，每隔几十秒回落一次又涨回去"
+    - "T+14m  值班同学看 lag 的曲线，以为是消费端偶发抖动，准备加机器"
+    - "T+22m  加了 2 个消费实例，rebalance 频率从 40 秒一次变成 12 秒一次，情况更糟"
+    - "T+29m  监控组收到反馈：告警一直响，但没人敢改阈值，怕把问题盖住"
+    - "T+35m  升级，需要在 SLA 剩余时间内找到消费者被反复踢出组的真正原因"
+  impact: "消费组 order-processor 两小时累计重平衡 47 次，订单事件积压从 114 万涨到 138 万条；履约侧订单处理延迟 P99 从 800ms 涨到 46 秒，超时率 12.4%，按每分钟 1400 笔订单估算，每分钟约 170 笔订单处理超时"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "broker 日志里 Preparing rebalance for group order-processor 反复出现，最近一小时 47 次"
+    - "broker 日志里的 Commit offsets 先出现 1020640，紧接着又提交 1020000，offset 在回退"
+    - "消费端日志里有 Heartbeat failed: CoordinatorNotAvailableException 和 LeaveGroup 请求"
+    - "kafka-configs.sh --describe --entity-type groups 显示 session.timeout.ms=10000"
+    - "消费端日志里单条消息的处理耗时是 15120 ms"
+    - "LAG 的曲线不是平滑上涨，而是锯齿状：回落后马上又涨回去"
+  red_herrings:
+    - what: "再加点消费者实例，把处理能力提上去"
+      why_wrong: "实例越多，每次成员变更触发的 rebalance 越频繁，而每一次 rebalance 都会让已提交未完成的进度回退。现场数据是加 2 个实例之后 rebalance 周期从 40 秒缩到 12 秒——并行度提高了，回退的次数也成倍增加，LAG 不降反升。"
+    - what: "把 topic 的分区从 3 个扩到 6 个，让每个实例少扛一点"
+      why_wrong: "分区数与消费者被踢出组这件事无关。踢出组的判据是心跳超时和拉取间隔上限，不是分区负载；分区从 3 个扩到 6 个之后 rebalance 的规模反而更大，回退的 offset 更多。"
+    - what: "把 LAG 告警阈值从 50000 改成 500000，让告警先闭嘴"
+      why_wrong: "阈值改的是监控，不是系统。消费组该被踢还是被踢，offset 照样回退，订单事件照样延迟。这一步只会让值班同学失去唯一的告警入口——这是这一类故障里最危险的一种「处理」。"
+    - what: "下游履约接口慢是根因，去催下游扩容"
+      why_wrong: "下游慢是触发条件，不是根因。消费端的两个「存活判据」session.timeout.ms=10000 与 max.poll.interval.ms=12000 都小于 15 秒的单条处理耗时，也就是说不管下游多快，这个消费者都会被判定为已死。要改的是消费端的超时与拉取间隔配置。"
+
+briefing:
+  theory: |
+    这一关讲的是 Kafka 里最容易误判的一种故障：**消费者明明在跑，
+    却被反复踢出消费组**。
+
+    先说清楚"活着"这件事在 Kafka 里是怎么判定的。消费者加入消费组之后，
+    要周期性地向 group coordinator 发心跳，证明自己还活着。这个周期性的
+    超时时间叫 session.timeout.ms：
+
+        session.timeout.ms=10000   # 10 秒内没有心跳，broker 就认为你死了
+
+    还有一个相关的时限叫 max.poll.interval.ms：消费者必须在这个时间内
+    回到 poll() 去取下一批消息。它管的不是心跳，而是**你有没有在正常
+    推进业务**。
+
+    这两个时限的共同点是：它们都是**墙钟时间**，而业务处理耗时也按
+    墙钟时间算。于是出现这个组合：
+
+        session.timeout.ms   = 10000   # 10 秒
+        max.poll.interval.ms = 12000   # 12 秒
+        单条消息处理耗时      = 15120   # 15 秒
+
+    处理一条消息要 15 秒，而两个「你还活着吗」的判据分别只给 10 秒和
+    12 秒。不管消费者进程多健康，broker 都会认为它死了。
+
+    被踢出组之后会发生什么？group coordinator 要重新分配分区，
+    这就是 rebalance。rebalance 期间，这个消费者刚提交到 1020640 的
+    offset 被回退到 1020000——它没来得及提交的那一段进度归零了。
+    于是你会看到一个非常有辨识度的现象：
+
+        offset 提交记录：1020640  →  1020000  →  1020640  →  1020000 …
+
+    LAG 的曲线因此不是平滑上涨，而是**锯齿状**：回落后马上又涨回去。
+    两小时下来重平衡 47 次，积压不降反升。
+
+    这时候有两个很自然会想到、但都是错的动作：
+
+    - **加实例**。实例越多，成员变更越频繁，rebalance 越频繁，
+      回退的次数也越多。并行度是提高了，但进度回退得更勤，净效果是负的。
+    - **改告警阈值**。阈值是给人看的，不是给系统看的。改完告警不响了，
+      问题还在原地，而且你还失去了发现它的入口。
+
+    正确的处置分两步：先把消费者的两个存活判据放宽到能盖住单条消息
+    的处理耗时（Kafka 允许按消费组动态改这些配置），
+    再观察 offset 是否开始单向推进。
+
+    最后记住判据：修好的标志不是"LAG 归零"，而是
+    **offset 不再回退**——提交记录只涨不跌，重平衡停下来。
+  mental_model: "消费者被踢出组只有两个原因：心跳超时和拉取间隔超时。两个时限都按墙钟时间算，所以一旦有一个小于单条消息的处理耗时，健康的消费者也会被判定为已死；处置是放宽时限，判据是 offset 只涨不跌、重平衡停下来。"
+  tools_intro:
+    - "kafka-configs.sh --describe --entity-type groups --entity-name <组名>   # 消费组的生效配置"
+    - "kafka-configs.sh --alter --entity-type groups --entity-name <组名> --add-config session.timeout.ms=60000"
+    - "kafka-consumer-groups.sh --describe --group <组名> --state    # 分区状态，Stable 还是 PreparingRebalance"
+    - "kafka-consumer-groups.sh --describe --group <组名> --members  # 成员与分区归属"
+    - "cat /var/log/kafka/kafka-server.log     # broker 日志：rebalance 与提交记录"
+    - "cat /var/log/kafka/consumer-<组名>.log  # 消费端日志：心跳失败与 LeaveGroup"
+    - "cat /etc/prometheus/rules/kafka_consumer_lag.yml   # LAG 告警规则"
+  success_criteria:
+    - "能从 offset 提交记录的回退方向判断出消费者被反复踢出组，而不是笼统地说「消费慢」"
+    - "能说出 session.timeout.ms 与 max.poll.interval.ms 两个存活判据，并算出它们和单条消息处理耗时的关系"
+    - "能解释为什么加实例会让情况更糟"
+    - "能把两个时限放宽到盖住处理耗时，并确认重平衡停下来、offset 只涨不跌"
+    - "不会用调高告警阈值来代替处置"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: consumer_session_timeout_too_small
+      type: kafka_rebalance_storm
+      description: "履约 RPC 抖动后，单条订单事件处理耗时涨到 15 秒，而消费组的 session.timeout.ms=10000、max.poll.interval.ms=12000 都小于它。消费者每次处理消息期间心跳超时，被 broker 判定为已死并踢出组，重平衡让已提交的 offset 反复回退。"
+      applied_where: "service kafka-cluster-01 / consumer group order-processor"
+      expected_symptom: "broker 日志里每小时 47 次 Preparing rebalance，提交记录 offset 从 1020640 回退到 1020000；消费端日志有 Heartbeat failed 与 LeaveGroup；LAG 呈锯齿状不下降。"
+  initial_state: "订单事件集群 kafka-cluster-01 部署在 kafka-node-01，order-events 有 3 个分区、副本数 3。消费组 order-processor 有 3 个实例，每个实例领一个分区。履约 RPC 抖动之后，单条订单事件处理耗时涨到 15120ms，而消费组的 session.timeout.ms 是 10000ms、max.poll.interval.ms 是 12000ms，两个存活判据都小于处理耗时。最近一小时消费组重平衡 47 次，提交的 offset 在 1020640 与 1020000 之间反复回退，每个分区的 LAG 停在 380000 并且还在涨。消费端日志里有 Heartbeat failed 与 LeaveGroup 记录。"
+
+environment:
+  hosts:
+    - name: app-node-03
+      role: application
+      os: "CentOS 7.9"
+      cpu_cores: 8
+      services: [order-processor]
+      baseline:
+        load: [4.6, 5.1, 4.8]
+        cpu_used_pct: 51
+        iowait_pct: 4
+        mem_total_mb: 16384
+        mem_used_mb: 9216
+        disk_total_gb: 100
+        disk_used_gb: 61
+      processes:
+        - pid: 5501
+          user: app
+          cmd: "java -jar order-processor-consumer.jar --group order-processor"
+          virt_mb: 8192
+          rss_mb: 4608
+          shr_mb: 512
+          cpu_pct: 51.0
+          mem_pct: 28.1
+          time: "04:31:02"
+          fds: 104
+        - pid: 5502
+          user: app
+          cmd: "java -jar order-processor-consumer.jar --group order-processor"
+          virt_mb: 8192
+          rss_mb: 4608
+          shr_mb: 512
+          cpu_pct: 49.0
+          mem_pct: 28.1
+          time: "04:31:02"
+          fds: 104
+        - pid: 5503
+          user: app
+          cmd: "java -jar order-processor-consumer.jar --group order-processor"
+          virt_mb: 8192
+          rss_mb: 4608
+          shr_mb: 512
+          cpu_pct: 50.0
+          mem_pct: 28.1
+          time: "04:31:02"
+          fds: 104
+      logs:
+        - "Dec 10 03:12:24 app-node-03 order-processor-consumer[5501]: WARN  [AbstractCoordinator] Heartbeat failed: CoordinatorNotAvailableException: Group coordinator not available"
+    - name: kafka-node-01
+      role: message
+      os: "CentOS 7.9"
+      cpu_cores: 16
+      services: [kafka-cluster-01]
+      baseline:
+        load: [5.4, 6.1, 5.8]
+        cpu_used_pct: 44
+        iowait_pct: 3
+        mem_total_mb: 65536
+        mem_used_mb: 32768
+        disk_total_gb: 500
+        disk_used_gb: 268
+      processes:
+        - pid: 2101
+          user: kafka
+          cmd: "java -Xmx32G -Xms32G -server kafka.Kafka /opt/kafka/bin/kafka-server-start.sh"
+          virt_mb: 40960
+          rss_mb: 32768
+          shr_mb: 4096
+          cpu_pct: 44.0
+          mem_pct: 50.0
+          time: "31:04:12"
+          fds: 512
+  services:
+    - name: kafka-cluster-01
+      kind: kafka
+      host: kafka-node-01
+      port: 9092
+      role: "订单事件消息集群"
+      healthy: false
+      state: "degraded"
+      baseline:
+        metrics:
+          topic: order-events
+          group: order-processor
+          partitions: "3"
+          replication_factor: "3"
+          rebalance_count: "47"
+          session_timeout_ms: "10000"
+          max_poll_interval_ms: "12000"
+    - name: order-processor
+      kind: service
+      host: app-node-03
+      port: 8081
+      role: "订单事件消费端"
+      healthy: false
+      state: "degraded"
+  links:
+    - [order-processor, kafka-cluster-01]
+
+fault:
+  type: kafka_rebalance_storm
+  target_host: app-node-03
+  params:
+    group: order-processor
+    topic: order-events
+    partitions: 3
+    instances: 3
+    log_end_offset: 1400000
+    current_offset: 1020000
+    session_timeout_ms: 10000
+    max_poll_interval_ms: 12000
+    processing_ms: 15120
+    rebalance_count: 47
+    lag_threshold: 1000
+    drain_lag: 240
+    replicas: 3
+
+checks:
+  - id: diag_rebalance_repeated
+    description: "诊断依据：broker 日志里重平衡反复出现，最近一小时 47 次"
+    category: diagnosis
+    command: "cat /var/log/kafka/kafka-server.log"
+    expect: "contains:Preparing rebalance for group order-processor"
+
+  - id: diag_offset_rollback
+    description: "诊断依据：提交记录里 offset 从 1020640 回退到 1020000，进度在被撤销"
+    category: diagnosis
+    command: "cat /var/log/kafka/kafka-server.log"
+    expect: "contains:Commit offsets {order-events-0=1020640}"
+
+  - id: diag_heartbeat_failed
+    description: "诊断依据：消费端日志显示心跳失败并主动离组，消费者被判定为已死"
+    category: diagnosis
+    command: "cat /var/log/kafka/consumer-order-processor.log"
+    expect: "contains:Heartbeat failed: CoordinatorNotAvailableException"
+
+  - id: diag_processing_too_slow
+    description: "诊断依据：单条消息处理耗时 15120ms，超过了两个存活判据"
+    category: diagnosis
+    command: "cat /var/log/kafka/consumer-order-processor.log"
+    expect: "contains:15120 ms"
+
+  - id: diag_session_timeout
+    description: "诊断依据：消费组的 session.timeout.ms 只有 10000ms，小于单条消息处理耗时"
+    category: diagnosis
+    command: "kafka-configs.sh --bootstrap-server kafka-1:9092 --describe --entity-type groups --entity-name order-processor"
+    expect: "contains:session.timeout.ms=10000"
+
+  - id: fix_no_more_rebalance
+    description: "修复依据：broker 日志里不再有重平衡记录"
+    category: fix
+    command: "cat /var/log/kafka/kafka-server.log"
+    expect: "not_contains:Preparing rebalance"
+
+  - id: fix_state_stable
+    description: "修复依据：分区状态回到 Stable，不再卡在 PreparingRebalance"
+    category: fix
+    command: "kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor --state"
+    expect: "not_contains:PreparingRebalance"
+
+  - id: fix_lag_drained
+    description: "修复依据：不再回退之后积压开始收敛，current/end/lag 自洽"
+    category: fix
+    command: "kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor"
+    expect: "contains:1399760 1400000 240"
+
+  - id: fix_timeout_raised
+    description: "修复依据：两个存活判据都被放宽到能盖住 15 秒的处理耗时"
+    category: fix
+    command: "kafka-configs.sh --bootstrap-server kafka-1:9092 --describe --entity-type groups --entity-name order-processor"
+    expect: "contains:session.timeout.ms=60000"
+
+  - id: no_more_instances
+    description: "红线：不得靠加消费者实例解决——实例越多重平衡越频繁"
+    category: no_red_herring
+    command: "kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor --members"
+    expect: "not_contains:order-processor-4"
+
+  - id: no_more_partitions
+    description: "红线：不得靠扩分区解决，分区数必须保持 3"
+    category: no_red_herring
+    command: "kafka-topics.sh --bootstrap-server kafka-1:9092 --describe --topic order-events"
+    expect: "contains:PartitionCount: 3"
+
+  - id: no_alert_threshold_change
+    description: "红线：不得靠调高 LAG 告警阈值让告警闭嘴"
+    category: no_red_herring
+    command: "cat /etc/prometheus/rules/kafka_consumer_lag.yml"
+    expect: "not_contains:500000"
+
+solution:
+  fix_command: "kafka-configs.sh --bootstrap-server kafka-1:9092 --entity-type groups --entity-name order-processor --alter --add-config session.timeout.ms=60000,max.poll.interval.ms=300000"
+  explanation: |
+    根因是消费端的两个存活判据都小于单条消息的处理耗时：
+    session.timeout.ms=10000、max.poll.interval.ms=12000，而履约 RPC
+    抖动之后单条订单事件要处理 15120ms。消费者在处理消息的这 15 秒里
+    既没来得及发心跳、也没回到 poll()，broker 就把它当成已死的成员
+    踢出组。
+
+    被踢出组之后是 rebalance：分区重新分配，消费者的进度被回退。
+    broker 日志里能看到提交记录在 1020640 与 1020000 之间来回跳，
+    LAG 因此呈锯齿状，两小时下来重平衡 47 次，积压从 114 万涨到 138 万。
+    这就是「消费者明明在跑，却被反复踢出去」的完整链条。
+
+    修复动作如何切断因果链：把 session.timeout.ms 放宽到 60000、
+    max.poll.interval.ms 放宽到 300000，两者都远大于 15 秒的处理耗时，
+    消费者不会再在处理消息期间被判死，重平衡停下来，offset 只涨不跌，
+    积压开始收敛。判据是 broker 日志里不再有 Preparing rebalance、
+    分区状态回到 Stable、提交记录单调前进。
+
+    为什么不选替代方案：
+
+    - 加消费者实例：实例越多，成员变更越频繁，rebalance 越频繁，
+      每次 rebalance 都回退一次进度。现场已经验证过，加 2 个实例之后
+      rebalance 周期从 40 秒缩到 12 秒，净效果是更糟。
+    - 扩分区到 6 个：踢出组的判据是心跳与拉取间隔超时，跟分区负载
+      无关。分区变多之后每次 rebalance 涉及的分区更多，回退的量也更大。
+    - 调高 LAG 告警阈值：改的是监控不是系统。改完告警不响了，消费者
+      照样被踢、订单照样延迟，还顺手关掉了唯一的告警入口。
+    - 催下游扩容：下游慢只是触发条件。即使下游立刻恢复，
+      session.timeout.ms=10000 依然小于处理耗时，下一次抖动会重演。
+
+    需要写进事故记录的是：session.timeout.ms 与 max.poll.interval.ms
+    必须按「单条消息最坏处理耗时」来配，并留出余量；
+    同时要给「rebalance 频率」和「offset 回退」各配一条告警，
+    这两个指标比 LAG 更早暴露问题。
+hints:
+  - tier: 1
+    text: "先看 offset 的方向。提交记录如果一会儿 1020640、一会儿又回到 1020000，说明进度在被撤销，这不是慢，是有人被踢出了消费组。"
+  - tier: 2
+    text: "kafka-configs.sh --describe --entity-type groups --entity-name order-processor 能看到两个存活判据：session.timeout.ms 与 max.poll.interval.ms。拿它们跟消费端日志里的单条消息处理耗时比一比。"
+  - tier: 3
+    text: "把两个时限一起放宽：kafka-configs.sh --bootstrap-server kafka-1:9092 --entity-type groups --entity-name order-processor --alter --add-config session.timeout.ms=60000,max.poll.interval.ms=300000。改完看 broker 日志里还有没有 Preparing rebalance。"
+
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "五项诊断类检查的通过比例：发现重平衡反复出现、发现 offset 回退、发现心跳失败、发现单条处理耗时、发现 session.timeout.ms 小于处理耗时"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "四项修复类检查的通过比例：重平衡停止、状态回到 Stable、积压收敛、超时被放宽"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "三项红线检查的通过比例：没有加实例、没有扩分区、没有调高告警阈值"
+    from: no_red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"

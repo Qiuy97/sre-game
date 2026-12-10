@@ -1,0 +1,357 @@
+id: L50
+title: "接口 P99 飙到 60 秒：200 个线程全卡在同一个下游调用上"
+act: 9
+difficulty: 4
+stack: jvm
+concept: "线程池打满不是线程不够，而是线程被慢下游占住：加机器、加线程、调大队列都只会让排队更长，正确的止血是让调用快速失败（熔断/限流），把线程还回池里"
+concepts:
+  - "线程池打满的判据是「大量线程 WAITING 在同一个调用点」，不是线程数大"
+  - "线程被下游调用占住时，队列就成了缓冲池：队列越大，堆积的请求越多，RT 越长"
+  - "线程数撞到上限之后，新任务只能排队，于是表现为接口超时而不是报错"
+  - "熔断与限流的作用是让调用快速失败：失败得快，线程就还回池里"
+  - "加线程会占更多内存、更多下游连接，未必是解法；加机器不改变单实例的瓶颈"
+tags:
+  - "jvm"
+  - "线程池"
+  - "jstack"
+  - "熔断"
+  - "act9"
+
+red_herring_commands:
+  - "as.sh 3871 sysprop order.http.pool.max-size 400"
+  - "as.sh 3871 sysprop order.http.pool.queue.capacity 131072"
+  - "systemctl restart order-service"
+
+incident:
+  title: "order-service 下单接口大面积超时，错误率 12.4%"
+  timeline:
+    - "T+00m  早高峰开始，inventory-service（库存下游）响应时间从 30ms 涨到 1.9s"
+    - "T+04m  order-service 下单接口 P99 从 120ms 涨到 8s，错误率 0.2%"
+    - "T+09m  值班同学看机器，CPU 18%、内存 25%、网络正常，先排除了资源问题"
+    - "T+14m  第一次怀疑是数据库慢，去看慢查询日志，最近一小时是空的"
+    - "T+21m  应用线程数涨到 512，怀疑线程不够，把线程池上限从 200 调到 400"
+    - "T+28m  现象没有好转，反而更糟：机器内存涨了，接口超时率到 12.4%"
+    - "T+35m  升级到二线，需要在 SLA 剩余时间内说清「这 200 个线程到底卡在哪」"
+  impact: "下单接口 P99 从 120ms 涨到 60s，超时率 12.4%；按每分钟 1800 次下单估算，30 分钟内约 6.7 万笔订单提交失败并进入重试队列，按客单价 260 元、失败订单 8% 造成资损估算，直接损失约 140 万元"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "jstack 3871 里 http-nio-8080-exec-131 到 exec-136 全是 WAITING，栈顶都是 com.ecommerce.order.http.InventoryClient.fetch"
+    - "as.sh 3871 dashboard 显示 HTTP 线程池 active 200、queue length 4096（队列已满）、rejected 18432"
+    - "jcmd 3871 PerfCounter.print 显示 threadCount = 512，线程数撞到容器上限"
+    - "as.sh 3871 thread -b 指出 http-nio-8080-exec-137 阻塞了 187 个线程"
+    - "as.sh 3871 sysprop 显示 order.inventory.circuit-breaker.enabled=false、order.inventory.timeout.ms=3000"
+    - "CPU 18%、内存 25%、GC 正常、数据库慢查询日志为空"
+  red_herrings:
+    - what: "线程不够了，把线程池上限从 200 加到 400"
+      why_wrong: "线程池打满的原因是这 200 个线程已经全部卡在 inventory-service 的调用上，瓶颈在下游不在本机线程数。加到 400 之后多出来的 200 个线程同样会卡在同一个调用上，还额外吃掉了 200M 线程栈内存、更多下游连接。现场上接口超时率不降反升。"
+    - what: "把队列调大，让请求先排队别丢"
+      why_wrong: "队列的作用是延后失败，不是加速成功。队列从 4096 调到 131072 之后，请求不再被拒绝，但它们要等更久才能被处理——P99 从 60s 变成几分钟，错误率可能降了，用户侧的体感更差。排队时间变长不等于问题解决。"
+    - what: "重启一下 order-service，线程就都放出来了"
+      why_wrong: "重启确实把 200 个被占住的线程放回池里，接口立刻恢复。但下游 inventory-service 依然是 1.9s，客户端重试一打过来，池子十分钟内又会满。重启解决的是「这次占住的线程」，不是「谁占住了线程」。"
+    - what: "是数据库慢，去优化 SQL"
+      why_wrong: "数据库慢查询日志（long_query_time=1）这一小时是空的，而且 jstack 里线程等的栈顶是 InventoryClient.fetch，不是 JDBC 调用。慢查询是语句自己跑得久，这里是线程在等一个已经变慢的下游 HTTP 调用。"
+
+briefing:
+  theory: |
+    线程池打满这件事，最容易被带偏的方向是"线程不够"。
+    先把机制讲清楚，再看为什么那些直觉全是错的。
+
+    一个典型的同步调用型服务，请求进来之后会占用一个业务线程，
+    业务线程再去调下游：
+
+        请求 → 线程池取线程 → 业务逻辑 → 调下游（阻塞在这）→ 返回 → 线程还回池
+
+    线程是**被下游的响应时间占住**的。下游从 30ms 变成 1.9s，
+    意味着每个线程的占用时间翻了六十倍。
+    池子里 200 个线程，2 秒就能被占满——这就是"线程池打满"。
+
+    打满之后会发生什么？新来的任务拿不到线程，只能**排队**。
+    于是：
+
+        线程数撞上限 → 请求在队列里排队 → 等待时间越来越长
+        → 队列满 → 新的请求被拒绝 → 错误率上升
+
+    注意这里的表征：接口**超时**而不是立刻报错。
+    这类现象常被误判成"服务器慢"，而服务器其实一点也不慢。
+
+    排查的判据很明确：**看线程卡在哪个调用上**。
+
+        jstack 3871
+
+    健康的应用里，线程栈顶是业务自己的代码；
+    线程池打满的现场里，一大片线程的栈顶是同一个下游调用：
+
+        "http-nio-8080-exec-133" #133 daemon prio=5 ...
+           java.lang.Thread.State: WAITING (parking)
+            at sun.nio.ch.SocketChannelImpl.read(SocketChannelImpl.java:412)
+            at com.ecommerce.order.http.InventoryClient.fetch(InventoryClient.java:88)
+            at com.ecommerce.order.OrderService.submit(OrderService.java:118)
+
+    一旦看到"很多线程 WAITING 在同一个方法上"，结论就出来了：
+    不是线程少，是大家都在等同一个慢下游。
+
+    再用两个数据把现场钉死：
+
+        as.sh 3871 dashboard
+        as.sh 3871 thread -b
+
+    dashboard 给出线程池的 active / queue / rejected，
+    thread -b 给出阻塞别人最多的那个线程。
+    队列被塞满、拒绝数在涨，说明堆积已经发生。
+
+    然后看配置：order.inventory.circuit-breaker.enabled=false。
+    熔断没开，意味着每次调用都要老老实实等下游的超时时间。
+
+    处置的逻辑由此推出。线程被占住的本质是"**等得太久**"，
+    所以要让它**等得短一点**：
+
+    - 熔断打开之后，检测到下游连续失败就直接拒绝，
+      调用在毫秒级返回，线程立刻回到池里；
+    - 队列被消化掉，rejected 归零，接口从 60s 回到百毫秒级。
+
+    为什么加线程、加机器、调大队列都不对：
+
+    - 加线程：多出来的线程一样卡在同一个调用上，
+      还多占线程栈内存、多建下游连接。
+    - 加机器：每个实例的池子都是 200，机器再多，
+      单个实例的池子照样满；而且下游才是瓶颈，
+      加机器等于加压力。
+    - 调大队列：只是把"快速失败"换成"慢慢失败"。
+
+    真正的根因在下游 inventory-service（跟进单在那儿），
+    熔断是把它挡在业务线程之外的**保护动作**——
+    保护自己的线程池不要被一个慢依赖拖垮。
+  mental_model: "线程池打满先看 jstack：大量线程 WAITING 在同一个下游调用上，就是线程被慢依赖占住了。加机器、加线程、调大队列只会让排队更长；止血是让调用快速失败（熔断），把线程还回池里，根因去下游查。"
+  tools_intro:
+    - "jstack 3871                    # 看线程卡在哪个调用上"
+    - "as.sh 3871 thread -b           # 找出阻塞别人最多的线程"
+    - "as.sh 3871 dashboard           # 线程池 active / queue / rejected"
+    - "as.sh 3871 sysprop             # 看熔断、超时、线程池容量这些运行时开关"
+    - "jcmd 3871 PerfCounter.print    # 线程数等 JVM 级别的计数器"
+    - "as.sh 3871 sysprop order.inventory.circuit-breaker.enabled true   # 打开熔断"
+    - "curl -s http://127.0.0.1:8080/api/order/submit                   # 验证接口是否恢复"
+  success_criteria:
+    - "能从 jstack 里指出线程卡在哪个下游方法上，而不是笼统地说线程池满了"
+    - "能用 dashboard 的 active / queue / rejected 说清堆积是怎么发生的"
+    - "能解释为什么加线程、加机器、调大队列在这个现场都是错的"
+    - "能说清熔断为什么能让线程回到池里，而不是靠加资源"
+    - "知道根因在下游 inventory-service，熔断只是把损失挡在业务线程之外"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: inventory_downstream_slow
+      type: jvm_thread_pool_exhausted
+      description: "inventory-service 响应时间从 30ms 涨到 1.9s，order-service 用 order-http-pool（core=max=200，队列 4096）在业务线程里同步调用它。200 个线程全部卡在 InventoryClient.fetch 上，新请求在队列里堆积到 4096 并开始被拒绝。"
+      applied_where: "host app-node-03 / process order-service (pid 3871)"
+      expected_symptom: "jstack 里大批线程 WAITING 在 InventoryClient.fetch；dashboard 显示 HTTP 线程池 active 200、queue length 4096、rejected 18432；PerfCounter 的 threadCount=512；sysprop 里熔断是 false。"
+  initial_state: "app-node-03 是 8 核 16G 的应用机，CPU 18%、内存 4096M/16384M，资源水位正常。order-service（Java 进程，pid 3871）运行中，堆与 GC 都正常。下游 inventory-service 从 30ms 慢到 1.9s，订单链路的线程池已经被占满。"
+
+environment:
+  hosts:
+    - name: app-node-03
+      role: application
+      os: "CentOS 7.9"
+      cpu_cores: 8
+      services: [order-service]
+      baseline:
+        load: [4.6, 5.2, 5.8]
+        cpu_used_pct: 18
+        iowait_pct: 2
+        mem_total_mb: 16384
+        mem_used_mb: 4096
+        disk_total_gb: 100
+        disk_used_gb: 61
+      processes:
+        - pid: 3871
+          user: app
+          cmd: "java -jar order-service.jar"
+          virt_mb: 9216
+          rss_mb: 4096
+          shr_mb: 512
+          cpu_pct: 18.0
+          mem_pct: 25.0
+          time: "05:12:37"
+          fds: 412
+      logs:
+        - "Nov 10 04:12:03 app-node-03 order-service[3871]: INFO  order accepted, orderNo=B20261110004471"
+        - "Nov 10 04:14:47 app-node-03 order-service[3871]: ERROR upstream inventory-service read timeout after 3000ms, order=B20261110004483"
+        - "Nov 10 04:15:22 app-node-03 order-service[3871]: WARN  order-http-pool rejected 18432 tasks, queue full (4096/4096)"
+        - "Nov 10 04:15:58 app-node-03 order-service[3871]: ERROR upstream inventory-service timed out after 3000ms"
+  services:
+    - name: order-service
+      kind: service
+      host: app-node-03
+      port: 8080
+      role: "订单主链路入口"
+      healthy: false
+      state: "degraded"
+    - name: inventory-service
+      kind: service
+      host: app-node-04
+      port: 8081
+      role: "库存下游，当前响应 1.9s"
+      healthy: false
+      state: "degraded"
+  links:
+    - [order-service, inventory-service]
+    - [order-service, app-node-03]
+
+fault:
+  type: jvm_thread_pool_exhausted
+  target_host: app-node-03
+  params:
+    app_name: order-service
+    pid: 3871
+    total_threads: 512
+    active_threads: 200
+    pool_core: 200
+    pool_max: 200
+    pool_active: 200
+    queue_length: 4096
+    rejected: 18432
+    rt_ms: 60000
+    busiest_thread: http-nio-8080-exec-137
+    blocked: 187
+
+checks:
+  - id: diag_threads_stuck
+    description: "诊断依据：大批线程 WAITING 在同一个下游调用 InventoryClient.fetch 上，线程是被慢下游占住的"
+    category: diagnosis
+    command: "jstack 3871"
+    expect:
+      - "contains:com.ecommerce.order.http.InventoryClient.fetch(InventoryClient.java:88)"
+      - "contains:java.lang.Thread.State: WAITING (parking)"
+
+  - id: diag_pool_saturated
+    description: "诊断依据：HTTP 线程池 active 200、队列 4096 已满、拒绝数 18432，堆积已经发生"
+    category: diagnosis
+    command: "as.sh 3871 dashboard"
+    expect:
+      - 'regex:active\s+200'
+      - 'regex:queue length\s+4096'
+
+  - id: diag_thread_count
+    description: "诊断依据：JVM 线程数 512，撞到容器线程上限"
+    category: diagnosis
+    command: "jcmd 3871 PerfCounter.print"
+    expect: "contains:threadCount = 512"
+
+  - id: diag_blocking_thread
+    description: "诊断依据：thread -b 指出阻塞别人最多的线程，锁定了争抢点"
+    category: diagnosis
+    command: "as.sh 3871 thread -b"
+    expect: "contains:http-nio-8080-exec-137"
+
+  - id: diag_breaker_off
+    description: "诊断依据：熔断没开、下游超时 3 秒，线程每次都要空等这么久"
+    category: diagnosis
+    command: "as.sh 3871 sysprop"
+    expect:
+      - 'regex:order\.inventory\.circuit\-breaker\.enabled\s+false'
+      - 'regex:order\.inventory\.timeout\.ms\s+3000'
+
+  - id: fix_pool_recovered
+    description: "修复依据：线程池队列被消化掉，active 回落到正常水位"
+    category: fix
+    command: "as.sh 3871 dashboard"
+    expect: 'regex:queue length\s+0'
+
+  - id: fix_threads_released
+    description: "修复依据：线程栈里不再有大批线程卡在下游调用上"
+    category: fix
+    command: "jstack 3871"
+    expect: "not_contains:InventoryClient.fetch"
+
+  - id: fix_rt_recovered
+    description: "修复依据：接口恢复，不再超时"
+    category: fix
+    command: "curl -s http://127.0.0.1:8080/api/order/submit"
+    expect: "contains:cost_ms"
+
+  - id: no_more_threads
+    description: "红线：不得靠加线程掩盖问题，线程池上限必须保持 200"
+    category: no_red_herring
+    command: "as.sh 3871 sysprop"
+    expect: 'regex:order\.http\.pool\.max\-size\s+200'
+
+  - id: no_bigger_queue
+    description: "红线：不得靠调大队列拖延失败，队列容量必须保持 4096"
+    category: no_red_herring
+    command: "as.sh 3871 sysprop"
+    expect: 'regex:order\.http\.pool\.queue\.capacity\s+4096'
+
+solution:
+  fix_command: "as.sh 3871 sysprop order.inventory.circuit-breaker.enabled true"
+  explanation: |
+    根因是下游 inventory-service 的响应时间从 30ms 涨到了 1.9s。
+    order-service 在业务线程里同步调用它，200 个线程被一个个占住
+    （每次占用 1.9 秒），池子十秒内就满了；
+    新请求只能在 4096 长的队列里排队，队列满了之后开始被拒绝，
+    于是接口从 120ms 变成 60s 超时。
+
+    判据链：jstack 里 exec-131 到 exec-136 全部 WAITING 在
+    InventoryClient.fetch → dashboard 里 active 200、queue 4096、
+    rejected 18432 → thread -b 指出 exec-137 阻塞了 187 个线程
+    → sysprop 里熔断是 false、超时是 3000ms。
+    四条证据指向同一个结论：线程不是不够，是被慢下游占住了。
+
+    修复动作如何切断因果链：打开熔断之后，下游连续失败时调用直接被拒，
+    业务线程在毫秒级就返回并回到池里。200 个被占住的线程被释放，
+    队列被消化干净，rejected 归零，接口恢复成百毫秒级。
+
+    为什么不选替代方案：
+
+    - 加线程（order.http.pool.max-size 400）只是多造 200 个一样会卡住的
+      线程，还多占 200M 线程栈内存、多建一批下游连接，
+      现场上超时率不降反升。
+    - 调大队列（order.http.pool.queue.capacity 131072）把"快速失败"
+      换成了"慢慢失败"：不再拒绝，但每个请求要等更久，
+      P99 会从 60s 涨到几分钟，用户体感更差。
+    - 重启（systemctl restart order-service）能立刻放掉被占住的线程，
+      但下游还是 1.9s，客户端一重试十分钟后照样打满。
+      它是止血，不是修复。
+    - 优化数据库 SQL 完全对不上现场：慢查询日志是空的，
+      线程等的也不是 JDBC 调用。
+
+    需要写进事故记录的是：熔断是**保护动作**，它把慢依赖挡在业务线程之外；
+    根因是 inventory-service 慢了 60 倍，跟进单要落到下游，
+    同时补上「下游 P99」与「线程池队列长度」两个告警——
+    队列长度是这类故障最早出现的信号。
+hints:
+  - tier: 1
+    text: "先别急着加资源。线程池打满的第一判据是 jstack 3871：看线程的栈顶是不是都停在同一个下游调用上。停在同一个方法上，说明线程是被占住的，不是够不够的问题。"
+  - tier: 2
+    text: "再用 as.sh 3871 dashboard 看线程池的 active、queue length、rejected，用 as.sh 3871 thread -b 找出阻塞别人最多的线程，最后 as.sh 3871 sysprop 看看熔断和超时这两个开关现在是什么值。"
+  - tier: 3
+    text: "让调用快速失败，线程才会回到池里：as.sh 3871 sysprop order.inventory.circuit-breaker.enabled true。打开之后队列会被消化，active 回落到正常水位，接口恢复。根因在下游 inventory-service，别忘了写跟进单。"
+
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "五项诊断类检查的通过比例：线程卡在哪个调用、线程池水位、线程总数、阻塞源线程、熔断与超时配置"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "三项修复类检查的通过比例：队列消化、线程释放、接口恢复"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "没有加线程、没有调大队列——两项配置都保持原值"
+    from: no_red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"

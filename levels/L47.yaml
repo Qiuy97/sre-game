@@ -1,0 +1,398 @@
+id: L47
+title: "LAG 是 0，但 1240 条订单事件没了：消息丢失"
+act: 8
+difficulty: 5
+stack: kafka
+concept: "acks=1 意味着 leader 写入本地日志生产端就收到成功应答，副本还没同步；broker 一挂，没同步的那段数据直接消失——而且这件事不会体现在 LAG 上"
+concepts:
+  - "acks=all（-1）才要求所有 ISR 副本都确认；acks=1 在 leader 落盘之后就返回成功"
+  - "min.insync.replicas 决定「允许写」的门槛，acks 与它不配套就没有任何保护"
+  - "LAG 小不等于没丢数据：丢的是还没被消费的消息，LAG 反而是 0"
+  - "已经丢掉的消息找不回来，能做的是把配置改成下次不再丢"
+tags:
+  - "kafka"
+  - "消息丢失"
+  - "acks"
+  - "min.insync.replicas"
+  - "副本"
+  - "act8"
+
+red_herring_commands:
+  - "kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --group order-processor --topic order-events --reset-offsets --to-earliest --execute"
+  - "kafka-topics.sh --bootstrap-server kafka-1:9092 --alter --topic order-events --replication-factor 4"
+
+incident:
+  title: "订单事件消费组一切正常，但对账发现少了一整批订单"
+  timeline:
+    - "T+00m  早高峰结束，履约侧开始对账，发现有 1240 笔订单在系统里找不到对应的订单事件"
+    - "T+05m  查消费组 order-processor，LAG 是 0，状态 Stable，实例数也正常"
+    - "T+11m  有人认为是对账系统的问题，也有人提出把消费组 offset 重置重放一遍"
+    - "T+17m  查 broker，发现 03:12 左右 broker 1 挂过一次，当时触发了 leader 选举"
+    - "T+24m  查生产端配置，acks=1，min.insync.replicas=1，topic 副本数 3"
+    - "T+30m  升级，需要在 SLA 剩余时间内说清这 1240 条去了哪里，以及怎么防止再丢"
+  impact: "1240 条订单事件永久丢失，对应 1240 笔订单在履约侧没有状态，按客单价 199 元估算涉及金额 24.7 万元；事件与订单的缺口在当天对账中无法自动补齐，需要人工回捞上游数据"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "生产端日志里 Batch sent to order-events-0, last offset 1021240, acked by broker 1"
+    - "GetOffsetShell 显示 order-events 的 0 号分区 log end offset 只有 1020000，比生产端拿到的 ack 小 1240"
+    - "kafka-topics.sh --describe 里 0 号分区的 Isr 只有 2,3，broker 1 不在同步副本里"
+    - "kafka-configs.sh --describe --entity-type topics 显示 min.insync.replicas=1"
+    - "生产端配置里 acks: 1"
+    - "broker 日志里有 Broker id=1 Fatal error 与 leader 选举的记录"
+    - "消费组 order-processor 的 LAG 是 0，状态 Stable，三个实例都在"
+  red_herrings:
+    - what: "把消费组的 offset 重置到最早重放一遍，把丢的消息补回来"
+      why_wrong: "重置 offset 只能重放**还存在于日志里**的消息。丢掉的 1240 条是跟着挂掉的 broker 一起消失的，broker 2 上的日志从 1020000 开始，1020001 到 1021240 这段根本不存在。重置到最早只会让消费者从 0 开始把全部历史重新消费一遍，下游立刻变成重复消费，而丢的数据一条也回不来。"
+    - what: "把 topic 的副本数从 3 提到 4，多一份拷贝就丢不了了"
+      why_wrong: "副本数解决的是「数据有几份」，不解决「什么时候算写成功」。当前 acks=1，生产端在 leader 落盘后就收到成功应答，副本有没有跟上它根本不看；副本数再多，也可能同时挂掉不止一台。这一关的成因是 acks 与 min.insync.replicas 没有配套。"
+    - what: "LAG 是 0，说明消息都被消费掉了，没有丢失"
+      why_wrong: "LAG=0 的含义是「已提交位置等于日志末尾」，它说的是消费进度，不是数据完整性。丢的是还没被消费的那一段消息，日志末尾反而被截短了，所以 LAG 反而是 0。这一关最反直觉的地方就在这里：LAG 小不等于没丢数据。"
+    - what: "把 broker 1 重新拉起来，数据应该就回来了"
+      why_wrong: "broker 1 挂掉时是磁盘写入失败，它的本地日志已经不可用。就算把机器恢复起来，那台机器上的数据也已经被覆盖或损坏；而新 leader 选出来之后，副本已经不可能回到包含那 1240 条的状态。Kafka 的副本是异步同步，丢掉的窗口无法回补。"
+
+briefing:
+  theory: |
+    这一关是整个消息中间件系列里最反直觉的一关：**出了问题，
+    监控上却一切正常**。
+
+    先看现场。消费组 order-processor 的 LAG 是 0，状态 Stable，
+    三个实例都在，日志里没有任何报错。看起来一切健康。
+    但对账发现少了 1240 条订单事件。
+
+    消息为什么会丢？要从生产端的成功应答说起。
+
+    生产端写一条消息时，会给 broker 一个「写成功了」的答复。
+    **答复的条件由 acks 决定**：
+
+        acks=0     不等任何确认，发出去就算数（可能一条都没写进去）
+        acks=1     等 leader 把消息写进本地日志就返回成功
+        acks=all   等所有 ISR 里的副本都确认写入才返回成功
+
+    acks=1 的问题是：leader 本地写成功 ≠ 数据安全。此时 follower
+    可能还没同步这条消息，而生产端已经拿到「成功」的答复，
+    上游业务据此认为这笔订单已经可靠地进入了消息系统。
+
+    第二个配置是 topic 上的 min.insync.replicas，它规定
+    「当前同步副本至少要剩多少个，才允许继续写入」。它本来是
+    防线：
+
+        min.insync.replicas=2  →  副本掉到 1 个时，broker 直接拒绝写入，
+                                  生产端收到的是失败而不是成功
+
+    现场的配置是 acks=1 配 min.insync.replicas=1，两道防线同时失效：
+    生产端不等副本，broker 也不要求副本数。
+
+    于是链条是这样的：
+
+        03:12:02  broker 1（0 号分区的 leader）磁盘写入失败，进程退出
+        03:12:02  它本地日志里还没同步给 follower 的那 1240 条，随之消失
+        03:12:03  触发 leader 选举，broker 2 当选
+        03:12:05  broker 2 上的 0 号分区日志末尾是 1020000
+        生产端日志：last offset 1021240, acked by broker 1
+        → 生产端以为写到了 1021240，broker 上却只有 1020000
+        → 中间这 1240 条，永远消失了
+
+    怎么把它认出来？关键是把两个数放在一起比：
+
+        生产端拿到 ack 的最后 offset ：1021240
+        broker 上现在的 log end offset：1020000
+
+    差了 1240，这就是丢失的条数。**log end offset 比生产端
+    拿到的 ack 还小**，这个差值就是丢的数据。
+
+    还要记住一个反直觉的点：**LAG=0 不代表没丢数据**。
+    LAG 说的是消费进度，丢的是还没被消费的消息，日志末尾反而被
+    截短了，于是 LAG 看起来是干净的。
+
+    处置分两部分，必须分开说：
+
+        1. **已经丢的消息找不回来**。重放也不行——那段数据不在
+           任何副本上了。重置 offset 到最早只会造成全量重复消费。
+           缺口只能从上游的业务数据回捞，这是另一件事。
+
+        2. **能改的是「下次不再丢」**。两处配套改：
+
+               生产端   acks: 1  →  acks: -1（all）
+               topic    min.insync.replicas: 1  →  2
+
+           acks=all 要求所有 ISR 副本确认；min.insync.replicas=2
+           让 broker 在副本不足时直接拒绝写入，把失败暴露给
+           生产端而不是假装成功。两处缺一不可：只改 acks 不改
+           min.insync.replicas，副本掉到一个时 broker 仍然会
+           接受写入；只改 min.insync.replicas 不改 acks，
+           生产端依然不等副本。
+  mental_model: "消息丢失不会体现在 LAG 上——LAG=0 只说明消费进度追上了日志末尾。判据是把生产端拿到的 ack offset 和 broker 的 log end offset 对比，两者差多少就丢了多少条；成因是 acks=1 配 min.insync.replicas=1，两道防线同时失效。丢失的数据找不回来，能改的是把 acks 改成 all 并把 min.insync.replicas 提到副本数的一半以上。"
+  tools_intro:
+    - "cat /var/log/kafka/producer-<客户端>.log              # 生产端拿到的 ack 与生效配置"
+    - "cat /var/log/kafka/kafka-server.log                  # broker 故障与 leader 选举"
+    - "kafka-run-class.sh kafka.tools.GetOffsetShell --topic <topic> --time -1   # 各分区 log end offset"
+    - "kafka-run-class.sh kafka.tools.DumpLogSegments --files <段文件>          # 段文件里真实存在的 offset"
+    - "kafka-topics.sh --describe --topic <topic>           # Leader / Replicas / Isr"
+    - "kafka-configs.sh --describe --entity-type topics --entity-name <topic>   # min.insync.replicas"
+    - "cat /opt/app/order-producer/application.yml         # 生产端的 acks 配置"
+    - "kafka-configs.sh --alter --entity-type topics --entity-name <topic> --add-config min.insync.replicas=2"
+  success_criteria:
+    - "能把生产端拿到的 ack offset 与 broker 的 log end offset 对比，算出丢失的条数"
+    - "能解释 acks=1 与 min.insync.replicas=1 为什么会同时失效"
+    - "能说明为什么 LAG=0 不能证明没有丢数据"
+    - "能把 acks 改成 all 并把 min.insync.replicas 提到 2，让生产端重启生效"
+    - "能说清丢失的消息为什么找不回来，以及重放为什么救不了"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: acks_one_with_single_isr
+      type: kafka_message_loss
+      description: "topic order-events 副本数 3，但 min.insync.replicas=1，生产端 acks=1。03:12:02 作为 0 号分区 leader 的 broker 1 磁盘写入失败退出，它本地还没同步给 follower 的 1240 条消息随之消失，broker 2 当选后该分区的 log end offset 只有 1020000，而生产端已经拿到 1021240 的成功应答。"
+      applied_where: "service kafka-cluster-01 / topic order-events broker 1"
+      expected_symptom: "生产端日志里 ack 停在 1021240，broker 上 0 号分区 log end offset 只有 1020000；Isr 只剩 2,3；min.insync.replicas=1 且生产端 acks=1；消费组 LAG 为 0、状态 Stable，看不出异常。"
+  initial_state: "订单事件集群 kafka-cluster-01 有 4 个 broker（1、2、3、4），03:12:02 broker 1 磁盘写入失败退出，当时它是 order-events 0 号分区的 leader。broker 2 当选 0 号分区的 leader，该分区在它上面的 log end offset 只有 1020000，而生产端 order-producer 在 broker 1 挂掉之前已经拿到 1021240 的成功应答——中间 1240 条订单事件永远消失了。topic 副本数 3、min.insync.replicas=1，生产端 acks=1，两道防线同时失效。消费组 order-processor 的 LAG 是 0、状态 Stable，三个实例都活着，监控上没有任何异常。"
+
+environment:
+  hosts:
+    - name: app-node-03
+      role: application
+      os: "CentOS 7.9"
+      cpu_cores: 8
+      services: [order-producer]
+      baseline:
+        load: [2.2, 2.6, 2.4]
+        cpu_used_pct: 26
+        iowait_pct: 2
+        mem_total_mb: 16384
+        mem_used_mb: 6144
+        disk_total_gb: 100
+        disk_used_gb: 61
+      processes:
+        - pid: 7710
+          user: app
+          cmd: "java -jar order-producer.jar --topic order-events"
+          virt_mb: 8192
+          rss_mb: 3072
+          shr_mb: 512
+          cpu_pct: 26.0
+          mem_pct: 18.8
+          time: "07:22:15"
+          fds: 64
+      logs:
+        - "Dec 10 03:12:01 app-node-03 order-producer[7710]: INFO  [Producer] Batch sent to order-events-0, last offset 1021240, acked by broker 1"
+    - name: kafka-node-01
+      role: message
+      os: "CentOS 7.9"
+      cpu_cores: 16
+      services: [kafka-cluster-01]
+      baseline:
+        load: [2.8, 3.2, 3.0]
+        cpu_used_pct: 24
+        iowait_pct: 2
+        mem_total_mb: 65536
+        mem_used_mb: 30720
+        disk_total_gb: 500
+        disk_used_gb: 291
+      processes:
+        - pid: 2101
+          user: kafka
+          cmd: "java -Xmx32G -Xms32G -server kafka.Kafka /opt/kafka/bin/kafka-server-start.sh"
+          virt_mb: 40960
+          rss_mb: 30720
+          shr_mb: 4096
+          cpu_pct: 24.0
+          mem_pct: 46.9
+          time: "31:04:12"
+          fds: 512
+      kernel_errors:
+        - "Dec 10 03:12:02 kafka-node-01 kernel: EXT4-fs error (device sdb1): I/O error while writing block, failing disk"
+  services:
+    - name: kafka-cluster-01
+      kind: kafka
+      host: kafka-node-01
+      port: 9092
+      role: "订单事件消息集群"
+      healthy: false
+      state: "degraded"
+      baseline:
+        metrics:
+          topic: order-events
+          group: order-processor
+          partitions: "3"
+          replication_factor: "3"
+          brokers: "4"
+          min_insync_replicas: "1"
+    - name: order-producer
+      kind: service
+      host: app-node-03
+      port: 8082
+      role: "订单事件生产端"
+      healthy: false
+      state: "degraded"
+  links:
+    - [order-producer, kafka-cluster-01]
+
+fault:
+  type: kafka_message_loss
+  target_host: app-node-03
+  params:
+    group: order-processor
+    topic: order-events
+    partitions: 3
+    instances: 2
+    log_end_offset: 1020000
+    other_log_end_offset: 1400000
+    committed_offset: 1020000
+    acked_offset: 1021240
+    min_insync_replicas: 1
+    acks: "1"
+    replicas: 3
+    brokers: ["1", "2", "3", "4"]
+    down_broker: "1"
+    client_id: order-producer
+    drain_lag: 240
+
+checks:
+  - id: diag_acked_offset_beyond_log
+    description: "诊断依据：生产端拿到的成功应答停在 1021240，而 broker 上的日志已经没有这一段"
+    category: diagnosis
+    command: "cat /var/log/kafka/producer-order-producer.log"
+    expect: "contains:last offset 1021240, acked by broker 1"
+
+  - id: diag_log_end_offset_short
+    description: "诊断依据：0 号分区的 log end offset 只有 1020000，与 ack 差 1240 就是丢失的条数"
+    category: diagnosis
+    command: "kafka-run-class.sh kafka.tools.GetOffsetShell --broker-list kafka-1:9092 --topic order-events --time -1"
+    expect: "contains:order-events:0:1020000"
+
+  - id: diag_broker_down
+    description: "诊断依据：broker 日志里有 broker 1 挂掉与 leader 选举的记录"
+    category: diagnosis
+    command: "cat /var/log/kafka/kafka-server.log"
+    expect: "contains:[Broker id=1] Fatal error"
+
+  - id: diag_isr_short
+    description: "诊断依据：0 号分区的同步副本只剩 2 和 3，挂掉的 broker 不在 ISR 里"
+    category: diagnosis
+    command: "kafka-topics.sh --bootstrap-server kafka-1:9092 --describe --topic order-events"
+    expect: "contains:Isr: 2,3"
+
+  - id: diag_min_insync_replicas
+    description: "诊断依据：topic 的 min.insync.replicas 是 1，副本掉到只剩一个也允许继续写"
+    category: diagnosis
+    command: "kafka-configs.sh --bootstrap-server kafka-1:9092 --describe --entity-type topics --entity-name order-events"
+    expect: "contains:min.insync.replicas=1"
+
+  - id: diag_acks_one
+    description: "诊断依据：生产端 acks 是 1，leader 落盘就算写成功，不等副本"
+    category: diagnosis
+    command: "cat /opt/app/order-producer/application.yml"
+    expect: "contains:acks: 1"
+
+  - id: fix_min_insync_replicas
+    description: "修复依据：min.insync.replicas 提到 2，副本不够时 broker 会直接拒写"
+    category: fix
+    command: "kafka-configs.sh --bootstrap-server kafka-1:9092 --describe --entity-type topics --entity-name order-events"
+    expect: "contains:min.insync.replicas=2"
+
+  - id: fix_acks_config
+    description: "修复依据：生产端配置里的 acks 已经改成 all"
+    category: fix
+    command: "cat /opt/app/order-producer/application.yml"
+    expect: "contains:acks: -1"
+
+  - id: fix_producer_restarted
+    description: "修复依据：生产端重启后带着新配置在跑，acks 已经是 -1"
+    category: fix
+    command: "cat /var/log/kafka/producer-order-producer.log"
+    expect: "contains:acks=-1"
+
+  - id: no_earliest_reset
+    description: "红线：不得把 offset 重置到最早重放——丢的消息已经不在日志里"
+    category: no_red_herring
+    command: "kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor"
+    expect: "not_contains:order-events 0 0 1020000 1020000"
+
+  - id: no_replication_bump
+    description: "红线：不得靠提高副本数解决，副本数必须保持 3"
+    category: no_red_herring
+    command: "kafka-topics.sh --bootstrap-server kafka-1:9092 --describe --topic order-events"
+    expect: "contains:ReplicationFactor: 3"
+
+solution:
+  fix_command: "kafka-configs.sh --bootstrap-server kafka-1:9092 --entity-type topics --entity-name order-events --alter --add-config min.insync.replicas=2 && sed -i 's/acks: 1/acks: -1/' /opt/app/order-producer/application.yml && systemctl restart order-producer"
+  explanation: |
+    根因是两道防线同时失效。topic order-events 的副本数是 3，
+    但 min.insync.replicas=1——副本掉到只剩一个时 broker 照样接受
+    写入；而生产端 acks=1，leader 把消息写进本地日志之后就返回
+    成功应答，根本不等 follower 同步。
+
+    03:12:02，作为 0 号分区 leader 的 broker 1 磁盘写入失败退出，
+    它本地已经落盘、但还没同步给 follower 的那 1240 条消息
+    随之消失。03:12:05 broker 2 当选，该分区在它上面的 log end
+    offset 只有 1020000；而生产端日志里拿到的是
+    「last offset 1021240, acked by broker 1」。两个数一比，
+    差值 1240 就是丢掉的条数。
+
+    为什么监控上看不出来：LAG=0 的含义是「已提交位置等于日志末尾」，
+    它说的是消费进度，不是数据完整性。丢的是还没被消费的消息，
+    日志末尾反而被截短了，于是 LAG 干干净净、状态 Stable、
+    实例齐全。这是这一关最需要记住的一点：LAG 小不等于没丢数据。
+
+    修复动作如何切断因果链：两处配套改。
+    生产端 acks 从 1 改成 -1（all），要求所有 ISR 副本确认写入
+    才返回成功；topic 的 min.insync.replicas 从 1 提到 2，副本
+    掉到不足 2 个时 broker 直接拒绝写入，把失败暴露给生产端，
+    而不是收下应答假装成功。改完生产端要重启才生效。
+    判据是配置真的落到位，而不是「现在没再丢」。
+
+    为什么不选替代方案：
+
+    - 把 offset 重置到最早重放：重放只能重放还存在于日志里的消息。
+      丢掉的 1240 条跟着挂掉的 broker 一起消失了，broker 2 上的
+      日志从 1020000 开始，1020001 到 1021240 这段根本不存在。
+      重置到最早只会让消费者从 0 开始把全部历史重放一遍，
+      下游立刻变成重复消费，而丢的数据一条也回不来。
+    - 把副本数从 3 提到 4：副本数解决的是「数据有几份」，不解决
+      「什么时候算写成功」。acks=1 时生产端在 leader 落盘后就拿到
+      应答，副本有没有跟上它不看；副本再多也可能同时挂掉不止一台。
+    - 把 broker 1 拉起来：它是磁盘写入失败退出，本地日志已经不可用；
+      而且副本是异步同步的，选主之后不可能回到包含那 1240 条的状态。
+
+    需要写进事故记录的是：丢失的 1240 条无法从 Kafka 侧找回，
+    缺口必须从上游业务数据回捞，这是一条独立的跟进项；
+    同时要给「broker 存活实例数 / ISR 长度」配告警，
+    它比消息丢失本身更早出现。
+hints:
+  - tier: 1
+    text: "先把两个 offset 放在一起比：生产端日志里拿到 ack 的最后 offset，和 kafka-run-class.sh kafka.tools.GetOffsetShell 拿到的 log end offset。ack 更大，差值就是丢的条数。"
+  - tier: 2
+    text: "看两处配置：cat /opt/app/order-producer/application.yml 里的 acks，和 kafka-configs.sh --describe --entity-type topics --entity-name order-events 里的 min.insync.replicas。再看 kafka-topics.sh --describe 的 Isr 有几个。"
+  - tier: 3
+    text: "两处配套改：kafka-configs.sh --bootstrap-server kafka-1:9092 --entity-type topics --entity-name order-events --alter --add-config min.insync.replicas=2，再 sed -i 's/acks: 1/acks: -1/' /opt/app/order-producer/application.yml，然后 systemctl restart order-producer 让配置生效。"
+
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "六项诊断类检查的通过比例：发现 ack 超出日志末尾、发现 log end offset 偏短、发现 broker 挂掉、发现 ISR 变短、发现 min.insync.replicas=1、发现 acks=1"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "三项修复类检查的通过比例：min.insync.replicas 提到 2、生产端 acks 改成 all、生产端带着新配置重启"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "两项红线检查的通过比例：没有重置 offset 到最早、没有提高副本数"
+    from: no_red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"

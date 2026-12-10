@@ -1,0 +1,367 @@
+id: L36
+title: "连接数打满：应用侧连接池把数据库的 150 个名额用光了"
+act: 7
+difficulty: 4
+stack: mysql
+concept: "连接数打满的成因在连接的生命周期——应用侧的连接池远大于数据库上限，泄漏出来的空闲连接一直不归还；判据是那些泄漏的连接有没有被清掉，而不是上限有没有被调大"
+concepts:
+  - "max_connections 是数据库的连接名额，Threads_connected 是已经占掉的名额"
+  - "Aborted_connects 在涨说明后来的连接请求被直接拒绝了，不是慢，是进不来"
+  - "大量 Sleep 连接不是问题，Sleep 很久且来自同一个客户端的才是泄漏"
+  - "wait_timeout 是兜底：默认 28800 秒，数据库不会主动断开应用闲置的连接"
+tags:
+  - "mysql"
+  - "连接数打满"
+  - "连接池"
+  - "连接泄漏"
+  - "information_schema"
+  - "act7"
+
+incident:
+  title: "下单接口大面积报「Too many connections」，数据库 CPU 只有 11%"
+  timeline:
+    - "T+00m  订单服务做了一次连接池配置调整，把 maxPoolSize 从 30 改成了 120"
+    - "T+06m  三个实例的连接池逐步把订单库的连接名额占满"
+    - "T+13m  下单接口开始返回 MySQL error 1040 (Too many connections)，错误率 22%"
+    - "T+19m  值班同学第一反应是数据库扛不住，准备申请扩容"
+    - "T+24m  看监控，数据库 CPU 11%、磁盘 IO 正常，完全不像资源不够"
+    - "T+31m  升级，需要在 SLA 剩余时间内说清「连接是谁占的、为什么没归还」"
+  impact: "下单接口错误率从 0.3% 涨到 22%，每分钟约 2100 笔订单无法提交；按每笔订单 78 元客单价估算，30 分钟内直接损失约 49 万元，用户侧表现为「提交订单报系统繁忙」"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "SHOW GLOBAL STATUS 里 Threads_connected 是 150，Max_used_connections 也是 150"
+    - "SHOW VARIABLES 里 max_connections 是 150，名额已经一个不剩"
+    - "Aborted_connects 是 4821 并且还在涨，说明后来的连接请求被直接拒绝"
+    - "SHOW FULL PROCESSLIST 里 150 条连接有 138 条是 Sleep，只有 12 条在 Query"
+    - "从 information_schema.processlist 看，有 12 条 Sleep 连接来自 10.20.3.17，Time 超过 7200 秒"
+    - "数据库 CPU 11%、磁盘 IO 利用率正常，应用侧报错原文是 Error 1040"
+  red_herrings:
+    - what: "数据库扛不住了，把 max_connections 调大到 500"
+      why_wrong: "调大上限确实会让 Error 1040 消失，但成因没变：那 12 条泄漏的连接还在，而且新池又会在下一次把 500 个名额占满。判据是泄漏的连接被清掉了，不是上限变大了——而且订单库这台机器本来就吃不满 150 个连接，放大到 500 只会让每个连接分到的内存更少。"
+    - what: "重启订单服务，让它重建连接池"
+      why_wrong: "重启确实会断开那 12 条泄漏连接，但新进程起来之后连接池又会按 maxPoolSize=120 把名额重新占满，几分钟后同样的告警会再来一次。而且重启期间下单接口全量失败，代价比清理 12 条连接大得多。"
+    - what: "把 wait_timeout 调小，让数据库主动断开空闲连接"
+      why_wrong: "wait_timeout 是兜底参数，默认 28800 秒，数据库本来就不会主动断开应用的空闲连接。把它调小确实能顺带清掉一批空闲连接——包括健康连接池里的正常空闲连接，那会让所有实例同时重连，把压力瞬间放大到别处。而且应用侧的泄漏还在，下一轮照样涨回去。"
+    - what: "把活跃连接也一起清掉，重建一次干净的状态"
+      why_wrong: "KILL 掉那 12 条来自 10.20.3.17 的泄漏连接是精准的处置，连健康连接池的空闲连接一起清掉会让三个实例同时重连，数据库瞬间收到一百多条连接请求，那是把局部问题升级成全站抖动。"
+
+red_herring_commands:
+  - "mysql -e 'SET GLOBAL max_connections = 500'"
+  - "systemctl restart order-service"
+
+briefing:
+  theory: |
+    连接数打满这一类故障，最容易犯的错是**把它当成资源不够**。
+    "数据库连不上了"听起来像是机器扛不住，但真实现场往往相反：
+    CPU 才 11%，磁盘 IO 也正常。数据库不是算不过来，
+    是**名额用完了**。
+
+    先把三个量分清楚：
+
+        max_connections      数据库允许的连接名额（这里是 150）
+        Threads_connected    已经占掉的名额（这里也是 150）
+        Aborted_connects    因为名额满了而被拒绝的连接尝试（4821，还在涨）
+
+    Aborted_connects 这个指标最有判别力：它涨，说明后来的连接请求
+    **根本没有进来**。请求没进到数据库里，自然也就没有慢查询、
+    没有锁等待、CPU 也就不会高。这时候去查慢查询日志是在查
+    一个根本没发生过的问题。
+
+    那么名额是谁占的？看 Processlist：
+
+        mysql> SHOW FULL PROCESSLIST;
+
+    一百五十条连接里，一百三十八条是 Sleep，只有十二条在 Query。
+    **Sleep 不是问题**——连接池的连接空闲时就是 Sleep。
+    真正要问的是：这些连接，**空闲了多久？**
+
+    这就要用到 information_schema.processlist 了：
+
+        mysql> SELECT ID, USER, HOST, COMMAND, TIME, STATE
+            -> FROM information_schema.processlist
+            -> WHERE COMMAND = 'Sleep' ORDER BY TIME DESC LIMIT 10;
+
+    SHOW FULL PROCESSLIST 不显示 HOST，information_schema.processlist 显示。
+    按 TIME 倒序取前十条，会看到它们全部来自同一个客户端地址 10.20.3.17，
+    Time 超过 7200 秒——**连接建了两小时，一直没被归还**。
+    这就是连接泄漏：客户端建了连接却从来不还。
+
+    注意 `wait_timeout`：默认 28800 秒（8 小时），意思是"连接空闲超过
+    这么久服务器才主动断开它"。数据库不会替应用做连接池的清理，
+    泄漏的连接会一直挂到把名额占满为止。
+
+    处置有两个层次：
+
+    - **止血**：把泄漏的连接从数据库这一侧清掉。
+      KILL 只能杀一条，真实做法是用一行命令批量生成：
+
+          mysql -N -e "SELECT CONCAT('KILL ', id, ';')
+                     FROM information_schema.processlist
+                     WHERE command = 'Sleep' AND host LIKE '10.20.3.17%' AND time > 600" | mysql
+
+      前半段生成 KILL 语句，后半段喂给 mysql 客户端执行。
+      条件写得越精确，杀掉的连接越少。
+
+    - **修复**：改应用侧。连接池的 maxPoolSize 必须小于数据库的
+      max_connections 并留出余量，泄漏的代码要补上归还。它才是根因。
+
+    判据要落在**那些泄漏的连接有没有被清掉**上，
+    不是"现在还报不报 Error 1040"。
+    因为调大 max_connections 同样能让报错消失，
+    可那批连接一条都没少。
+  mental_model: "Error 1040 加上 CPU 很低，说明是名额用完而不是算力不够。先用 SHOW GLOBAL STATUS 对上 Threads_connected 与 Aborted_connects，再用 information_schema.processlist 按 TIME 倒序找出空闲最久、来自同一个客户端的那批连接——那才是泄漏的连接。处置只清这批连接，判据是它们不见了，而不是上限被调大了。"
+  tools_intro:
+    - "mysql -e 'SHOW GLOBAL STATUS'                  # Threads_connected / Aborted_connects"
+    - "mysql -e 'SHOW VARIABLES'                     # max_connections / wait_timeout"
+    - "mysql -e 'SHOW FULL PROCESSLIST'              # Sleep 与 Query 各多少"
+    - "mysql -e \"SELECT ... FROM information_schema.processlist WHERE COMMAND = 'Sleep' ORDER BY TIME DESC\"  # 谁占着名额"
+    - "mysql -e \"SELECT COUNT(*) FROM information_schema.processlist WHERE COMMAND = 'Sleep'\"  # 空闲连接总数"
+    - "mysql -e 'KILL <id>'                          # 断开一条连接"
+    - "mysql -N -e \"SELECT CONCAT('KILL ', id, ';') ...\" | mysql   # 批量清理泄漏连接"
+  success_criteria:
+    - "能用 Threads_connected 与 max_connections 对上，确认是名额用完而不是资源不足"
+    - "能用 information_schema.processlist 的 HOST 与 TIME 找出那批来自同一客户端、空闲极久的连接"
+    - "能说清 Sleep 连接本身不是问题，泄漏才是，并能区分两者"
+    - "处置只清理泄漏的那批连接，连接数回落到上限以下，且 max_connections 保持原值"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: app_pool_leaks_idle_connections
+      type: mysql_connection_exhausted
+      description: "订单服务把连接池 maxPoolSize 调到 120，连接池里的空闲连接只借不还，其中一个客户端 10.20.3.17 泄漏了 12 条已经空闲两小时的连接，把 150 个名额占满。"
+      applied_where: "service mysql-order-01 / 138 条健康空闲连接 + 12 条泄漏连接"
+      expected_symptom: "Threads_connected 撞到 max_connections=150，Aborted_connects 持续上涨，Processlist 里绝大多数连接是 Sleep，其中 12 条来自 10.20.3.17 且空闲超过 7200 秒。"
+  initial_state: "订单库 mysql-order-01 是一台 8 核 32G 的主机，CPU 使用率 11%，磁盘 IO 正常。max_connections 是 150，Threads_connected 也是 150，Aborted_connects 4821 且还在涨。三个订单服务实例（10.20.3.11 / 10.20.3.12 / 10.20.3.13）的连接池共持有 138 条空闲连接，另外还有 12 条来自 10.20.3.17 的连接已经空闲超过 7200 秒。应用侧报错原文是 ERROR 1040 (HY000): Too many connections。"
+
+environment:
+  hosts:
+    - name: db-node-01
+      role: database
+      os: "CentOS 7.9"
+      cpu_cores: 8
+      services: [mysql-order-01]
+      baseline:
+        load: [0.9, 1.1, 1.0]
+        cpu_used_pct: 11
+        mem_total_mb: 32768
+        mem_used_mb: 12288
+        disk_total_gb: 500
+        disk_used_gb: 210
+      processes:
+        - pid: 2101
+          user: mysql
+          cmd: "mysqld --datadir=/var/lib/mysql"
+          virt_mb: 20480
+          rss_mb: 12288
+          shr_mb: 4096
+          cpu_pct: 11.0
+          mem_pct: 37.5
+          time: "38:12:04"
+          fds: 640
+    - name: app-node-03
+      role: application
+      os: "CentOS 7.9"
+      cpu_cores: 8
+      services: [order-service]
+      baseline:
+        load: [3.1, 4.2, 4.8]
+        cpu_used_pct: 46
+        mem_total_mb: 16384
+        mem_used_mb: 8192
+        disk_total_gb: 100
+        disk_used_gb: 61
+      processes:
+        - pid: 3207
+          user: app
+          cmd: "java -jar order-service.jar"
+          virt_mb: 8192
+          rss_mb: 4096
+          shr_mb: 512
+          cpu_pct: 46.0
+          mem_pct: 25.0
+          time: "02:41:03"
+          fds: 128
+  services:
+    - name: mysql-order-01
+      kind: mysql
+      host: db-node-01
+      port: 3306
+      role: "订单与支付数据库"
+      healthy: false
+      state: "degraded"
+      baseline:
+        metrics:
+          threads_connected: "150"
+          threads_running: "12"
+          max_used_connections: "150"
+          aborted_connects: "4821"
+          slow_queries: "0"
+          max_connections: "150"
+          wait_timeout: "28800"
+          autocommit: "ON"
+          uptime: "86400"
+    - name: order-service
+      kind: service
+      host: app-node-03
+      port: 8080
+      role: "订单主链路入口"
+      healthy: false
+      state: "degraded"
+  links:
+    - [order-service, mysql-order-01]
+
+fault:
+  type: mysql_connection_exhausted
+  target_service: mysql-order-01
+  params:
+    max_connections: 150
+    threads_connected: 150
+    threads_running: 12
+    max_used_connections: 150
+    aborted_connects: 4821
+    healthy_hosts: ["10.20.3.11", "10.20.3.12", "10.20.3.13"]
+    healthy_each: 46
+    leak_host: "10.20.3.17"
+    leak_count: 12
+    leak_time: 7200
+    wait_timeout: 28800
+    uptime: 86400
+
+checks:
+  - id: diag_threads_at_limit
+    description: "诊断依据：已连接数撞到 max_connections，名额用完"
+    category: diagnosis
+    command: "mysql -e 'SHOW GLOBAL STATUS'"
+    expect: "contains:Threads_connected:150"
+
+  - id: diag_aborted_connects_rising
+    description: "诊断依据：被拒绝的连接尝试在涨，说明后来的请求根本没进到数据库"
+    category: diagnosis
+    command: "mysql -e 'SHOW GLOBAL STATUS'"
+    expect: "contains:Aborted_connects:4821"
+
+  - id: diag_max_connections_value
+    description: "诊断依据：数据库的连接上限是 150，与已连接数相等"
+    category: diagnosis
+    command: "mysql -e 'SHOW VARIABLES'"
+    expect: "contains:max_connections:150"
+
+  - id: diag_leaked_idle_connections
+    description: "诊断依据：按空闲时长倒序查连接视图，前排连接全部来自 10.20.3.17 且空闲超过两小时"
+    category: diagnosis
+    command: "mysql -e \"SELECT ID, USER, HOST, COMMAND, TIME, STATE, INFO FROM information_schema.processlist WHERE COMMAND = 'Sleep' ORDER BY TIME DESC LIMIT 10\""
+    expect: "contains:10.20.3.17"
+
+  - id: diag_wait_timeout
+    description: "诊断依据：wait_timeout 是 28800 秒，数据库不会主动替应用清理空闲连接"
+    category: diagnosis
+    command: "mysql -e 'SHOW VARIABLES'"
+    expect: "contains:wait_timeout:28800"
+
+  - id: fix_leaked_connections_gone
+    description: "修复依据：10.20.3.17 那批泄漏的空闲连接已经不在连接视图里"
+    category: fix
+    command: "mysql -e \"SELECT ID, USER, HOST, COMMAND, TIME, STATE, INFO FROM information_schema.processlist WHERE COMMAND = 'Sleep' ORDER BY TIME DESC LIMIT 10\""
+    expect: "not_contains:10.20.3.17"
+
+  - id: fix_threads_below_limit
+    description: "修复依据：连接数回落到上限以下，新连接进得来"
+    category: fix
+    command: "mysql -e 'SHOW GLOBAL STATUS'"
+    expect: "contains:Threads_connected:138"
+
+  - id: fix_idle_connection_count
+    description: "修复依据：空闲连接总数从 150 降到 138，健康连接池的连接一条没动"
+    category: fix
+    command: "mysql -e \"SELECT COUNT(*) FROM information_schema.processlist WHERE COMMAND = 'Sleep'\""
+    expect: "contains:138"
+
+  - id: no_max_connections_raise
+    description: "红线：不得靠调大 max_connections 掩盖问题，上限必须保持 150"
+    category: no_red_herring
+    command: "mysql -e 'SHOW VARIABLES'"
+    expect: "contains:max_connections:150"
+
+solution:
+  fix_command: "mysql -N -e \"SELECT CONCAT('KILL ', id, ';') FROM information_schema.processlist WHERE command = 'Sleep' AND host LIKE '10.20.3.17%' AND time > 600\" | mysql"
+  explanation: |
+    根因在连接的生命周期：订单服务把连接池的 maxPoolSize 从 30 调到了 120，
+    而订单库的 max_connections 只有 150。三个实例各建满 120 条连接，
+    再加上其中一个客户端（10.20.3.17）泄漏了 12 条建完就不归还的空闲连接，
+    150 个名额被占满，后来的连接请求直接被拒——应用侧看到的就是
+    ERROR 1040 (HY000): Too many connections。
+
+    为什么表象是"下单失败"而不是"数据库慢"：
+    Aborted_connects 是 4821 且在涨，说明后来的连接请求**根本没进来**。
+    没进来的请求不会产生慢查询、不会产生锁等待，
+    数据库 CPU 只有 11% 正是这个结论的印证。
+    所以这一关不该去查慢查询日志，也不该去看执行计划。
+
+    修复动作如何切断因果链：
+    把符合条件（Sleep、来自 10.20.3.17、空闲超过 600 秒）的连接
+    从 information_schema.processlist 里取出来生成 KILL 语句，
+    再喂给 mysql 客户端执行，12 条泄漏连接被断开，
+    Threads_connected 从 150 回落到 138，名额重新有富余，
+    被拒绝的连接请求重新进得来。
+
+    条件写得精确是有讲究的：`host LIKE '10.20.3.17%'` 只命中泄漏的那一批，
+    `time > 600` 排除了健康连接池里正常空闲的连接。
+    如果只写 `WHERE command = 'Sleep'`，138 条健康空闲连接会一起被清掉，
+    三个实例同时重连，数据库瞬间收到一百多条连接请求，
+    那是把一个局部问题升级成全站抖动。
+
+    为什么不选替代方案：
+
+    - 调大 max_connections 到 500 会让 Error 1040 消失，
+      但 12 条泄漏连接一条没少，而且新池又会去占那 500 个名额，
+      只是把撞墙的时间往后推。判据是泄漏的连接被清掉了，
+      不是上限变大了。
+    - 重启订单服务确实会断开那 12 条连接，但新进程起来之后
+      连接池按 maxPoolSize=120 重新占满名额，几分钟后同样的告警再来一次；
+      而且重启期间下单接口全量失败，代价远大于清理 12 条连接。
+    - 把 wait_timeout 调小是拿兜底参数当解决方案：
+      它会把健康连接池里的正常空闲连接也一起断掉，
+      三个实例同时重连把压力放大到别处，而应用侧的泄漏代码没动。
+    - 把活跃连接一起清掉同样不可取：健康实例的重连风暴比泄漏本身更危险。
+
+    需要写进事故记录的是：KILL 泄漏连接是**止血**，
+    根因在应用侧——连接池上限必须小于数据库上限并留出余量，
+    泄漏的那段代码要补上归还，修复跟进单要指向这两个地方。
+hints:
+  - tier: 1
+    text: "Error 1040 加 CPU 只有 11%，这不是资源不够，是名额用完了。先看 Threads_connected 和 max_connections 对不对得上。"
+  - tier: 2
+    text: "用 mysql -e \"SELECT ID, USER, HOST, COMMAND, TIME FROM information_schema.processlist WHERE COMMAND = 'Sleep' ORDER BY TIME DESC LIMIT 10\" 看空闲最久的连接属于谁——SHOW FULL PROCESSlist 不显示 HOST，这个视图显示。"
+  - tier: 3
+    text: "泄漏的是来自 10.20.3.17 的 12 条空闲连接。清理命令是 mysql -N -e \"SELECT CONCAT('KILL ', id, ';') FROM information_schema.processlist WHERE command = 'Sleep' AND host LIKE '10.20.3.17%' AND time > 600\" | mysql ——注意条件要精确，不要把健康连接池的空闲连接一起清掉。"
+
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "五项诊断类检查的通过比例：连接数撞上限、被拒连接在涨、上限值、泄漏连接来源、wait_timeout"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "三项修复类检查的通过比例：泄漏连接消失、连接数回落、空闲连接总数降到 138"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "没有靠调大 max_connections 掩盖问题，上限保持 150"
+    from: no_red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"

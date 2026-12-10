@@ -1,0 +1,376 @@
+id: L33
+title: "接口时快时慢，ping 有丢包：链路在丢，不是应用慢"
+act: 6
+difficulty: 4
+stack: net
+concept: "丢包的判据在链路上而不是在应用里：ping 的丢包率、ss 的重传率与 traceroute 的丢包起点必须互相印证；定位到丢包的那一跳，才能知道该改哪一段路径"
+concepts:
+  - "TCP 会重传，所以丢包不会立刻表现为请求失败，而是表现为重传率高、请求变慢"
+  - "三条证据要互相印证：ping 的丢包率、ss 的 TcpExt 重传率、traceroute 从哪一跳开始丢"
+  - "traceroute 从哪一跳开始丢，丢的就是那一跳或者它之后那一段"
+  - "应用层重启与加 CPU 都不改变链路上的丢包，判据是丢包率归零"
+tags:
+  - "net"
+  - "丢包"
+  - "重传"
+  - "traceroute"
+  - "路由"
+  - "act6"
+
+red_herring_commands:
+  - "systemctl restart nginx"
+
+incident:
+  title: "订单查询接口时快时慢，链路层出现丢包，值班同学重启应用没用"
+  timeline:
+    - "T+00m  订单查询接口 P99 从 40 毫秒涨到 3 秒，错误率只有 3%"
+    - "T+07m  重启了应用，慢的问题依旧，业务反馈「同样的请求有时候秒回有时候很慢」"
+    - "T+15m  加了两台机器做扩容，接口还是慢，扩容也没用"
+    - "T+22m  查 ss 看到重传率 20%，第一次意识到问题可能不在应用"
+    - "T+29m  traceroute 发现从第二跳开始丢包，那一跳是边界防火墙"
+    - "T+36m  升级到二线，需要在 SLA 剩余时间内确认丢包发生在哪一段并把流量绕开"
+  impact: "订单查询接口 P99 从 40 毫秒涨到 3.1 秒，超时率 3.2%；链路丢包率 20%、TCP 重传率 20%，30 分钟内约 6200 次查询因为重传而多耗了 2 秒以上；错误率不高但用户侧体感是「系统时快时慢」"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "ping -c 10 10.20.3.44 显示 20% packet loss"
+    - "ss -tanp 里的 TcpExt: retrans 是 20.0%"
+    - "traceroute 从第二跳 10.20.3.2 开始出现丢包，后面的跳也一起丢"
+    - "mtr 显示第二跳的丢包率是 20.0%"
+    - "ip route 里 10.20.3.0/24 的下一跳是 10.20.3.2，也就是那台边界防火墙"
+    - "应用 CPU 只有 5%，重启应用没有效果"
+  red_herrings:
+    - what: "应用出问题了，重启一下应用"
+      why_wrong: "重启应用之后慢的问题一秒没变，而且应用 CPU 只有 5%、内存有富余。丢包发生在链路上，重启应用只是重建了一批连接，新连接走的还是同一条同样在丢包的路径——丢一个还是丢。"
+    - what: "机器不够了，加 CPU 扩容"
+      why_wrong: "CPU 只用了 5%，扩容加出来的算力一行代码都用不上。丢包是网络设备把包丢了，不是算力不够。扩容之后请求照样在同一条链路上跑，重传照样发生——错误率不高但每次都慢的形态不会变。"
+    - what: "把客户端超时调大，让它多等几次重传"
+      why_wrong: "TCP 的重传是内核自动做的，客户端等多久都不影响链路丢包的比例。调大超时只是把「快速失败」换成「慢慢失败」，请求堆积更严重。判据是丢包率与重传率归零，不是「超时率降了」。"
+    - what: "是应用自己的连接池问题，跟网络无关"
+      why_wrong: "连接池问题的形态是连接建立慢或连接不够用，表现为 ESTAB 数打满、队列排队；而这里是链路层就在丢：ping 这种完全绕开应用的探测也一样丢。ping 与 traceroute 都能复现，说明问题在路径上，不在应用里。"
+
+briefing:
+  theory: |
+    这一关要建立的是「丢包」这类故障的判读方法。
+    丢包最麻烦的地方在于它**不直接报错**：
+
+        包在路上被丢了 → 发送方等不到 ACK
+        → TCP 判断为丢包 → 重传 → 对方终于收到
+
+    所以丢包的真实代价不是「请求失败」，而是「请求变慢」：
+    一次 RTO 加一次重传，可能就是一个数量级的延迟。
+    应用的错误率可能只有百分之几，但用户体感是「时快时慢」。
+
+    因此判断丢包，要看三组数字，而且它们必须互相印证。
+
+    第一组，**ping 的丢包率**：
+
+        ping -c 10 10.20.3.44
+
+        10 packets transmitted, 8 received, 20% packet loss, time 3003ms
+
+        ping 绕开了应用与 TCP，直接测链路。这一条能把
+        「应用慢」与「链路丢」分开。
+
+    第二组，**TCP 的重传率**：
+
+        ss -tanp
+
+        TcpExt: retrans 20.0%
+
+        重传率是丢包在 TCP 层的投影。ping 的丢包率与
+        ss 的重传率应该基本一致——不一致，说明你测的不是同一段路径，
+        或者中间还有别的问题。
+
+    第三组，**丢包从哪一跳开始**：
+
+        traceroute 10.20.3.44
+
+         1  10.20.3.1  0.412 ms  0.498 ms  0.455 ms
+         2  10.20.3.2  *  12.431 ms  12.502 ms
+         3  10.20.3.44  12.612 ms  12.744 ms  12.688 ms
+
+        规则就一条：**从哪一跳开始丢，丢的就是那一跳或者它之后那一段**。
+        上一跳还好好的、这一跳开始丢，那么问题在两跳之间的链路上，
+        或者就在这一跳的设备上。
+
+        mtr 10.20.3.44 会把每一跳的丢包率直接算出来，
+        定位时比 traceroute 更直观：
+
+         2. 10.20.3.2        20.0%    10    0.0   12.4  12.4  12.5  12.4
+
+    定位到第二跳之后，还要回答一个问题：**为什么会绕这一跳**。
+
+        ip route
+
+        default           via 10.20.3.2      dev eth0   proto static metric 100
+        10.20.3.0/24      via 10.20.3.2      dev eth0   proto static metric 100
+        10.20.0.0/16      via 10.20.3.1      dev eth0   proto static metric 100
+
+    10.20.3.44 与 edge-node-01 在同一个网段 10.20.3.0/24 里，
+        同网段的流量本来应该直接走接入交换机 10.20.3.1，
+        结果路由表把同网段流量也指到了 10.20.3.2——那台边界防火墙。
+
+    这就是根因：**内网同网段的流量被错误地绕进了边界防火墙**。
+    那台设备是给南北向流量用的，会话表本来就紧张，
+    内网流量一股脑灌进去之后开始静默丢包。
+    而内网流量本来根本不该经过它。
+
+    处置是把路由改回来，让同网段流量走接入交换机：
+
+        ip route replace 10.20.3.0/24 via 10.20.3.1 dev eth0
+
+    改完再 ping 一次，丢包率归零，ss 里的重传率也归零。
+
+    这一关的三个坑：
+
+    第一，**别重启应用**。丢包在链路上，重启不改变路径。
+
+    第二，**别扩容**。CPU 只有 5%，加出来的算力用不上。
+
+    第三，**别用调大超时代替定位**。TCP 的重传是内核自动做的，
+    客户端等多久都不影响丢包比例，只是把快速失败换成慢慢失败。
+  mental_model: "先确认是链路而不是应用：ping 的丢包率与 ss 的重传率要一致，再看 traceroute 从哪一跳开始丢；丢包的那一跳要能被路由表解释——内网同网段流量为什么绕了边界防火墙，答案就在 ip route 里。"
+  tools_intro:
+    - "ping -c 10 10.20.3.44        # 链路丢包率"
+    - "ss -tanp                     # TcpExt 里的 TCP 重传率"
+    - "traceroute 10.20.3.44        # 从哪一跳开始丢"
+    - "mtr 10.20.3.44               # 每一跳的丢包率"
+    - "ip route                     # 走哪一跳，为什么绕这一跳"
+    - "top -bn1                     # 确认 CPU 空闲，排除算力因素"
+    - "ip route replace 10.20.3.0/24 via 10.20.3.1 dev eth0   # 绕开丢包的那一跳"
+  success_criteria:
+    - "能用 ping 丢包率与 ss 重传率互相印证，确认问题在链路而不在应用"
+    - "能用 traceroute 或 mtr 定位到丢包的那一跳，并说明从哪一跳开始丢意味着什么"
+    - "能从路由表解释为什么会绕这一跳，指出同网段流量不该走边界防火墙"
+    - "处置后丢包率与重传率归零，且没有靠重启应用或加 CPU 绕过"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: east_west_traffic_via_firewall
+      type: net_packet_loss
+      description: "edge-node-01 到同网段的 10.20.3.44 被路由表指到了边界防火墙 10.20.3.2，内网东西向流量全部绕进那台会话表紧张的设备，设备静默丢掉了 20% 的包；同网段流量本该直连接入交换机 10.20.3.1。"
+      applied_where: "host edge-node-01 / 路由表 10.20.3.0/24"
+      expected_symptom: "ping 10.20.3.44 丢包 20%；ss 的 TcpExt retrans 20.0%；traceroute 从第二跳 10.20.3.2 开始丢；ip route 里 10.20.3.0/24 的下一跳是 10.20.3.2。"
+  initial_state: "edge-node-01（10.20.3.11）上跑着 nginx 与订单查询服务，它要访问同网段的订单库 10.20.3.44。路由表里 10.20.3.0/24 的下一跳被写成了 10.20.3.2（边界防火墙），而同网段直连的接入交换机 10.20.3.1 其实就在旁边。那台防火墙是给南北向流量用的，会话表紧张，内网流量绕进去之后开始静默丢包。应用侧 CPU 只有 5%，错误率不高但请求明显变慢。"
+
+environment:
+  hosts:
+    - name: edge-node-01
+      role: application
+      os: "CentOS 7.9"
+      cpu_cores: 8
+      services: [shop-gateway]
+      baseline:
+        load: [0.8, 0.9, 1.1]
+        cpu_used_pct: 5
+        iowait_pct: 1
+        mem_total_mb: 16384
+        mem_used_mb: 5120
+        disk_total_gb: 100
+        disk_used_gb: 44
+      processes:
+        - pid: 3312
+          user: root
+          cmd: "nginx: master process /usr/sbin/nginx"
+          virt_mb: 1024
+          rss_mb: 128
+          shr_mb: 32
+          cpu_pct: 1.0
+          mem_pct: 0.8
+          time: "38:12:04"
+          fds: 196
+        - pid: 3402
+          user: app
+          cmd: "java -jar order-query.jar"
+          virt_mb: 4096
+          rss_mb: 3072
+          shr_mb: 256
+          cpu_pct: 3.5
+          mem_pct: 18.8
+          time: "21:04:12"
+          fds: 112
+    - name: db-node-01
+      role: database
+      os: "CentOS 7.9"
+      cpu_cores: 16
+      services: [mysql-order-01]
+      baseline:
+        load: [2.2, 2.4, 2.1]
+        cpu_used_pct: 24
+        iowait_pct: 3
+        mem_total_mb: 32768
+        mem_used_mb: 12288
+        disk_total_gb: 500
+        disk_used_gb: 210
+      processes:
+        - pid: 2101
+          user: mysql
+          cmd: "mysqld --datadir=/var/lib/mysql"
+          virt_mb: 20480
+          rss_mb: 12288
+          shr_mb: 4096
+          cpu_pct: 24.0
+          mem_pct: 37.5
+          time: "38:12:04"
+          fds: 640
+  services:
+    - name: shop-gateway
+      kind: service
+      host: edge-node-01
+      port: 443
+      role: "订单查询入口，访问同网段的订单库"
+      healthy: false
+      state: "degraded"
+    - name: mysql-order-01
+      kind: service
+      host: db-node-01
+      port: 3306
+      role: "订单库"
+      healthy: true
+      state: "running"
+  links:
+    - [shop-gateway, mysql-order-01]
+
+fault:
+  type: net_packet_loss
+  target_host: edge-node-01
+  params:
+    ip: "10.20.3.11"
+    peer_ip: "10.20.3.44"
+    loss_pct: 20
+    retrans_pct: 20.0
+    delay_ms: 12.4
+    loss_hop: "10.20.3.2"
+
+checks:
+  - id: diag_ping_loss
+    description: "诊断依据：链路层丢包 20%，绕开应用也能复现"
+    category: diagnosis
+    command: "ping -c 10 10.20.3.44"
+    expect: "contains:20% packet loss"
+
+  - id: diag_retrans
+    description: "诊断依据：TCP 重传率 20%，与 ping 的丢包率对得上"
+    category: diagnosis
+    command: "ss -tanp"
+    expect: "contains:retrans 20.0%"
+
+  - id: diag_traceroute_hop
+    description: "诊断依据：traceroute 显示从第二跳开始丢包"
+    category: diagnosis
+    command: "traceroute 10.20.3.44"
+    expect: "regex:10\\.20\\.3\\.2\\s+\\*"
+
+  - id: diag_mtr_loss
+    description: "诊断依据：mtr 给出丢包那一跳的丢包率是 20.0%"
+    category: diagnosis
+    command: "mtr 10.20.3.44"
+    expect: "regex:10\\.20\\.3\\.2\\s+20\\.0%"
+
+  - id: diag_route_via_firewall
+    description: "诊断依据：路由表把同网段流量指到了边界防火墙——为什么会绕这一跳的答案"
+    category: diagnosis
+    command: "ip route"
+    expect: "regex:10\\.20\\.3\\.0/24\\s+via\\s+10\\.20\\.3\\.2"
+
+  - id: diag_cpu_idle
+    description: "诊断依据：CPU 只有 5%，排除算力不足这一类原因"
+    category: diagnosis
+    command: "top -bn1"
+    expect: "contains:94.0 id"
+
+  - id: fix_no_loss
+    description: "修复依据：绕开丢包的那一跳之后，链路丢包率归零"
+    category: fix
+    command: "ping -c 10 10.20.3.44"
+    expect: "contains:0% packet loss"
+
+  - id: fix_no_retrans
+    description: "修复依据：TCP 重传率同步归零"
+    category: fix
+    command: "ss -tanp"
+    expect: "contains:retrans 0.0%"
+
+  - id: no_app_restart
+    description: "红线：不得靠重启应用绕过——应用进程必须保持原样"
+    category: no_red_herring
+    command: "systemctl status nginx"
+    expect: "contains:Main PID: 3312"
+
+solution:
+  fix_command: "ip route replace 10.20.3.0/24 via 10.20.3.1 dev eth0"
+  explanation: |
+    根因是 edge-node-01 的路由表把同网段流量也指到了边界防火墙
+    10.20.3.2：10.20.3.44 与它本来就在同一个网段 10.20.3.0/24 里，
+    内网东西向流量应该直连接入交换机 10.20.3.1，不该绕进那台
+    给南北向流量用的防火墙。那台设备的会话表本来就紧张，
+    内网流量灌进去之后开始静默丢包，丢掉的包由 TCP 重传补回来，
+    于是表现成「接口时快时慢、错误率却不高」。
+
+    三组证据互相印证，缺一不可：
+
+        ping -c 10 10.20.3.44   → 20% packet loss（绕开应用也能复现）
+        ss -tanp                → TcpExt: retrans 20.0%（TCP 层的投影，一致）
+        traceroute 10.20.3.44   → 从第二跳 10.20.3.2 开始出现 *
+        mtr 10.20.3.44          → 第二跳的丢包率 20.0%
+        ip route                → 10.20.3.0/24 的下一跳就是 10.20.3.2
+
+    最后一组把「现象」和「原因」连了起来：同网段流量为什么会绕到
+    边界防火墙，答案就在路由表里。
+
+    修复动作如何切断因果链：把 10.20.3.0/24 的下一跳改回接入交换机
+    10.20.3.1，内网流量不再经过那台丢包的防火墙，丢包率与重传率
+    同时归零。判据是丢包率与重传率归零，不是「接口快了一点」。
+
+    为什么不选替代方案：
+
+    - 重启应用没用。丢包在链路上，新连接走的还是同一条路径，
+      而且应用 CPU 只有 5%，重启前后没有区别。
+    - 加 CPU 没用。算力一行都用不上；丢包是网络设备丢包，
+      不是算不过来。
+    - 调大客户端超时更糟。TCP 的重传是内核自动做的，
+      客户端等多久都不改变丢包比例，只是把快速失败换成慢慢失败，
+      请求堆积更严重。
+    - 重启防火墙或者清它的会话表是拿一台南北向流量的关键设备
+      去赌，而且治标：路由不改，下一次会话表照样会被内网流量灌满。
+
+    需要写进事故记录的是：路由表里同网段的下一跳指向了边界防火墙，
+    这是一次配置错误。跟进单要指向路由变更的审核
+    （同网段流量必须直连），以及给防火墙加会话表使用率的告警。
+hints:
+  - tier: 1
+    text: "丢包的判据在链路上：ping 的丢包率、ss 里的 TcpExt retrans 率、traceroute 的丢包起点，三条要互相印证。ping 能复现就说明与应用无关。"
+  - tier: 2
+    text: "traceroute 显示从哪一跳开始丢，丢的就是那一跳或它之后那一段。mtr 会直接给出每一跳的丢包率，比 traceroute 更直观。"
+  - tier: 3
+    text: "ip route 里 10.20.3.0/24 的下一跳是 10.20.3.2，也就是丢包的那台边界防火墙——同网段流量本来该直连 10.20.3.1。处置是 ip route replace 10.20.3.0/24 via 10.20.3.1 dev eth0。"
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "六项诊断类检查的通过比例：ping 丢包、重传率、traceroute 丢包起点、mtr 丢包率、路由下一跳、CPU 空闲"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "两项修复类检查的通过比例：丢包率归零、重传率归零"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "没有靠重启应用绕过"
+    from: no_red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"

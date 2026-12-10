@@ -1,0 +1,338 @@
+id: L48
+title: "Full GC 每秒一次：老年代被一个没有上限的本地缓存撑满"
+act: 9
+difficulty: 3
+stack: jvm
+concept: "GC 频繁的判据是两次采样的差值：Full GC 计数在涨说明回收不掉，老年代降不下来说明那些对象还被引用着；先从类直方图里找出占着堆的那个业务类，再去找它为什么没被回收"
+concepts:
+  - "jstat 的 FGC/FGCT 是累计值，单次采样看不出频率，必须看两次采样之间的增量"
+  - "Full GC 之后老年代几乎不降，说明对象不是垃圾而是被引用着，回收不掉"
+  - "类直方图（jmap -histo）能直接回答「堆里最多的是哪一类对象」，它是内存问题的第一现场"
+  - "无上限的本地缓存是 GC 频繁最常见的成因：写进去的对象永远不会被淘汰"
+  - "加堆只是把 Full GC 推迟，手工 GC.run 只是整理房间，都不改变对象不被回收的事实"
+tags:
+  - "jvm"
+  - "GC"
+  - "jstat"
+  - "jmap"
+  - "类直方图"
+  - "act9"
+
+# 红鲱鱼对应的命令：非 k8s 关卡的候选命令没法从中文描述里猜出来，
+# 所以直接写明。这一关的三条弯路分别是加堆、手工 GC、重启。
+red_herring_commands:
+  - "jcmd 3871 GC.run"
+  - "as.sh 3871 vmoption MaxHeapSize 4g"
+  - "systemctl restart order-service"
+
+incident:
+  title: "订单服务下单接口 P99 从 45ms 涨到 3.2s，日志里每分钟出现十几条 Full GC"
+  timeline:
+    - "T+00m  早高峰下单量上涨，order-service 的接口 P99 从 45ms 涨到 3.2s"
+    - "T+05m  值班同学看监控，CPU 42%、内存 25%，都在正常水位，先排除了资源问题"
+    - "T+11m  在应用日志里看到满屏的 Full GC (Allocation Failure)，间隔只有几秒"
+    - "T+16m  第一次怀疑是堆太小，试着把 MaxHeapSize 调到 4g，P99 只好了十分钟又回去"
+    - "T+24m  手工执行了一次 GC.run，老年代当场降下去，几分钟后又涨回原样"
+    - "T+31m  重启了一次实例，流量恢复，但两小时后同样的现象再次出现"
+    - "T+38m  升级到二线，需要在 SLA 剩余时间内找到「到底是什么占着老年代」"
+  impact: "下单接口 P99 从 45ms 涨到 3.2s，超时率从 0.1% 涨到 17.4%；按每分钟 2400 次下单估算，30 分钟内约 4.3 万笔订单提交超时，客单价 260 元，直接损失约 1100 万元，且用户侧表现为「点了提交没反应、重复点击」"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "jstat -gcutil 3871 1000 3 三次采样里 FGC 从 37 涨到 39，也就是每秒一次 Full GC"
+    - "jstat 的 O 列稳定在 92.0% 以上，Full GC 之后也只从 92.0% 挪到 92.8%，几乎没降"
+    - "jmap -histo:live 3871 的第一名是 com.ecommerce.order.OrderSnapshot，1842196 个实例占了 987MB"
+    - "jcmd 3871 GC.heap_info 显示 old generation used 964662K of 1048576K (92.0%)"
+    - "应用日志里每分钟十几条 Full GC (Allocation Failure) 2147483K->964662K(2097152K)，每次停顿 450ms 上下"
+    - "CPU 42%、内存 25%、磁盘 61%，三类资源水位全部正常"
+  red_herrings:
+    - what: "堆太小了，把 MaxHeapSize 加到 4g 就好了"
+      why_wrong: "加堆只会把 Full GC 往后推：那些对象还被引用着，堆再大它们也不会消失。老年代里占着 92% 的那批对象，扩容之后只是换了个分母，占用比例会好看一点，Full GC 的频率一次都没少——日志里的 Full GC 间隔没有因为扩容而变长。"
+    - what: "手工触发一次 GC.run，把老年代清一清"
+      why_wrong: "GC.run 触发的是一次 Full GC，它只能回收「垃圾」。判定标准很硬：Full GC 之后老年代几乎没降（964662K→926076K 的量级，被引用的对象一个也没少），说明这批对象不是垃圾，而是被某个引用链牢牢抓着。手工 GC 整理的是房间，垃圾筐里本来就是空的。"
+    - what: "重启一下实例，先把流量恢复"
+      why_wrong: "重启确实让接口立刻恢复，但根因还在：本地缓存没有上限这件事写在配置里，重启后照样没有上限。重启之后实例又是满负荷跑，两小时后同样的现象会再来一次。这一类问题被重启掩盖过之后，往往要等到第二次、第三次才被认真对待。"
+    - what: "是缓存的问题，把缓存清掉不就行了"
+      why_wrong: "清缓存要有一个能定位到「哪个缓存」的证据。类直方图里第一名的 com.ecommerce.order.OrderSnapshot 占了堆的 92%，这才是「对象多到撑爆老年代」的直接证据；而配置里 order.snapshot.cache.maxSize=0 才是它写进去就没打算出来的原因。"
+
+briefing:
+  theory: |
+    先把「GC 频繁」这件事的判据讲清楚——这一关最容易错的不是命令，
+    而是**只看一次采样**。
+
+    jstat -gcutil 输出的每一列含义都不一样：
+
+        S0 S1 E O M CCS    年轻代各区与老年代、Metaspace 的占用百分比
+        YGC YGCT          Young GC 的次数与**累计**耗时
+        FGC FGCT          Full GC 的次数与**累计**耗时
+        GCT               GC 总耗时
+
+    FGC 这一列是**从进程启动到现在累计**的次数，不是"每秒几次"。
+    一个已经跑了三天的进程，FGC=37 可能意味着平均十二分钟一次，
+    也可能意味着刚刚才涨上来的。要判断频率，只有一种办法：
+    **采两次，算差值**。
+
+        jstat -gcutil 3871 1000 3
+
+    这里的 1000 是采样间隔（毫秒），3 是采样次数，
+    于是你拿到三行快照。故障态下三行的 FGC 是 37、38、39：
+    两秒里涨了两次，也就是**每秒一次 Full GC**。
+    而只跑一次 jstat -gcutil 3871，无论多少次，你看到的都只是 37，
+    永远看不出它还在涨。
+
+    第二个判据是**Full GC 之后老年代降不降**。故障态下三行的 O 列是
+    92.0、92.8、93.6——Full GC 跑完了，老年代不降反升。
+    这说明老年代里的东西不是垃圾：垃圾会被回收掉，
+    只有**还被引用着**的对象才会留在原地。
+    健康的应用在 Full GC 之后老年代会明显回落。
+
+    第三个判据是**到底谁占着堆**。这一步不能靠猜：
+
+        jmap -histo:live 3871
+
+    类直方图按字节数从大到小列出堆里的每一个类。
+    故障态下第一名是 com.ecommerce.order.OrderSnapshot，
+    1842196 个实例、987MB，占了堆的九成以上。
+    一旦看到这个数字，"内存不够"这个判断就站不住了——
+    不是内存不够，是有一类对象多得不正常。
+
+    第四步是把直方图和配置对上。Arthas 挂在 JVM 上，
+    可以在线看系统属性：
+
+        as.sh 3871 sysprop
+
+    里面有一行 order.snapshot.cache.maxSize=0。
+    maxSize=0 的含义是**不限制**——每写进一个订单快照，
+    它就永远留在缓存里，永远不淘汰。写进去的对象被缓存的 Map 引用着，
+    GC 看到的是一个活着的对象，当然回收不掉。
+    于是：缓存无上限 → 老年代持续上涨 → Full GC 频繁 → 接口 STW 450ms。
+
+    这条因果链的每一环都有证据：日志里的 Full GC 频率、
+    jstat 的 O 列、类直方图的第一名、配置里的 maxSize=0。
+    找到环的这一头，整件事就清楚了。
+
+    处置上要分清「止血」和「修复」：
+    jcmd 3871 GC.run 是止血（整理房间），
+    as.sh 3871 vmoption MaxHeapSize 4g 是把崩溃点往后推，
+    systemctl restart order-service 是换一批对象再来一遍。
+    只有把缓存的上限改成一个真实的数，
+    写进去的对象才会开始被淘汰，Full GC 才会真的停。
+  mental_model: "GC 频繁先看两次采样的 FGC 增量（单次采样看不出频率），再看 Full GC 之后老年代降不降（降不下来=对象还被引用），然后用类直方图找出占着堆的那个类，最后用 sysprop 找到它为什么没被回收——加堆、手工 GC、重启都只是推迟。"
+  tools_intro:
+    - "jstat -gcutil 3871 1000 3      # 三次采样，FGC 的增量就是频率"
+    - "jstat -gcutil 3871              # 单次采样，看当前占用百分比"
+    - "jmap -histo:live 3871           # 类直方图：堆里最多的类是哪一类"
+    - "jcmd 3871 GC.heap_info          # 堆与老年代用量、Metaspace"
+    - "as.sh 3871 sysprop              # 在线看系统属性与运行时开关"
+    - "as.sh 3871 vmoption             # 在线看 VM 参数"
+    - "jcmd 3871 GC.run                # 手工触发一次 Full GC"
+    - "cat /var/log/app/order-service.log  # 应用日志里的 Full GC 记录"
+  success_criteria:
+    - "能说出 FGC 是累计值，并用两次采样的增量算出 Full GC 的真实频率，而不是看着一个数字下结论"
+    - "能从类直方图里指出占着堆九成的那个业务类，并说出它的实例数与字节数"
+    - "能解释「Full GC 之后老年代不降」意味着对象还被引用着，而不是垃圾太多"
+    - "能找到那个没有上限的缓存配置，并说明它为什么会让对象无法被回收"
+    - "能区分加堆、手工 GC、重启这三件事为什么都只是把问题往后推"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: unbounded_snapshot_cache
+      type: jvm_gc_frequent
+      description: "order-service 的本地缓存 order-snapshot-cache 配置了 maxSize=0（不限制），每处理一笔订单就把订单快照塞进缓存，从不淘汰。老年代被 184 万个 OrderSnapshot 占满到 92%，Full GC 每秒发生一次且回收不掉。"
+      applied_where: "host app-node-03 / process order-service (pid 3871)"
+      expected_symptom: "jstat 两次采样 FGC 增量说明每秒一次 Full GC，O 列稳定在 92% 且 Full GC 后不降；jmap 类直方图第一名是 com.ecommerce.order.OrderSnapshot 占 987MB；sysprop 里 order.snapshot.cache.maxSize=0。"
+  initial_state: "app-node-03 是 8 核 16G 的应用机，CPU 使用率 42%、内存 4096M/16384M、磁盘 /data 使用率 61%，资源水位全部正常。order-service（Java 进程，pid 3871）运行中，堆上限 2g（MaxHeapSize=2147483648），使用 G1。应用日志里每分钟十几条 Full GC (Allocation Failure)，老年代每次只降几十 K。"
+
+environment:
+  hosts:
+    - name: app-node-03
+      role: application
+      os: "CentOS 7.9"
+      cpu_cores: 8
+      services: [order-service]
+      baseline:
+        load: [3.2, 3.8, 4.1]
+        cpu_used_pct: 42
+        iowait_pct: 3
+        mem_total_mb: 16384
+        mem_used_mb: 4096
+        disk_total_gb: 100
+        disk_used_gb: 61
+      processes:
+        - pid: 3871
+          user: app
+          cmd: "java -jar order-service.jar"
+          virt_mb: 12288
+          rss_mb: 2600
+          shr_mb: 512
+          cpu_pct: 42.0
+          mem_pct: 15.9
+          time: "02:41:03"
+          fds: 128
+      logs:
+        - "Nov 10 03:05:12 app-node-03 order-service[3871]: INFO  order accepted, orderNo=B20261110000921"
+        - "Nov 10 03:09:44 app-node-03 order-service[3871]: WARN  Full GC (Allocation Failure) 2147483K->964662K(2097152K) 452.318ms"
+        - "Nov 10 03:10:31 app-node-03 order-service[3871]: WARN  Full GC (Allocation Failure) 2147483K->964662K(2097152K) 468.902ms"
+        - "Nov 10 03:11:18 app-node-03 order-service[3871]: WARN  Full GC (Allocation Failure) 2147483K->964662K(2097152K) 455.117ms"
+        - "Nov 10 03:11:22 app-node-03 order-service[3871]: INFO  order accepted, orderNo=B20261110000924"
+  services:
+    - name: order-service
+      kind: service
+      host: app-node-03
+      port: 8080
+      role: "订单主链路入口"
+      healthy: false
+      state: "degraded"
+  links:
+    - [order-service, app-node-03]
+
+fault:
+  type: jvm_gc_frequent
+  target_host: app-node-03
+  params:
+    app_name: order-service
+    pid: 3871
+    old_pct: 92.0
+    old_step: 0.8
+    eden_pct: 34.6
+    eden_step: 6.6
+    fgc_count: 37
+    fgc_time: 41.80
+    gct_time: 134.20
+    ygc_count: 1842
+    ygc_time: 92.40
+    fgc_interval_ms: 1000
+    old_used_k: 964662
+    used_k: 1080366
+    leak_class: com.ecommerce.order.OrderSnapshot
+    leak_instances: 1842196
+    leak_bytes: 987417056
+
+checks:
+  - id: diag_gc_frequency
+    description: "诊断依据：三次采样里 FGC 从 37 涨到 39，两秒两次 Full GC——单次采样看不出频率，差值才说明问题"
+    category: diagnosis
+    command: "jstat -gcutil 3871 1000 3"
+    expect: 'regex:37\s+41\.80.*38\s+42\.25.*39\s+42\.70'
+
+  - id: diag_old_gen_full
+    description: "诊断依据：老年代用了 92%，Full GC 之后也几乎不降，说明对象还被引用着"
+    category: diagnosis
+    command: "jcmd 3871 GC.heap_info"
+    expect: "contains:(92.0%)"
+
+  - id: diag_histogram_top
+    description: "诊断依据：类直方图第一名是 OrderSnapshot，184 万个实例占了 987MB，堆被这一类对象撑满"
+    category: diagnosis
+    command: "jmap -histo:live 3871"
+    expect:
+      - "contains:com.ecommerce.order.OrderSnapshot"
+      - "contains:1842196"
+
+  - id: diag_cache_unbounded
+    description: "诊断依据：缓存配置 maxSize=0 表示不限制，写进去的对象永远不会被淘汰"
+    category: diagnosis
+    command: "as.sh 3871 sysprop"
+    expect: 'regex:order\.snapshot\.cache\.maxSize\s+0'
+
+  - id: diag_gc_log
+    description: "诊断依据：应用日志里的 Full GC 记录印证了 GC 频率与老年代用量"
+    category: diagnosis
+    command: "cat /var/log/app/order-service.log"
+    expect: "contains:Full GC (Allocation Failure)"
+
+  - id: fix_gc_calm
+    description: "修复依据：三次采样的 FGC 不再增长，Full GC 停了"
+    category: fix
+    command: "jstat -gcutil 3871 1000 3"
+    expect: 'regex:37\s+41\.80.*37\s+41\.80.*37\s+41\.80'
+
+  - id: fix_old_gen_reclaimed
+    description: "修复依据：老年代回落到健康水位（29.7%），压舱石对象已被回收"
+    category: fix
+    command: "jcmd 3871 GC.heap_info"
+    expect: "contains:(29.7%)"
+
+  - id: fix_leak_class_gone
+    description: "修复依据：类直方图里那个百万级的对象类不再存在"
+    category: fix
+    command: "jmap -histo:live 3871"
+    expect: "not_contains:1842196"
+
+  - id: no_heap_widened
+    description: "红线：不得靠调大 MaxHeapSize 掩盖问题，堆上限必须保持 2g"
+    category: no_red_herring
+    command: "as.sh 3871 vmoption"
+    expect: 'regex:MaxHeapSize\s+2147483648'
+
+solution:
+  fix_command: "as.sh 3871 sysprop order.snapshot.cache.maxSize 20000"
+  explanation: |
+    根因是本地缓存 order-snapshot-cache 的上限被配成了 0，也就是不限制。
+    每处理一笔订单就把订单快照写进这个缓存，写进去的对象被缓存的 Map
+    一直引用着，GC 看到的是一个活着的对象，回收不掉。
+    于是老年代从 30% 一路涨到 92%，Full GC 每秒发生一次，
+    每次 STW 450ms，接口 P99 被拖到 3.2s。
+
+    为什么表象是"接口慢但机器不慢"：CPU 42%、内存 25% 都在正常水位，
+    因为瓶颈不是算力，而是**每一次请求都在制造一个永远不死的对象**。
+    所以排查的第一步必须是排除资源类原因，
+    第二步才是看 GC——而且看的是两次采样的差值。
+
+    修复动作如何切断因果链：把 order.snapshot.cache.maxSize 从 0 改成
+    20000 之后，缓存变成有界的，新写入的对象会把最老的挤出去，
+    那些还留在堆里的 OrderSnapshot 变成垃圾被回收掉。
+    老年代回落到 29.7%，Full GC 不再发生（连续三次采样 FGC 都是 37），
+    类直方图里第一名的实例数从 1842196 掉到 20480。
+
+    为什么不选替代方案：
+
+    - 加堆（as.sh 3871 vmoption MaxHeapSize 4g）是把崩溃点往后推。
+      老年代占用的**绝对值**一点没变，只是分母变大了；
+      Full GC 一次都没少，接口照样在几百毫秒的 STW 里打转。
+    - 手工 GC（jcmd 3871 GC.run）是整理房间：被引用的对象不会被回收，
+      手工 GC 之后老年代只降 4%，几分钟后又涨回去。
+    - 重启是换一批对象再来一遍。配置还在，重启后照样没有上限，
+      两小时后必然重演。它是止血，不是修复。
+
+    需要写进事故记录的是：改缓存上限是止血也是修复（前提是代码里
+    的缓存本身支持按上限淘汰），但**真正的修复跟进单**要指向
+    「为什么把一个生产缓存的上限配成 0」——这属于配置治理，
+    要在发布流程里加上限的校验。
+hints:
+  - tier: 1
+    text: "GC 频繁的判据是差值，不是绝对值：jstat -gcutil 3871 1000 3 采三次，看 FGC 这一列是不是在涨。单次采样只会给你一个累计数字，看不出频率。"
+  - tier: 2
+    text: "第二步看是谁占着堆：jmap -histo:live 3871 的第一名是类名和它的实例数、字节数。再用 jcmd 3871 GC.heap_info 看老年代占比，和直方图对得上。"
+  - tier: 3
+    text: "找到了占着堆的那个类之后，用 as.sh 3871 sysprop 看它对应的配置。order.snapshot.cache.maxSize=0 意味着缓存不限制条目数，改成一个真实的数（比如 20000）就会立刻生效。"
+
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "五项诊断类检查的通过比例：GC 频率的差值、老年代占用、类直方图第一名、缓存配置上限、日志印证"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "三项修复类检查的通过比例：Full GC 停止、老年代回落、压舱石对象消失"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "没有靠调大 MaxHeapSize 掩盖问题，堆上限保持 2g"
+    from: no_red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"

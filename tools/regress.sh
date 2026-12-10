@@ -194,6 +194,348 @@ run_level L34 \
   "mysql -e 'SHOW VARIABLES'" \
   "mysql -e 'KILL 4188'"
 
+run_level L56 \
+  'deployctl events' \
+  'mvn dependency:tree' \
+  'deployctl runtime' \
+  'cat /opt/app/config/application.yml' \
+  'deployctl schema' \
+  'deployctl history' \
+  'deployctl pin-dependency com.ecommerce:common-model:2.9.0'
+
+run_level L57 \
+  'deployctl canary' \
+  'deployctl status' \
+  'deployctl events' \
+  'deployctl history' \
+  'deployctl set-config order.event-format=v1'
+
+run_level L58 \
+  'deployctl events' \
+  'deployctl history' \
+  'deployctl status' \
+  'deployctl runtime' \
+  'cat /opt/app/config/application.yml' \
+  'deployctl schema' \
+  'deployctl rollback 13'
+
+run_level L59 \
+  'deployctl connections' \
+  'deployctl status' \
+  'cat /opt/app/config/application.yml' \
+  'deployctl events' \
+  'deployctl set-config datasource.pool-size=12'
+
+run_level L27 \
+  'curl -i https://shop.internal/order/api' \
+  'curl -i https://shop.internal/inventory/api' \
+  'cat /var/log/nginx/error.log' \
+  'nc -zv 10.20.3.44 8080' \
+  'nc -zv 10.20.3.55 8080' \
+  'dig shop.internal' \
+  'systemctl status nginx' \
+  'cat /etc/nginx/nginx.conf' \
+  'ssh app-node-03 systemctl start order-api' \
+  'nc -zv 10.20.3.44 8080' \
+  'curl -i https://shop.internal/order/api'
+
+run_level L28 \
+  'dig shop.internal' \
+  'dig shop.internal +short' \
+  'dig @10.96.0.11 shop.internal' \
+  'cat /var/log/shop-gateway/gateway.log' \
+  'cat /etc/resolv.conf' \
+  "curl -sS -o /dev/null -w '%{time_total}' https://shop.internal/pay/api" \
+  'cat /etc/hosts' \
+  'systemctl status nginx' \
+  'cat /etc/shop-gateway/client.conf' \
+  "sed -i '/10.96.0.10/d' /etc/resolv.conf" \
+  'dig shop.internal' \
+  "curl -sS -o /dev/null -w '%{time_total}' https://shop.internal/pay/api"
+
+run_level L29 \
+  'dig shop.internal' \
+  'dig @10.96.0.53 shop.internal' \
+  'dig @10.96.0.11 shop.internal' \
+  'cat /var/log/coredns/error.log' \
+  'cat /var/lib/coredns/zones/internal.ecommerce-prod.zone' \
+  'cat /etc/hosts' \
+  'systemctl status coredns' \
+  'cp /var/backups/dns/internal.ecommerce-prod.zone /var/lib/coredns/zones/internal.ecommerce-prod.zone' \
+  'dig shop.internal' \
+  'dig shop.internal +short'
+
+run_level L30 \
+  'curl -sS https://shop.internal/pay/api' \
+  'openssl s_client -connect shop.internal:443 -servername shop.internal' \
+  'cat /etc/nginx/ssl/shop.internal.pem' \
+  'date' \
+  'nc -zv 10.20.3.11 443' \
+  'cat /var/log/nginx/access.log' \
+  'systemctl status nginx' \
+  'cp /opt/pki/shop.internal/fullchain.pem /etc/nginx/ssl/shop.internal.pem' \
+  'openssl s_client -connect shop.internal:443 -servername shop.internal' \
+  'curl -sS https://shop.internal/pay/api'
+
+run_level L31 \
+  'curl -sS http://10.20.3.44:8080/pay/api' \
+  'ssh app-node-03 curl -sS http://10.20.3.44:8080/pay/api' \
+  'ssh app-node-03 ss -lntp' \
+  'ssh app-node-03 systemctl status payment-service' \
+  'cat /etc/shop-gateway/client.conf' \
+  'systemctl status nginx' \
+  'ssh app-node-03 systemctl start payment-service' \
+  'ssh app-node-03 ss -lntp' \
+  'curl -sS http://10.20.3.44:8080/pay/api'
+
+run_level L32 \
+  'ss -tanp' \
+  'cat /var/log/nginx/access.log' \
+  'curl -sS http://10.20.3.44:8080/health' \
+  'curl -sS http://10.20.3.44:8080/order/api' \
+  'curl -sS http://10.20.3.45:8080/order/api' \
+  'cat /etc/nginx/conf.d/shop-upstream.conf' \
+  'ssh app-node-03 systemctl restart order-api-01' \
+  'ss -tanp'
+
+run_level L33 \
+  'ping -c 10 10.20.3.44' \
+  'ss -tanp' \
+  'traceroute 10.20.3.44' \
+  'mtr 10.20.3.44' \
+  'ip route' \
+  'top -bn1' \
+  'systemctl status nginx' \
+  'ip route replace 10.20.3.0/24 via 10.20.3.1 dev eth0' \
+  'ping -c 10 10.20.3.44' \
+  'ss -tanp'
+
+run_level L21 \
+  'uptime' \
+  'mpstat' \
+  'vmstat' \
+  'iostat' \
+  'iotop' \
+  'df -h' \
+  'cat /var/log/app/search-service.log' \
+  'ps' \
+  'sysctl vm.swappiness' \
+  'kill -9 4470'
+
+run_level L22 \
+  'df' \
+  'df -i' \
+  'dmesg' \
+  'cat /var/log/app/order-service.log' \
+  'du -sh /data/logs' \
+  'du -sh /var/log' \
+  'du -sh /var/cache' \
+  'rm -rf /data/logs/order-service/order-service-2026-11-30.log'
+
+run_level L23 \
+  'free -m' \
+  'vmstat' \
+  'dmesg' \
+  'top -bn1' \
+  'cat /var/log/app/payment-service.log' \
+  'sysctl vm.swappiness' \
+  'ps' \
+  'systemctl restart payment-service'
+
+run_level L24 \
+  'cat /proc/sys/fs/file-nr' \
+  'ls /proc/6601/fd | wc -l' \
+  'ulimit -n' \
+  'cat /opt/payment-gateway/start.sh' \
+  'cat /var/log/app/payment-gateway.log' \
+  "sed -i 's/ulimit -n 4096/ulimit -n 65536/' /opt/payment-gateway/start.sh" \
+  'systemctl restart payment-gateway'
+
+run_level L25 \
+  'cat /sys/fs/cgroup/pids.max' \
+  'cat /sys/fs/cgroup/pids.current' \
+  'cat /proc/loadavg' \
+  'cat /var/log/app/order-service.log' \
+  'free -m' \
+  'uptime' \
+  'ulimit -n' \
+  'ulimit -u' \
+  'sysctl fs.file-max' \
+  'kill -9 7702'
+
+run_level L26 \
+  'chronyc tracking' \
+  'chronyc sources' \
+  'chronyc activity' \
+  'systemctl status chronyd' \
+  'dmesg' \
+  'cat /var/log/app/trade-service.log' \
+  'ps' \
+  'systemctl restart chronyd'
+
+run_level L42 \
+  'kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor' \
+  'kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor --members' \
+  'cat /var/log/kafka/kafka-server.log' \
+  'cat /var/log/kafka/consumer-order-processor.log' \
+  'systemctl start order-processor-consumer@2 order-processor-consumer@3 order-processor-consumer@4 order-processor-consumer@5 order-processor-consumer@6'
+
+run_level L43 \
+  'cat /var/log/kafka/kafka-server.log' \
+  'cat /var/log/kafka/consumer-order-processor.log' \
+  'kafka-configs.sh --bootstrap-server kafka-1:9092 --describe --entity-type groups --entity-name order-processor' \
+  'kafka-configs.sh --bootstrap-server kafka-1:9092 --entity-type groups --entity-name order-processor --alter --add-config session.timeout.ms=60000,max.poll.interval.ms=300000'
+
+run_level L44 \
+  'kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor' \
+  'kafka-run-class.sh kafka.tools.GetOffsetShell --broker-list kafka-1:9092 --topic order-events --time -1' \
+  'cat /var/log/kafka/producer-order-producer.log' \
+  "sed -i 's/message-key: CONSTANT/message-key: order_id/' /opt/app/order-producer/application.yml" \
+  'systemctl restart order-producer'
+
+run_level L45 \
+  "mysql -h mysql-order-01 -e 'SELECT order_no, kafka_offset, COUNT(*) AS c FROM orders GROUP BY order_no, kafka_offset HAVING c > 1'" \
+  'cat /var/log/kafka/consumer-order-processor.log' \
+  'cat /var/log/kafka/kafka-server.log' \
+  "dmesg | grep -i 'killed process'" \
+  "sed -i 's/write-mode: insert/write-mode: upsert/' /opt/app/order-consumer/application.yml" \
+  'systemctl restart order-processor-consumer@1 order-processor-consumer@2 order-processor-consumer@3'
+
+run_level L46 \
+  "mysql -h mysql-order-01 -e 'SHOW GLOBAL STATUS'" \
+  "mysql -h mysql-order-01 -e 'SHOW VARIABLES'" \
+  "mysql -h mysql-order-01 -e 'SHOW FULL PROCESSLIST'" \
+  'cat /var/log/kafka/consumer-order-processor.log' \
+  "sed -i 's/maximum-pool-size: 200/maximum-pool-size: 20/' /opt/app/order-consumer/application.yml" \
+  'systemctl restart order-processor-consumer@1 order-processor-consumer@2 order-processor-consumer@3'
+
+run_level L47 \
+  'cat /var/log/kafka/producer-order-producer.log' \
+  'kafka-run-class.sh kafka.tools.GetOffsetShell --broker-list kafka-1:9092 --topic order-events --time -1' \
+  'cat /var/log/kafka/kafka-server.log' \
+  'kafka-topics.sh --bootstrap-server kafka-1:9092 --describe --topic order-events' \
+  'kafka-configs.sh --bootstrap-server kafka-1:9092 --describe --entity-type topics --entity-name order-events' \
+  'cat /opt/app/order-producer/application.yml' \
+  'kafka-configs.sh --bootstrap-server kafka-1:9092 --entity-type topics --entity-name order-events --alter --add-config min.insync.replicas=2' \
+  "sed -i 's/acks: 1/acks: -1/' /opt/app/order-producer/application.yml" \
+  'systemctl restart order-producer'
+
+# 第九幕：运行时与性能（JVM）
+run_level L48 \
+  'jstat -gcutil 3871 1000 3' \
+  'jcmd 3871 GC.heap_info' \
+  'jmap -histo:live 3871' \
+  'as.sh 3871 sysprop' \
+  'cat /var/log/app/order-service.log' \
+  'as.sh 3871 vmoption' \
+  'as.sh 3871 sysprop order.snapshot.cache.maxSize 20000'
+
+run_level L49 \
+  'jstat -gcutil 3871 1000 3' \
+  'jcmd 3871 GC.heap_info' \
+  'jcmd 3871 VM.native_memory summary' \
+  'as.sh 3871 dashboard' \
+  'top -bn1' \
+  'dmesg' \
+  'as.sh 3871 vmoption' \
+  'systemctl restart checkout-service'
+
+run_level L50 \
+  'jstack 3871' \
+  'as.sh 3871 dashboard' \
+  'jcmd 3871 PerfCounter.print' \
+  'as.sh 3871 thread -b' \
+  'as.sh 3871 sysprop' \
+  'as.sh 3871 sysprop order.inventory.circuit-breaker.enabled true'
+
+run_level L51 \
+  'jstack 3871' \
+  'as.sh 3871 thread -b' \
+  'as.sh 3871 dashboard' \
+  'as.sh 3871 sysprop' \
+  'curl -X POST http://127.0.0.1:8080/admin/orders/O20261110009121/cancel'
+
+run_level L52 \
+  'jstack 3871' \
+  'as.sh 3871 dashboard' \
+  'jcmd 3871 PerfCounter.print' \
+  'as.sh 3871 sysprop' \
+  'as.sh 3871 sysprop order.report.async-enabled false'
+
+run_level L53 \
+  'top -bn1' \
+  'jstack 3871' \
+  'as.sh 3871 profiler start --event cpu' \
+  'as.sh 3871 profiler stop --file /tmp/cpu-flame.html' \
+  'as.sh 3871 sysprop' \
+  'jstat -gcutil 3871 1000 3' \
+  'as.sh 3871 sysprop order.sku.rebuild.enabled false'
+
+run_level L54 \
+  'as.sh 3871 trace com.ecommerce.order.OrderService.submit' \
+  'as.sh 3871 dashboard' \
+  'jstat -gcutil 3871 1000 3' \
+  'as.sh 3871 sysprop' \
+  'as.sh 3871 sysprop order.cache.retry.enabled false'
+
+# ---- 第七幕：数据库与缓存（L35-L41）--------------------------------
+
+run_level L35 \
+  "mysql -e 'SHOW GLOBAL STATUS'" \
+  "mysql -e 'SHOW FULL PROCESSLIST'" \
+  "mysql -e \"EXPLAIN SELECT id, order_no, seller_id, created_at FROM orders WHERE seller_id = 8823 AND created_at > '2026-11-01' ORDER BY created_at DESC LIMIT 200\"" \
+  "mysql -e 'SHOW INDEX FROM orders'" \
+  "mysql -e 'ALTER TABLE orders ADD INDEX idx_seller_created (seller_id, created_at)'"
+
+run_level L36 \
+  "mysql -e 'SHOW GLOBAL STATUS'" \
+  "mysql -e 'SHOW VARIABLES'" \
+  "mysql -e \"SELECT ID, USER, HOST, COMMAND, TIME, STATE, INFO FROM information_schema.processlist WHERE COMMAND = 'Sleep' ORDER BY TIME DESC LIMIT 10\"" \
+  "mysql -N -e \"SELECT CONCAT('KILL ', id, ';') FROM information_schema.processlist WHERE command = 'Sleep' AND host LIKE '10.20.3.17%' AND time > 600\" | mysql"
+
+run_level L37 \
+  "mysql -h db-replica-02 -e 'SHOW REPLICA STATUS'" \
+  "mysql -h db-primary-01 -e 'SHOW FULL PROCESSLIST'" \
+  "mysql -h db-primary-01 -e 'SHOW MASTER STATUS'" \
+  "mysql -h db-primary-01 -e 'KILL 4120'"
+
+run_level L38 \
+  'redis-cli INFO stats' \
+  'redis-cli SLOWLOG GET' \
+  'redis-cli --bigkeys' \
+  'redis-cli MEMORY USAGE wechat:user:followers:8823' \
+  'redis-cli TYPE wechat:user:followers:8823' \
+  'redis-cli UNLINK wechat:user:followers:8823'
+
+run_level L39 \
+  'redis-cli INFO memory' \
+  'redis-cli CONFIG GET maxmemory maxmemory-policy' \
+  'redis-cli INFO stats' \
+  'redis-cli --bigkeys' \
+  'redis-cli TTL report:sku:daily:20261110' \
+  'redis-cli UNLINK report:sku:daily:20261110'
+
+run_level L40 \
+  'redis-cli INFO clients' \
+  'redis-cli INFO stats' \
+  'redis-cli CONFIG GET maxclients' \
+  'redis-cli CLIENT LIST' \
+  'redis-cli CLIENT KILL USER app-cache'
+
+run_level L41 \
+  'redis-cli EXISTS product:1001:detail' \
+  'redis-cli INFO stats' \
+  "mysql -e 'SHOW GLOBAL STATUS'" \
+  "mysql -e 'SHOW FULL PROCESSLIST'" \
+  "mysql -e 'SHOW VARIABLES'" \
+  "redis-cli SET product:1001:detail '{\"id\":1001,\"stock\":42}' EX 600"
+
+run_level L55 \
+  'deployctl status' \
+  'diff /opt/app/config/application.yml /etc/app/config/application.yml' \
+  'deployctl history' \
+  'deployctl rollback 11'
+
 echo "----------------------------------------------------------------"
 printf '通过 %d 关，失败 %d 关\n' "$pass" "$fail"
 [ "$fail" -eq 0 ] || exit 1

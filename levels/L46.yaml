@@ -1,0 +1,448 @@
+id: L46
+title: "积压把数据库连接打满：消费端越追越慢，整条链路雪崩"
+act: 8
+difficulty: 4
+stack: kafka
+concept: "消费端追上积压的方式是把并发拉满，数据库连接数被打满之后库变慢、消费更慢、积压更大——这是一个自我强化的正反馈，处置的第一步是给写入限流止血"
+concepts:
+  - "反压：下游处理不过来时，压力会沿着调用链往上游传导，直到把整个链路压垮"
+  - "数据库的连接数是有限资源，连接池开到比 max_connections 还大时，先被打满的是数据库"
+  - "库被打满之后吞吐不是线性下降而是塌陷，消费端积压增长得更快，形成正反馈"
+  - "处置顺序：先止血（把写并发压回库吃得下的水位），再谈追平积压"
+tags:
+  - "kafka"
+  - "反压"
+  - "连接池"
+  - "数据库"
+  - "act8"
+
+red_herring_commands:
+  - "sed -i 's/maximum-pool-size: 200/maximum-pool-size: 400/' /opt/app/order-consumer/application.yml"
+  - "systemctl start order-processor-consumer@4"
+  - "kafka-topics.sh --bootstrap-server kafka-1:9092 --alter --topic order-events --partitions 12"
+
+incident:
+  title: "订单库连接数打满，查询接口和消费端一起变慢"
+  timeline:
+    - "T+00m  早高峰订单事件积压 720 万条，履约侧要求消费端尽快追平"
+    - "T+06m  消费端把每批拉取条数调到 5000，连接池同时开到 200，想用并发换吞吐"
+    - "T+13m  订单库连接数打到 148，接近 max_connections 150，查询接口开始排队"
+    - "T+19m  订单查询接口 P99 从 60ms 涨到 8 秒，履约侧也开始超时"
+    - "T+24m  有人提议给消费端再加 2 个实例「多找点人干活」"
+    - "T+30m  数据库 CPU 到 92%，慢查询 4800 条，升级，需要在 SLA 剩余时间内止损"
+  impact: "订单库连接数 148/150，活跃连接 96，CPU 92%；订单查询接口超时率 23.7%，P99 从 60ms 涨到 8.4 秒；消费组积压从 720 万涨到 864 万条，按每秒 600 条的生产速率计算，30 分钟内多积压 27 万条"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "SHOW GLOBAL STATUS 里 Threads_connected 是 148，Threads_running 是 96"
+    - "SHOW VARIABLES 里 max_connections 只有 150"
+    - "SHOW FULL PROCESSLIST 里挤满了消费端灌进来的 INSERT INTO orders"
+    - "消费端日志里 write rate 4200 rows/s，db pool size 200，batch size 5000"
+    - "消费端日志里 connection pool exhausted, waited 4200ms for a free connection"
+    - "消费组每个分区 LAG 是 2400000，而且还在扩大"
+    - "订单库 CPU 92%，慢查询计数 4821"
+  red_herrings:
+    - what: "再给消费端加两个实例，多找点人干活"
+      why_wrong: "消费端变慢不是因为人少，是因为库已经吃不消了。再加两个实例就是再往一个已经打满的库上压 400 个连接，库更慢、消费更慢、积压更大——正反馈会被加得更快。加实例能提吞吐的前提是下游有余量。"
+    - what: "给消费端把连接池从 200 开到 400，库慢是因为连接不够"
+      why_wrong: "库的连接数上限是 150，连接池开到 400 意味着 250 个连接在排队等位，等位的时间就是业务线程的等待时间，写入速率不升反降。而且真正的成因是单实例的写并发远超库能承受的速率，把并发再翻一倍只会让库更早崩。"
+    - what: "把 topic 的分区从 3 个扩到 12 个，让写入散开"
+      why_wrong: "分区决定并行消费的上限，但这里的瓶颈不在 Kafka 这一侧——消息已经写进去了，积压在消费端到数据库这一段。扩分区会让消费端的写并发进一步放大，把已经打满的数据库推得更狠。"
+    - what: "把数据库的 max_connections 调大，让连接都进来"
+      why_wrong: "数据库的瓶颈是 IO 与锁，不是「连接名额」。名额放开之后，4800 条慢查询照样慢，CPU 照样 92%，而连接数从 148 涨到 500 只会让上下文切换和锁竞争更严重，还会挤掉其它服务用的连接。"
+
+briefing:
+  theory: |
+    这一关讲的是一个系统现象：**反压**。
+
+    先说清楚它是什么。下游处理不过来的时候，压力不会凭空消失，
+    它会沿着调用链往上游传导，直到把整条链路压垮。这里的链路是：
+
+        Kafka 积压 → 消费端猛追 → 疯狂写数据库 → 数据库连接打满
+        → 数据库变慢 → 消费端写得更慢 → 积压更大 → …
+
+    最后那个箭头是关键：这是一个**正反馈**。越追越慢，越慢越要追，
+    越追越慢。处理这类故障时，第一直觉往往是「让它追平」，
+    而这恰恰是正反馈的加速器。
+
+    为什么会打满？先看两个数字的对比：
+
+        消费端写库速率      4200 行/秒
+        数据库能吃的速率    约 1200 行/秒（连接池打满之后有效吞吐还会继续塌）
+
+    数据库的连接数是有限资源。消费端用 HikariCP 这样的连接池，
+    `maximum-pool-size` 配成 200，一台机器上三个实例，
+    光消费端就想要 600 个连接，而库的 `max_connections` 只有 150。
+    连接池开得比数据库的上限还大，排队等连接的时间就直接变成了
+    业务线程的等待时间——写库的吞吐不但上不去，反而塌下来。
+
+    现场怎么认？三条互相印证的证据：
+
+        1. 数据库侧：Threads_connected 贴着 max_connections，
+           Threads_running 堆到几十上百，慢查询暴增；
+        2. 数据库进程列表里挤满了消费端灌进来的 INSERT；
+        3. 消费端日志里 write rate 4200 rows/s 与
+           connection pool exhausted。
+
+    三条一起说明：**是消费端把库压垮了，不是库自己变慢了**。
+
+    处置的顺序和直觉相反：先**止血**，再谈追平。
+    具体动作是把消费端的写并发压回数据库吃得下的水位——
+    把连接池从 200 调到 20，三个实例一共 60 个连接，
+    写库速率降到 960 行/秒，低于库的 1200 行/秒上限，
+    连接数回落到 66，慢查询停止增长。
+
+    这里要特别说清楚一件事：**止血不等于追平**。
+    限流之后积压不会立刻消失，反而会因为写得慢而继续缓慢增长。
+    这一关的判据是「数据库恢复正常水位、写并发被压回可控范围」，
+    不是「LAG 归零」。追平积压要靠后面的手段——扩分区、加实例、
+    优化批量写——但那是限流之后、数据库稳住之后才能做的第二件事。
+
+    顺便记住一条通用判据：**当上游变慢时，先确认下游有没有余量**。
+    下游没有余量的时候，给上游加并发是把问题放大，不是解决。
+  mental_model: "反压的现场是「消费端写库速率远超数据库能吃的速率」：先看数据库连接数是否贴着 max_connections、进程列表里是不是全是消费端的 INSERT、慢查询是不是暴增，三条对上就说明是消费端把库压垮了。处置先止血——把写并发压回库吃得下的水位，判据是连接数回落而不是 LAG 归零。"
+  tools_intro:
+    - "mysql -h mysql-order-01 -e 'SHOW GLOBAL STATUS'   # 连接数、活跃线程、慢查询"
+    - "mysql -h mysql-order-01 -e 'SHOW VARIABLES'       # max_connections 等上限"
+    - "mysql -h mysql-order-01 -e 'SHOW FULL PROCESSLIST'  # 谁在往库里灌数据"
+    - "cat /var/log/kafka/consumer-<组名>.log  # 消费端的写速率与连接池告警"
+    - "cat /opt/app/order-consumer/application.yml          # 连接池与批量大小"
+    - "kafka-consumer-groups.sh --describe --group <组名>   # 积压水位"
+    - "systemctl restart order-processor-consumer@1         # 改完配置要重启消费进程"
+  success_criteria:
+    - "能用数据库的连接数、进程列表、慢查询三条证据判断出「是消费端把库压垮了」"
+    - "能说出连接池大于数据库 max_connections 时会发生什么"
+    - "能解释为什么此时加消费实例会加速崩溃而不是缓解"
+    - "能把写并发压回数据库吃得下的水位，让连接数回落到安全线以下"
+    - "能说清止血与追平的区别，判据落在数据库水位而不是 LAG"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: consumer_floods_database
+      type: kafka_backpressure_db
+      description: "消费端为了追上 720 万条积压，把每批拉取条数调到 5000、HikariCP 连接池开到 200，三个实例合计想用 600 个连接。订单库 max_connections 只有 150，连接被打满后吞吐塌陷，消费端更慢，积压继续扩大。"
+      applied_where: "service kafka-cluster-01 / consumer group order-processor"
+      expected_symptom: "订单库连接数 148/150、活跃连接 96、CPU 92%、慢查询 4821，进程列表里全是 INSERT；消费端日志显示 write rate 4200 rows/s 与连接池耗尽；消费组每个分区 LAG 2400000 且在扩大。"
+  initial_state: "订单事件集群 kafka-cluster-01 部署在 kafka-node-01，order-events 有 3 个分区、副本数 3。消费组 order-processor 有 3 个实例，每个实例领一个分区。为追上 720 万条积压，消费端把 max-poll-records 调到 5000、HikariCP maximum-pool-size 调到 200，三个实例合计要 600 个连接，而订单库 mysql-order-01 的 max_connections 只有 150。当前订单库连接数 148、活跃连接 96、CPU 92%、慢查询 4821，进程列表里全是消费端灌进来的 INSERT。消费端写库速率 4200 行/秒，远超数据库能承受的约 1200 行/秒，消费组每个分区 LAG 2400000 且还在扩大。"
+
+environment:
+  hosts:
+    - name: app-node-03
+      role: application
+      os: "CentOS 7.9"
+      cpu_cores: 8
+      services: [order-processor]
+      baseline:
+        load: [6.2, 6.8, 6.5]
+        cpu_used_pct: 68
+        iowait_pct: 11
+        mem_total_mb: 16384
+        mem_used_mb: 10240
+        disk_total_gb: 100
+        disk_used_gb: 61
+      processes:
+        - pid: 5501
+          user: app
+          cmd: "java -jar order-processor-consumer.jar --group order-processor"
+          virt_mb: 8192
+          rss_mb: 5120
+          shr_mb: 512
+          cpu_pct: 68.0
+          mem_pct: 31.3
+          time: "05:12:07"
+          fds: 412
+        - pid: 5502
+          user: app
+          cmd: "java -jar order-processor-consumer.jar --group order-processor"
+          virt_mb: 8192
+          rss_mb: 5120
+          shr_mb: 512
+          cpu_pct: 66.0
+          mem_pct: 31.3
+          time: "05:12:07"
+          fds: 408
+        - pid: 5503
+          user: app
+          cmd: "java -jar order-processor-consumer.jar --group order-processor"
+          virt_mb: 8192
+          rss_mb: 5120
+          shr_mb: 512
+          cpu_pct: 67.0
+          mem_pct: 31.3
+          time: "05:12:07"
+          fds: 410
+      logs:
+        - "Dec 10 03:12:45 app-node-03 order-processor-consumer[5501]: WARN  [DbWriter] write rate 4200 rows/s, db pool size 200, batch size 5000"
+    - name: kafka-node-01
+      role: message
+      os: "CentOS 7.9"
+      cpu_cores: 16
+      services: [kafka-cluster-01]
+      baseline:
+        load: [3.6, 4.0, 3.8]
+        cpu_used_pct: 33
+        iowait_pct: 4
+        mem_total_mb: 65536
+        mem_used_mb: 32768
+        disk_total_gb: 500
+        disk_used_gb: 268
+      processes:
+        - pid: 2101
+          user: kafka
+          cmd: "java -Xmx32G -Xms32G -server kafka.Kafka /opt/kafka/bin/kafka-server-start.sh"
+          virt_mb: 40960
+          rss_mb: 32768
+          shr_mb: 4096
+          cpu_pct: 33.0
+          mem_pct: 50.0
+          time: "31:04:12"
+          fds: 512
+    - name: db-node-01
+      role: database
+      os: "CentOS 7.9"
+      cpu_cores: 8
+      services: [mysql-order-01]
+      baseline:
+        load: [7.9, 8.6, 8.2]
+        cpu_used_pct: 92
+        iowait_pct: 34
+        mem_total_mb: 32768
+        mem_used_mb: 24576
+        disk_total_gb: 500
+        disk_used_gb: 388
+      processes:
+        - pid: 2101
+          user: mysql
+          cmd: "mysqld --datadir=/var/lib/mysql"
+          virt_mb: 20480
+          rss_mb: 24576
+          shr_mb: 4096
+          cpu_pct: 92.0
+          mem_pct: 75.0
+          time: "38:12:04"
+          fds: 1580
+  services:
+    - name: kafka-cluster-01
+      kind: kafka
+      host: kafka-node-01
+      port: 9092
+      role: "订单事件消息集群"
+      healthy: false
+      state: "degraded"
+      baseline:
+        metrics:
+          topic: order-events
+          group: order-processor
+          partitions: "3"
+          replication_factor: "3"
+          produce_rate: "600"
+          write_rate: "4200"
+    - name: order-processor
+      kind: service
+      host: app-node-03
+      port: 8081
+      role: "订单事件消费端"
+      healthy: false
+      state: "degraded"
+    - name: mysql-order-01
+      kind: mysql
+      host: db-node-01
+      port: 3306
+      role: "订单与支付数据库"
+      healthy: false
+      state: "degraded"
+      baseline:
+        metrics:
+          threads_connected: "148"
+          threads_running: "96"
+          max_used_connections: "148"
+          slow_queries: "4821"
+          innodb_row_lock_waits: "12043"
+          innodb_row_lock_time: "884120"
+          active_transactions: "64"
+          max_connections: "150"
+          autocommit: "ON"
+          long_query_time: "1"
+          slow_query_log: "ON"
+  links:
+    - [order-processor, kafka-cluster-01]
+    - [order-processor, mysql-order-01]
+
+fault:
+  type: kafka_backpressure_db
+  target_host: app-node-03
+  params:
+    group: order-processor
+    topic: order-events
+    partitions: 3
+    instances: 3
+    log_end_offset: 4000000
+    current_offset: 1600000
+    db_pool_size: 200
+    write_rate: 4200
+    max_poll_records: 5000
+    db_threads_connected: 148
+    db_threads_running: 96
+    db_max_connections: 150
+    db_slow_queries: 4821
+    db_lock_waits: 12043
+    db_lock_time: 884120
+    db_active_tx: 64
+    db_other_connections: 6
+    max_pool_size: 50
+    drain_lag: 240
+    replicas: 3
+
+checks:
+  - id: diag_db_connections_full
+    description: "诊断依据：数据库连接数贴着上限，148/150"
+    category: diagnosis
+    command: "mysql -h mysql-order-01 -e 'SHOW GLOBAL STATUS'"
+    expect: "contains:Threads_connected:148"
+
+  - id: diag_db_max_connections
+    description: "诊断依据：数据库的连接上限只有 150，消费端想要的连接数远超过它"
+    category: diagnosis
+    command: "mysql -h mysql-order-01 -e 'SHOW VARIABLES'"
+    expect: "contains:max_connections:150"
+
+  - id: diag_db_processlist_inserts
+    description: "诊断依据：数据库进程列表里挤满了消费端灌进来的 INSERT"
+    category: diagnosis
+    command: "mysql -h mysql-order-01 -e 'SHOW FULL PROCESSLIST'"
+    expect: "contains:INSERT INTO orders"
+
+  - id: diag_consumer_write_rate
+    description: "诊断依据：消费端写库速率 4200 行/秒，远超数据库吃得下的速率"
+    category: diagnosis
+    command: "cat /var/log/kafka/consumer-order-processor.log"
+    expect: "contains:write rate 4200 rows/s"
+
+  - id: diag_pool_exhausted
+    description: "诊断依据：连接池被耗尽，消费线程在等连接，写入吞吐塌下来"
+    category: diagnosis
+    command: "cat /var/log/kafka/consumer-order-processor.log"
+    expect: "contains:connection pool exhausted"
+
+  - id: diag_lag_growing
+    description: "诊断依据：每个分区积压 240 万条，而且还在扩大"
+    category: diagnosis
+    command: "kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor"
+    expect: "contains:2400000"
+
+  - id: fix_db_connections_back
+    description: "修复依据：写并发压回安全水位之后，数据库连接数回落到 66"
+    category: fix
+    command: "mysql -h mysql-order-01 -e 'SHOW GLOBAL STATUS'"
+    expect: "contains:Threads_connected:66"
+
+  - id: fix_db_running_threads
+    description: "修复依据：活跃连接回落到 12，数据库不再排队"
+    category: fix
+    command: "mysql -h mysql-order-01 -e 'SHOW GLOBAL STATUS'"
+    expect: "contains:Threads_running:12"
+
+  - id: fix_pool_shrunk
+    description: "修复依据：消费端的连接池已经调到库吃得下的水位"
+    category: fix
+    command: "cat /opt/app/order-consumer/application.yml"
+    expect: "contains:maximum-pool-size: 20"
+
+  - id: fix_write_rate_down
+    description: "修复依据：写库速率降到 960 行/秒，低于数据库的承载上限"
+    category: fix
+    command: "cat /var/log/kafka/consumer-order-processor.log"
+    expect: "contains:write rate 960 rows/s"
+
+  - id: no_pool_widened
+    description: "红线：不得把消费端连接池继续调大——那只会让数据库更糟"
+    category: no_red_herring
+    command: "cat /opt/app/order-consumer/application.yml"
+    expect: "not_contains:maximum-pool-size: 400"
+
+  - id: no_more_instances
+    description: "红线：不得加消费实例，实例越多往库上压的连接越多"
+    category: no_red_herring
+    command: "kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor --members"
+    expect: "not_contains:order-processor-4"
+
+  - id: no_more_partitions
+    description: "红线：不得靠扩分区解决，分区数必须保持 3"
+    category: no_red_herring
+    command: "kafka-topics.sh --bootstrap-server kafka-1:9092 --describe --topic order-events"
+    expect: "contains:PartitionCount: 3"
+
+solution:
+  fix_command: "sed -i 's/maximum-pool-size: 200/maximum-pool-size: 20/' /opt/app/order-consumer/application.yml && systemctl restart order-processor-consumer@1 order-processor-consumer@2 order-processor-consumer@3"
+  explanation: |
+    根因是消费端把写并发开到了数据库承载能力之外。为了追上 720 万条
+    积压，它把 max-poll-records 调到 5000、HikariCP 连接池调到 200，
+    三个实例合计想要 600 个连接；而订单库的 max_connections 只有 150。
+    连接被打满之后，线程排队等连接，等待时间直接变成业务延迟，
+    库的有效吞吐从 800 行/秒塌到更低，积压于是越追越大。
+
+    证据链有三条，互相印证：数据库侧 Threads_connected 148 贴着
+    max_connections 150、Threads_running 96、慢查询 4821；进程列表里
+    挤满了消费端灌进来的 INSERT INTO orders；消费端日志里写库速率
+    4200 行/秒并报 connection pool exhausted。三条一起说明是消费端
+    把库压垮了，不是库自己变慢。
+
+    修复动作如何切断因果链：把连接池从 200 调到 20，三个实例一共
+    60 个连接，加其它服务的 6 个，数据库连接数回落到 66，写库速率
+    降到 960 行/秒，低于数据库 1200 行/秒的承载上限，慢查询停止
+    增长，查询接口恢复。判据是数据库水位回落、写并发被压回可控
+    范围，不是 LAG 归零。
+
+    为什么不选替代方案：
+
+    - 加两个消费实例：库已经没有余量了，再加实例就是再往上面压
+      400 个连接，正反馈被推得更快。
+    - 把连接池从 200 开到 400：库的瓶颈是 IO 与锁，不是名额。名额
+      放开之后 4800 条慢查询照样慢，连接从 148 涨到 500 只会让
+      上下文切换与锁竞争更严重，还挤掉其它服务的连接。
+    - 扩分区到 12 个：瓶颈不在 Kafka 这一段，消息已经写进去了。
+      扩分区会进一步放大消费端的写并发。
+    - 调大数据库的 max_connections：同上，放名额不等于提吞吐，
+      反而让更多线程进来一起抢 IO。
+
+    需要写进事故记录的是：限流只是止血，720 万条积压还在缓慢增长，
+    追平要作为跟进项排期——先扩下游写能力与优化批量写，再谈加实例
+    与扩分区。同时要给「消费端写并发 / 数据库连接上限」配一条告警，
+    它比数据库 CPU 更早暴露这类问题。
+hints:
+  - tier: 1
+    text: "先看数据库：mysql -h mysql-order-01 -e 'SHOW GLOBAL STATUS' 里的 Threads_connected 与 SHOW VARIABLES 里的 max_connections 对一下，再看 SHOW FULL PROCESSLIST 里是不是全是消费端灌进来的 INSERT。"
+  - tier: 2
+    text: "cat /var/log/kafka/consumer-order-processor.log 里有消费端自己的写库速率与连接池状态。把这个速率和数据库能承受的速率比一比，就知道是谁把谁压垮了。"
+  - tier: 3
+    text: "止血的动作是把写并发压回库吃得下的水位：sed -i 's/maximum-pool-size: 200/maximum-pool-size: 20/' /opt/app/order-consumer/application.yml，然后 systemctl restart order-processor-consumer@1 order-processor-consumer@2 order-processor-consumer@3 让配置生效。"
+
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "六项诊断类检查的通过比例：连接数贴上限、确认库的上限、进程列表全是 INSERT、写库速率过高、连接池耗尽、积压在扩大"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "四项修复类检查的通过比例：连接数回落、活跃线程回落、连接池调小、写库速率降下来"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "三项红线检查的通过比例：没有把连接池调更大、没有加消费实例、没有扩分区"
+    from: no_red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"

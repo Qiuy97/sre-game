@@ -1,0 +1,372 @@
+id: L35
+title: "一条查询没有索引，把八百万行的订单表扫了一遍"
+act: 7
+difficulty: 3
+stack: mysql
+concept: "EXPLAIN 里 type=ALL、possible_keys=NULL 说明这条 SQL 没有可用的索引，走的是全表扫描；扫描量由数据量决定，加机器和调大 buffer pool 都不改变它"
+concepts:
+  - "执行计划比参数更重要：type=ALL 表示全表扫描，rows 是要读的行数"
+  - "possible_keys=NULL 表示优化器手里一个能用的索引都没有，不是索引失效"
+  - "查询条件变了索引没跟上，是慢查询最常见的成因：新增的过滤列没进索引"
+  - "单条 SQL 的耗时由扫描量决定，加机器只能加快每行的处理速度"
+tags:
+  - "mysql"
+  - "慢查询"
+  - "EXPLAIN"
+  - "索引"
+  - "全表扫描"
+  - "act7"
+
+red_herring_commands:
+  - "mysql -e 'SET GLOBAL innodb_buffer_pool_size = 268435456'"
+  - "mysql -e 'KILL 5233'"
+  - "mysqladmin shutdown"
+
+incident:
+  title: "商家后台的订单列表接口从 200ms 涨到 43 秒，数据库 CPU 却只有 18%"
+  timeline:
+    - "T+00m  商家后台上线了「按卖家筛选订单」的新版本，查询条件里多了 seller_id"
+    - "T+08m  商家侧反馈订单列表一直转圈，接口 P99 从 200ms 涨到 43 秒"
+    - "T+14m  第一次怀疑机器不够，看监控，数据库 CPU 只有 18%，磁盘 IO 也正常"
+    - "T+21m  怀疑是锁等待，查 InnoDB Status，没有任何锁等待记录"
+    - "T+27m  看慢查询日志，最近一小时多出 1200 多条慢查询，全部是同一条语句"
+    - "T+33m  升级，需要在 SLA 剩余时间内定位到具体的执行计划问题"
+  impact: "商家后台订单列表接口 P99 从 200ms 涨到 43s，超时率 27%；日均约 1.2 万次商家筛选请求，按每 1000 次请求带来 1 单转化估算，30 分钟内损失约 360 单，商家侧表现为「筛选后页面空白」"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "SHOW GLOBAL STATUS 里 Slow_queries 是 1284，而一小时前只有十几条"
+    - "SHOW FULL PROCESSLIST 里有一条 Query 状态的语句已经跑了 43 秒，Info 是那条带 seller_id 的 SELECT"
+    - "EXPLAIN 这条语句时 type=ALL、possible_keys=NULL、key=NULL、rows 是 8429133"
+    - "SHOW INDEX FROM orders 只有 PRIMARY 和 idx_created_at 两个索引，seller_id 不在里面"
+    - "SHOW GLOBAL STATUS 里 Innodb_row_lock_waits 是 0，说明不是锁等待"
+    - "数据库主机 CPU 18%、磁盘 IO 利用率正常，Innodb_buffer_pool_reads 在涨"
+  red_herrings:
+    - what: "机器不够了，给数据库加一台，加完 CPU 就能跑过来"
+      why_wrong: "全表扫描要读的行数是 8429133 行，这是不随机器变��的量。加机器只是让每秒处理更多行，单条 SQL 的扫描总量摆在那里——而且加机器要几小时，而 SLA 只剩二十几分钟。CPU 只有 18% 也说明瓶颈不在算力。"
+    - what: "buffer pool 太小了，调大 innodb_buffer_pool_size 就能把表缓存进内存"
+      why_wrong: "buffer pool 缓存的是数据页，不是索引。这条语句的过滤条件在 seller_id 上，而 seller_id 没有索引，缓存命中与否都不影响「必须逐行检查」这件事，调大 buffer pool 不会让执行计划从 ALL 变成 ref。"
+    - what: "重启数据库实例，让慢查询日志清一清"
+      why_wrong: "重启会让慢查询计数器归零，看起来像问题消失了，但那条语句下一次执行还是同样的全表扫描。判据是执行计划变了，不是计数器被清零。"
+    - what: "是锁等待，用 KILL 把那条慢查询干掉"
+      why_wrong: "Innodb_row_lock_waits 是 0，InnoDB Status 里也没有任何 LOCK WAIT 记录。这里语句是在真的读数据，不是在排队等锁——KILL 只能让它这一次少跑几秒，下一次请求照样慢。"
+    - what: "把这条 SQL 改写成不带 seller_id 的版本，从应用侧绕过去"
+      why_wrong: "改写只是把一个慢查询换成另一个慢查询：按 created_at 过滤再在应用里筛 seller_id，数据量一样大。而且这一关的判据是执行计划走索引，绕过去不算修好。"
+
+briefing:
+  theory: |
+    慢查询的排查有一条固定的主线：**先找到那条语句，再看它的执行计划**。
+    没有执行计划，慢查询是没有方向的——因为"慢"的原因有好几种，
+    扫的行多、等锁久、排序落盘、返回的数据太大，处理方式完全不同。
+
+    先说最常见的一种：**全表扫描**。
+
+        mysql> EXPLAIN SELECT id, order_no, seller_id, created_at
+            -> FROM orders WHERE seller_id = 8823 AND created_at > '2026-11-01';
+
+    真实输出里最要命的是三列：
+
+        type            = ALL        走的是全表扫描
+        possible_keys  = NULL       优化器手里一个能用的索引都没有
+        rows            = 8429133   预计要读多少行
+
+    这三列是一组的。`type=ALL` 不是"优化器偷懒选错了"，
+    `possible_keys=NULL` 才说明了原因：**这条 SQL 的过滤条件没有任何索引可以走**。
+    索引不是"失效"，是"从来就没有"。
+
+    为什么会这样？最常见的来源是**需求变了，索引没跟上**。
+    上线一个"按卖家筛选订单"的功能，SQL 里多了一个 `seller_id`，
+    但 orders 表上的索引是三个月前建的，只有 PRIMARY 和 created_at。
+    表里有八百多万行，于是每一条这样的请求都要把表从头到尾扫一遍。
+
+    这类故障的现场特征很鲜明：
+
+        - 单条 SQL 的耗时是几十秒量级，不是几秒；
+        - 数据库 CPU 不高（18%），因为瓶颈不是算力，是"要读的行太多"；
+        - 慢查询日志里同一个语句反复出现；
+        - 受害的只有那一条 SQL，别的接口都正常。
+
+    为什么"加机器"不管用？因为扫描量是**行数**决定的。
+    一台机器和两台机器都是要把八百多万行读一遍，
+    加机器只是让"每秒读多少行"变大，"要读多少行"一点没变。
+    同理，调大 buffer pool 也没用：buffer pool 缓存的是数据页，
+    而这条语句的过滤条件在 seller_id 上，缓存能救的是"读磁盘慢"，
+    救不了"没有索引可用"。
+
+    处置分两步，顺序不能反：
+
+    第一步，**确认执行计划**：EXPLAIN 一次，看 type、possible_keys、rows。
+    如果 type=ALL 且 rows 很大，结论就是"缺索引"，不用再猜。
+
+    第二步，**把索引补上**：
+
+        mysql> ALTER TABLE orders ADD INDEX idx_seller_created (seller_id, created_at);
+
+    索引建好之后，同样的语句再 EXPLAIN 一次，type 会从 ALL 变成 ref，
+    rows 从 8429133 掉到一百多，耗时从 43 秒变成毫秒级。
+
+    注意列顺序：把等值条件的列放在前面（seller_id），
+    把范围条件的列放在后面（created_at），复合索引才有意义。
+
+    最后要分清两件事：**加索引是修复，KILL 是止血**。
+    KILL 掉那条慢 SQL，只是让这一次请求早结束；
+    下一个商家再点一次筛选，同样的扫描会再来一遍。
+    所以判据必须落在"执行计划有没有走索引"上。
+  mental_model: "接口慢但数据库 CPU 不高，先怀疑「读的行太多」而不是「机器不够」。用慢查询计数锁定语句，用 EXPLAIN 看 type/possible_keys/rows，type=ALL 加 possible_keys=NULL 就是缺索引；补上索引后再 EXPLAIN 一次确认计划变了。"
+  tools_intro:
+    - "mysql -e 'SHOW GLOBAL STATUS'                       # Slow_queries 计数"
+    - "mysql -e 'SHOW FULL PROCESSLIST'                    # 谁在跑、跑了多久"
+    - "mysql -e \"EXPLAIN SELECT ... WHERE seller_id = 8823\"  # 执行计划"
+    - "mysql -e 'SHOW INDEX FROM orders'                   # 表上到底有哪些索引"
+    - "mysql -e 'SHOW TABLE STATUS'                        # 表有多少行"
+    - "mysql -e 'ALTER TABLE orders ADD INDEX ...'         # 补索引"
+    - "mysql -e 'SHOW VARIABLES'                           # long_query_time、buffer pool"
+  success_criteria:
+    - "能用 Slow_queries 与 Processlist 锁定到那条具体的 SQL，而不是笼统地说数据库慢"
+    - "能用 EXPLAIN 的 type、possible_keys、rows 三列说明「为什么慢」，并排除锁等待"
+    - "能指出缺的是哪一个列上的索引，并给出列顺序正确的复合索引"
+    - "处置后用 EXPLAIN 复核：type 从 ALL 变成走索引，rows 掉到百量级"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: seller_filter_without_index
+      type: mysql_slow_query
+      description: "商家后台新版本给订单查询加上了 seller_id 过滤条件，但 orders 表只有 PRIMARY 和 idx_created_at 两个索引，这条语句只能全表扫描八百万行。"
+      applied_where: "service mysql-order-01 / connection 5233"
+      expected_symptom: "Processlist 里一条 SELECT 跑了 43 秒，EXPLAIN 显示 type=ALL、possible_keys=NULL、rows=8429133，慢查询计数一小时涨了 1200 多条。"
+  initial_state: "订单库 mysql-order-01 是一台 8 核 32G 的主机，CPU 使用率 18%，磁盘 IO 利用率正常。orders 表有 8429133 行，索引只有 PRIMARY(id) 与 idx_created_at(created_at)。商家后台新版本发起的查询 `SELECT id, order_no, seller_id, created_at FROM orders WHERE seller_id = 8823 AND created_at > '2026-11-01' ORDER BY created_at DESC LIMIT 200` 已经跑了 43 秒还没有结束，最近一小时慢查询计数是 1284。"
+
+environment:
+  hosts:
+    - name: db-node-01
+      role: database
+      os: "CentOS 7.9"
+      cpu_cores: 8
+      services: [mysql-order-01]
+      baseline:
+        load: [1.2, 1.6, 1.4]
+        cpu_used_pct: 18
+        mem_total_mb: 32768
+        mem_used_mb: 16384
+        disk_total_gb: 500
+        disk_used_gb: 268
+      processes:
+        - pid: 2101
+          user: mysql
+          cmd: "mysqld --datadir=/var/lib/mysql"
+          virt_mb: 20480
+          rss_mb: 16384
+          shr_mb: 4096
+          cpu_pct: 18.0
+          mem_pct: 50.0
+          time: "41:02:11"
+          fds: 812
+    - name: app-node-03
+      role: application
+      os: "CentOS 7.9"
+      cpu_cores: 8
+      services: [merchant-service]
+      baseline:
+        load: [2.1, 3.4, 3.9]
+        cpu_used_pct: 34
+        mem_total_mb: 16384
+        mem_used_mb: 8192
+        disk_total_gb: 100
+        disk_used_gb: 61
+      processes:
+        - pid: 3207
+          user: app
+          cmd: "java -jar merchant-service.jar"
+          virt_mb: 8192
+          rss_mb: 4096
+          shr_mb: 512
+          cpu_pct: 34.0
+          mem_pct: 25.0
+          time: "06:12:40"
+          fds: 128
+  services:
+    - name: mysql-order-01
+      kind: mysql
+      host: db-node-01
+      port: 3306
+      role: "订单与支付数据库"
+      healthy: false
+      state: "degraded"
+      baseline:
+        metrics:
+          threads_connected: "96"
+          threads_running: "4"
+          max_used_connections: "120"
+          slow_queries: "1284"
+          innodb_row_lock_waits: "0"
+          innodb_buffer_pool_reads: "98211"
+          max_connections: "150"
+          long_query_time: "1"
+          slow_query_log: "ON"
+          autocommit: "ON"
+          innodb_buffer_pool_size: "134217728"
+          uptime: "86400"
+    - name: merchant-service
+      kind: service
+      host: app-node-03
+      port: 8080
+      role: "商家后台入口"
+      healthy: false
+      state: "degraded"
+  links:
+    - [merchant-service, mysql-order-01]
+
+fault:
+  type: mysql_slow_query
+  target_service: mysql-order-01
+  params:
+    table_rows: 8429133
+    fix_index: "idx_seller_created"
+    query_id: 5233
+    query_seconds: 43
+    slow_queries: 1284
+    threads_connected: 96
+    threads_running: 4
+    buffer_pool_reads: 98211
+    sql: "SELECT id, order_no, seller_id, created_at FROM orders WHERE seller_id = 8823 AND created_at > '2026-11-01' ORDER BY created_at DESC LIMIT 200"
+
+checks:
+  - id: diag_slow_queries_count
+    description: "诊断依据：慢查询计数一个小时涨了一千多条，问题出在语句本身"
+    category: diagnosis
+    command: "mysql -e 'SHOW GLOBAL STATUS'"
+    expect: "contains:Slow_queries:1284"
+
+  - id: diag_slow_statement_running
+    description: "诊断依据：Processlist 里那条带 seller_id 的 SELECT 已经跑了 43 秒"
+    category: diagnosis
+    command: "mysql -e 'SHOW FULL PROCESSLIST'"
+    expect: "contains:seller_id = 8823"
+
+  - id: diag_explain_full_scan
+    description: "诊断依据：EXPLAIN 显示 type=ALL、possible_keys=NULL，要读八百多万行"
+    category: diagnosis
+    command: "mysql -e \"EXPLAIN SELECT id, order_no, seller_id, created_at FROM orders WHERE seller_id = 8823 AND created_at > '2026-11-01' ORDER BY created_at DESC LIMIT 200\""
+    expect: "contains:8429133"
+
+  - id: diag_table_indexes
+    description: "诊断依据：表上只有 PRIMARY 与 idx_created_at，seller_id 不在任何索引里"
+    category: diagnosis
+    command: "mysql -e 'SHOW INDEX FROM orders'"
+    expect: "contains:idx_created_at"
+
+  - id: diag_not_lock_wait
+    description: "诊断依据：等锁计数为 0，排除锁等待这一类原因"
+    category: diagnosis
+    command: "mysql -e 'SHOW GLOBAL STATUS'"
+    expect: "contains:Innodb_row_lock_waits:0"
+
+  - id: fix_index_created
+    description: "修复依据：seller_id 上的复合索引已经建好"
+    category: fix
+    command: "mysql -e 'SHOW INDEX FROM orders'"
+    expect: "contains:idx_seller_created"
+
+  - id: fix_explain_uses_index
+    description: "修复依据：执行计划从全表扫描变成走索引，估算行数掉到百量级"
+    category: fix
+    command: "mysql -e \"EXPLAIN SELECT id, order_no, seller_id, created_at FROM orders WHERE seller_id = 8823 AND created_at > '2026-11-01' ORDER BY created_at DESC LIMIT 200\""
+    expect: "contains:idx_seller_created"
+
+  - id: fix_slow_scan_gone
+    description: "修复依据：那条全表扫描的语句已经不在 Processlist 里了"
+    category: fix
+    command: "mysql -e 'SHOW FULL PROCESSLIST'"
+    expect: "not_contains:seller_id = 8823"
+
+  - id: no_buffer_pool_tuning
+    description: "红线：不得靠调大 buffer pool 掩盖问题，上限必须保持原值"
+    category: no_red_herring
+    command: "mysql -e 'SHOW VARIABLES'"
+    expect: "contains:innodb_buffer_pool_size:134217728"
+
+  - id: no_kill_instead_of_index
+    description: "红线：不得用 KILL 冒充修复——杀掉这条语句只是止血，下次查询照样全表扫描"
+    category: no_red_herring
+    command: "mysql -e 'SHOW GLOBAL STATUS'"
+    expect: "not_contains:Com_kill:1"
+
+solution:
+  fix_command: "mysql -e 'ALTER TABLE orders ADD INDEX idx_seller_created (seller_id, created_at)'"
+  explanation: |
+    根因是需求变了、索引没跟上：商家后台新版本给订单查询加了
+    `seller_id` 过滤条件，而 orders 表上的索引只有三个月前建的
+    PRIMARY(id) 和 idx_created_at(created_at)。
+    这条语句没有任何索引可以走，优化器只能全表扫描，
+    每次请求都要把 8429133 行读一遍。
+
+    为什么表象是"接口 43 秒"而不是"数据库慢"：
+    全表扫描是一个连接在顺序读数据页，它确实在干活，
+    但每行只做一次过滤，所以 CPU 只有 18%——瓶颈是
+    **要读的行数**，不是算力，也不是锁。
+    Innodb_row_lock_waits 是 0，说明没有人在等锁。
+
+    修复动作如何切断因果链：
+    `ALTER TABLE orders ADD INDEX idx_seller_created (seller_id, created_at)`
+    把等值条件 seller_id 放在前面、范围条件 created_at 放在后面，
+    复合索引才有意义。索引建好之后，同样的语句 EXPLAIN 出来
+    type 从 ALL 变成 ref、rows 从 8429133 掉到一百多，
+    耗时从 43 秒变成毫秒级，商家后台的筛选请求随之恢复。
+
+    判据是执行计划变了：EXPLAIN 里出现 idx_seller_created、
+    估算行数掉到百量级、Processlist 里那条跑了 43 秒的语句不在了。
+    不是"接口现在不超时了"——那可能只是这个时段没有商家查询。
+
+    为什么不选替代方案：
+
+    - 加机器不改变要读的行数。八百多万行的扫描量摆在那里，
+      加机器只是让每秒读的行数变多，单条 SQL 还是要读完那些行，
+      而且扩容要几小时，SLA 等不起。CPU 18% 也说明算力不是瓶颈。
+    - 调大 innodb_buffer_pool_size 缓存的是数据页，
+      而这条语句的问题是没有索引可用，不是读磁盘慢，
+      调完之后执行计划仍然是 type=ALL、rows 仍然是八百多万。
+    - 重启实例只会把慢查询计数器清零，下一次请求照样全表扫描，
+      属于把证据毁掉而不是把问题修掉。
+    - KILL 掉那条慢 SQL 只是止血：它让这一次请求早结束，
+      下一次商家筛选还是同样的扫描。判据必须落在执行计划上。
+
+    需要写进事故记录的是：这次补索引只覆盖了 seller_id + created_at
+    这一条路径，其它新增的过滤列还要靠"慢查询巡检 + 索引评审"
+    这条流程兜住，否则下一次需求上线还会重演。
+hints:
+  - tier: 1
+    text: "接口 43 秒但数据库 CPU 只有 18%，这不是算力问题。想一想：一条 SQL 要读多少行？"
+  - tier: 2
+    text: "先用 mysql -e 'SHOW GLOBAL STATUS' 看 Slow_queries，再用 mysql -e 'SHOW FULL PROCESSLIST' 找到那条跑了 43 秒的语句，然后 mysql -e \"EXPLAIN SELECT ...\" 看它的执行计划，重点看 type、possible_keys、rows 三列。"
+  - tier: 3
+    text: "EXPLAIN 里 type=ALL、possible_keys=NULL，说明 seller_id 上根本没有索引。处置是 mysql -e 'ALTER TABLE orders ADD INDEX idx_seller_created (seller_id, created_at)'——等值列在前、范围列在后。"
+
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "五项诊断类检查的通过比例：慢查询计数、锁定语句、执行计划、索引清单、排除锁等待"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "三项修复类检查的通过比例：索引建好、执行计划走索引、慢扫描语句消失"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "两项红线检查：没有调大 buffer pool，也没有用 KILL 冒充修复"
+    from: no_red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"

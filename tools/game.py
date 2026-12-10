@@ -196,6 +196,11 @@ class ClusterRunner:
 
         路由顺序：**先问非 k8s 的技术栈（tools/sim），没人管才走 k8s**。
         kubectl 命令永远由 k8s 那条路处理，所以现有 19 关的行为一字不变。
+
+        支持 `&&` 连接多条命令（跟真实 shell 一样）：
+        改配置再重启是这个排障动作的天然形态——
+        "sed 改启动脚本 && systemctl restart" 是一件事，不是两件事。
+        网页版每一步只能点一个动作，所以标准解法必须能写成一条命令。
         """
         import io
 
@@ -205,14 +210,16 @@ class ClusterRunner:
         code = 0
         try:
             argv = _split_command(command)
-            sim_result = _dispatch_sim(argv)
-            if sim_result is not None:
-                out, err, code = sim_result
-                stdout_buf.write(out)
-                stderr_buf.write(err)
-            else:
-                cli = fakek8s.FakeK8s(stdout=stdout_buf, stderr=stderr_buf)
-                code = _dispatch_fake(cli, argv)
+            for segment in _split_and(argv):
+                if not segment:
+                    continue
+                seg_out, seg_err, seg_code = self._run_one(segment)
+                stdout_buf.write(seg_out)
+                stderr_buf.write(seg_err)
+                code = seg_code
+                if seg_code != 0:
+                    # && 的语义：前一条失败就不跑后面的
+                    break
         except EngineError as exc:
             code = 1
             stderr_buf.write("错误：%s\n" % exc)
@@ -228,6 +235,18 @@ class ClusterRunner:
         )
         self.history.append((command, result.combined()))
         return result
+
+    def _run_one(self, argv: List[str]) -> Tuple[str, str, int]:
+        """执行一条命令，返回 (stdout, stderr, returncode)。"""
+        sim_result = _dispatch_sim(argv)
+        if sim_result is not None:
+            return sim_result
+        import io
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        cli = fakek8s.FakeK8s(stdout=stdout_buf, stderr=stderr_buf)
+        code = _dispatch_fake(cli, argv)
+        return stdout_buf.getvalue(), stderr_buf.getvalue(), code
 
     def check_command(self, command: str, timeout: float = 30.0) -> engine.CommandResult:
         """执行一条评分检查命令（会剥掉前面的 kubectl 前缀并补上命名空间）。"""
@@ -377,6 +396,24 @@ def _split_command(command: str) -> List[str]:
     if cur:
         out.append("".join(cur))
     return out
+
+
+def _split_and(argv: List[str]) -> List[List[str]]:
+    """按 && 把命令切成若干段。
+
+    && 在真实 shell 里是"前一条成功才跑下一条"，这里保持同样的语义：
+    切分放在引号感知切分之后，所以引号里的 && 不会被误切。
+    """
+    segments: List[List[str]] = []
+    current: List[str] = []
+    for arg in argv:
+        if arg == "&&":
+            segments.append(current)
+            current = []
+        else:
+            current.append(arg)
+    segments.append(current)
+    return segments
 
 
 def _dispatch_sim(argv: List[str]):

@@ -23,6 +23,21 @@
 
 **判据之间要能互相印证**：load 高 + CPU 空闲 + iowait 高 + await 大，
 四条都指向同一个结论，玩家才能学会"用多条证据交叉验证"。
+
+## 主机与系统幕（L21-L26）用到的命令
+
+    iotop          谁在读写盘（load 高但 CPU 空闲时，top 看不出来）
+    df -i          inode 水位（区分 block 满与 inode 满）
+    du -sh <目录>  谁吃了这个目录的空间
+    rm / truncate  删文件、截断日志，把空间还给正确的挂载点
+    nproc          CPU 核数
+    date / chronyc 时钟漂移：偏差大小与同步状态是两回事
+    sed -i         改启动脚本里写死的 ulimit
+    systemctl status  看某个 unit 是不是还活着
+
+这批命令背后的世界模型多了一块"文件树"：每台机器可以声明若干挂载点，
+每个挂载点带自己的 block 水位、inode 水位与文件清单。
+这样"删错挂载点上的文件"才是能被真实复现的错误操作。
 """
 
 from __future__ import annotations
@@ -513,7 +528,7 @@ class LinuxSystem:
             name = path.rsplit("/", 1)[-1]
             cgroup = host.get("cgroup") or {}
             if name in cgroup:
-                return ("%s\n" % cgroup[name],), "", 0
+                return ("%s\n" % cgroup[name], "", 0)
             return ("", "cat: %s: No such file or directory\n" % path, 1)
         if path.startswith("/proc/"):
             return ("", "cat: %s: No such file or directory\n" % path, 1)
@@ -951,7 +966,8 @@ class LinuxSystem:
                 procs.remove(proc)
                 _recompute_fds(host)
                 _apply_process_death(host, world, proc)
-                _recover_services(world, str(proc.get("cmd", "")))
+                if not _host_has_active_fault(host):
+                    _recover_services(world, str(proc.get("cmd", "")))
                 _save(world)
                 return ("", "", 0)
         return "", "kill: (%s) - No such process\n" % pid, 1
@@ -1010,7 +1026,8 @@ class LinuxSystem:
         if limit:
             # 新进程继承启动脚本里写死的上限
             host["fd_limit"] = limit
-        _recover_services(world, str(target.get("cmd", "")))
+        if not _host_has_active_fault(host):
+            _recover_services(world, str(target.get("cmd", "")))
         _save(world)
         return ("", "", 0)
 
@@ -1034,6 +1051,8 @@ class LinuxSystem:
         if action in ("start", "restart"):
             host["chrony_synced"] = True
             host["clock_offset_ms"] = 0
+            # 时钟回到参考时间之后，依赖时间一致性的服务随之恢复
+            _mark_host_services(world, host, True)
         else:
             host["chrony_synced"] = False
         _save(world)
@@ -1286,6 +1305,19 @@ def _refresh_disk_health(host: Dict[str, Any], world: Dict[str, Any]) -> bool:
     return True
 
 
+def _host_has_active_fault(host: Dict[str, Any]) -> bool:
+    """这台主机上还有没有没解掉的故障。
+
+    重启业务进程不等于故障解除了：磁盘还堵着、内存还在涨、
+    配额还没还回来的时候，把服务标成"健康"是自欺欺人。
+    """
+    for key in ("io_writer_pid", "mem_leak_pid", "thread_hog_pid"):
+        pid = str(host.get(key) or "")
+        if pid and any(str(p.get("pid")) == pid for p in _processes(host)):
+            return True
+    return False
+
+
 def _apply_process_death(host: Dict[str, Any], world: Dict[str, Any],
                          proc: Dict[str, Any]) -> None:
     """进程死了之后，机器上跟着变的东西要跟着变。
@@ -1298,6 +1330,7 @@ def _apply_process_death(host: Dict[str, Any], world: Dict[str, Any],
     if host.get("pids_current") is not None:
         host["pids_current"] = max(int(host.get("pids_current") or 0) - threads, 0)
         host["proc_count"] = int(host["pids_current"])
+        _sync_cgroup_count(host)
     if str(host.get("io_writer_pid") or "") == pid:
         # 写盘的那股劲没了：IO 压力解除，负载随之回落
         host["io_util_pct"] = 7
@@ -1324,6 +1357,19 @@ def _apply_process_start(host: Dict[str, Any], world: Dict[str, Any],
     if host.get("pids_current") is not None:
         host["pids_current"] = int(host.get("pids_current") or 0) + threads
         host["proc_count"] = int(host["pids_current"])
+        _sync_cgroup_count(host)
+
+
+def _sync_cgroup_count(host: Dict[str, Any]) -> None:
+    """cgroup 里的任务数与主机记录的任务数必须一致。
+
+    这两个数字讲的是同一件事：cgroup 文件夹里的 pids.current
+    与 /proc/loadavg 里的总任务数。任何一处不同步，
+    玩家就会从两个命令里读出两个互相矛盾的答案。
+    """
+    cgroup = host.get("cgroup")
+    if isinstance(cgroup, dict) and "pids.current" in cgroup:
+        cgroup["pids.current"] = str(int(host.get("pids_current") or 0))
 
 
 def _next_pid(procs: List[Dict[str, Any]]) -> int:
@@ -1520,6 +1566,7 @@ def _inject_disk_full(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
         },
     ]
     host["disk_full_mount"] = "/data"
+    _recompute_fds(host)
     host["kernel_errors"] = list(params.get("kernel_errors") or [
         "[Tue Dec  8 02:14:33 2026] EXT4-fs (sdb1): mounted filesystem with ordered data mode",
         "[Tue Dec  8 02:14:51 2026] JBD2: sdb1: journal commit: No space left on device",
@@ -1583,6 +1630,7 @@ def _inject_memory_leak(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
                                     / max(int(host.get("mem_total_mb") or 1), 1), 1)
             proc["threads"] = int(params.get("leak_threads") or 48)
     host["processes"] = procs
+    _recompute_fds(host)
     _degrade_services(world, host,
                       "java.lang.OutOfMemoryError: Java heap space")
 
@@ -1681,6 +1729,7 @@ def _inject_cgroup_pids(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     host["pids_max"] = pids_max
     host["pids_current"] = pids_current
     host["proc_count"] = pids_current
+    host["thread_hog_pid"] = str(params.get("hog_pid") or 7702)
     host["cgroup"] = {
         "pids.max": str(pids_max),
         "pids.current": str(pids_current),
@@ -1692,6 +1741,7 @@ def _inject_cgroup_pids(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
         if str(proc.get("pid")) == str(params.get("hog_pid") or 7702):
             proc["threads"] = int(params.get("hog_threads") or 480)
     host["processes"] = procs
+    _recompute_fds(host)
     _degrade_services(world, host,
                       "fork failed: Resource temporarily unavailable")
 
@@ -1739,6 +1789,7 @@ def _inject_edac_clock_drift(fault: Dict[str, Any], world: Dict[str, Any]) -> No
         "[Tue Dec  8 03:22:04 2026] EDAC MC0: Removing affected DIMM",
         "[Tue Dec  8 03:22:05 2026] mce: Corrected error: 4 pages marked offline",
     ])
+    _recompute_fds(host)
     _degrade_services(world, host,
                       "javax.net.ssl.SSLHandshakeException: "
                       "certificate validity check failed (clock skew 4.2s)")

@@ -1,0 +1,366 @@
+id: L44
+title: "一个分区积压 320 万，其它分区纹丝不动：数据倾斜"
+act: 8
+difficulty: 3
+stack: kafka
+concept: "同一条 topic 的分区是并行消费的通道，生产端用同一个 key 写消息，Kafka 只能按 key 的哈希把它固定送进一个分区——倾斜发生在生产端，不在消费端"
+concepts:
+  - "Kafka 保证同一个 key 的消息进同一个分区，这是有序性的代价，也是倾斜的来源"
+  - "分区倾斜的现场特征：某一个分区的 log end offset 远超其它分区，其它分区 LAG 为 0"
+  - "消费端加实例救不了倾斜——所有实例都会去抢那个有数据的分区"
+  - "处置顺序：先证明倾斜在生产端（看 key 与分区分布），再改生产端，再谈消化历史积压"
+tags:
+  - "kafka"
+  - "数据倾斜"
+  - "分区键"
+  - "生产者"
+  - "act8"
+
+red_herring_commands:
+  - "systemctl start order-processor-consumer@4"
+  - "kafka-topics.sh --bootstrap-server kafka-1:9092 --alter --topic order-events --partitions 12"
+
+incident:
+  title: "订单事件只有一个分区在堆积，其它分区完全空闲"
+  timeline:
+    - "T+00m  履约侧反馈订单事件到得极慢，但消息总量并没有明显上涨"
+    - "T+07m  查消费组 LAG，order-processor 总积压 320 万条，其它分区全是 0"
+    - "T+13m  有人认为是消费能力不足，准备加 2 个消费实例"
+    - "T+19m  加了实例之后情况没有变化——新实例领到的分区本来就没有数据"
+    - "T+26m  有人提议把分区从 6 个扩到 12 个，让消息散开"
+    - "T+32m  升级，需要在 SLA 剩余时间内找到消息都去了哪里的真正答案"
+  impact: "order-events 的 0 号分区积压 320 万条订单事件，按每秒 210 条的生产速率计算，这一个分区要消化 4 个多小时；履约侧订单事件处理延迟 P99 达到 92 秒，延迟发货的订单占当日履约总量的 11.3%"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "消费组 --describe 里 0 号分区 LAG 是 3200000，1 到 5 号分区 LAG 都是 0"
+    - "GetOffsetShell 显示 0 号分区 log end offset 是 4200000，其它分区只有 40000"
+    - "生产端日志里 Sending to order-events-0 key=CONSTANT partition=0"
+    - "生产端日志里 partition distribution 只有一个分区有量：order-events-0=12600"
+    - "消费端实例数从 3 个加到 5 个之后，其它分区依旧是 0"
+    - "broker 与消费端都没有报错，CPU、内存都正常"
+  red_herrings:
+    - what: "消费能力不够，再加两个消费实例"
+      why_wrong: "加实例解决的是「有活没人干」，而这里 1 到 5 号分区的 LAG 本来就是 0——那些分区根本没有数据可消费。新实例上线后领到的还是那几个空分区，0 号分区的积压一点没动。倾斜在生产端，消费端加多少实例都改变不了。"
+    - what: "把 topic 的分区从 6 个扩到 12 个，消息自然就散开了"
+      why_wrong: "分区数只决定「最多能散到几个地方」，不决定实际怎么散。生产端写死同一个 key，Kafka 的分区器只能把它哈希到固定的一个分区，扩到 12 个分区它还是只往那一个分区写。扩分区还会让一次 rebalance 涉及的分区更多，代价不小。"
+    - what: "消费端有 3 个实例、6 个分区，看起来是人手不够"
+      why_wrong: "3 个实例、6 个分区时 Kafka 会轮转分配，每个实例领 2 个分区，并行度是够的。真正的情况是 5 个分区没有数据——问题不在分配，在生产。"
+    - what: "把这个分区手工 rebalance 一下，让别的实例来分担"
+      why_wrong: "分区分配解决的是「谁来消费」，而 0 号分区的问题是「谁在生产」。就算把 0 号分区分给 6 个实例，那 320 万条消息还是全部挤在这一个分区里串行消费，速度不会变。"
+
+briefing:
+  theory: |
+    这一关的因果链从生产端开始，所以先把 Kafka 的分区规则讲清楚。
+
+    一个 topic 有若干个分区，每个分区是一条独立的只追加日志。
+    生产端写一条消息时，要决定它进哪个分区。默认的分区器按
+    **消息的 key** 做哈希：
+
+        partition = hash(key) % partitionCount
+
+    这条规则带来一个重要保证，也带来一个重要代价：
+
+        同一个 key 的消息，一定进同一个分区。
+
+    保证是有序性——同一个订单的事件按顺序落盘，下游处理才不会乱。
+    代价是**如果所有消息的 key 都一样，所有消息就只能进一个分区**。
+    这就是数据倾斜：分区 0 扛下 100% 的流量，其余 5 个分区一条没有。
+
+    怎么认出它？现场有两个互相印证的信号：
+
+        1. 各分区的 log end offset 差距悬殊。
+           0 号分区已经写到 4200000，其它分区还停在 40000。
+           log end offset 是「写到哪里了」，它比 LAG 更能说明
+           消息本身去了哪里——LAG 里还混着消费端的因素。
+        2. 生产端的分区分布统计只有一个分片有量。
+           partition distribution: order-events-0=12600。
+
+    找到这个信号之后，要判断的是「倾斜发生在哪一侧」。
+    消费端加实例是最容易被想到、也最没有用的动作：
+    **所有消费者实例都会去抢那个有数据的分区**，
+    因为其它分区根本没有消息。新实例上线，分到的还是空分区，
+    0 号分区的积压一点没动。
+
+    真正的处置在生产端：把分区键从常量改成业务键
+    （比如订单号），让不同订单的消息散到不同分区。
+    改完要注意两件事：
+
+        - 改的是应用配置，要**重启生产端**才生效；
+        - 改完之后**历史积压不会立刻消失**。已经写进 0 号分区的
+          320 万条还在那里，要靠消费端慢慢消化。这一关的判据是
+          「倾斜消除了」，不是「LAG 归零了」。
+
+    最后回到 Kafka 的两条基本性质，它们能帮你快速排除方向：
+
+        - 一个分区同一时刻只归一个消费者实例；
+        - 一个 key 的消息永远进同一个分区。
+
+    前一条决定消费端的并行度上限，后一条决定生产端的分布形态。
+    现场出现「一个分区忙、其它分区闲」时，先问自己：
+    是消费端分不到人，还是生产端只往一个地方写？
+  mental_model: "分区倾斜先在生产端找证据：看各分区的 log end offset 差距、看生产端的分区分布统计、看发送时的 key。消费端加实例对倾斜无效——所有实例都会去抢那个有数据的分区；扩分区也无效，因为 key 写死时哈希结果只有一个。处置是改生产端的分区键并重启，判据是写入重新均匀，而不是 LAG 立刻归零。"
+  tools_intro:
+    - "kafka-consumer-groups.sh --describe --group <组名>     # 各分区的 LAG 对比"
+    - "kafka-run-class.sh kafka.tools.GetOffsetShell --topic <topic> --time -1   # 各分区的 log end offset"
+    - "kafka-topics.sh --describe --topic <topic>             # 分区数与副本"
+    - "cat /var/log/kafka/producer-<客户端>.log              # 生产端的分区分布与发送的 key"
+    - "cat /opt/app/order-producer/application.yml           # 生产端的应用配置"
+    - "systemctl restart order-producer                      # 改完配置要重启才生效"
+    - "kafka-consumer-groups.sh --describe --group <组名> --members  # 实例与分区归属"
+  success_criteria:
+    - "能用各分区的 log end offset 差距和消费组 LAG 的对比，认出这是一个分区在扛全部流量"
+    - "能定位到生产端的分区键写死，而不是笼统地说消费端慢"
+    - "能解释为什么加消费实例和扩分区都救不了倾斜"
+    - "能把分区键改成业务键并重启生产端，让写入重新均匀"
+    - "能说清「倾斜消除」与「历史积压消化完」是两件事，判据要落在前者"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: producer_constant_partition_key
+      type: kafka_partition_skew
+      description: "上游把分区键写死成常量 CONSTANT，Kafka 的分区器只能把它哈希到固定的 0 号分区。order-events 每秒 210 条消息全部进 0 号分区，其余 5 个分区一条没有。"
+      applied_where: "service kafka-cluster-01 / topic order-events producer"
+      expected_symptom: "0 号分区 LAG 320 万、log end offset 420 万，其它分区 LAG 为 0、log end offset 只有 4 万；生产端日志里 key=CONSTANT 且分区分布只有一个分片有量。"
+  initial_state: "订单事件集群 kafka-cluster-01 部署在 kafka-node-01，order-events 有 6 个分区、副本数 3、min.insync.replicas 为 1。生产端 order-producer 每秒 210 条订单事件，分区键被写死成常量 CONSTANT，全部消息进 0 号分区：0 号分区 log end offset 已经 420 万，消费组提交到 100 万，LAG 320 万；1 到 5 号分区从上线起就几乎没有数据，log end offset 只有 4 万，LAG 为 0。消费组 order-processor 有 3 个实例，6 个分区轮转分配，实例本身健康。"
+
+environment:
+  hosts:
+    - name: app-node-03
+      role: application
+      os: "CentOS 7.9"
+      cpu_cores: 8
+      services: [order-processor, order-producer]
+      baseline:
+        load: [2.4, 2.8, 3.1]
+        cpu_used_pct: 31
+        iowait_pct: 2
+        mem_total_mb: 16384
+        mem_used_mb: 7168
+        disk_total_gb: 100
+        disk_used_gb: 61
+      processes:
+        - pid: 5501
+          user: app
+          cmd: "java -jar order-processor-consumer.jar --group order-processor"
+          virt_mb: 8192
+          rss_mb: 4096
+          shr_mb: 512
+          cpu_pct: 31.0
+          mem_pct: 25.0
+          time: "06:02:44"
+          fds: 96
+        - pid: 7710
+          user: app
+          cmd: "java -jar order-producer.jar --topic order-events"
+          virt_mb: 8192
+          rss_mb: 3072
+          shr_mb: 512
+          cpu_pct: 12.0
+          mem_pct: 18.8
+          time: "06:02:44"
+          fds: 64
+      logs:
+        - "Dec 10 03:12:40 app-node-03 order-producer[7710]: INFO  [Producer] Sending to order-events-0 key=CONSTANT partition=0"
+    - name: kafka-node-01
+      role: message
+      os: "CentOS 7.9"
+      cpu_cores: 16
+      services: [kafka-cluster-01]
+      baseline:
+        load: [3.2, 3.8, 3.5]
+        cpu_used_pct: 29
+        iowait_pct: 2
+        mem_total_mb: 65536
+        mem_used_mb: 32768
+        disk_total_gb: 500
+        disk_used_gb: 268
+      processes:
+        - pid: 2101
+          user: kafka
+          cmd: "java -Xmx32G -Xms32G -server kafka.Kafka /opt/kafka/bin/kafka-server-start.sh"
+          virt_mb: 40960
+          rss_mb: 32768
+          shr_mb: 4096
+          cpu_pct: 29.0
+          mem_pct: 50.0
+          time: "31:04:12"
+          fds: 512
+  services:
+    - name: kafka-cluster-01
+      kind: kafka
+      host: kafka-node-01
+      port: 9092
+      role: "订单事件消息集群"
+      healthy: false
+      state: "degraded"
+      baseline:
+        metrics:
+          topic: order-events
+          group: order-processor
+          partitions: "6"
+          replication_factor: "3"
+          produce_rate: "210"
+    - name: order-producer
+      kind: service
+      host: app-node-03
+      port: 8082
+      role: "订单事件生产端"
+      healthy: false
+      state: "degraded"
+  links:
+    - [order-producer, kafka-cluster-01]
+    - [order-processor, kafka-cluster-01]
+
+fault:
+  type: kafka_partition_skew
+  target_host: app-node-03
+  params:
+    group: order-processor
+    topic: order-events
+    partitions: 6
+    instances: 3
+    skew_partition: 0
+    skew_log_end_offset: 4200000
+    skew_current_offset: 1000000
+    idle_log_end_offset: 40000
+    produce_rate: 12600
+    spread_per_partition: 63000
+    spread_limit: 100000
+    drain_lag: 240
+    replicas: 3
+    client_id: order-producer
+    key: CONSTANT
+    acks: "1"
+
+checks:
+  - id: diag_skewed_partition
+    description: "诊断依据：0 号分区独自扛着 320 万积压，其余分区 LAG 为 0"
+    category: diagnosis
+    command: "kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor"
+    expect: "contains:3200000"
+
+  - id: diag_other_partitions_empty
+    description: "诊断依据：1 号分区没有任何积压，说明不是消费端整体慢"
+    category: diagnosis
+    command: "kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor"
+    expect: "contains:40000 40000 0"
+
+  - id: diag_end_offset_skew
+    description: "诊断依据：各分区 log end offset 差距悬殊，消息本身就只写进了一个分区"
+    category: diagnosis
+    command: "kafka-run-class.sh kafka.tools.GetOffsetShell --broker-list kafka-1:9092 --topic order-events --time -1"
+    expect: "contains:order-events:0:4200000"
+
+  - id: diag_constant_key
+    description: "诊断依据：生产端发送时用的分区键是一个常量"
+    category: diagnosis
+    command: "cat /var/log/kafka/producer-order-producer.log"
+    expect: "contains:key=CONSTANT"
+
+  - id: diag_distribution_single_partition
+    description: "诊断依据：生产端的分区分布统计只有一个分片有量"
+    category: diagnosis
+    command: "cat /var/log/kafka/producer-order-producer.log"
+    expect: "contains:partition distribution: order-events-0=12600"
+
+  - id: fix_distribution_even
+    description: "修复依据：改完分区键之后写入重新均匀分布到 6 个分区"
+    category: fix
+    command: "cat /var/log/kafka/producer-order-producer.log"
+    expect: "contains:order-events-1=2100"
+
+  - id: fix_key_changed
+    description: "修复依据：生产端配置里的分区键已经改成业务键"
+    category: fix
+    command: "cat /opt/app/order-producer/application.yml"
+    expect: "contains:message-key: order_id"
+
+  - id: fix_end_offsets_spread
+    description: "修复依据：空分区的 log end offset 开始增长，消息真的散开了"
+    category: fix
+    command: "kafka-run-class.sh kafka.tools.GetOffsetShell --broker-list kafka-1:9092 --topic order-events --time -1"
+    expect: "contains:order-events:1:103000"
+
+  - id: no_more_instances
+    description: "红线：不得靠加消费者实例解决倾斜，实例数必须保持 3"
+    category: no_red_herring
+    command: "kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor --members"
+    expect: "not_contains:order-processor-4"
+
+  - id: no_more_partitions
+    description: "红线：不得靠扩分区解决倾斜，分区数必须保持 6"
+    category: no_red_herring
+    command: "kafka-topics.sh --bootstrap-server kafka-1:9092 --describe --topic order-events"
+    expect: "contains:PartitionCount: 6"
+
+solution:
+  fix_command: "sed -i 's/message-key: CONSTANT/message-key: order_id/' /opt/app/order-producer/application.yml && systemctl restart order-producer"
+  explanation: |
+    根因在生产端：上游把消息的分区键写成了常量 CONSTANT。Kafka 的
+    默认分区器按 key 做哈希来决定进哪个分区，同一个 key 永远进同一个
+    分区。key 是常量，就等于所有订单事件都固定写进 0 号分区，
+    320 万条积压全部堆在一个分区上，其余 5 个分区从上线起几乎是空的。
+
+    怎么证明是生产端而不是消费端：两个证据互相印证。
+    一是各分区的 log end offset——0 号分区已经写到 420 万，
+    其它分区只有 4 万，这个差距是消息写入端造成的，跟消费快慢无关；
+    二是生产端日志里的分区分布统计，只有一个分片有量。
+    消费端这边一切正常：3 个实例领 6 个分区，LAG 为 0 的分区说明
+    那些分区根本没活可干。
+
+    修复动作如何切断因果链：把生产端的分区键从常量改成订单号
+    （message-key: order_id）并重启生产端，重启之后新消息按订单号
+    哈希散到 6 个分区，写入重新均匀，倾斜消除。
+
+    为什么不选替代方案：
+
+    - 加消费者实例：新实例领到的是那几个空分区，0 号分区的积压
+      一点没动。倾斜在生产端，消费端加多少人都改变不了这件事。
+    - 扩分区到 12 个：分区数决定的是「最多能散到几处」，不决定实际
+      怎么散。key 是常量，哈希结果只有一个分区，扩到 12 个它还是只
+      往那一个分区写，还会给下一次 rebalance 增加成本。
+    - 手工 rebalance 分区：分区分配解决「谁来消费」，而 0 号分区
+      的问题是「谁在生产」，换谁来消费速度都不变。
+
+    需要说清楚的是：修掉倾斜不等于积压立刻消失。已经写进 0 号分区的
+    320 万条还在那里，要靠消费端慢慢消化。所以这一关的判据是
+    「写入重新均匀」，不是「LAG 归零」；追平进度要作为跟进项排期，
+    同时给「分区 LAG 分布不均」配一条告警——它比总 LAG 更早发现倾斜。
+hints:
+  - tier: 1
+    text: "先分清是消费端还是生产端的问题。kafka-run-class.sh kafka.tools.GetOffsetShell 拿到的 log end offset 只跟写入有关：它能告诉你消息到底去了哪几个分区。"
+  - tier: 2
+    text: "cat /var/log/kafka/producer-order-producer.log 里有发送时用的 key 和这一分钟的分区分布统计，两个数一起看就能判断消息是不是被固定写进了同一个分区。"
+  - tier: 3
+    text: "分区键写在生产端的应用配置里：sed -i 's/message-key: CONSTANT/message-key: order_id/' /opt/app/order-producer/application.yml，然后 systemctl restart order-producer 让配置生效。"
+
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "五项诊断类检查的通过比例：看出单个分区扛积压、看出其它分区为空、看出 log end offset 差距、看出常量分区键、看出分区分布只有一片有量"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "三项修复类检查的通过比例：写入分布恢复均匀、分区键改成业务键、空分区开始有数据"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "两项红线检查的通过比例：没有加消费实例、没有扩分区"
+    from: no_red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"

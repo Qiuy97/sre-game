@@ -1,0 +1,380 @@
+id: L38
+title: "一个五千万字节的粉丝列表把 Redis 卡住了八百毫秒"
+act: 7
+difficulty: 3
+stack: redis
+concept: "Redis 是单线程事件循环，任何一条耗时命令都会让整个实例停摆；一个大 key 的删除要几百毫秒，判据是这个 key 本身被处理掉，而不是内存变大或超时调大"
+concepts:
+  - "instantaneous_ops_per_sec 掉到 0 是事件循环被卡住的信号，不是负载低"
+  - "SLOWLOG 的 duration 单位是微秒，它直接告诉你哪条命令慢"
+  - "大 key 的代价在删除和过期，不在读取：SMEMBERS 会一次性把内容拉回客户端"
+  - "DEL 同步释放内存会阻塞事件循环，UNLINK 把释放放到后台线程"
+tags:
+  - "redis"
+  - "大 key"
+  - "慢日志"
+  - "事件循环"
+  - "UNLINK"
+  - "act7"
+
+incident:
+  title: "Redis 接口大面积超时，实例 CPU 只有 3%，命令执行速率却是 0"
+  timeline:
+    - "T+00m  用户中心改版，把「粉丝列表」整体存成一个 Redis hash"
+    - "T+07m  某位带货达人粉丝涨到 120 万，这个 key 涨到 50MB"
+    - "T+12m  缓存预热任务到期，这个 key 被自动过期删除，实例卡了 800ms"
+    - "T+16m  Redis 接口 P99 从 3ms 涨到 900ms，错误率 12%"
+    - "T+22m  值班同学看监控，CPU 只有 3%，以为机器很闲，让它继续跑"
+    - "T+29m  升级，需要在 SLA 剩余时间内找到那条卡住事件循环的命令"
+  impact: "Redis 接口 P99 从 3ms 涨到 900ms，错误率 12%；事件循环每被卡一次，全实例的请求都要排队，按每分钟 8000 次缓存请求估算，30 分钟内约 24 万次请求被拖慢，用户侧表现为「页面转圈十几秒」"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "redis-cli INFO stats 里 instantaneous_ops_per_sec 是 0，实例没在处理任何命令"
+    - "redis-cli SLOWLOG GET 里第一条是 DEL 一个 key，耗时 812000 微秒"
+    - "redis-cli --bigkeys 报出最大的 key 是 wechat:user:followers:8823，长度 120 万"
+    - "redis-cli MEMORY USAGE 同一个 key 报出 52428800 字节"
+    - "redis-cli TYPE 显示它是 hash，不是 list"
+    - "Redis 主机 CPU 只有 3%，说明不是算力问题"
+  red_herrings:
+    - what: "内存不够，给 Redis 加内存"
+      why_wrong: "这个 key 本身就占着 50MB，加内存既不会让它变小，也不会让删除变快。而且 used_memory 与 maxmemory 的比值还有余量，加内存解决的是「装不下」，不是「单条命令太慢」。"
+    - what: "用 FLUSHALL 把缓存清空"
+      why_wrong: "清空确实让那个大 key 消失了，但代价是**所有**热数据一起没了：紧接着是全站回源，数据库连接数瞬间打满，故障从 Redis 转移到数据库。判据是那个大 key 被单独处理掉，而不是整个库被清空。"
+    - what: "把 timeout 调大，别让连接被判定为超时"
+      why_wrong: "timeout 控制的是空闲连接多久被断开，和单条命令的执行时长完全是两回事。这条命令已经执行了 812 毫秒，调大 timeout 只会让更多连接赖着不走，事件循环照样被卡。"
+    - what: "CPU 只有 3%，说明实例很闲，重启一下让它喘口气"
+      why_wrong: "CPU 低恰恰说明问题不是算力。事件循环被一条慢命令占住的时候，实例是**空闲地卡住**——不接受也不处理任何命令。重启能让它暂时恢复，但下一个大 key 到期时同样的事会重演，而且重启会丢掉整个缓存。"
+
+red_herring_commands:
+  - "redis-cli FLUSHALL"
+  - "redis-cli CONFIG SET timeout 600"
+  - "redis-cli CONFIG SET maxmemory 4294967296"
+
+briefing:
+  theory: |
+    Redis 的故障排查和 MySQL 完全不一样，原因是它的执行模型：
+    **Redis 的命令是在一个线程里串行执行的**。
+
+    这意味着：一条命令执行 800 毫秒，整个实例这 800 毫秒里
+    就不处理任何别的命令。所有客户端的请求都在排队，
+    看起来就像"服务挂了"，但服务器其实很闲。
+
+    这条特征组合有极高的判别力：
+
+        instantaneous_ops_per_sec = 0    实例没有在处理命令
+        CPU 使用率 = 3%                 但它也没在忙
+
+    "吞吐为 0 + CPU 空闲"这个组合，只能是**事件循环被占住了**。
+    普通的高负载是吞吐高、CPU 高；连接数打满是吞吐正常、CPU 低但有拒绝；
+    只有"卡住"才是吞吐为零。
+
+    第一步，找到那条慢命令：
+
+        redis-cli SLOWLOG GET
+
+    真实输出长这样：
+
+        1) 1) (integer) 1
+           2) 1731210000
+           3) 812000                              <- 耗时，单位是微秒
+           4) 1) "DEL wechat:user:followers:8823"
+
+    第三个数字是**微秒**，所以 812000 微秒就是 812 毫秒；
+    第四个数字是命令本身，抄下来就是下一步的线索。
+
+    第二步，确认它有多大：
+
+        redis-cli --bigkeys
+        redis-cli MEMORY USAGE wechat:user:followers:8823
+        redis-cli TYPE wechat:user:followers:8823
+
+    --bigkeys 扫出最大的几个 key 及其长度和字节数；
+    MEMORY USAGE 量出单个 key 的实际占用；
+    TYPE 告诉你它是 hash、list 还是 set。
+
+    这一关的现场是：一个把「粉丝列表」整体存成一个 hash 的 key，
+    120 万个 field、50MB。
+
+    第三步，理解为什么"大 key 阻塞"这件事的代价在删除上。
+
+    - **读**：HGETALL、SMEMBERS 会把内容一次性拉回来，
+      50MB 的数据要在内存里组装、在网络上传输。
+    - **删**：DEL 要**同步**释放这 50MB 内存，
+      在事件循环里这段时间实例是不干活的。慢日志里那条
+      `DEL ... 812000` 就是这么来的。
+    - **过期**：key 到期时 Redis 也会去删它，同样会卡。
+
+    处置有两个层次：
+
+    - **止血**：把这个 key 处理掉。删大 key 优先用 UNLINK：
+
+          redis-cli UNLINK wechat:user:followers:8823
+
+      UNLINK 是 Redis 4.0 引入的异步删除：命令立刻返回，
+      内存释放在后台线程完成，事件循环不被占住。
+      DEL 也能删掉这个 key，但它是同步的，实例会实打实卡 800 毫秒。
+    - **修复**：改数据的存法。粉丝列表这种会无限增长的集合不该整体放进
+      一个 key，常见做法是拆成多个分片（followers:8823:0、followers:8823:1……），
+      或者只缓存前 N 个。
+
+    判据是**那个大 key 被单独处理掉了**：它不在了、内存水位回落、
+    吞吐恢复。判据不是"现在不超时了"——那也可能只是刚好没有流量。
+  mental_model: "instantaneous_ops_per_sec 为 0 而 CPU 只有 3%，说明事件循环被一条命令占住了。用 SLOWLOG GET 找到那条慢命令（duration 是微秒），用 --bigkeys 与 MEMORY USAGE 确认它有多大，处置时优先 UNLINK 而不是 DEL；判据是这个 key 没了、内存回落、吞吐恢复。"
+  tools_intro:
+    - "redis-cli INFO stats                      # instantaneous_ops_per_sec / rejected_connections"
+    - "redis-cli INFO memory                     # used_memory / maxmemory / maxmemory_policy"
+    - "redis-cli SLOWLOG GET                     # 慢命令与耗时（微秒）"
+    - "redis-cli --bigkeys                       # 最大的 key 及其长度、字节数"
+    - "redis-cli MEMORY USAGE <key>              # 单个 key 的实际占用"
+    - "redis-cli TYPE <key>                      # key 的数据结构"
+    - "redis-cli UNLINK <key>                    # 异步删除，不阻塞事件循环"
+    - "redis-cli EXISTS <key>                    # key 还在不在"
+  success_criteria:
+    - "能用「吞吐为 0 + CPU 空闲」判断出是事件循环被占住，而不是机器资源不够"
+    - "能用 SLOWLOG GET 与 --bigkeys、MEMORY USAGE 交叉验证出具体是哪个 key、多大的体积"
+    - "能解释为什么删除大 key 会卡住事件循环，以及 UNLINK 与 DEL 的差别"
+    - "处置后那个大 key 消失、内存水位回落、命令执行速率恢复，且没有清空整个缓存"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: followers_list_stored_as_one_hash
+      type: redis_bigkey_block
+      description: "用户中心把粉丝列表整体存成一个 Redis hash，带货达人 8823 的这个 key 有 120 万个 field、占 50MB；缓存预热到期触发自动删除，DEL 同步释放内存把事件循环卡住 812 毫秒。"
+      applied_where: "service redis-cache-01 / key wechat:user:followers:8823"
+      expected_symptom: "instantaneous_ops_per_sec 掉到 0，SLOWLOG 里有一条耗时 812000 微秒的 DEL，--bigkeys 与 MEMORY USAGE 都指向同一个 50MB 的 hash。"
+  initial_state: "缓存实例 redis-cache-01 跑在 cache-node-01 上，CPU 使用率 3%，内存 1G 主机。key wechat:user:followers:8823 是一个 hash，120 万个 field，占 52428800 字节。缓存预热任务到期，这个 key 刚被自动过期删除，删除动作同步释放内存，事件循环被卡住 812 毫秒——慢日志里留有那条 DEL 的记录。当前 instantaneous_ops_per_sec 是 0，used_memory 1073741824，maxmemory 1073741824，maxmemory-policy 是 allkeys-lru。"
+
+environment:
+  hosts:
+    - name: cache-node-01
+      role: cache
+      os: "CentOS 7.9"
+      cpu_cores: 8
+      services: [redis-cache-01]
+      baseline:
+        load: [0.4, 0.5, 0.3]
+        cpu_used_pct: 3
+        mem_total_mb: 16384
+        mem_used_mb: 8192
+        disk_total_gb: 100
+        disk_used_gb: 42
+      processes:
+        - pid: 3101
+          user: redis
+          cmd: "redis-server /etc/redis/redis.conf --maxmemory 1gb"
+          virt_mb: 4096
+          rss_mb: 2048
+          shr_mb: 512
+          cpu_pct: 3.0
+          mem_pct: 12.5
+          time: "12:04:19"
+          fds: 92
+    - name: app-node-03
+      role: application
+      os: "CentOS 7.9"
+      cpu_cores: 8
+      services: [user-center]
+      baseline:
+        load: [2.6, 3.2, 3.0]
+        cpu_used_pct: 37
+        mem_total_mb: 16384
+        mem_used_mb: 8192
+        disk_total_gb: 100
+        disk_used_gb: 61
+      processes:
+        - pid: 3307
+          user: app
+          cmd: "java -jar user-center.jar"
+          virt_mb: 8192
+          rss_mb: 4096
+          shr_mb: 512
+          cpu_pct: 37.0
+          mem_pct: 25.0
+          time: "01:12:07"
+          fds: 96
+  services:
+    - name: redis-cache-01
+      kind: redis
+      host: cache-node-01
+      port: 6379
+      role: "用户中心与商品缓存"
+      healthy: false
+      state: "degraded"
+      baseline:
+        metrics:
+          used_memory: "1073741824"
+          used_memory_human: "1.00G"
+          maxmemory: "1073741824"
+          maxmemory_policy: "allkeys-lru"
+          connected_clients: "218"
+          blocked_clients: "0"
+          maxclients: "10000"
+          instantaneous_ops_per_sec: "0"
+          rejected_connections: "0"
+          evicted_keys: "0"
+          keyspace_hits: "4821330"
+          keyspace_misses: "982331"
+          db_size: "1280000"
+          db0: "keys=1280000,expires=1200000,avg_ttl=0"
+    - name: user-center
+      kind: service
+      host: app-node-03
+      port: 8080
+      role: "用户中心入口"
+      healthy: false
+      state: "degraded"
+  links:
+    - [user-center, redis-cache-01]
+
+fault:
+  type: redis_bigkey_block
+  target_service: redis-cache-01
+  params:
+    bigkey_name: "wechat:user:followers:8823"
+    bigkey_type: "hash"
+    bigkey_length: 1200000
+    bigkey_bytes: 52428800
+    slowlog_us: 812000
+    slowlog_us2: 645000
+    used_memory: 1073741824
+    after_used_memory: 1021313024
+    maxmemory: 1073741824
+    maxmemory_policy: "allkeys-lru"
+    ops: 0
+    after_ops: 8421
+    db_size: 1280000
+
+checks:
+  - id: diag_ops_zero
+    description: "诊断依据：命令执行速率是 0，实例根本没在处理请求"
+    category: diagnosis
+    command: "redis-cli INFO stats"
+    expect: "contains:instantaneous_ops_per_sec:0"
+
+  - id: diag_slowlog_entry
+    description: "诊断依据：慢日志里有一条耗时 812000 微秒（812 毫秒）的命令"
+    category: diagnosis
+    command: "redis-cli SLOWLOG GET"
+    expect: "contains:812000"
+
+  - id: diag_bigkeys_scan
+    description: "诊断依据：--bigkeys 扫出最大的 key 就是它，长度 120 万"
+    category: diagnosis
+    command: "redis-cli --bigkeys"
+    expect: "contains:wechat:user:followers:8823"
+
+  - id: diag_memory_usage
+    description: "诊断依据：这个 key 占了 52428800 字节"
+    category: diagnosis
+    command: "redis-cli MEMORY USAGE wechat:user:followers:8823"
+    expect: "contains:52428800"
+
+  - id: diag_key_type
+    description: "诊断依据：它是一个 hash，粉丝列表被整体存成了一个 key"
+    category: diagnosis
+    command: "redis-cli TYPE wechat:user:followers:8823"
+    expect: "contains:hash"
+
+  - id: fix_bigkey_gone
+    description: "修复依据：那个大 key 已经不存在了"
+    category: fix
+    command: "redis-cli EXISTS wechat:user:followers:8823"
+    expect: "contains:0"
+
+  - id: fix_memory_recovered
+    description: "修复依据：内存水位回落到 1021313024 字节"
+    category: fix
+    command: "redis-cli INFO memory"
+    expect: "contains:used_memory:1021313024"
+
+  - id: fix_ops_recovered
+    description: "修复依据：事件循环恢复，命令执行速率回到正常水位"
+    category: fix
+    command: "redis-cli INFO stats"
+    expect: "contains:instantaneous_ops_per_sec:8421"
+
+  - id: no_memory_increase
+    description: "红线：不得靠加内存掩盖问题，上限必须保持原值"
+    category: no_red_herring
+    command: "redis-cli CONFIG GET maxmemory"
+    expect: "contains:1073741824"
+
+solution:
+  fix_command: "redis-cli UNLINK wechat:user:followers:8823"
+  explanation: |
+    根因是数据存法：用户中心把「粉丝列表」整体存成一个 Redis hash，
+    带货达人 8823 有 120 万粉丝，这个 key 就涨到了 50MB。
+    缓存预热到期触发自动过期，Redis 去删这个 key 时要同步释放 50MB 内存，
+    这段时间事件循环被占住——慢日志里那条耗时 812000 微秒的 DEL 就是它。
+
+    为什么表象是"接口超时"而不是"机器忙"：
+    Redis 的命令在一个线程里串行执行，一条命令占住 800 毫秒，
+    整个实例这 800 毫秒就不处理任何命令。
+    所以 instantaneous_ops_per_sec 是 0，而 CPU 只有 3%——
+    **吞吐为零 + CPU 空闲**，这个组合只能解释成事件循环被占住。
+    普通的负载高是吞吐高、CPU 高，两种现场不要混。
+
+    修复动作如何切断因果链：
+    `UNLINK wechat:user:followers:8823` 把这个大 key 单独处理掉，
+    内存释放被交给后台线程，事件循环不再被占住，
+    instantaneous_ops_per_sec 回到 8421，used_memory 从 1073741824
+    回落到 1021313024，接口延迟恢复正常。
+    判据是这个 key 没了、内存回落、吞吐恢复三件事同时成立。
+
+    为什么不选替代方案：
+
+    - FLUSHALL 也能让那个 key 消失，但它是把整个缓存清空：
+      热数据全丢，紧接着全站回源，数据库连接数瞬间打满，
+      故障只是从 Redis 挪到了数据库。
+    - 调大 maxmemory 与这件事无关：key 本身就占着 50MB，
+      加内存既不会让它变小，也不会让删除变快，
+      解决的是"装不下"，不是"单条命令太慢"。
+    - 调大 timeout 控制的是空闲连接多久被断开，
+      与单条命令的执行时长是两回事，而且会让更多连接赖着不走。
+    - 重启实例只是让事件循环重新开始，但下一个大 key 到期时
+      同样的事会重演，而且重启会丢掉整个缓存。
+
+    需要写进事故记录的是：UNLINK 解决的是"别再卡住"，
+    根因是粉丝列表这种会无限增长的集合被整体存进了一个 key。
+    修复跟进单要指向用户中心的缓存写入逻辑——
+    拆成多个分片 key，或者只缓存前 N 个、把完整列表放到别的存储。
+    另外要加"单 key 超过 10MB"的巡检告警，
+    以及"慢日志里出现 DEL 大 key"的监控。
+hints:
+  - tier: 1
+    text: "命令执行速率是 0，CPU 却只有 3%——这不是负载低，是事件循环被某条命令占住了。"
+  - tier: 2
+    text: "用 redis-cli SLOWLOG GET 找那条慢命令（第三个数字是微秒），再用 redis-cli --bigkeys 和 redis-cli MEMORY USAGE <key> 确认是哪个 key、有多大。"
+  - tier: 3
+    text: "要删的是 wechat:user:followers:8823。用 redis-cli UNLINK 而不是 DEL——UNLINK 是异步删除，不会占住事件循环；DEL 会让实例实打实卡 800 毫秒。"
+
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "五项诊断类检查的通过比例：吞吐为零、慢日志耗时、大 key 扫描、内存占用、数据结构"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "三项修复类检查的通过比例：大 key 消失、内存回落、吞吐恢复"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "没有靠加内存掩盖问题，maxmemory 保持 1073741824"
+    from: no_red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"

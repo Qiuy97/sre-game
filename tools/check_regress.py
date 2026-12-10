@@ -42,13 +42,15 @@ LEVELS_DIR = os.path.join(ROOT, "levels")
 
 
 def level_files() -> List[str]:
+    """全部关卡文件。
+
+    L01-example.yaml 就是 L01 那一关（它是参考关卡，同时也是 schema 模板），
+    所以它要算进去——排除它会让"59 关"少算一个。
+    """
     out = []
     for name in sorted(os.listdir(LEVELS_DIR)):
-        if not name.endswith(".yaml"):
-            continue
-        if name == "L01-example.yaml":
-            continue
-        out.append(os.path.join(LEVELS_DIR, name))
+        if name.endswith(".yaml"):
+            out.append(os.path.join(LEVELS_DIR, name))
     return out
 
 
@@ -90,6 +92,43 @@ def parse_regress() -> Dict[str, List[str]]:
     return blocks
 
 
+def unquoted_commands() -> List[Tuple[str, str]]:
+    """找出 regress.sh 里**没有加引号**的命令。
+
+    这是一个真实的坑：shell 按空白切分参数，
+    `diff /opt/a /etc/b` 不加引号会被切成三个参数，
+    也就是给游戏喂了三行独立命令，每一条都报"不支持的命令"，
+    而回归只会显示"这一关分数不够"——症状离病因很远。
+
+    只看 run_level 块内部的行，脚本自身的 shell 代码不在范围内。
+    """
+    out: List[Tuple[str, str]] = []
+    owner = ""
+    in_block = False
+    for raw in open(REGRESS, encoding="utf-8").read().split("\n"):
+        st = raw.strip()
+        if st.startswith("run_level "):
+            owner = st.split()[1]
+            in_block = True
+            continue
+        if not in_block:
+            continue
+        # 块结束：下一个 run_level 之前，遇到非续接的普通行就退出块
+        if not st or not st.endswith("\\"):
+            in_block = False
+            if st and not st.startswith("run_level") and not st.startswith("echo") \
+                    and not st.startswith("printf") and not st.startswith("["):
+                continue
+            continue
+        cmd = st[:-1].strip()
+        if not cmd or cmd.startswith("#"):
+            continue
+        if cmd.startswith("'") or cmd.startswith('"'):
+            continue
+        out.append((owner, cmd))
+    return out
+
+
 def normalize(cmd: str) -> str:
     """去掉引号差异后再比较。"""
     return cmd.replace("'", "").replace('"', "").replace("\\", "").strip()
@@ -104,6 +143,16 @@ def main() -> int:
     no_block: List[Tuple[str, List[str]]] = []
     incomplete: List[Tuple[str, List[str]]] = []
     checked = 0
+
+    # 先查引号：这是"症状离病因很远"的一类坑，优先级最高。
+    unquoted = unquoted_commands()
+    if unquoted:
+        print("\n[错误] %d 条命令没有加引号，shell 会把带空格的一条命令切成多个参数：" % len(unquoted))
+        for owner, cmd in unquoted:
+            print("  %-6s %s" % (owner, cmd))
+        print("  症状：这一关会报「不支持的命令」，分数不够，但跟命令本身没关系。")
+        return 1
+
     for path in level_files():
         try:
             level = yaml.safe_load(open(path, encoding="utf-8"))
@@ -195,10 +244,21 @@ def add_blocks(missing: List[Tuple[str, List[str]]]) -> None:
         lines = ["run_level %s \\" % lid]
         for i, cmd in enumerate(cmds):
             tail = " \\" if i < len(cmds) - 1 else ""
-            lines.append("  %s%s" % (cmd, tail))
+            # **必须加引号**。shell 会按空白切分参数，
+            # `diff /opt/a /etc/b` 不加引号会被切成四个参数，
+            # 也就是给游戏喂了四行独立命令——每一条都报"不支持的命令"。
+            lines.append("  %s%s" % (_shell_quote(cmd), tail))
         blocks.append("\n".join(lines))
     text = text.rstrip("\n") + "\n\n" + "\n".join(blocks) + "\n" + chunk
     open(REGRESS, "w", encoding="utf-8").write(text)
+
+
+def _shell_quote(cmd: str) -> str:
+    """把一条命令安全地包成 shell 单引号参数。
+
+    单引号里不能有单引号，所以要把 `'` 写成 `'\''`。
+    """
+    return "'" + str(cmd).replace("'", "'\\''") + "'"
 
 
 if __name__ == "__main__":

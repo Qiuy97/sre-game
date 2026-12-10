@@ -1,0 +1,346 @@
+id: L42
+title: "消费滞后 38 万：是真的出问题了，还是只是慢"
+act: 8
+difficulty: 3
+stack: kafka
+concept: "消费滞后是按分区算出来的差值，LAG 大只说明没追平；判断依据是 CURRENT-OFFSET 还在不在往前推，以及分区到底分给了几个消费者实例——并行度不够，消费者活着也追不上"
+concepts:
+  - "LAG = LOG-END-OFFSET − CURRENT-OFFSET，是每个分区各自的差值，不是消费组的总和"
+  - "CURRENT-OFFSET 还在涨，说明消费者活着只是慢；offset 不动了才是卡死或被踢出组"
+  - "Kafka 的分区分配规则：一个分区同一时刻只归一个消费者实例，实例少就必然有人串行扛多个分区"
+  - "处置顺序：先看消费者死没死，再看并行度够不够，最后才考虑动 offset"
+tags:
+  - "kafka"
+  - "消费滞后"
+  - "LAG"
+  - "分区分配"
+  - "act8"
+
+# 非 k8s 关卡必须显式写红鲱鱼对应的命令，
+# 红鲱鱼动作都是真的会改变现场的，判据要能看出它们动过。
+red_herring_commands:
+  - "kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --group order-processor --topic order-events --reset-offsets --to-earliest --execute"
+  - "kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --delete --group order-processor"
+  - "kafka-topics.sh --bootstrap-server kafka-1:9092 --alter --topic order-events --partitions 9"
+
+incident:
+  title: "订单事件消费组积压 228 万条，下游履约系统开始延迟发货"
+  timeline:
+    - "T+00m  大促预热开始，order-events 的生产速率从每秒 400 条涨到每秒 1500 条"
+    - "T+08m  履约侧反馈订单事件到得慢，延迟发货的订单开始变多"
+    - "T+15m  监控上看到消费组 order-processor 的 LAG 涨到 38 万，值班同学第一反应是消费者挂了"
+    - "T+21m  登录 broker 看进程，消费进程活着，CPU 也不高，于是更加困惑"
+    - "T+29m  有人提议把消费组删掉重建，让它从最早的消息重新消费"
+    - "T+35m  升级到二线，需要在 SLA 剩余时间内给出「到底是不是坏了」的结论和处置动作"
+  impact: "订单事件消费组积压 228 万条，按每秒 1500 条的生产速率计算，消化完需要约 25 分钟；履约侧发货延迟的订单从 320 单涨到 4100 单，占当日履约总量的 6.8%"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "kafka-consumer-groups.sh --describe 里每个分区的 LAG 都是 380000，CURRENT-OFFSET 停在 1020000"
+    - "kafka-consumer-groups.sh --describe --members 里只有一个成员，#PARTITIONS 一列是 6"
+    - "consumer 日志里 Assigned partitions 后面跟着全部 6 个分区名"
+    - "broker 日志里的 Commit offsets 记录还在持续出现，offset 每次只前进 120 左右"
+    - "topic 的 PartitionCount 是 6，ReplicationFactor 是 3"
+    - "消费进程的 CPU 使用率 42%，内存充足，没有 OOM 记录"
+  red_herrings:
+    - what: "消费者进程挂了，重启一下或者删掉消费组让它重建"
+      why_wrong: "消费进程活着，而且 broker 日志里的 Commit offsets 记录一直在出现，offset 每次还在往前推——只是推进得很慢。删掉消费组会把已提交的 offset 一起删掉，下次从最早的消息重新消费，前面那 228 万条会全部重放一遍，下游立刻变成重复消费。"
+    - what: "LAG 38 万太大，把 topic 的分区从 6 个扩到 9 个"
+      why_wrong: "分区是消费端并行度的天花板，不是并行度本身。当前消费组只有 1 个实例，它本来就串行扛着 6 个分区，再加 3 个分区只是让这 1 个实例要扛的分区从 6 个变成 9 个，追平速度只会更慢。Kafka 的分区分配是消费者实例之间瓜分，扩分区不会凭空多出消费者。"
+    - what: "把 offset 手动挪到最新，LAG 立刻就归零了"
+      why_wrong: "offset 往前挪等于告诉消费组「这些消息不用处理了」。堆积的 38 万条订单事件就此消失，履约侧会永久丢掉这一批订单——LAG 归零了，业务数据没了。"
+    - what: "消费者 CPU 只有 42%，说明算力不够，加机器就行"
+      why_wrong: "CPU 不满是「慢」而不是「坏」的证据。消费端慢的物理原因是一个实例要串行处理 6 个分区，每个分区能分到的处理时间只有六分之一。加机器只有加在消费者实例上才有用，加在 broker 上不会让一个实例多出并行度。"
+
+briefing:
+  theory: |
+    先把"滞后"这件事的算法讲清楚，后面的判断都挂在这个数上。
+
+    Kafka 的每个分区都是一条**只追加**的日志。分区上有一个位置叫
+    LOG-END-OFFSET，是这条日志现在写到哪里了；消费组在某个分区上
+    有一个位置叫 CURRENT-OFFSET，是它处理到哪儿了。两个一减：
+
+        LAG = LOG-END-OFFSET - CURRENT-OFFSET
+
+    这就是 lag。**它是按分区算的**：消费组有 6 个分区，就有 6 个 lag，
+    监控上那个总数是它们加起来的和。所以看 lag 的第一步永远是
+    **按分区看**，而不是看那个总数。
+
+    第二个要分清的是：**lag 大不等于出故障**。这个数大只有两种可能：
+
+        1. 消费者活着，只是处理得慢——CURRENT-OFFSET 还在往前推；
+        2. 消费者死了，或者被踢出了消费组——CURRENT-OFFSET 停住不动。
+
+    这两种情况的处置完全相反。第一种要扩容，第二种要救活。
+    判据就在 broker 日志里的那几行 Commit offsets：如果这些记录
+    还在出现、offset 还在涨，那就是第一种。
+
+    第三个是这一关真正要讲的东西：**并行度**。
+
+    Kafka 分配分区的规则只有一条——一个分区在同一时刻只归一个
+    消费者实例。所以消费组有 6 个分区、只有 1 个实例时，
+    这 1 个实例会**串行**扛下全部 6 个分区。它当然慢：
+    每个分区能分到的处理时间只有六分之一。
+
+    这时候正确的动作是**加消费者实例**，不是动 offset，不是删消费组，
+    也不是加分区。加到 6 个实例，每个实例领一个分区，并行度才真的上去了。
+
+    还有一个容易踩的坑：加实例时 Kafka 会触发 rebalance，
+    分区在实例之间重新分配。新实例上线后要有时间把积压追平，
+    所以 LAG 不会瞬间归零——处置之后要看 CURRENT-OFFSET 是否
+    在以更快的速度往前推，而不是盯着 LAG 那一列看有没有变成 0。
+
+    最后是处置动作的顺序。扩实例是有代价的：新实例要重新加入
+    消费组、触发一次 rebalance、重新分配分区，这段时间里消费
+    会有短暂的停顿。所以扩的幅度一次别拉太满，先扩到与分区数
+    相当，让每个实例只背一个分区，rebalance 的代价最小，
+    追平速度也最快。判断扩够没有，看成员表里的 #PARTITIONS
+    一列：每个实例都应该是 1，才是理想的并行度。
+  mental_model: "先按分区看 LAG，再看 CURRENT-OFFSET 还在不在动，最后看分区分给了几个实例：活着且只是慢 → 加实例补并行度；offset 不动 → 消费者卡死或被踢出组；任何情况下都不要用删组或挪 offset 来消 LAG。"
+  tools_intro:
+    - "kafka-consumer-groups.sh --describe --group <组名>     # 每个分区的 CURRENT-OFFSET / LOG-END-OFFSET / LAG"
+    - "kafka-consumer-groups.sh --describe --group <组名> --state    # 分区的分配状态"
+    - "kafka-consumer-groups.sh --describe --group <组名> --members  # 有几个成员、各领几个分区"
+    - "kafka-consumer-groups.sh --list                        # 组与分区粒度的 LAG"
+    - "kafka-topics.sh --describe --topic <topic>             # 分区数、副本数、ISR"
+    - "kafka-run-class.sh kafka.tools.GetOffsetShell --topic <topic> --time -1   # 各分区的 log end offset"
+    - "cat /var/log/kafka/kafka-server.log                    # broker 日志里的提交记录"
+    - "cat /var/log/kafka/consumer-<组名>.log                # 消费端的分区分配与提交记录"
+    - "systemctl start order-processor-consumer@2            # 扩一个消费实例"
+  success_criteria:
+    - "能按分区说明 lag 的构成，而不是只报一个总数"
+    - "能用 CURRENT-OFFSET 的推进情况判断消费者是活着还是死了，而不是凭 lag 大小下结论"
+    - "能指出并行度不足是消费端慢的原因，并说出 Kafka 的分区分配规则"
+    - "处置后每个分区都分给不同的消费实例，lag 收敛到阈值以内"
+    - "能解释为什么删消费组和挪 offset 都不该在这一关做"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: consumer_group_underprovisioned
+      type: kafka_consumer_lag
+      description: "order-events 有 6 个分区，但消费组 order-processor 只剩 1 个实例（发布时误缩容）。单个实例串行处理 6 个分区，生产速率每秒 1500 条，实例吞吐每秒 300 条，积压持续扩大。"
+      applied_where: "service kafka-cluster-01 / consumer group order-processor"
+      expected_symptom: "每个分区 LAG 都是 380000 且 CURRENT-OFFSET 缓慢前进；成员表里只有一个成员且 #PARTITIONS 为 6；消费者活着，提交记录仍在出现。"
+  initial_state: "订单事件集群 kafka-cluster-01 部署在 kafka-node-01（16 核 64G），order-events 有 6 个分区、副本数 3、min.insync.replicas 为 1。消费组 order-processor 从 6 个实例缩容到 1 个之后，6 个分区全部由 order-processor-1-abc123 串行处理，生产速率每秒 1500 条、该实例吞吐每秒 300 条，每个分区的 LAG 都停在 380000 并且还在扩大。消费进程在 app-node-03 上活着，CPU 42%、内存正常，broker 日志里的提交记录仍然每 4 秒出现一次。"
+
+environment:
+  hosts:
+    - name: app-node-03
+      role: application
+      os: "CentOS 7.9"
+      cpu_cores: 8
+      services: [order-processor]
+      baseline:
+        load: [3.2, 3.6, 3.9]
+        cpu_used_pct: 42
+        iowait_pct: 2
+        mem_total_mb: 16384
+        mem_used_mb: 8192
+        disk_total_gb: 100
+        disk_used_gb: 61
+      processes:
+        - pid: 5501
+          user: app
+          cmd: "java -jar order-processor-consumer.jar --group order-processor"
+          virt_mb: 8192
+          rss_mb: 4096
+          shr_mb: 512
+          cpu_pct: 42.0
+          mem_pct: 25.0
+          time: "04:12:38"
+          fds: 96
+      logs:
+        - "Dec 10 03:12:41 app-node-03 order-processor-consumer[5501]: INFO  [Consumer] Commit succeeded {order-events-0=1020000}"
+        - "Dec 10 03:12:45 app-node-03 order-processor-consumer[5501]: INFO  [Consumer] poll timeout, assigned 6 partitions, batch size 500"
+    - name: kafka-node-01
+      role: message
+      os: "CentOS 7.9"
+      cpu_cores: 16
+      services: [kafka-cluster-01]
+      baseline:
+        load: [4.1, 4.6, 4.2]
+        cpu_used_pct: 38
+        iowait_pct: 3
+        mem_total_mb: 65536
+        mem_used_mb: 32768
+        disk_total_gb: 500
+        disk_used_gb: 268
+      processes:
+        - pid: 2101
+          user: kafka
+          cmd: "java -Xmx32G -Xms32G -server kafka.Kafka /opt/kafka/bin/kafka-server-start.sh"
+          virt_mb: 40960
+          rss_mb: 32768
+          shr_mb: 4096
+          cpu_pct: 38.0
+          mem_pct: 50.0
+          time: "31:04:12"
+          fds: 512
+  services:
+    - name: kafka-cluster-01
+      kind: kafka
+      host: kafka-node-01
+      port: 9092
+      role: "订单事件消息集群"
+      healthy: false
+      state: "degraded"
+      baseline:
+        metrics:
+          topic: order-events
+          group: order-processor
+          partitions: "6"
+          replication_factor: "3"
+          produce_rate: "1500"
+          consumer_rate: "300"
+    - name: order-processor
+      kind: service
+      host: app-node-03
+      port: 8081
+      role: "订单事件消费端"
+      healthy: false
+      state: "degraded"
+  links:
+    - [order-processor, kafka-cluster-01]
+
+fault:
+  type: kafka_consumer_lag
+  target_host: app-node-03
+  params:
+    group: order-processor
+    topic: order-events
+    partitions: 6
+    instances: 1
+    log_end_offset: 1400000
+    current_offset: 1020000
+    lag_threshold: 1000
+    drain_lag: 240
+    replicas: 3
+    produce_rate: 1500
+    consumer_rate: 300
+
+checks:
+  - id: diag_lag_per_partition
+    description: "诊断依据：按分区看，每个分区的 LAG 都是 380000，而不是只有一个总数"
+    category: diagnosis
+    command: "kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor"
+    expect: "contains:380000"
+
+  - id: diag_single_member_owns_all
+    description: "诊断依据：成员表里只有一个消费者实例，它一个人领了 6 个分区"
+    category: diagnosis
+    command: "kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor --members"
+    expect: "contains:order-processor-1-abc123 /10.20.3.11 order-processor-1 6"
+
+  - id: diag_consumer_alive
+    description: "诊断依据：broker 日志里的提交记录还在出现，offset 仍在往前推——消费者是活着只是慢"
+    category: diagnosis
+    command: "cat /var/log/kafka/kafka-server.log"
+    expect: "contains:Commit offsets {order-events-0=1020000}"
+
+  - id: diag_one_instance_assigned_all
+    description: "诊断依据：消费端日志确认 6 个分区全挂在同一个实例上"
+    category: diagnosis
+    command: "cat /var/log/kafka/consumer-order-processor.log"
+    expect: "contains:Assigned partitions [order-events-0, order-events-1, order-events-2, order-events-3, order-events-4, order-events-5] to member order-processor-1-abc123"
+
+  - id: fix_lag_drained
+    description: "修复依据：并行度补上之后各分区积压收敛到阈值以内，current/end/lag 三个数自洽"
+    category: fix
+    command: "kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor"
+    expect: "contains:1399760 1400000 240"
+
+  - id: fix_one_partition_per_member
+    description: "修复依据：6 个实例各领一个分区，并行度真正上去了"
+    category: fix
+    command: "kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor --members"
+    expect: "contains:order-processor-6-pqr678 /10.20.3.16 order-processor-6 1"
+
+  - id: no_reset_offsets
+    description: "红线：不得用 reset-offsets 把 offset 挪回去或往前推"
+    category: no_red_herring
+    command: "cat /var/log/kafka/kafka-server.log"
+    expect: "not_contains:were reset to"
+
+  - id: no_group_deleted
+    description: "红线：不得删掉消费组——已提交的 offset 一起没了就会全量重放"
+    category: no_red_herring
+    command: "kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --list"
+    expect: "contains:order-processor"
+
+  - id: no_more_partitions
+    description: "红线：不得靠扩分区解决问题，分区数必须保持 6"
+    category: no_red_herring
+    command: "kafka-topics.sh --bootstrap-server kafka-1:9092 --describe --topic order-events"
+    expect: "contains:PartitionCount: 6"
+
+solution:
+  fix_command: "systemctl start order-processor-consumer@2 order-processor-consumer@3 order-processor-consumer@4 order-processor-consumer@5 order-processor-consumer@6"
+  explanation: |
+    根因是消费组并行度不足：order-events 有 6 个分区，而消费组
+    order-processor 在一次发布里被误缩容到只剩 1 个实例。Kafka 的
+    分区分配规则是一个分区同一时刻只归一个消费者实例，于是这 1 个
+    实例只能串行处理 6 个分区，每个分区分到的处理时间只有六分之一。
+    生产速率每秒 1500 条、实例吞吐每秒 300 条，积压必然越滚越大。
+
+    为什么这不是"消费者挂了"：broker 日志里的 Commit offsets 记录
+    还在持续出现，offset 每次前进 120 左右——CURRENT-OFFSET 还在动，
+    说明消费者活着，只是慢。LAG 大只说明没追平，不等于故障。
+
+    修复动作如何切断因果链：把消费实例扩到 6 个，rebalance 之后
+    每个实例领一个分区，处理并行度从 1 提到 6，吞吐从每秒 300 条
+    变成每秒 1800 条，高于每秒 1500 条的生产速率，积压开始收敛。
+    判据是每个分区都分给了不同的实例、LAG 降到阈值以内。
+
+    为什么不选替代方案：
+
+    - 删掉消费组重建：已提交的 offset 会一起消失，下次从最早的消息
+      重新消费，228 万条订单事件全部重放一遍，下游立刻变成重复消费。
+      LAG 会瞬间归零，但那是用丢数据换来的"好看"。
+    - 把 offset 手动挪到最新：堆积的 38 万条订单事件就此被跳过，
+      履约侧永久丢这一批，LAG 归零了但业务数据没了。
+    - 扩分区到 9 个：分区是并行度的天花板，不是并行度本身。当前
+      只有 1 个实例，扩分区只是让它要扛的分区从 6 个变成 9 个，
+      追平速度更慢。
+    - 给 broker 加机器：消费端的瓶颈在于一个实例串行处理 6 个分区，
+      加 broker 不改变这件事。
+
+    需要写进事故记录的是：这次缩容是发布脚本把副本数写死的，
+    跟进单要指向发布模板，并且要给「消费组实例数 < topic 分区数」
+    配一条告警。
+hints:
+  - tier: 1
+    text: "LAG 是按分区算出来的差值，不是消费组的总数。先用 --describe 按分区看一遍，再用 broker 日志里的提交记录确认 CURRENT-OFFSET 还在不在往前推。"
+  - tier: 2
+    text: "kafka-consumer-groups.sh --describe --group order-processor --members 里的 #PARTITIONS 一列能看出分区到底分给了几个实例。Kafka 的规则是一个分区同时只归一个实例。"
+  - tier: 3
+    text: "消费实例用 systemd 模板单元管理，扩容就是 start 更多实例：systemctl start order-processor-consumer@2 order-processor-consumer@3 order-processor-consumer@4 order-processor-consumer@5 order-processor-consumer@6。扩到 6 个，让每个分区都有人领。"
+
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "四项诊断类检查的通过比例：按分区看 LAG、确认只有 1 个成员领了 6 个分区、确认消费者还活着、确认 6 个分区都挂在同一实例"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "两项修复类检查的通过比例：积压收敛到阈值以内、每个分区分给不同实例"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "三项红线检查的通过比例：没有重置 offset、没有删消费组、没有扩分区"
+    from: no_red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"

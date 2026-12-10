@@ -1,0 +1,371 @@
+id: L31
+title: "客户端说超时，服务端说被拒：同一个现象的两端"
+act: 6
+difficulty: 4
+stack: net
+concept: "连接超时与连接被拒是两回事：被拒是包到了对端、内核回了 RST，超时是包根本没回来；同一个故障从两端看是两种现象，所以必须到服务端确认端口上有没有人听"
+concepts:
+  - "Connection refused 表示包到了目标主机，内核回了 RST——端口上没有进程监听"
+  - "Operation timed out 表示包没有回来——被中间设备丢弃，或者对端防火墙静默丢包"
+  - "同一个「连不上」从两端看是不一样的，客户端的超时不能证明对端进程是活的"
+  - "定位方法：在服务端本机上看监听端口与进程状态，而不是在客户端反复调超时"
+tags:
+  - "net"
+  - "连接超时"
+  - "连接被拒"
+  - "安全组"
+  - "两端对照"
+  - "act6"
+
+red_herring_commands:
+  - "sed -i 's/connect-timeout = 30/connect-timeout = 60/' /etc/shop-gateway/client.conf"
+  - "systemctl restart nginx"
+
+incident:
+  title: "支付回调从 edge-node-01 调 app-node-03 一直超时，服务端却说端口没人在听"
+  timeline:
+    - "T+00m  支付回调大批超时，客户端日志是 connect timed out"
+    - "T+07m  值班同学把客户端超时从 30 秒调到 60 秒，回调开始堆积，没有一个成功"
+    - "T+14m  怀疑是服务端网络不通，加了一台机器进集群，回调仍然全失败"
+    - "T+21m  登上 app-node-03 才发现：8080 上根本没有进程在听"
+    - "T+28m  在服务端本机访问 127.0.0.1:8080，秒回 Connection refused"
+    - "T+35m  升级到二线，需要在 SLA 剩余时间内把服务拉起来并说明两端现象不一致的原因"
+  impact: "支付回调 100% 超时，30 分钟内约 1.1 万笔支付回调全部失败并进入重试队列；客户端侧表现为「一直转圈」，服务端日志却几乎看不到请求，监控上看不到任何错误率上涨，只能靠网关侧的连接指标发现"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "edge-node-01 上 curl http://10.20.3.44:8080/pay/api 报 Operation timed out"
+    - "在 app-node-03 本机 curl 同一个端口，报 Connection refused"
+    - "ssh app-node-03 ss -lntp 里只有 22 在监听，没有 8080"
+    - "ssh app-node-03 systemctl status payment-service 显示 inactive (dead)"
+    - "客户端超时调到 60 秒之后，回调依旧是超时，只是等得更久了"
+    - "服务端访问日志里看不到任何请求，说明请求根本没到应用"
+  red_herrings:
+    - what: "客户端超时时间太短，调大到 60 秒"
+      why_wrong: "调大之后回调没有一条成功，只是从「等 30 秒」变成「等 60 秒」。超时是**结果**，不是原因：服务端 8080 上没有进程监听，包到了对端就被内核 RST 掉了。把超时调大只会让请求堆积得更慢，重试队列更长——从 11000 笔涨到 22000 笔。"
+    - what: "服务端扛不住，扩容加一台机器"
+      why_wrong: "这次不是容量问题。app-node-03 上的支付服务**根本没在跑**，systemctl status 显示 inactive (dead)，8080 上没有进程监听。再加一台机器，那台新机器上也要有人把服务拉起来；而且在服务端本机访问同一个端口秒回 Connection refused，这个现象和「机器不够」没有任何关系。"
+    - what: "服务端网络不通，需要查链路"
+      why_wrong: "如果真是链路不通，两端的表现应该是同一个方向（都超时）。而在 app-node-03 本机访问自己的 8080 是秒回 refused——包在同机内部都到不了应用，跟链路没关系。链路是通的，是应用不在。"
+    - what: "重启一下网关，让它重新建连"
+      why_wrong: "重启网关只会重建一批新的连接，每一条新连接照样被对端 RST 掉。而且网关重启会打断所有正在处理的请求，把一个「连不上」升级成一次入口抖动。"
+
+briefing:
+  theory: |
+    这一关考的是「从两端看同一个现象」。
+    同一个故障，客户端和服务端看到的画面可以完全不同，
+    而只有把两边的画面摆在一起，才能定位到真正的成因。
+
+    先把两种失败的机制讲清楚：
+
+        Connection refused（连接被拒）
+            包**到了**目标主机。目标主机的内核发现这个端口上
+            没有进程在监听，于是回一个 RST（复位）包。
+            客户端收到 RST，立刻报错，一毫秒都不等。
+            含义：路是通的，对面没人接。
+
+        Operation timed out（连接超时）
+            包**没有回来**。可能是中间设备把它丢了
+            （防火墙、安全组、NAT 表满），也可能是对端根本没收到。
+            客户端等满超时时间才报错。
+            含义：没有回音。不知道是丢了，还是对端不应答。
+
+    这两者的处置方向完全不同：
+
+        refused  → 去服务端看进程与端口
+        timeout  → 去查中间设备的安全组/防火墙/路由
+                   **或者**去服务端确认服务是不是根本没起
+
+    注意最后半句。这一关的关键就在这里：
+    客户端看到 timeout 时，**不能**据此断定「网络有问题」。
+    因为在很多环境里，对外的流量本来就会被安全组按端口丢弃，
+    而服务没起来的时候那个端口是关着的——于是你看到的永远是超时，
+    永远看不到 refused，客户端这一侧根本给不出有效信息。
+
+    所以排查的第一步是：**到服务端去看**。
+
+        ssh app-node-03 ss -lntp
+
+        Netid  State      Recv-Q   Send-Q     Local Address:Port      Peer Address:Port
+        tcp    LISTEN     0        128        10.20.3.44:22            0.0.0.0:*
+
+        TcpExt: retrans 0.0%
+
+    只有 22 在监听，8080 根本没有进程。这是「连接被拒」那一条链路的
+    直接证据——内核没有东西可以 RST，除了回一个拒绝。
+
+    再在服务端本机访问一次：
+
+        ssh app-node-03 curl -sS http://10.20.3.44:8080/pay/api
+        curl: (7) Failed to connect to 10.20.3.44 port 8080: Connection refused
+
+        这两帧画面拼起来，结论就出来了：
+
+            客户端：timeout  → 包没有回来（被安全组丢掉了）
+            服务端：refused  → 包到了本机，但没有进程在听
+
+        也就是说：**外层的丢包掩盖了内层的进程没起来**。
+        服务没起来是根因，丢包只是让它以 timeout 的形式表现出来。
+        只看客户端，永远只能得出「网络有问题」的错误结论。
+
+    确认进程状态：
+
+        ssh app-node-03 systemctl status payment-service
+        ● payment-service.service - Payment Service
+           Active: inactive (dead) since Tue 2026-12-10 02:14:07 CST
+
+    处置就是把它拉起来：
+
+        ssh app-node-03 systemctl start payment-service
+
+    这个集群的安全组是跟着服务声明的端口放通的：
+    服务没起来，那个端口在策略里就是关着的，外部访问被静默丢弃；
+    服务起来之后端口自动放通，客户端立刻就能连上。
+    所以这一条命令同时解决了两端的现象。
+
+    这一关的三个坑：
+
+    第一，**别在客户端调超时**。超时是结果不是原因，
+    调大只会让请求堆得更久。
+
+    第二，**别扩容**。这次不是容量问题，是进程没在跑。
+
+    第三，**别在客户端下结论**。客户端只看到 timeout，
+    而 timeout 的信息量比 refused 少得多——
+    要判断「到底有没有人接」，必须到服务端去看。
+  mental_model: "refused 是「到了但没人接」，timeout 是「没有回音」。客户端只看到 timeout 时，别急着查链路——到服务端看 ss 有没有人在听、看 systemd 单元是不是 inactive：外层的丢包会掩盖内层的进程没起来。"
+  tools_intro:
+    - "curl -sS http://10.20.3.44:8080/pay/api            # 客户端侧：timeout"
+    - "ssh app-node-03 curl -sS http://10.20.3.44:8080/pay/api   # 服务端侧：refused"
+    - "ssh app-node-03 ss -lntp                            # 服务端上到底谁在听"
+    - "ssh app-node-03 systemctl status payment-service    # 服务是不是根本没起来"
+    - "cat /etc/shop-gateway/client.conf                   # 客户端超时参数"
+    - "ssh app-node-03 systemctl start payment-service     # 在对端处置"
+  success_criteria:
+    - "能说清 refused 与 timeout 各自的机制差异，并解释为什么客户端侧的信息量更少"
+    - "能到服务端确认端口上没有进程在听，而不是在客户端反复调超时"
+    - "能解释外层丢包如何掩盖了内层进程未启动这一根因"
+    - "处置后客户端请求恢复成功、服务端端口重新在监听，且没有靠调大超时或扩容绕过"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: payment_service_not_started
+      type: net_conn_refused
+      description: "凌晨 02:14 app-node-03 上的 payment-service 单元被停掉且没有再拉起，8080 上没有进程监听；集群安全组按服务声明的端口放通，服务没起时该端口在策略里是关的，外部访问被静默丢弃。"
+      applied_where: "host app-node-03 / service payment-service，端口 8080"
+      expected_symptom: "客户端 curl 报 Operation timed out；在 app-node-03 本机访问同一个端口报 Connection refused；ss -lntp 里没有 8080；systemctl status payment-service 显示 inactive (dead)。"
+  initial_state: "入口网关 edge-node-01（10.20.3.11）上的支付回调服务要调用 app-node-03（10.20.3.44）上的 payment-service，端口 8080。凌晨 02:14 的一次变更把 payment-service 停掉之后没有再拉起，app-node-03 上现在只有 sshd 在 22 上监听。集群安全组按服务声明的端口放通，服务没起来时 8080 在策略里是关着的，外部访问会被静默丢弃，所以 edge-node-01 看到的只有超时。"
+
+environment:
+  hosts:
+    - name: edge-node-01
+      role: application
+      os: "CentOS 7.9"
+      cpu_cores: 8
+      services: [shop-gateway]
+      baseline:
+        load: [1.0, 1.2, 1.4]
+        cpu_used_pct: 14
+        iowait_pct: 1
+        mem_total_mb: 16384
+        mem_used_mb: 5120
+        disk_total_gb: 100
+        disk_used_gb: 44
+      processes:
+        - pid: 3312
+          user: root
+          cmd: "nginx: master process /usr/sbin/nginx"
+          virt_mb: 1024
+          rss_mb: 128
+          shr_mb: 32
+          cpu_pct: 1.5
+          mem_pct: 0.8
+          time: "38:12:04"
+          fds: 196
+        - pid: 3402
+          user: app
+          cmd: "java -jar shop-gateway.jar"
+          virt_mb: 4096
+          rss_mb: 2048
+          shr_mb: 256
+          cpu_pct: 9.0
+          mem_pct: 12.5
+          time: "21:04:12"
+          fds: 96
+    - name: app-node-03
+      role: application
+      os: "CentOS 7.9"
+      cpu_cores: 8
+      services: [payment-service]
+      baseline:
+        load: [0.2, 0.3, 0.2]
+        cpu_used_pct: 3
+        iowait_pct: 1
+        mem_total_mb: 16384
+        mem_used_mb: 3072
+        disk_total_gb: 100
+        disk_used_gb: 36
+      processes:
+        - pid: 2881
+          user: root
+          cmd: "sshd: /usr/sbin/sshd -D"
+          virt_mb: 256
+          rss_mb: 48
+          shr_mb: 16
+          cpu_pct: 0.2
+          mem_pct: 0.3
+          time: "12:04:11"
+          fds: 22
+  services:
+    - name: shop-gateway
+      kind: service
+      host: edge-node-01
+      port: 443
+      role: "支付回调入口，调用 app-node-03 上的 payment-service"
+      healthy: false
+      state: "degraded"
+    - name: payment-service
+      kind: service
+      host: app-node-03
+      port: 8080
+      role: "支付回调处理服务"
+      healthy: false
+      state: "stopped"
+  links:
+    - [shop-gateway, payment-service]
+
+fault:
+  type: net_conn_refused
+  target_host: edge-node-01
+  params:
+    ip: "10.20.3.11"
+    peer_ip: "10.20.3.44"
+    peer_name: "app-node-03"
+    server_host: "app-node-03"
+    service: "payment-service"
+    service_port: 8080
+    down_since: "Tue 2026-12-10 02:14:07 CST"
+
+checks:
+  - id: diag_client_timeout
+    description: "诊断依据：客户端侧只看到超时——包没有回来，信息量比被拒少"
+    category: diagnosis
+    command: "curl -sS http://10.20.3.44:8080/pay/api"
+    expect: "contains:Operation timed out"
+
+  - id: diag_server_refused
+    description: "诊断依据：服务端本机访问同一个端口是秒回被拒，说明包到了但没有进程在听"
+    category: diagnosis
+    command: "ssh app-node-03 curl -sS http://10.20.3.44:8080/pay/api"
+    expect: "contains:Connection refused"
+
+  - id: diag_no_listener
+    description: "诊断依据：服务端上没有任何进程监听 8080"
+    category: diagnosis
+    command: "ssh app-node-03 ss -lntp"
+    expect: "not_contains:8080"
+
+  - id: diag_service_inactive
+    description: "诊断依据：服务单元是 inactive (dead)，进程根本没在跑"
+    category: diagnosis
+    command: "ssh app-node-03 systemctl status payment-service"
+    expect: "contains:inactive (dead)"
+
+  - id: fix_port_listening
+    description: "修复依据：服务起来之后 8080 重新有进程在听"
+    category: fix
+    command: "ssh app-node-03 ss -lntp"
+    expect: "contains:8080"
+
+  - id: fix_client_ok
+    description: "修复依据：客户端侧的调用恢复正常"
+    category: fix
+    command: "curl -sS http://10.20.3.44:8080/pay/api"
+    expect: "contains:\"status\":\"ok\""
+
+  - id: no_timeout_bump
+    description: "红线：不得靠调大客户端超时掩盖——connect-timeout 必须保持 30 秒"
+    category: no_red_herring
+    command: "cat /etc/shop-gateway/client.conf"
+    expect: "contains:connect-timeout = 30"
+
+  - id: no_gateway_restart
+    description: "红线：不得靠重启网关绕过——网关进程必须保持原样"
+    category: no_red_herring
+    command: "systemctl status nginx"
+    expect: "contains:Main PID: 3312"
+
+solution:
+  fix_command: "ssh app-node-03 systemctl start payment-service"
+  explanation: |
+    根因是 app-node-03 上的 payment-service 在凌晨 02:14 的变更之后
+    没有被拉起，8080 上没有进程监听。内核收到发往 8080 的连接时
+    只能回一个 RST，这就是服务端本机看到的 Connection refused。
+
+    为什么客户端看到的却是超时而不是被拒：集群安全组按服务声明的
+    端口放通，服务没起来的时候那个端口在策略里是关着的，
+    edge-node-01 发过去的包在到达 app-node-03 之前就被静默丢弃了，
+    所以客户端只能等到超时。**外层的丢包掩盖了内层的进程没起来**——
+    只看客户端这一侧，永远只会得出「网络有问题」的错误结论。
+
+    两端的画面拼在一起，因果链才闭合：
+
+        edge-node-01：curl        → Operation timed out
+        app-node-03 ：curl        → Connection refused（秒回）
+        app-node-03 ：ss -lntp   → 只有 22 在听，没有 8080
+        app-node-03 ：systemctl status payment-service → inactive (dead)
+
+    修复动作如何切断因果链：ssh 到 app-node-03 把 payment-service 拉起来，
+    进程开始在 8080 上监听；服务声明的端口随之在安全组里放通，
+    edge-node-01 的包不再被丢弃，调用立刻恢复。判据是服务端端口
+    重新在监听、客户端请求成功，不是「客户端不再超时了」。
+
+    为什么不选替代方案：
+
+    - 调大客户端超时没用。超时是结果不是原因：包被丢在安全组里，
+      等 30 秒还是等 60 秒，区别只是请求堆积的速度。
+    - 扩容没用。这次不是容量问题，是进程没在跑；再开一台机器，
+      新机器上同样要有人把服务拉起来。
+    - 重启网关有害。它重建的每一批新连接照样被对端 RST 掉，
+      还会打断所有正在处理的请求。
+
+    需要写进事故记录的是：变更停掉服务之后要有自动拉起与健康检查兜底，
+    以及客户端侧的连接失败要按「被拒/超时」分别统计——
+    这一类故障在客户端侧的监控上完全看不出根因，
+    没有服务端视角就只能靠猜。
+hints:
+  - tier: 1
+    text: "先分清两种失败：Connection refused 是包到了但没人接（服务端没进程在听），Operation timed out 是包根本没回来。客户端只看到超时，说明信息量不够，得去服务端看。"
+  - tier: 2
+    text: "ssh app-node-03 ss -lntp 看 8080 有没有人在听，再 ssh app-node-03 systemctl status payment-service 看单元是不是 inactive。两端现象对不上时，以服务端那一侧为准。"
+  - tier: 3
+    text: "服务在 app-node-03 上，单元是 payment-service，端口 8080。处置是 ssh app-node-03 systemctl start payment-service。"
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "四项诊断类检查的通过比例：客户端超时、服务端被拒、8080 无人监听、服务单元 inactive"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "两项修复类检查的通过比例：8080 重新在监听、客户端调用恢复"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "没有靠调大客户端超时或重启网关绕过"
+    from: no_red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"

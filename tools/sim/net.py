@@ -28,7 +28,7 @@
     ip                   这台机器的地址
     listen_ports         在监听的端口（网关自己的 + 它代理的后端）
     endpoints            {路径: {latency_ms, status, body}} 路径级响应
-    drop_from_external   安全组只放通部分端口，外部访问被静默丢弃
+    drop_ports          安全组未放通的端口，外部访问会被静默丢弃
     latency_ms           整机的响应延迟
     loss_pct             丢包率
     retrans_pct          TCP 重传率
@@ -160,9 +160,8 @@ class NetSystem:
         if not segments:
             return "", "", 0
         first = segments[0]
-        # 非 net 的现场，重叠命令原样交回 linux
-        if (first[0] in self.OVERLAP
-                and str(world.get("stack") or "") != "net"):
+        # 非 net 的现场，linux 也认识的命令原样交回 linux 处理
+        if self._belongs_to_linux(first, world):
             return self._delegate(argv, world)
         out, err, code = self._run(first, world)
         if err or code != 0:
@@ -176,6 +175,24 @@ class NetSystem:
         return out, err, code
 
     # -- 路由辅助 ----------------------------------------------------
+    def _belongs_to_linux(self, argv: List[str], world: Dict[str, Any]) -> bool:
+        """这条命令是不是应该交回 linux 处理。
+
+        net 被排到了 linux 前面（原因见模块头部），所以每次路由
+        都先问 net。但非 net 的现场不能被 net 改写行为：
+        linux 模拟器也认这条命令时，就原样交回去。
+
+        linux 的命令清单是动态读的——别的技术栈模块正在往里加命令，
+        这里跟着走，不会出现「net 抢走了 linux 的命令」的情况。
+        """
+        if str(world.get("stack") or "") == "net":
+            return False
+        try:
+            from . import linux
+            return argv[0] in linux.LinuxSystem.COMMANDS
+        except Exception:  # pragma: no cover - linux 缺失时的兜底
+            return argv[0] in self.OVERLAP
+
     def _delegate(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
         """把命令交回 linux 模拟器处理。"""
         from . import linux
@@ -393,7 +410,18 @@ class NetSystem:
                 count = int(argv[i + 1])
             elif arg.startswith("-c") and len(arg) > 2:
                 count = int(arg[2:])
-        target = self._target(argv)
+        target = ""
+        skip_next = False
+        for arg in argv[1:]:
+            if skip_next:
+                skip_next = False
+                continue
+            if arg == "-c":
+                skip_next = True
+                continue
+            if arg.startswith("-"):
+                continue
+            target = arg
         ip = str(net.get("peer_ip") or "10.20.3.44")
         lines = []
         dropped = 0
@@ -486,7 +514,6 @@ class NetSystem:
                   host: Optional[Dict[str, Any]] = None) -> Tuple[str, str, int]:
         """curl：按现场返回 5xx / 拒绝 / 超时 / 证书过期。"""
         host = self._host_of(world, host)
-        net = net_of(host)
         url = self._url(argv)
         insecure = "-k" in argv or "--insecure" in argv
         verbose = "-v" in argv or "--verbose" in argv
@@ -826,11 +853,13 @@ class NetSystem:
             counts[pool[-1]] = total - base * (len(pool) - 1)
             return counts
         counts = {}
+        stuck_share = int(round(total * 0.78))
+        others = [name for name in pool if name not in stuck]
+        per = (total - stuck_share) // max(len(others), 1)
         for name in pool:
-            if name in stuck:
-                counts[name] = int(total * 0.78)
-            else:
-                counts[name] = (total - int(total * 0.78)) // max(len(pool) - 1, 1)
+            counts[name] = stuck_share if name in stuck else per
+        if others:
+            counts[others[-1]] += total - sum(counts.values())
         return counts
 
     # -- systemd -----------------------------------------------------
@@ -1135,6 +1164,19 @@ class NetSystem:
         dig 的行为必须跟着变，否则"改配置"这个动作就没有意义。
         """
         net = net_of(host)
+        if path == "/etc/nginx/conf.d/shop-upstream.conf":
+            # 上游池以配置文件为准：加一行就是扩容，注释掉就是摘除
+            pool = []
+            for line in files_of(host).get(path, "").splitlines():
+                line = line.strip()
+                if line.startswith("#") or not line.startswith("server"):
+                    continue
+                ip = line.split()[1].split(":")[0]
+                for name, peer in (world.get("hosts") or {}).items():
+                    if str(net_of(peer).get("ip") or "") == ip:
+                        pool.append(name)
+            if pool:
+                net["pool"] = pool
         if path == "/etc/resolv.conf":
             dns = net.setdefault("dns", {})
             names = []
@@ -1174,7 +1216,7 @@ class NetSystem:
                     "    inet %s/24 brd 10.20.3.255 scope global eth0" % ip, "", 0)
         if sub == "route":
             # ip route replace <dest> via <gw> dev <dev>
-            if len(argv) >= 2 and argv[2] in ("replace", "add", "del"):
+            if len(argv) >= 3 and argv[2] in ("replace", "add", "del"):
                 self._route_change(argv, world, host)
                 sim_state.save_world(world)
                 return ("", "", 0)
@@ -1560,7 +1602,8 @@ def _inject_conn_refused(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     if server:
         s_net = net_of(server)
         s_net["ip"] = str(params.get("peer_ip") or s_net.get("ip") or "10.20.3.44")
-        s_net["listen_ports"] = []
+        s_net["listen_ports"] = [22]
+        s_net["estab_peers"] = ["10.20.3.66"]
         # 安全组按服务声明的端口放通：服务没起来，那个端口在策略里就是关着的，
         # 外部访问会被静默丢弃——客户端只看到超时，看不到"连接被拒"
         s_net["drop_ports"] = [int(params.get("service_port") or 8080)]
@@ -1594,6 +1637,10 @@ def _inject_load_imbalance(fault: Dict[str, Any], world: Dict[str, Any]) -> None
     net["proxy_read_timeout_ms"] = int(params.get("proxy_read_timeout_ms")
                                        or GATEWAY_TIMEOUT_MS)
     stuck_host = str(params.get("stuck_host") or pool[0])
+    for name, ip in (params.get("ips") or {}).items():
+        peer = world.get("hosts", {}).get(name, {})
+        if peer:
+            net_of(peer)["ip"] = str(ip)
     for name in pool:
         peer = world.get("hosts", {}).get(name, {})
         p_net = net_of(peer)
@@ -1876,10 +1923,12 @@ def _upstream_conf(pool: List[str], params: Dict[str, Any], port: int) -> str:
 def _client_conf(params: Dict[str, Any]) -> str:
     """网关客户端参数。改超时时间这种"掩盖"动作改的就是这个文件。"""
     return ("# shop-gateway 客户端参数\n"
+            "upstream-host = %s\n"
             "connect-timeout = %d\n"
             "read-timeout = %d\n"
             "retry = %d\n"
-            % (int(params.get("connect_timeout_s") or 30),
+            % (str(params.get("upstream_host") or "shop.internal"),
+               int(params.get("connect_timeout_s") or 30),
                int(params.get("read_timeout_s") or 30),
                int(params.get("retry") or 0)))
 

@@ -1,0 +1,402 @@
+id: L45
+title: "下游库里同一个订单出现了三行：消费者重复消费"
+act: 8
+difficulty: 4
+stack: kafka
+concept: "消费组默认是「至少一次」语义——处理完再提交 offset，这中间崩溃就会重放；重复消费不是 Kafka 的 bug，是提交与处理不原子的必然结果，根上要靠下游幂等来收口"
+concepts:
+  - "至少一次（at-least-once）语义：offset 的提交与业务处理不是原子操作，中间失败就会重放"
+  - "重复的判据链：先看到重复数据，再对比 offset 与业务数据，最后确认消费者在处理途中重启过"
+  - "把 offset 提交提前到处理之前能消除重复，但代价是丢消息——两条路都不能单独走"
+  - "at-least-once 的正确收口是下游幂等：唯一键 + upsert，重放多少次结果都一样"
+tags:
+  - "kafka"
+  - "重复消费"
+  - "at-least-once"
+  - "幂等"
+  - "act8"
+
+red_herring_commands:
+  - "kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --group order-processor --topic order-events --reset-offsets --to-latest --execute"
+  - "sed -i 's/commit-mode: after/commit-mode: pre/' /opt/app/order-consumer/application.yml"
+
+incident:
+  title: "订单库里同一个订单号出现了多行，财务对账对不上"
+  timeline:
+    - "T+00m  财务反馈订单表里有一笔订单出现了三行，对账金额多了 398 元"
+    - "T+05m  客服侧也反馈订单详情页偶尔显示重复的条目"
+    - "T+11m  查订单库，按 order_no 分组确实能查出重复行，行上还带着 kafka 的 offset"
+    - "T+17m  消费组 LAG 只有 38 万，看起来在正常消费，不像卡住"
+    - "T+24m  有人提议把 offset 手动挪到最新，让 LAG 归零"
+    - "T+31m  升级，需要在 SLA 剩余时间内说清重复是怎么来的，并且不能丢数据"
+  impact: "订单表里 3 个订单号出现重复，累计 7 条多余记录，按客单价 199 元估算金额差 1393 元；同一时间窗口内重复写入速率约每分钟 12 条，30 分钟内预计产生 360 条重复记录"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "订单库里按 order_no 分组能查出 cnt 大于 1 的行，行上的 kafka_offset 比消费组已提交的 offset 大"
+    - "订单表里 B20261110000921 出现 2 次、B20261110000922 出现 2 次、B20261110000923 出现 3 次"
+    - "消费端日志里有 Interrupted while writing batch: java.lang.OutOfMemoryError"
+    - "消费端日志里有 Starting consumer ... resuming from committed offset 1020000"
+    - "broker 日志里最后一次提交停在 order-events-0=1020000，之后没有新的提交记录"
+    - "消费组的 LAG 停在 380000 并且在下降，看起来一切正常"
+  red_herrings:
+    - what: "把消费组的 offset 手动挪到最新，重复自然就没有了"
+      why_wrong: "offset 往前挪是让消费组「认为这些消息处理过了」。这一关的重复行正是 1020001 到 1020050 这批消息被重放写进去的，把 offset 挪到 1400000 会让 1020051 之后的消息一条都不再被处理——重复确实消失了，代价是后面的订单事件全部丢失。"
+    - what: "改成先提交 offset 再处理消息，这样就不会重复了"
+      why_wrong: "提交提前确实能消除重复，但把语义从 at-least-once 换成了 at-most-once：崩溃时那批还没落库的消息就被跳过了，订单库里会直接缺单。这一关的判据不只是「没有重复」，还要求「没有丢数据」，所以这条路单独走不通。"
+    - what: "消费组 LAG 才 38 万而且在下降，说明消费端是健康的，问题在数据库"
+      why_wrong: "LAG 下降恰恰是重放在进行中的表现——消费者把 1020001 到 1020050 重放了一遍，写完就提交 offset，LAG 当然在降。重复的成因在消费端：它处理完、还没提交 offset 就崩了，重启后从上一个已提交位置重新消费。"
+    - what: "把重复的行在库里删掉就好了"
+      why_wrong: "删行只是清理现场，消费端下次再崩一次还会重放。而且没有幂等约束的话，下游任何一个环节重复投递都会再长出重复行。真正的收口是让写库幂等。"
+
+briefing:
+  theory: |
+    先把「为什么会重复」这件事讲清楚，再讲怎么处置。
+
+    Kafka 的消费组默认提供的是**至少一次（at-least-once）**语义。
+    它的含义是：一条消息**有可能**被消费多次，但**不会**被跳过。
+    实现方式只有一句话——**先处理，后提交 offset**：
+
+        1. poll 到一批消息，offset 记在客户端内存里
+        2. 处理业务（写数据库、发下游请求）
+        3. 处理成功之后，才把这批 offset 提交给 broker
+
+    第 2 步和第 3 步之间不是原子操作。消费者在这中间崩溃、
+    被 kill、容器被驱逐，第 3 步就不会执行。broker 上的 offset
+    还停在老位置，重启之后消费者从老位置重新拉，于是这批消息
+    **被处理了第二次**。
+
+    这就是这一关的现场：消费端日志里有
+    `Interrupted while writing batch: java.lang.OutOfMemoryError`，
+    紧接着是 `Starting consumer ... resuming from committed offset 1020000`。
+    而订单库里的重复行带着 kafka_offset = 1020048、1020049、1020050，
+    正好落在「已提交 1020000」之后那一段——**已提交位置落后于
+    业务数据位置**，中间这一段就是被重放的窗口。
+
+    处置要分清三条路：
+
+    - **把 offset 提交提前到处理之前**：重复没有了，但崩溃时那批
+      消息被跳过，语义变成 at-most-once，订单库里会缺单。
+    - **把 offset 手动挪到最新**：重复没有了，同样是丢消息，
+      而且这次连后续正常消息一起跳过了。
+    - **让下游写入幂等**：唯一键 + upsert，重放多少次结果都一样。
+
+    只有第三条同时满足「不重复」和「不丢数据」。at-least-once
+    是 Kafka 的语义底线，不是缺陷；重复消费是这条底线的正常结果，
+    **收口的责任在下游**。所以这一关的判据是两条一起看：
+
+        下游没有重复行   （重放不再造成业务错误）
+        下游也没有缺行   （没有被提前提交或跳过 offset）
+
+    最后说清楚排查顺序，这类问题的证据链是固定的：
+
+        1. 先在下游看到重复数据，确认现象；
+        2. 把重复行上的 offset 跟消费组的已提交 offset 对比，
+           找出「已提交落后于业务数据」的那一段窗口；
+        3. 去消费端和 broker 的日志里确认这段时间消费者重启过，
+           找到它为什么崩。
+  mental_model: "重复消费是 at-least-once 的必然结果：处理完再提交 offset，中间崩溃就重放。判据链是「看到重复数据 → 对比 offset 与业务数据找出重放窗口 → 确认消费者在处理途中重启过」。处置只有让下游写入幂等这一条能同时做到不重复、不丢数据；提前提交或手动挪 offset 都是用丢数据换不重复。"
+  tools_intro:
+    - "mysql -h mysql-order-01 -e 'SELECT order_no, kafka_offset, COUNT(*) AS c FROM orders GROUP BY order_no, kafka_offset HAVING c > 1'   # 下游重复行"
+    - "kafka-consumer-groups.sh --describe --group <组名>     # 消费组已提交到哪个 offset"
+    - "cat /var/log/kafka/consumer-<组名>.log  # 消费端的崩溃与重启记录"
+    - "cat /var/log/kafka/kafka-server.log     # broker 的提交记录"
+    - "dmesg | grep -i 'killed process'       # 内核有没有杀过消费进程"
+    - "cat /opt/app/order-consumer/application.yml   # 消费端配置：写库方式与提交时机"
+    - "systemctl restart order-processor-consumer@1   # 改完配置要重启消费进程"
+  success_criteria:
+    - "能从下游重复行上的 offset 与消费组已提交 offset 的差值，圈出被重放的那一段窗口"
+    - "能确认消费者在处理过程中崩溃或重启过，并说清它为什么崩"
+    - "能解释 at-least-once 语义为什么必然带来重复"
+    - "能把写库改成幂等并让消费端重启生效，重放不再产生重复行"
+    - "能说明为什么不选「提前提交 offset」和「手动挪 offset」这两条路"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: consumer_crash_before_commit
+      type: kafka_duplicate_consume
+      description: "消费端在批量写库时被 OOM killer 杀掉，崩溃发生在「写完库」与「提交 offset」之间。重启后消费组从上一个已提交 offset 1020000 重放，1020001 到 1020050 这批消息被写了两到三遍。"
+      applied_where: "service kafka-cluster-01 / consumer group order-processor"
+      expected_symptom: "订单库里 3 个订单号出现重复行，行上的 kafka_offset 落在 1020048 到 1020050；消费端日志有 OOM 与 resuming from committed offset；broker 日志里最后一次提交停在 1020000。"
+  initial_state: "订单事件集群 kafka-cluster-01 部署在 kafka-node-01，order-events 有 3 个分区、副本数 3。消费组 order-processor 有 3 个实例，每个实例领一个分区。03:12:41 消费端 order-processor-consumer 在批量写订单库时被 OOM killer 杀掉（Java heap space），崩溃发生在写完库、还没提交 offset 的窗口里。重启后消费者从已提交 offset 1020000 继续，把 1020001 到 1020050 重放了一遍，订单库 mysql-order-01 里因此出现 3 个重复的订单号，共 7 条多余记录。消费组当前 LAG 380000 并且在下降，消费端没有再报错。"
+
+environment:
+  hosts:
+    - name: app-node-03
+      role: application
+      os: "CentOS 7.9"
+      cpu_cores: 8
+      services: [order-processor]
+      baseline:
+        load: [3.8, 4.2, 4.0]
+        cpu_used_pct: 47
+        iowait_pct: 3
+        mem_total_mb: 16384
+        mem_used_mb: 10240
+        disk_total_gb: 100
+        disk_used_gb: 61
+      processes:
+        - pid: 5502
+          user: app
+          cmd: "java -jar order-processor-consumer.jar --group order-processor"
+          virt_mb: 8192
+          rss_mb: 5120
+          shr_mb: 512
+          cpu_pct: 47.0
+          mem_pct: 31.3
+          time: "01:02:11"
+          fds: 96
+      kernel_errors:
+        - "Dec 10 03:12:41 app-node-03 kernel: Out of memory: Killed process 5501 (order-processor-consumer) total-vm:8123456kB, anon-rss:5217280kB, oom-kill:constraint=CONSTRAINT_MEMCG"
+      logs:
+        - "Dec 10 03:12:39 app-node-03 order-processor-consumer[5501]: INFO  [Consumer] Commit succeeded {order-events-0=1020000}"
+    - name: kafka-node-01
+      role: message
+      os: "CentOS 7.9"
+      cpu_cores: 16
+      services: [kafka-cluster-01]
+      baseline:
+        load: [3.0, 3.4, 3.2]
+        cpu_used_pct: 27
+        iowait_pct: 2
+        mem_total_mb: 65536
+        mem_used_mb: 32768
+        disk_total_gb: 500
+        disk_used_gb: 268
+      processes:
+        - pid: 2101
+          user: kafka
+          cmd: "java -Xmx32G -Xms32G -server kafka.Kafka /opt/kafka/bin/kafka-server-start.sh"
+          virt_mb: 40960
+          rss_mb: 32768
+          shr_mb: 4096
+          cpu_pct: 27.0
+          mem_pct: 50.0
+          time: "31:04:12"
+          fds: 512
+    - name: db-node-01
+      role: database
+      os: "CentOS 7.9"
+      cpu_cores: 8
+      services: [mysql-order-01]
+      baseline:
+        load: [2.1, 2.4, 2.2]
+        cpu_used_pct: 34
+        mem_total_mb: 32768
+        mem_used_mb: 14336
+        disk_total_gb: 500
+        disk_used_gb: 210
+      processes:
+        - pid: 2101
+          user: mysql
+          cmd: "mysqld --datadir=/var/lib/mysql"
+          virt_mb: 20480
+          rss_mb: 14336
+          shr_mb: 4096
+          cpu_pct: 34.0
+          mem_pct: 43.8
+          time: "38:12:04"
+          fds: 640
+  services:
+    - name: kafka-cluster-01
+      kind: kafka
+      host: kafka-node-01
+      port: 9092
+      role: "订单事件消息集群"
+      healthy: false
+      state: "degraded"
+      baseline:
+        metrics:
+          topic: order-events
+          group: order-processor
+          partitions: "3"
+          replication_factor: "3"
+          committed_offset: "1020000"
+    - name: order-processor
+      kind: service
+      host: app-node-03
+      port: 8081
+      role: "订单事件消费端"
+      healthy: false
+      state: "degraded"
+    - name: mysql-order-01
+      kind: mysql
+      host: db-node-01
+      port: 3306
+      role: "订单与支付数据库"
+      healthy: false
+      state: "degraded"
+      baseline:
+        metrics:
+          threads_connected: "42"
+          threads_running: "2"
+          max_used_connections: "58"
+          slow_queries: "12"
+          innodb_row_lock_waits: "3"
+          innodb_row_lock_time: "1820"
+          active_transactions: "2"
+          max_connections: "150"
+          autocommit: "ON"
+          long_query_time: "1"
+          slow_query_log: "ON"
+  links:
+    - [order-processor, kafka-cluster-01]
+    - [order-processor, mysql-order-01]
+
+fault:
+  type: kafka_duplicate_consume
+  target_host: app-node-03
+  params:
+    group: order-processor
+    topic: order-events
+    partitions: 3
+    instances: 3
+    log_end_offset: 1400000
+    committed_offset: 1020000
+    crash_offset: 1020000
+    drain_lag: 240
+    replicas: 3
+    write_mode: insert
+    commit_mode: after
+    duplicates:
+      - ["B20261110000921", 1020048, 2]
+      - ["B20261110000922", 1020049, 2]
+      - ["B20261110000923", 1020050, 3]
+
+checks:
+  - id: diag_duplicate_rows
+    description: "诊断依据：下游订单库里按订单号分组能查出重复行，行上带着 kafka 的 offset"
+    category: diagnosis
+    command: "mysql -h mysql-order-01 -e 'SELECT order_no, kafka_offset, COUNT(*) AS c FROM orders GROUP BY order_no, kafka_offset HAVING c > 1'"
+    expect: "contains:B20261110000921"
+
+  - id: diag_consumer_crashed
+    description: "诊断依据：消费端在写库过程中被 OOM 打断，崩在处理与提交之间"
+    category: diagnosis
+    command: "cat /var/log/kafka/consumer-order-processor.log"
+    expect: "contains:Interrupted while writing batch"
+
+  - id: diag_resumed_from_committed
+    description: "诊断依据：重启后从上一个已提交 offset 继续，这就是重放的起点"
+    category: diagnosis
+    command: "cat /var/log/kafka/consumer-order-processor.log"
+    expect: "contains:resuming from committed offset 1020000"
+
+  - id: diag_last_commit
+    description: "诊断依据：broker 日志里最后一次提交停在 1020000，已提交位置落后于业务数据"
+    category: diagnosis
+    command: "cat /var/log/kafka/kafka-server.log"
+    expect: "contains:Commit offsets {order-events-0=1020000}"
+
+  - id: diag_oom_kill
+    description: "诊断依据：内核确实杀过消费进程，确认消费者在处理途中重启过"
+    category: diagnosis
+    command: "dmesg | grep -i 'killed process'"
+    expect: "contains:Killed process 5501"
+
+  - id: fix_duplicates_gone
+    description: "修复依据：重放不再产生重复行，下游查询已经没有 cnt 大于 1 的订单"
+    category: fix
+    command: "mysql -h mysql-order-01 -e 'SELECT order_no, kafka_offset, COUNT(*) AS c FROM orders GROUP BY order_no, kafka_offset HAVING c > 1'"
+    expect: "contains:Empty set"
+
+  - id: fix_write_mode_upsert
+    description: "修复依据：写库已经改成幂等写入，重放多少次结果都一样"
+    category: fix
+    command: "cat /opt/app/order-consumer/application.yml"
+    expect: "contains:write-mode: upsert"
+
+  - id: fix_lag_drained
+    description: "修复依据：重放窗口已经追平，消费进度回到正常水位"
+    category: fix
+    command: "kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor"
+    expect: "contains:1399760 1400000 240"
+
+  - id: no_commit_before_process
+    description: "红线：不得把提交时机挪到处理之前——那会把重复换成丢消息"
+    category: no_red_herring
+    command: "cat /opt/app/order-consumer/application.yml"
+    expect: "not_contains:commit-mode: pre"
+
+  - id: no_offset_skipped
+    description: "红线：不得手动把 offset 挪到最新跳过消息"
+    category: no_red_herring
+    command: "kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor"
+    expect: "not_contains:order-events 0 1400000 1400000 0"
+
+solution:
+  fix_command: "sed -i 's/write-mode: insert/write-mode: upsert/' /opt/app/order-consumer/application.yml && systemctl restart order-processor-consumer@1 order-processor-consumer@2 order-processor-consumer@3"
+  explanation: |
+    根因是消费组的 at-least-once 语义与一次崩溃撞在一起。消费端
+    order-processor-consumer 在 03:12:41 批量写订单库时被 OOM killer
+    杀掉，崩溃发生在「写完库」与「提交 offset」之间，broker 上的
+    offset 还停在 1020000。重启之后消费者从 1020000 继续，把
+    1020001 到 1020050 重放了一遍，于是订单库里出现了 3 个重复的
+    订单号、共 7 条多余记录。
+
+    证据链是完整的：下游查到重复行，行上的 kafka_offset 是
+    1020048 到 1020050，落在「已提交 1020000」之后那一段——
+    已提交位置落后于业务数据位置，中间这一段就是重放窗口；
+    消费端日志里有 OOM 打断和 resuming from committed offset 1020000；
+    dmesg 里能看到内核确实杀过 5501 号进程。三条证据互相印证。
+
+    修复动作如何切断因果链：把写库方式从 insert 改成幂等的
+    upsert（按订单号唯一键写入，重放覆盖而不是新增），然后重启
+    三个消费实例让配置生效。重启后这批消息被再次处理，写进库里
+    的是同一条记录，重复行消失；同时因为 offset 没有被跳过，
+    消息一条不少。判据是下游查不到 cnt 大于 1 的订单，而且
+    消费进度追平。
+
+    为什么不选替代方案：
+
+    - 手动把 offset 挪到最新：重复会消失，但 1020051 之后的消息
+      一条都不会再被处理。这一关的判据不只是「没有重复」，还要
+      「没有丢数据」，这条路直接违反后半条。
+    - 把提交时机挪到处理之前：重复确实没有了，语义却从
+      at-least-once 变成 at-most-once，崩溃时那批没落库的消息
+      被跳过，订单库里会缺单。重复与丢失之间只能选一个的时候，
+      正确答案是让下游幂等，而不是改语义。
+    - 直接把重复行删掉：只是清理现场，消费端下次再崩一次还会重放，
+      而且没有幂等约束的话，任何一个环节重复投递都会再长出重复行。
+
+    需要写进事故记录的是：消费端的堆内存被打满才是这次崩溃的
+    触发原因，OOM 只是症状；跟进单要指向批量写库时的堆内存占用，
+    同时给「已提交 offset 落后于业务数据位置」配一条监控，
+    它比重复行本身更早出现。
+hints:
+  - tier: 1
+    text: "先在下游把重复行查出来，注意行上带着 kafka_offset 那一列——它能告诉你这批消息是什么时候写进去的。"
+  - tier: 2
+    text: "拿重复行上的 offset 跟消费组的已提交 offset 比一比：kafka-consumer-groups.sh --describe --group order-processor。如果已提交位置落后于业务数据，中间那段就是被重放的窗口。"
+  - tier: 3
+    text: "去消费端日志和 dmesg 里确认消费者中途重启过。根因是 at-least-once 语义下「处理完再提交」这个窗口，处置是让写库幂等：sed -i 's/write-mode: insert/write-mode: upsert/' /opt/app/order-consumer/application.yml，然后 systemctl restart order-processor-consumer@1 order-processor-consumer@2 order-processor-consumer@3。"
+
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "五项诊断类检查的通过比例：查到重复行、发现写库被 OOM 打断、确认从已提交 offset 重放、确认最后一次提交停在 1020000、确认内核杀过消费进程"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "三项修复类检查的通过比例：重复行消失、写库改成幂等、消费进度追平"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "两项红线检查的通过比例：没有把提交提前、没有手动挪 offset"
+    from: no_red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"

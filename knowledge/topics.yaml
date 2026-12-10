@@ -191,6 +191,7 @@ topics:
   levels:
   - L03
   - L12
+  - L15
   what: 'Service 提供一个稳定的虚拟 IP 与 DNS 名，把流量转发到一组 Pod。
 
     Service 本身不持有后端，它靠 selector 找到 Pod，由 Endpoints 或 EndpointSlice 控制器记录真实后端地址。
@@ -434,6 +435,8 @@ topics:
   title: HPA 与 PDB 的职责边界
   levels:
   - L11
+  - L16
+  - L18
   what: 'HPA 根据指标调整副本数；PDB（PodDisruptionBudget）声明自愿中断时必须保留的最小可用副本数。
 
     PDB 只约束自愿中断（voluntary disruption），例如 cluster-autoscaler 缩容节点、
@@ -472,6 +475,7 @@ topics:
   title: 滚动更新的流量分布与回滚边界
   levels:
   - L11
+  - L19
   what: '滚动更新期间新旧版本 Pod 同时存在并同时接收流量。
 
     maxSurge 控制超出期望副本数的上限，maxUnavailable 控制可不可用副本数的下限，
@@ -724,6 +728,7 @@ topics:
   levels:
   - L04
   - L12
+  - L14
   what: '网络模型四条要求：每个 Pod 有独立 IP；同一网络内任意 Pod 间可直接通信不需要 NAT；
 
     应用应把 IP 当作 Pod 的唯一标识；访问别的 Pod 直接用对方 IP 而不论是否同节点。
@@ -842,6 +847,7 @@ topics:
   title: Topology Spread Constraints 与反亲和性的区别
   levels:
   - L08
+  - L17
   what: '拓扑分布约束规定在 topologyKey 划分的每个域里，带指定标签的 Pod 数量差异不能超过 maxSkew，
 
     由 whenUnsatisfiable 决定不满足时是硬性拒绝（DoNotSchedule）还是软性接受（ScheduleAnyway）。
@@ -953,6 +959,7 @@ topics:
   title: Pod Security Admission 的三个级别
   levels:
   - L13
+  - L14
   what: 'K8s 1.25 起内置的准入控制器，按命名空间标签 enforce/audit/warn 生效，分三级：
 
     privileged 不加限制；baseline 禁止特权容器、hostNetwork/hostPID/hostIPC、hostPath 与危险 capabilities；
@@ -1344,6 +1351,18 @@ topics:
   - L10
   - L11
   - L12
+  - L14
+  - L15
+  - L16
+  - L17
+  - L18
+  - L19
+  - L21
+  - L27
+  - L34
+  - L42
+  - L48
+  - L55
   what: '现象到最可能原因与第一条命令的对照表：
 
     Pending 查 Events；CrashLoopBackOff 用 logs --previous；OOMKilled 看 Last State；
@@ -1438,6 +1457,7 @@ topics:
   levels:
   - L10
   - L11
+  - L19
   what: '回滚是把 Deployment 恢复到上一个 revision，有两条路径：改镜像的 set image，
 
     或改模板的 rollout undo。它改变的只有 Deployment 的 spec.template 也就是代码与镜像版本。
@@ -2379,6 +2399,7 @@ topics:
   levels:
   - L39
   - L41
+  - L40
   what: '当 Redis 的内存达到 maxmemory，会按 maxmemory-policy 淘汰 key：
 
 
@@ -3142,7 +3163,13 @@ topics:
 - id: troubleshooting-signal-order
   group: 排障方法论
   title: 排查的信号顺序：先排除，再定位
-  levels: []
+  levels:
+  - L20
+  - L27
+  - L34
+  - L42
+  - L48
+  - L55
   what: '一套可迁移的排查顺序：
 
 
@@ -3186,7 +3213,11 @@ topics:
 - id: troubleshooting-metric-vs-symptom
   group: 排障方法论
   title: 指标正常不等于没有问题
-  levels: []
+  levels:
+  - L21
+  - L35
+  - L50
+  - L54
   what: '指标是**聚合**的，症状是**具体的**。
 
 

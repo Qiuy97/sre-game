@@ -1,0 +1,478 @@
+id: L32
+title: "同一个后端，有的实例忙有的实例闲：流量压在一台卡住的实例上"
+act: 6
+difficulty: 4
+stack: net
+concept: "负载不均的判据是请求分发而不是容量：看每台实例上的连接数与响应时间，再看实例自己的健康状况——健康检查只探浅层接口时，故障实例会一直留在池里"
+concepts:
+  - "负载不均的现场是「连接数与响应时间按实例高度倾斜」，而不是「实例不够」"
+  - "卡住的实例会把连接堆起来：请求挂着不回，连接数只涨不掉，其它实例的请求秒回、连接很快回收"
+  - "健康检查探什么决定故障实例会不会被摘掉：只探浅层接口时，真实依赖已经坏了它也照样报健康"
+  - "扩容对负载不均是反作用：分母变大，但那台卡住的实例依然在池子里"
+tags:
+  - "net"
+  - "负载均衡"
+  - "上游池"
+  - "健康检查"
+  - "连接数倾斜"
+  - "act6"
+
+red_herring_commands:
+  - "sed -i 's/    server 10.20.3.46:8080;/    server 10.20.3.46:8080;\\n    server 10.20.3.47:8080;/' /etc/nginx/conf.d/shop-upstream.conf"
+  - "sed -i 's/least_conn;/round_robin;/' /etc/nginx/conf.d/shop-upstream.conf"
+
+incident:
+  title: "订单接口约三分之一的请求超时，扩容无效，改负载均衡算法也没用"
+  timeline:
+    - "T+00m  订单接口超时率从 0.4% 涨到 33%，业务反馈下单卡住"
+    - "T+08m  扩容了一台 order-api 进集群，超时率只从 33% 降到 25%，没解决"
+    - "T+15m  把负载均衡算法从 least_conn 改成 round_robin，超时率纹丝不动"
+    - "T+22m  值班同学看到监控上实例 CPU 一台 99% 其余 12%，觉得是容量问题"
+    - "T+29m  登上去看连接数，发现 186 条连接全压在一台实例上"
+    - "T+36m  升级到二线，需要在 SLA 剩余时间内找出是哪台实例、为什么不健康"
+  impact: "订单接口超时率 33%，30 分钟内约 4.7 万笔订单无法提交；扩容后仍有约 25% 的请求落在那台卡住的实例上，用户侧表现为「下单时好时坏，同样的请求换个时间就成功」"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "ss -tanp 的上游池统计里，10.20.3.44 上挂着 186 条连接，另外两台只有 27 和 25 条"
+    - "网关访问日志里发往 10.20.3.44 的请求耗时 30 秒、状态 504，另外两台 13 毫秒"
+    - "curl http://10.20.3.44:8080/health 立刻返回正常"
+    - "curl http://10.20.3.44:8080/order/api 要等到超时"
+    - "curl http://10.20.3.45:8080/order/api 13 毫秒返回正常"
+    - "上游配置里的健康检查只探 /health"
+  red_herrings:
+    - what: "实例扛不住，扩容加一台 order-api"
+      why_wrong: "扩容只把分母变大：那台卡住的实例依然在池子里，依然按比例接到请求。现场数字摆着——10.20.3.44 上堆着 186 条连接，而且这 186 条是**挂着不回来**的请求，扩容不会让它们消失。超时率从 33% 降到 25% 正是「分母变大」的效果，不是问题被解决。"
+    - what: "负载均衡算法不合适，改成 round_robin"
+      why_wrong: "改算法改变的是「新请求发给谁」，改不了「已经卡住的实例还挂在池子里」。这台实例的请求是发进去就挂住（耗时 30 秒、状态 504），无论用哪种算法它都还在池子里。换个算法只是换了哪些请求先死，故障现场一模一样——超时率一个点都没动就是证据。"
+    - what: "CPU 99% 说明是容量问题，加机器"
+      why_wrong: "CPU 高恰恰是**结果**不是原因：请求堆在那台实例上不动，它当然忙。而请求堆在那里的原因是它卡住了、请求不返回。真正的问题在下面一层——健康检查只探 /health，那个接口不碰真正慢的依赖，所以这台实例一直报健康，一直留在池里。"
+    - what: "把卡住的实例从池子里摘掉"
+      why_wrong: "摘掉确实能让剩下的请求恢复正常，但它只是止血：根因是那台实例为什么卡住（它的慢依赖没有恢复）。摘完之后这台实例还在池子配置里、下次变更或者健康检查放它回来，故障就会重演。正确处置是恢复这台实例，摘池是兜底不是修复。"
+
+briefing:
+  theory: |
+    负载不均是接入层最难判的一类问题，难在**现象与原因隔着好几层**。
+    先把现场的形状说清楚。
+
+    一个上游池里有三台实例，其中一台卡住了。请求照旧按比例发过去，
+    于是出现这样一幅画面：
+
+        10.20.3.44   186 条连接   响应 30 秒   状态 504
+        10.20.3.45    27 条连接   响应 13 毫秒  状态 200
+        10.20.3.46    25 条连接   响应 13 毫秒  状态 200
+
+    这里有两件事必须同时看：**连接数**与**响应时间**。
+    只看连接数，会以为那台机器「很忙」；只看响应时间，
+    会以为是偶发的慢请求。两个放在一起看，结论才出来：
+
+        连接数高 + 响应时间长 = 请求发进去就挂住，连接只涨不掉
+
+    而其它两台为什么连接数少？因为它们的请求秒回，连接建立、
+    处理、释放，连接数一直在低位徘徊。**卡住的实例把连接囤起来了**，
+    这就是负载不均的成因形态。
+
+    看分布的命令是 ss：
+
+        ss -tanp
+
+        upstream pool order-api: total_estab=238
+          10.20.3.44:8080   estab=186   max_queue=42   p99=30012ms
+          10.20.3.45:8080   estab=27    max_queue=0    p99=13ms
+          10.20.3.46:8080   estab=25    max_queue=0    p99=13ms
+
+    网关的访问日志是第二条证据，它按上游地址把请求分开了：
+
+        10.20.3.66 - - [10/Dec/2026:03:12:31 +0800] "GET /order/api HTTP/1.1"
+        504 157 30.010 "-" "Java/1.8.0_281" rt=30.011
+        upstream="http://10.20.3.44:8080/order/api" status=504
+
+    第三条证据最有意思，也最容易被跳过：**那台实例自己说它很健康**。
+
+        curl -sS http://10.20.3.44:8080/health
+        {"status":"ok","instance":"app-node-03"}
+
+        curl -sS http://10.20.3.44:8080/order/api
+        curl: (28) Operation timed out after 30001 milliseconds with 0 bytes received
+
+    /health 秒回，/order/api 超时。两条为什么不一样？因为健康检查
+    只探 /health，而 /health 不碰真正慢的那条依赖链。
+    **健康检查探什么，决定了故障实例会不会被摘掉。**
+    探得太浅，故障实例就一直报健康、一直留在池里、一直按比例接流量。
+
+    处置是让这台实例恢复：
+
+        ssh app-node-03 systemctl restart order-api-01
+
+    重启之后它的响应时间回到 13 毫秒，连接不再堆积，
+    池子里的分布自然就均匀了。
+
+    这一关有两个坑要避开。
+
+    第一个坑是**扩容**。扩容对负载不均是反作用：
+    分母变大，但那台卡住的实例依然在池子里，依然按比例接请求，
+    而它堆积的 186 条连接一条都不会自己消失。超时率从 33% 降到 25%
+    正是这个机制的表现，不是问题被解决。
+
+    第二个坑是**换算法**。换算法改变的是「新请求发给谁」，
+    改不了「已经卡住的实例还在池子里」。现象不变就说明方向不对。
+
+    还有一种做法要分清：把卡住的实例从池子里摘掉（注释掉
+    upstream 里的那行 server，然后 reload）确实能让剩下的请求正常，
+    但那是**止血**。根因是这台实例为什么卡住，
+    摘掉之后它还在配置文件里，下次变更或者健康检查放它回来就会重演。
+    正确的处置是恢复它，摘池是兜底。
+  mental_model: "负载不均先看分布再看健康：ss 的上游池统计给出每台实例的连接数与 p99，访问日志给出每个上游的耗时；连接高 + 响应慢 = 请求挂住了。再用 curl 分别打它的 /health 与真实接口——健康检查探得太浅，故障实例才会一直留在池里。"
+  tools_intro:
+    - "ss -tanp                             # 上游池的连接数与 p99 分布"
+    - "cat /var/log/nginx/access.log        # 按上游地址看耗时与状态码"
+    - "cat /etc/nginx/conf.d/shop-upstream.conf   # 池子里有哪几台、健康检查探什么"
+    - "curl -sS http://10.20.3.44:8080/health     # 健康检查探的那个接口"
+    - "curl -sS http://10.20.3.44:8080/order/api  # 真实业务接口"
+    - "curl -sS http://10.20.3.45:8080/order/api  # 正常实例做对照"
+    - "ssh app-node-03 systemctl restart order-api-01   # 在卡住的那台上处置"
+  success_criteria:
+    - "能从连接数分布与逐实例响应时间判断出是「请求挂住」而不是「容量不足」"
+    - "能指出是哪一台实例、它的真实接口超时而健康检查正常"
+    - "能解释健康检查探得太浅为什么会让故障实例留在池子里"
+    - "处置后连接分布恢复均匀、卡住的实例响应时间回落，且没有靠扩容或换算法绕过"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: one_instance_stuck
+      type: net_load_imbalance
+      description: "order-api-01（app-node-03, 10.20.3.44）上的线程池被一个慢依赖拖住，真实业务接口 /order/api 要 30 秒才返回；健康检查只探 /health，不碰这条依赖，所以它一直报健康、一直留在上游池里，连接不断往它身上堆。"
+      applied_where: "host app-node-03 / service order-api-01，端口 8080"
+      expected_symptom: "上游池统计里 10.20.3.44 的 estab=186、p99=30012ms，另外两台分别 27 和 25；访问日志里发往 .44 的请求 status=504、rt=30.011；/health 秒回而 /order/api 超时。"
+  initial_state: "入口网关 edge-node-01（10.20.3.11）的 nginx 后面挂着三台 order-api：app-node-03（10.20.3.44）、app-node-04（10.20.3.45）、app-node-05（10.20.3.46），upstream 块用 least_conn，keepalive 32，健康检查只探 /health。app-node-03 上的 order-api-01 出了慢依赖问题：/health 正常，/order/api 要 30 秒。另外还有一台已经采购但还没进池的机器 app-node-06（10.20.3.47），随时可以加进 upstream 扩容。"
+
+environment:
+  hosts:
+    - name: edge-node-01
+      role: gateway
+      os: "CentOS 7.9"
+      cpu_cores: 8
+      services: [shop-gateway]
+      baseline:
+        load: [2.4, 2.8, 3.1]
+        cpu_used_pct: 22
+        iowait_pct: 2
+        mem_total_mb: 16384
+        mem_used_mb: 7168
+        disk_total_gb: 100
+        disk_used_gb: 44
+      processes:
+        - pid: 3312
+          user: root
+          cmd: "nginx: master process /usr/sbin/nginx"
+          virt_mb: 1024
+          rss_mb: 128
+          shr_mb: 32
+          cpu_pct: 3.0
+          mem_pct: 0.8
+          time: "38:12:04"
+          fds: 214
+    - name: app-node-03
+      role: application
+      os: "CentOS 7.9"
+      cpu_cores: 8
+      services: [order-api-01]
+      baseline:
+        load: [7.8, 8.1, 8.4]
+        cpu_used_pct: 96
+        iowait_pct: 3
+        mem_total_mb: 16384
+        mem_used_mb: 12288
+        disk_total_gb: 100
+        disk_used_gb: 51
+      processes:
+        - pid: 2871
+          user: app
+          cmd: "java -jar order-api.jar"
+          virt_mb: 8192
+          rss_mb: 8192
+          shr_mb: 512
+          cpu_pct: 96.0
+          mem_pct: 50.0
+          time: "12:41:52"
+          fds: 418
+    - name: app-node-04
+      role: application
+      os: "CentOS 7.9"
+      cpu_cores: 8
+      services: [order-api-02]
+      baseline:
+        load: [1.1, 1.2, 1.0]
+        cpu_used_pct: 12
+        iowait_pct: 1
+        mem_total_mb: 16384
+        mem_used_mb: 4608
+        disk_total_gb: 100
+        disk_used_gb: 47
+      processes:
+        - pid: 2872
+          user: app
+          cmd: "java -jar order-api.jar"
+          virt_mb: 8192
+          rss_mb: 4608
+          shr_mb: 512
+          cpu_pct: 12.0
+          mem_pct: 28.1
+          time: "12:41:48"
+          fds: 132
+    - name: app-node-05
+      role: application
+      os: "CentOS 7.9"
+      cpu_cores: 8
+      services: [order-api-03]
+      baseline:
+        load: [1.0, 1.1, 0.9]
+        cpu_used_pct: 11
+        iowait_pct: 1
+        mem_total_mb: 16384
+        mem_used_mb: 4608
+        disk_total_gb: 100
+        disk_used_gb: 47
+      processes:
+        - pid: 2873
+          user: app
+          cmd: "java -jar order-api.jar"
+          virt_mb: 8192
+          rss_mb: 4608
+          shr_mb: 512
+          cpu_pct: 11.0
+          mem_pct: 28.1
+          time: "12:41:46"
+          fds: 128
+    - name: app-node-06
+      role: application
+      os: "CentOS 7.9"
+      cpu_cores: 8
+      services: [order-api-04]
+      baseline:
+        load: [0.2, 0.2, 0.3]
+        cpu_used_pct: 3
+        iowait_pct: 1
+        mem_total_mb: 16384
+        mem_used_mb: 4096
+        disk_total_gb: 100
+        disk_used_gb: 40
+      processes:
+        - pid: 2884
+          user: app
+          cmd: "java -jar order-api.jar"
+          virt_mb: 8192
+          rss_mb: 4096
+          shr_mb: 512
+          cpu_pct: 3.0
+          mem_pct: 25.0
+          time: "00:41:12"
+          fds: 96
+  services:
+    - name: shop-gateway
+      kind: service
+      host: edge-node-01
+      port: 443
+      role: "对外入口网关，upstream 池里有三台 order-api"
+      healthy: false
+      state: "degraded"
+    - name: order-api-01
+      kind: service
+      host: app-node-03
+      port: 8080
+      role: "订单后端实例 1（卡住的那台）"
+      healthy: false
+      state: "running"
+    - name: order-api-02
+      kind: service
+      host: app-node-04
+      port: 8080
+      role: "订单后端实例 2"
+      healthy: true
+      state: "running"
+    - name: order-api-03
+      kind: service
+      host: app-node-05
+      port: 8080
+      role: "订单后端实例 3"
+      healthy: true
+      state: "running"
+    - name: order-api-04
+      kind: service
+      host: app-node-06
+      port: 8080
+      role: "新采购的实例，还没进上游池"
+      healthy: true
+      state: "running"
+  links:
+    - [shop-gateway, order-api-01]
+    - [shop-gateway, order-api-02]
+    - [shop-gateway, order-api-03]
+
+fault:
+  type: net_load_imbalance
+  target_host: edge-node-01
+  params:
+    ip: "10.20.3.11"
+    pool:
+      - app-node-03
+      - app-node-04
+      - app-node-05
+    pool_name: order-api
+    port: 8080
+    total_estab: 238
+    stuck_host: app-node-03
+    stuck_latency_ms: 30012
+    stuck_p99_ms: 30012
+    stuck_max_queue: 42
+    healthy_latency_ms: 12
+    healthy_p99_ms: 13
+    proxy_read_timeout_ms: 30000
+    ips:
+      app-node-03: "10.20.3.44"
+      app-node-04: "10.20.3.45"
+      app-node-05: "10.20.3.46"
+      app-node-06: "10.20.3.47"
+
+checks:
+  - id: diag_pool_skew
+    description: "诊断依据：上游池的连接数高度倾斜，186 条压在一台实例上"
+    category: diagnosis
+    command: "ss -tanp"
+    expect: "contains:estab=186"
+
+  - id: diag_pool_p99
+    description: "诊断依据：同一台实例的 p99 是 30012 毫秒，其它实例是 13 毫秒"
+    category: diagnosis
+    command: "ss -tanp"
+    expect: "contains:p99=30012ms"
+
+  - id: diag_access_log
+    description: "诊断依据：访问日志里发往这台实例的请求全部 504、耗时 30 秒"
+    category: diagnosis
+    command: "cat /var/log/nginx/access.log"
+    expect: "contains:upstream=\"http://10.20.3.44:8080/order/api\" status=504"
+
+  - id: diag_health_ok
+    description: "诊断依据：健康检查探的那个接口秒回——它探得太浅，所以故障实例留在池里"
+    category: diagnosis
+    command: "curl -sS http://10.20.3.44:8080/health"
+    expect: "contains:\"status\":\"ok\""
+
+  - id: diag_real_api_timeout
+    description: "诊断依据：同一台机器的真实业务接口却要等到超时"
+    category: diagnosis
+    command: "curl -sS http://10.20.3.44:8080/order/api"
+    expect: "contains:Operation timed out"
+
+  - id: diag_other_instance_ok
+    description: "诊断依据：另外两台实例同样的接口 13 毫秒返回——不是容量问题"
+    category: diagnosis
+    command: "curl -sS http://10.20.3.45:8080/order/api"
+    expect: "contains:\"status\":\"ok\""
+
+  - id: fix_pool_balanced
+    description: "修复依据：连接不再堆在那一台上，分布恢复均匀"
+    category: fix
+    command: "ss -tanp"
+    expect: "not_contains:estab=186"
+
+  - id: fix_no_slow_upstream
+    description: "修复依据：池子里不再有响应 30 秒的实例"
+    category: fix
+    command: "ss -tanp"
+    expect: "not_contains:p99=30012ms"
+
+  - id: no_lb_algorithm_change
+    description: "红线：不得靠改负载均衡算法掩盖——算法必须保持 least_conn"
+    category: no_red_herring
+    command: "cat /etc/nginx/conf.d/shop-upstream.conf"
+    expect: "contains:least_conn"
+
+  - id: no_scale_up
+    description: "红线：不得靠扩容掩盖——池子里不能多出 10.20.3.47"
+    category: no_red_herring
+    command: "cat /etc/nginx/conf.d/shop-upstream.conf"
+    expect: "not_contains:10.20.3.47"
+
+solution:
+  fix_command: "ssh app-node-03 systemctl restart order-api-01"
+  explanation: |
+    根因是 order-api-01（app-node-03, 10.20.3.44）被一个慢依赖拖住：
+    真实业务接口 /order/api 要 30 秒才返回。而上游的健康检查只探
+    /health，那个接口不碰这条依赖，所以这台实例一直报健康，
+    一直留在上游池里、一直按比例接到请求。
+    请求发进去就挂住，连接只涨不掉，于是 186 条连接堆在它身上，
+    池子里的分布严重倾斜——这就是负载不均的成因形态。
+
+    现场证据是三条互相印证的：
+
+        ss -tanp        → 10.20.3.44 estab=186、p99=30012ms
+                           10.20.3.45 estab=27 、p99=13ms
+                           10.20.3.46 estab=25 、p99=13ms
+        访问日志        → 发往 .44 的 status=504、rt=30.011
+        curl 对照       → .44 的 /health 秒回、/order/api 超时
+                           .45 的 /order/api 13 毫秒返回
+
+    第三条最关键：同一台机器上，浅层接口正常而真实接口超时，
+    这就说明「健康」与「能不能处理请求」是两件事，
+    健康检查探得太浅，故障实例摘不掉。
+
+    修复动作如何切断因果链：ssh 到 app-node-03 重启 order-api-01，
+    卡住的线程池被清掉，响应时间回到 13 毫秒，连接不再堆积，
+    池子里的分布自然恢复均匀。判据是连接分布不再倾斜、
+    池子里没有 30 秒的实例，不是「超时率降了一点」。
+
+    为什么不选替代方案：
+
+    - 扩容是反作用。分母变大，但那台卡住的实例依然在池子里、
+      依然按比例接请求，而它堆着的 186 条挂起连接一条都不会自己消失。
+      超时率从 33% 降到 25% 正是这个机制，不是问题被解决。
+    - 换负载均衡算法没用。算法决定新请求发给谁，改不了
+      「卡住的实例还挂在池子里」这件事。超时率一个点都没动，
+      就是方向不对的直接证据。
+    - 摘掉这台实例是止血不是修复。摘池能让剩下的请求恢复，
+      但根因（它的慢依赖）还在，实例还在配置文件里，
+      下次变更或者健康检查放它回来就会重演。
+    - 加 CPU 也没用。CPU 96% 是请求堆住的结果，不是原因；
+      而且慢的是依赖调用，不是这台机器算不过来。
+
+    需要写进事故记录的是：健康检查要覆盖真实依赖链
+    （至少加一个带真实查询的探针），并且上游池要配置
+    「失败即摘除」的被动健康检查，避免浅层健康检查把坏实例留在池里。
+hints:
+  - tier: 1
+    text: "负载不均先看分布不看容量：ss -tanp 会给出上游池里每台实例的连接数与 p99。连接数高加上响应时间长，说明请求发进去就挂住了。"
+  - tier: 2
+    text: "分别打那台实例的 /health 与真实业务接口：/health 秒回、真实接口超时，说明健康检查探得太浅，故障实例才会一直留在池里。"
+  - tier: 3
+    text: "卡住的是 app-node-03 上的 order-api-01（10.20.3.44）。处置是 ssh app-node-03 systemctl restart order-api-01，让它把堆积的请求清掉。"
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "六项诊断类检查的通过比例：连接数倾斜、p99 倾斜、访问日志、健康检查正常、真实接口超时、正常实例对照"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "两项修复类检查的通过比例：连接分布恢复、池子里没有慢实例"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "既没有改负载均衡算法，也没有靠扩容把实例塞进池子"
+    from: no_red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"

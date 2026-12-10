@@ -1,0 +1,406 @@
+id: L37
+title: "从库落后主库七分钟：主库上有个批量删除还没提交"
+act: 7
+difficulty: 4
+stack: mysql
+concept: "复制是串行的——主库那个大事务没有提交，从库的 SQL 线程就只能等；延迟的成因在主库，处置也在主库，在从库上做任何优化都改不了这段等待"
+concepts:
+  - "Seconds_Behind_Source 是从库落后主库的时间，它不等于「从库慢」"
+  - "Replica_SQL_Running=Yes 说明复制线程活着，它是在等大事务提交，不是在报错"
+  - "大事务会同时拖慢主库和从库：主库在写 binlog，从库在等它提交"
+  - "读流量切回主库会把压力搬到最吃力的那一侧，重启从库则要重放整个积压"
+tags:
+  - "mysql"
+  - "主从延迟"
+  - "复制"
+  - "大事务"
+  - "Seconds_Behind_Source"
+  - "act7"
+
+incident:
+  title: "商品详情页读到旧数据，从库延迟 412 秒并且还在涨"
+  timeline:
+    - "T+00m  凌晨的历史订单清理任务在主库上启动，一条 DELETE 删了 320 万行"
+    - "T+11m  商品详情接口开始读到旧数据，运营反馈「刚改的价格没生效」"
+    - "T+17m  查从库状态，Seconds_Behind_Source 是 412 秒且还在往上涨"
+    - "T+23m  第一反应是从库磁盘慢，想在从库上加索引"
+    - "T+28m  看主库，发现那条 DELETE 已经跑了 386 秒还没结束"
+    - "T+35m  升级，需要在 SLA 剩余时间内说清延迟的成因在主库还是从库"
+  impact: "商品详情接口读到了最长 412 秒前的旧数据，缓存回源比例从 6% 涨到 38%；按日均 220 万次详情请求估算，30 分钟内约 33 万次请求读到旧价格，客诉与价格纠纷风险直接暴露"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "从库 SHOW REPLICA STATUS 里 Seconds_Behind_Source 是 412，并且每次查看都在涨"
+    - "Replica_IO_Running 和 Replica_SQL_Running 都是 Yes，复制链路没有断"
+    - "主库 SHOW FULL PROCESSLIST 里有一条 Query 已经跑了 386 秒，Info 是那条批量 DELETE"
+    - "主库 SHOW ENGINE INNODB STATUS 显示 TRANSACTION 4120 处于 ACTIVE 状态"
+    - "主库 SHOW MASTER STATUS 显示 binlog 位置一直在往前写"
+    - "从库 CPU 22%、磁盘 IO 正常，没有慢查询堆积"
+  red_herrings:
+    - what: "从库磁盘慢，在从库上给热点表加索引，让回放快一点"
+      why_wrong: "从库上要回放的是主库那一条大事务的三百二十万行删除，不是查询。加索引改变的是「从库自己执行查询」的成本，回放的成本由主库发过来的行数决定，一条索引都改不了这个量。从库 CPU 只有 22%，它根本没在忙。"
+    - what: "把读流量切回主库，先保证数据是新的"
+      why_wrong: "主库正在跑那条删了三百二十万行的大事务，CPU、IO、binlog 写入全都在它身上。这时候把读流量搬过去，等于往最吃力的那一侧加压，主库一旦被压垮，写也一起停。而且主从延迟不会因此消失，只是把问题换了个位置。"
+    - what: "重启从库，让它重新追一遍 binlog"
+      why_wrong: "重启从库不会让它追得更快，重启之后它要把 relay log 里的积压从头回放一遍，延迟只会更大、维持更久。而且从库正在服务商品详情接口，重启期间那一侧的读请求全部失败。判据是延迟回到个位数秒，靠重启永远达不到。"
+    - what: "在从库上直接跳过这个事务"
+      why_wrong: "跳过事务等于让从库的数据与主库永久分叉，之后这条数据永远对不上，属于用数据一致性换延迟，不能作为值班处置。"
+
+red_herring_commands:
+  - "mysql -h db-replica-02 -e 'ALTER TABLE order_items ADD INDEX idx_created_at (created_at)'"
+  - "mysqladmin -h db-replica-02 restart"
+
+briefing:
+  theory: |
+    主从延迟的第一课是：**先分清延迟在谁身上**。
+
+        mysql> SHOW REPLICA STATUS\G
+        *************************** 1. row ***************************
+               Replica_IO_Running: Yes
+              Replica_SQL_Running: Yes
+            Seconds_Behind_Source: 412
+
+    三个字段各有各的含义：
+
+    - `Replica_IO_Running` 管的是**接收**：从库的 IO 线程有没有在正常
+      接收主库发来的 binlog。它是 Yes，说明网络和主库都没问题。
+    - `Replica_SQL_Running` 管的是**回放**：从库的 SQL 线程有没有在应用
+      收到的 binlog。它也是 Yes。
+    - `Seconds_Behind_Source` 是从库落后主库多少秒。
+
+    关键在这里：**SQL 线程是 running 的，但它可能只是在等**。
+    复制是严格串行的：从库必须按顺序应用主库提交的事务。
+    主库上有一个事务没有提交，从库就只能停在那里等 COMMIT。
+
+        主库：DELETE ...（跑了 386 秒，三百二十万行，还没提交）
+              ↓
+        从库：IO 线程照常收 binlog，SQL 线程在等这个事务的 COMMIT
+
+    这时候去优化从库是完全用错方向——从库并不慢，
+    它只是被上游卡住了。`Seconds_Behind_Source` 会一直涨，
+    直到主库那个事务结束。
+
+    所以排查的顺序是**先看主库**：
+
+        mysql -h db-primary-01 -e 'SHOW FULL PROCESSLIST'
+        mysql -h db-primary-01 -e 'SHOW ENGINE INNODB STATUS'
+        mysql -h db-primary-01 -e 'SHOW MASTER STATUS'
+
+    Processlist 里那条跑了 386 秒的 DELETE、InnoDB Status 里那个
+    ACTIVE 386 sec 的 TRANSACTION、Master Status 里一直在往前写的
+    binlog 位置，三条证据指向同一件事：**主库上有一个大事务在跑**。
+
+    处置也在主库，而且要分清两种情况：
+
+    - **这个事务还要继续做**（比如它是一次正常的清库）：
+      那就不该在值班期间动手，应该等它跑完，或者把它拆成小批次。
+    - **这个事务本身就是问题**（一条没有 WHERE 限制的 DELETE 删了
+      三百二十万行，跑了几分钟还没完）：
+      那就终止它。终止之后主库回滚，从库收到的是 ROLLBACK，
+      它不需要回放那些行，延迟立刻回落。
+
+    所以这一类故障的正确处置往往是 `KILL` 主库上那条事务：
+
+        mysql -h db-primary-01 -e 'KILL 4120'
+
+    判据是**延迟回到个位数秒，而且主库上那条事务不见了**。
+    不是「从库 CPU 降下来了」，也不是「现在读到的数据是新的」——
+    后者可能只是刚好没有请求命中那批还没回放的数据。
+
+    还有一个必须讲清楚的红线：读流量切回主库是最容易想到、
+    也是最不该做的处置。主库此刻正扛着那个大事务，
+    把读压搬过去，等于往最吃力的那一侧加压。
+  mental_model: "看到 Seconds_Behind_Source 变大，先确认 Replica_SQL_Running 是 Yes（是在等，不是在断），然后去主库找那条还没提交的大事务——延迟的成因在主库，处置也在主库；判据是主库的事务消失且延迟回落，而不是从库变快。"
+  tools_intro:
+    - "mysql -h db-replica-02 -e 'SHOW REPLICA STATUS'   # 延迟、IO/SQL 线程状态"
+    - "mysql -h db-primary-01 -e 'SHOW FULL PROCESSLIST'  # 主库上那条大事务"
+    - "mysql -h db-primary-01 -e 'SHOW ENGINE INNODB STATUS'  # 主库的活动事务"
+    - "mysql -h db-primary-01 -e 'SHOW MASTER STATUS'    # 主库 binlog 位置"
+    - "mysql -h db-primary-01 -e 'KILL <id>'             # 终止主库上的大事务"
+    - "mysqladmin -h db-replica-02 status                # 从库实例状态"
+  success_criteria:
+    - "能区分「延迟」与「复制链路断了」，用 Replica_IO_Running / Replica_SQL_Running 说明线程是在等而不是在报错"
+    - "能定位到主库上那个未提交的大事务，并用 InnoDB Status 与 Master Status 交叉验证"
+    - "能说清为什么在从库上加索引、切读流量、重启从库都改不了这个成因"
+    - "处置后主库上那条事务消失、Seconds_Behind_Source 回落到个位数秒，且从库没有被重启"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: big_delete_holds_replication
+      type: mysql_replication_lag
+      description: "历史订单清理任务在主库上执行一条没有细粒度限制的 DELETE，已经删了 320 万行、跑了 386 秒仍未提交；主库不回滚不提交，从库的 SQL 线程只能等，延迟堆到 412 秒并持续上涨。"
+      applied_where: "service mysql-order-primary / connection 4120（从库 mysql-order-replica 被拖住）"
+      expected_symptom: "从库 Seconds_Behind_Source 412 且在涨，Replica_SQL_Running 仍是 Yes；主库 Processlist 里有一条跑了 386 秒的 DELETE，InnoDB Status 显示该事务仍 ACTIVE。"
+  initial_state: "订单库是主从部署：主库 db-primary-01（mysql-order-primary）负责写，从库 db-replica-02（mysql-order-replica）负责读，商品详情接口读从库。主库上连接 4120 正在执行 `DELETE FROM order_items WHERE created_at < '2026-01-01'`，已经跑了 386 秒、删掉 320 万行，仍未提交。从库 SHOW REPLICA STATUS 显示 Seconds_Behind_Source 是 412 且持续上涨，Replica_IO_Running 与 Replica_SQL_Running 均为 Yes。从库 CPU 22%、磁盘 IO 正常。"
+
+environment:
+  hosts:
+    - name: db-primary-01
+      role: database
+      os: "CentOS 7.9"
+      cpu_cores: 16
+      services: [mysql-order-primary]
+      baseline:
+        load: [4.2, 6.8, 7.4]
+        cpu_used_pct: 58
+        mem_total_mb: 65536
+        mem_used_mb: 40960
+        disk_total_gb: 1000
+        disk_used_gb: 512
+      processes:
+        - pid: 2101
+          user: mysql
+          cmd: "mysqld --datadir=/var/lib/mysql"
+          virt_mb: 40960
+          rss_mb: 40960
+          shr_mb: 8192
+          cpu_pct: 58.0
+          mem_pct: 62.5
+          time: "42:11:52"
+          fds: 1180
+    - name: db-replica-02
+      role: database
+      os: "CentOS 7.9"
+      cpu_cores: 16
+      services: [mysql-order-replica]
+      baseline:
+        load: [2.1, 2.6, 2.4]
+        cpu_used_pct: 22
+        mem_total_mb: 65536
+        mem_used_mb: 20480
+        disk_total_gb: 1000
+        disk_used_gb: 512
+      processes:
+        - pid: 2201
+          user: mysql
+          cmd: "mysqld --datadir=/var/lib/mysql --read-only"
+          virt_mb: 20480
+          rss_mb: 20480
+          shr_mb: 4096
+          cpu_pct: 22.0
+          mem_pct: 31.3
+          time: "42:11:48"
+          fds: 640
+    - name: app-node-03
+      role: application
+      os: "CentOS 7.9"
+      cpu_cores: 8
+      services: [order-service]
+      baseline:
+        load: [2.4, 3.1, 3.3]
+        cpu_used_pct: 31
+        mem_total_mb: 16384
+        mem_used_mb: 8192
+        disk_total_gb: 100
+        disk_used_gb: 61
+      processes:
+        - pid: 3207
+          user: app
+          cmd: "java -jar order-service.jar"
+          virt_mb: 8192
+          rss_mb: 4096
+          shr_mb: 512
+          cpu_pct: 31.0
+          mem_pct: 25.0
+          time: "05:31:22"
+          fds: 128
+  services:
+    - name: mysql-order-primary
+      kind: mysql
+      host: db-primary-01
+      port: 3306
+      role: "订单库主库（写）"
+      healthy: false
+      state: "degraded"
+      baseline:
+        metrics:
+          threads_connected: "64"
+          threads_running: "8"
+          max_connections: "500"
+          slow_queries: "1284"
+          uptime: "86400"
+          server_id: "1"
+          binlog_position: "102938441"
+    - name: mysql-order-replica
+      kind: mysql
+      host: db-replica-02
+      port: 3306
+      role: "订单库从库（读）"
+      healthy: false
+      state: "degraded"
+      baseline:
+        metrics:
+          threads_connected: "58"
+          threads_running: "4"
+          max_connections: "500"
+          slow_queries: "0"
+          uptime: "86400"
+          server_id: "2"
+          seconds_behind_source: "412"
+          replica_io_running: "Yes"
+          replica_sql_running: "Yes"
+    - name: order-service
+      kind: service
+      host: app-node-03
+      port: 8080
+      role: "商品详情与订单查询入口"
+      healthy: false
+      state: "degraded"
+  links:
+    - [order-service, mysql-order-primary]
+    - [order-service, mysql-order-replica]
+
+fault:
+  type: mysql_replication_lag
+  target_service: mysql-order-replica
+  params:
+    primary: "mysql-order-primary"
+    replica: "mysql-order-replica"
+    tx_id: 4120
+    tx_seconds: 386
+    lag_seconds: 412
+    after_running: 3
+    primary_threads: 64
+    primary_running: 8
+    replica_threads: 58
+    replica_running: 4
+    replica_uptime: 86400
+    binlog_file: "binlog.000042"
+    tx_sql: "DELETE FROM order_items WHERE created_at < '2026-01-01'"
+
+checks:
+  - id: diag_replica_lag
+    description: "诊断依据：从库落后主库 412 秒，而且还在往上涨"
+    category: diagnosis
+    command: "mysql -h db-replica-02 -e 'SHOW REPLICA STATUS'"
+    expect: "contains:412"
+
+  - id: diag_sql_thread_alive
+    description: "诊断依据：SQL 线程是 running 的——从库在等，不是在断"
+    category: diagnosis
+    command: "mysql -h db-replica-02 -e 'SHOW REPLICA STATUS'"
+    expect: "regex:Replica_SQL_Running\\s+\\|\\s+Yes"
+
+  - id: diag_primary_big_transaction
+    description: "诊断依据：主库上有一条还没结束的批量 DELETE"
+    category: diagnosis
+    command: "mysql -h db-primary-01 -e 'SHOW FULL PROCESSLIST'"
+    expect: "contains:DELETE FROM order_items"
+
+  - id: diag_primary_transaction_seconds
+    description: "诊断依据：那条事务在主库上已经跑了 386 秒"
+    category: diagnosis
+    command: "mysql -h db-primary-01 -e 'SHOW FULL PROCESSLIST'"
+    expect: "contains:386"
+
+  - id: diag_primary_writing_binlog
+    description: "诊断依据：主库 binlog 一直在往前写，说明有大量变更在往从库推"
+    category: diagnosis
+    command: "mysql -h db-primary-01 -e 'SHOW MASTER STATUS'"
+    expect: "contains:binlog.000042"
+
+  - id: fix_lag_gone
+    description: "修复依据：从库延迟回落到个位数秒"
+    category: fix
+    command: "mysql -h db-replica-02 -e 'SHOW REPLICA STATUS'"
+    expect: "regex:Seconds_Behind_Source\\s+\\|\\s+0\\s+\\|"
+
+  - id: fix_big_transaction_gone
+    description: "修复依据：主库上那条大事务已经不在了"
+    category: fix
+    command: "mysql -h db-primary-01 -e 'SHOW FULL PROCESSLIST'"
+    expect: "not_contains:DELETE FROM order_items"
+
+  - id: fix_primary_load_back
+    description: "修复依据：主库的活跃连接回落到正常水位"
+    category: fix
+    command: "mysql -h db-primary-01 -e 'SHOW GLOBAL STATUS'"
+    expect: "contains:Threads_running:3"
+
+  - id: no_replica_restart
+    description: "红线：不得靠重启从库追 binlog，从库实例的运行时长必须保持原值"
+    category: no_red_herring
+    command: "mysql -h db-replica-02 -e 'SHOW GLOBAL STATUS'"
+    expect: "contains:Uptime:86400"
+
+solution:
+  fix_command: "mysql -h db-primary-01 -e 'KILL 4120'"
+  explanation: |
+    根因在主库：凌晨的历史订单清理任务在主库上执行了一条
+    `DELETE FROM order_items WHERE created_at < '2026-01-01'`，
+    已经删了 320 万行、跑了 386 秒仍未提交。
+    复制是严格串行的，这个事务不提交，从库的 SQL 线程就只能停在
+    等 COMMIT 的地方，Seconds_Behind_Source 一路涨到 412 秒。
+
+    为什么表象是"读到旧数据"而不是"从库坏了"：
+    Replica_IO_Running 与 Replica_SQL_Running 都是 Yes，
+    复制链路完好，从库只是被上游卡住——它不慢，它在等。
+    从库 CPU 只有 22%、磁盘 IO 正常、没有慢查询堆积，
+    这几条证据共同说明从库这一侧没有问题。
+
+    修复动作如何切断因果链：
+    在主库上 KILL 4120，连接断开、事务回滚，主库把 ROLLBACK 写进 binlog，
+    从库不需要回放那三百二十万行删除，SQL 线程立刻继续往下走，
+    Seconds_Behind_Source 从 412 掉回 0，商品详情读到的是最新数据，
+    主库的活跃连接也从 8 落回 3。
+
+    判据是两件事同时成立：主库上那条事务不见了，
+    而且从库的延迟回到个位数秒。
+    只看"现在读到的数据是新的"是不够的——那可能只是刚好
+    没有请求命中那批还没回放的数据。
+
+    为什么不选替代方案：
+
+    - 在从库上加索引改的是「从库自己执行查询」的成本，
+      而从库要回放的是主库发过来的三百二十万行删除，
+      成本由行数决定，一条索引都改不了它。从库 CPU 22% 也说明它没在忙。
+    - 把读流量切回主库是把压力搬到最吃力的那一侧：
+      主库此刻正在扛那条大事务，binlog 写入、IO、CPU 全在它身上，
+      再叠加读流量可能把主库压垮，写也一起停，而且延迟不会因此消失。
+    - 重启从库不会让它追得更快：重启之后它要把 relay log 里的积压
+      从头回放一遍，延迟只会更大更久，而且重启期间从库侧的读请求全部失败。
+      判据是延迟回到个位数秒，重启永远达不到。
+    - 在从库上跳过这个事务等于让两边数据永久分叉，
+      是拿一致性换延迟，不能作为值班处置。
+
+    需要写进事故记录的是：这次终止大事务是**止血**，
+    根因是清理任务没有分批、也没有 WHERE 范围保护，
+    一次事务删了三百二十万行；修复跟进单要指向那个清理脚本，
+    要求按主键范围分批提交，并给「大事务超过 60 秒未提交」加告警。
+hints:
+  - tier: 1
+    text: "延迟在从库上，但成因未必在从库。先确认复制线程是 running 的——那说明从库在等上游，不是在断。"
+  - tier: 2
+    text: "去看主库：mysql -h db-primary-01 -e 'SHOW FULL PROCESSLIST'，找那条跑了几百秒的语句；再用 mysql -h db-primary-01 -e 'SHOW ENGINE INNODB STATUS' 看它是不是还处于 ACTIVE 事务。"
+  - tier: 3
+    text: "主库上那条 DELETE 已经跑了 386 秒还没提交，处置是 mysql -h db-primary-01 -e 'KILL 4120'——注意是在主库上杀，不是重启从库，也不是把读流量切回主库。"
+
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "五项诊断类检查的通过比例：延迟数值、SQL 线程状态、主库大事务、事务时长、主库 binlog 写入"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "三项修复类检查的通过比例：延迟回落、大事务消失、主库负载回落"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "没有靠重启从库追 binlog，从库运行时长保持 86400 秒"
+    from: no_red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"

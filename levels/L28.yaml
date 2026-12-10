@@ -21,6 +21,7 @@ red_herring_commands:
   - "systemctl restart nginx"
   - "systemctl restart nscd"
   - "echo '10.20.3.44 shop.internal' >> /etc/hosts"
+  - "sed -i 's/upstream-host = shop.internal/upstream-host = shop2.internal/' /etc/shop-gateway/client.conf"
 
 incident:
   title: "支付回调接口整体变慢，耗时从 15 毫秒涨到 1 秒以上"
@@ -35,7 +36,7 @@ incident:
   sla_deadline_minutes: 30
   symptoms:
     - "dig shop.internal 的 ANSWER 段是正确答案 10.20.3.44，但 Query time 是 1003 毫秒"
-    - "dig @10.96.0.11 shop.internal 只要 3 毫秒，说明 DNS 服务本身是快的"
+    - "dig @10.96.0.11 shop.internal 只花 3 毫秒，说明 DNS 服务本身是快的"
     - "dig @10.96.0.10 shop.internal 报 connection timed out，这台 nameserver 根本不通"
     - "/etc/resolv.conf 里排第一的 nameserver 正是 10.96.0.10"
     - "curl 打到域名上的耗时是 1.004 秒，接口返回的内容本身没有变慢"
@@ -47,8 +48,10 @@ incident:
       why_wrong: "nscd 缓存的是**结果**，不是**查询延迟**。这次每次解析拿到的结果都是对的（10.20.3.44），慢在查询发出去到收到回应这一段。清缓存不会让 10.96.0.10 变得可达，解析器下一次还是要先等它超时。"
     - what: "在 hosts 里把域名钉死，绕过 DNS"
       why_wrong: "hosts 只对**本机**生效。edge-node-01 上钉死 shop.internal 之后，这台机器上的接口确实快了，但其它节点照旧解析，也照旧慢；而且 hosts 记录会随容器重建丢失，等于把一个全局故障换成了一个「重建即复发」的隐患。掩盖不是修复。"
+    - what: "换一个域名访问，绕开解析慢的那个名字"
+      why_wrong: "换域名只是把慢的那一次解析换成另一次解析——只要新域名的解析路径上还有那台不通的 nameserver，慢就还在。而且换域名意味着所有调用方、配置中心、证书的 SAN 全要跟着改，代价远大于摘掉一个死地址。"
     - what: "DNS 服务整体变慢了，去扩容 DNS"
-      why_wrong: "dig @10.96.0.11 只要 3 毫秒。同一套 DNS 集群里的另一台是快的，说明服务本身没有变慢；慢的是本机 resolv.conf 里排第一的那台地址根本不通，解析器每次都要等它超时才去问下一台。"
+      why_wrong: "dig @10.96.0.11 只花 3 毫秒。同一套 DNS 集群里的另一台是快的，说明服务本身没有变慢；慢的是本机 resolv.conf 里排第一的那台地址根本不通，解析器每次都要等它超时才去问下一台。"
 
 briefing:
   theory: |
@@ -158,7 +161,7 @@ lab:
       type: net_dns_slow
       description: "resolv.conf 里排第一的 nameserver 10.96.0.10 所在的云上 DNS 实例被回收了，地址还在但已经不通；解析器每次都要先等它超时 1 秒，才去问 10.96.0.11。"
       applied_where: "host edge-node-01 / /etc/resolv.conf"
-      expected_symptom: "dig 的 ANSWER 正确但 Query time 1003 毫秒；dig @10.96.0.11 只要 3 毫秒；dig @10.96.0.10 报 connection timed out；接口耗时 1.004 秒。"
+      expected_symptom: "dig 的 ANSWER 正确但 Query time 1003 毫秒；dig @10.96.0.11 只花 3 毫秒；dig @10.96.0.10 报 connection timed out；接口耗时 1.004 秒。"
   initial_state: "edge-node-01（10.20.3.11）上跑着 nginx 与 shop-gateway 服务，它要通过域名 shop.internal 访问支付服务。zone 的 TTL 是 30 秒，客户端几乎每 30 秒重新解析一次，因此慢是持续发生的。/etc/resolv.conf 里列了三台 nameserver，排在第一的 10.96.0.10 已经不通（云上的 DNS 实例上周被回收了，地址没回收），后面两台正常。应用本身 CPU 只有 5%，接口返回内容与耗时以外的一切都正常。"
 
 environment:
@@ -242,7 +245,7 @@ checks:
     expect: "contains:10.20.3.44"
 
   - id: diag_other_ns_fast
-    description: "诊断依据：直接问另一台 nameserver 只要 3 毫秒，DNS 服务本身不慢"
+    description: "诊断依据：直接问另一台 nameserver 只花 3 毫秒，DNS 服务本身不慢"
     category: diagnosis
     command: "dig @10.96.0.11 shop.internal"
     expect: "contains:Query time: 3 msec"
@@ -289,6 +292,12 @@ checks:
     command: "systemctl status nginx"
     expect: "contains:Main PID: 3312"
 
+  - id: no_upstream_switch
+    description: "红线：不得靠换域名绕过——上游地址必须保持 shop.internal"
+    category: no_red_herring
+    command: "cat /etc/shop-gateway/client.conf"
+    expect: "contains:upstream-host = shop.internal"
+
 solution:
   fix_command: "sed -i '/10.96.0.10/d' /etc/resolv.conf"
   explanation: |
@@ -323,7 +332,7 @@ solution:
       慢在查询往返上，清缓存不会让 10.96.0.10 变得可达。
     - 写 hosts 记录是掩盖。hosts 只对本机生效，别的节点照旧解析、
       照旧慢；而且容器重建就没了，故障会原样复发。
-    - 扩容 DNS 解决不了。10.96.0.11 只要 3 毫秒，说明集群里的 DNS
+    - 扩容 DNS 解决不了。10.96.0.11 只花 3 毫秒，说明集群里的 DNS
       并不慢，扩容既慢又不对症。
 
     需要写进事故记录的是：DNS 实例被回收后地址没有回收，

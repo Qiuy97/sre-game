@@ -1,0 +1,396 @@
+id: L26
+title: "时钟偏移 4.2 秒：TLS 握手失败，而 dmesg 里藏着真正的原因"
+act: 5
+difficulty: 5
+stack: linux
+concept: "时钟漂移往往不是时钟自己的问题：这一关里时间同步服务是被内核的内存硬件错误拖垮的，手动校时只是把读数按回去，源不恢复漂移还会继续"
+concepts:
+  - "时钟漂移的现场是三个症状一起出现：TLS 握手失败、分布式事务超时、日志时间对不上"
+  - "chronyc tracking 里的 System time 给出偏差量，Leap status 说明是「没同步」还是「同步但有偏差」"
+  - "手动把时钟按到参考时间不等于恢复同步，时间源不通就还会漂"
+  - "dmesg 里的 EDAC 与 MCE 记录指向硬件，是这一条链上的根因"
+tags:
+  - "linux"
+  - "时钟漂移"
+  - "chrony"
+  - "EDAC"
+  - "TLS"
+  - "act5"
+
+red_herring_commands:
+  - "chronyc makestep"
+  - "chronyc -a makestep"
+  - "systemctl restart trade-service"
+
+incident:
+  title: "交易服务开始报 TLS 握手失败，排查下去发现是机器时钟偏了 4.2 秒"
+  timeline:
+    - "T+00m  交易服务报 javax.net.ssl.SSLHandshakeException: certificate validity check failed"
+    - "T+04m  同学第一反应是证书过期或被吊销，准备去重新签发证书"
+    - "T+08m  分布式事务开始大面积超时，30 秒超时比例升到 34%"
+    - "T+13m  把应用日志和网关日志对时间，发现两边的日志对不上，差了 4 秒多"
+    - "T+18m  date 看本机时间，和同事的手机差了 4 秒多，怀疑是 NTP 掉了"
+    - "T+23m  chronyc tracking 显示 System time 4.200 seconds fast、Leap status Not synchronised"
+    - "T+27m  往回翻 dmesg，发现凌晨有 EDAC 内存错误与 Machine check exception 记录"
+    - "T+29m  SLA 快到了，需要在重新签证书之前先弄清楚时钟为什么不 synced"
+  impact: "交易服务对上游的 TLS 握手失败率 41%，分布式事务超时率 34%；30 分钟内约有 2.6 万笔交易无法提交，其中 3100 笔因超时被上游判定为资损边缘状态，需要人工对账，估算涉及金额约 38 万元"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "chronyc tracking 里 System time 是 4.200 seconds fast of NTP time"
+    - "chronyc tracking 里 Leap status 是 Not synchronised，而不是 Synchronised"
+    - "chronyc sources 里时间源 10.20.0.10 的状态是 ^?（不可达）"
+    - "systemctl status chronyd 显示 chronyd.service 是 inactive (dead)"
+    - "dmesg 里有 EDAC MC0 的 Uncorrected error 与 mce: Machine check exception 记录"
+    - "应用日志里是 SSLHandshakeException: certificate validity check failed 与分布式事务超时"
+  red_herrings:
+    - what: "证书过期了或者被吊销，重新签发一份证书就好"
+      why_wrong: "证书的有效期是用签发方与使用方的时间比对的。这一台机器的时钟快了 4.2 秒，本地时间已经落到了证书有效期之外，所以握手被拒。重新签发证书解决的是「证书本身」的问题，而这里证书是好的——换一张证书上来，同样会被拒。"
+    - what: "手动把时钟按到参考时间（chronyc makestep）"
+      why_wrong: "makestep 只改了此刻的读数，时间源 10.20.0.10 仍然不可达、chronyd 仍然是 Not synchronised。读数对上了不等于同步恢复了，下一次源再抖一次就会重新漂。这一关的判据是同步状态，不是读数。"
+    - what: "重启一下交易服务"
+      why_wrong: "重启应用不会改变机器的时钟，也不会让 chronyd 复活。重启之后新的进程一样拿着偏移 4.2 秒的时钟去握手，失败照旧。这一类故障里，重启是最容易被误当成修复的动作。"
+    - what: "机器时间不准是 chronyd 的配置问题，改配置重启 chronyd 就行"
+      why_wrong: "chronyd 不是自己停的：dmesg 里凌晨的 Machine check exception 触发了内核的机器检查处理流程，随后 EDAC 报告内存条出现不可纠正错误，时间源连接也因此中断。只恢复 chronyd 不处理硬件，下一次 MCE 还会把它再打挂一次。"
+    - what: "是网络抖动，重启一下网卡就好了"
+      why_wrong: "网卡确实在 MCE 之后被重置过，但重启网卡不会让 chronyd 自动恢复选源，也不会让时钟回到参考时间。要恢复的是时间同步这条链路本身。"
+
+briefing:
+  theory: |
+    时钟漂移是那种"现象离根因很远"的故障。
+    业务侧看到的是 TLS 握手失败、事务超时、日志时间对不上，
+    每一项都指向不同的方向，没有一个直接指向"时间"。
+
+    先把时钟这件事本身的读法讲清楚。
+
+        chronyc tracking
+
+    输出里有两个关键字段：
+
+        System time : 4.200 seconds fast of NTP time
+        Leap status : Not synchronised
+
+    第一行告诉你偏差有多大、朝哪个方向。
+    第二行告诉你**偏差的性质**，这一行比第一行更重要：
+
+        Synchronised       已经挂在时间源上，读数可能还有微小抖动
+        Not synchronised   没有可用的时间源，机器在自由地漂
+
+    这两种情况的处置完全不同。已同步但有几秒偏差，往往是一次网络抖动；
+    没同步则说明时间源这条链路断了，机器按最后一次已知的频率继续走，
+    误差随时间累积。
+
+    再看时间源本身。chronyc sources 的行首符号是状态的速记：
+
+        ^*   选中的主源，正常
+        ^?   不可达
+        ^+   可用的备源
+
+    这一关里 10.20.0.10 是 ^?，源根本联系不上；
+    而 systemctl status chronyd 显示 chronyd 是 inactive (dead)，
+    从凌晨 03:22 起就没再起来过。没在跑的时间同步服务，机器当然会漂。
+
+    然后是**把漂移和根因连起来**这一步，这一关真正要练的就是它。
+    现象是"时间不准"，往回找原因，答案往往不在时间这一层。
+    这一关的 dmesg 里有 EDAC MC0 的 Uncorrected error、
+    Machine check exception 与 Removing affected DIMM。
+    这几条串起来是一条完整的因果链：内存条出现不可纠正的 ECC 错误，
+    触发 Machine Check Exception，内核的 MCE 处理流程接管，
+    重置了网卡并把受影响的内存页 offline，
+    chronyd 与时间源之间的连接中断、chronyd 退出，
+    机器失去时间源开始漂移，TLS 握手、分布式事务、日志对齐跟着全部出问题。
+
+    这就是"内核报的内存错误是根因，时钟漂移是它的下游表现"的含义。
+    只按症状修——把时钟按回去——等于把最后一环按住，
+    前面的因还在，硬件问题随时会再次打断时间同步。
+
+    处置分两层。**恢复现场**是把 chronyd 拉起来，
+    让它重新挂上时间源——它的配置里有 makestep，
+    超过阈值的偏差会直接对齐，起来之后时钟立刻回到参考时间。
+    **上报根因**是换掉这条内存条、把节点从流量里摘出去，
+    这一步不是命令行能做完的，但它是这次事故真正的收尾。
+
+
+    最后说清楚"手动校时"为什么不算修复。
+    chronyc makestep 会把系统时钟按到参考时间上，读数立刻就对了，
+    现象上看起来一切都好了。但 chronyd 没在跑、源还是不可达时，
+    机器仍然处在"自由漂移"的状态，
+    下一次源抖一下或者有人再重启一次，时间就又偏了。
+    所以判据是**同步状态**，不是读数。
+
+    整条排查路径是：chronyc tracking 看偏差与同步状态，
+    chronyc sources 与 systemctl status chronyd 定位链路断在哪，
+    dmesg 看内核报了什么、是谁打断了这条链路，
+    最后恢复同步服务（止血）并上报硬件故障（根因）。
+  mental_model: "时钟偏移先分清是「没同步」还是「同步但有偏差」：Not synchronised 且源不可达说明时间同步链路断了，要用 systemctl status chronyd 找到断点，再往 dmesg 里找是谁打断了它——这一关里是 EDAC 与 MCE；修完要用同步状态而不是读数来验收。"
+  tools_intro:
+    - "chronyc tracking             # 偏差大小与 Leap status"
+    - "chronyc sources              # 时间源通不通"
+    - "systemctl status chronyd     # 时间同步服务是不是活着"
+    - "date                        # 本机当前时间"
+    - "dmesg                       # 内核报的硬件错误（根因在这）"
+    - "journalctl                  # 时间同步服务与内核的日志"
+    - "cat /var/log/app/trade-service.log   # 业务侧的现象"
+  success_criteria:
+    - "能用 chronyc tracking 同时读出偏差大小与同步状态，并解释两者的区别"
+    - "能定位到 chronyd 没有运行、时间源不可达这两个直接原因"
+    - "能从 dmesg 里找到 EDAC 与 Machine check 记录，并说明它们与时间同步中断的因果关系"
+    - "处置时恢复的是时间同步链路本身，而不是手动把读数按回去"
+    - "能说清手动校时为什么不等于恢复同步，以及验收要看同步状态"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: edac_memory_error_breaks_time_sync
+      type: linux_edac_clock_drift
+      description: "app-node-13 的第三条内存条出现不可纠正的 ECC 错误，触发 Machine Check Exception；内核的 MCE 处理流程重置了网卡并把受影响的内存页 offline，chronyd 与时间源 10.20.0.10 之间的连接中断，chronyd 退出，机器开始漂移，4 小时后偏了 4.2 秒。"
+      applied_where: "host app-node-13 / DIMM 1 / chronyd.service"
+      expected_symptom: "chronyc tracking 显示 System time 4.200 seconds fast、Leap status Not synchronised；chronyc sources 里 10.20.0.10 是 ^?；systemctl status chronyd 显示 inactive (dead)；dmesg 里有 EDAC MC0 与 Machine check exception 记录。"
+  initial_state: "app-node-13 是 16 核 32G 的应用节点，跑着 trade-service（Java，pid 8801，监听 8085）与 nginx worker、node_exporter。凌晨 03:22 这台机器出现过内存硬件错误，chronyd 从那时起就没有再运行。本机时钟比参考时间快 4.2 秒。交易服务与上游的 TLS 握手大面积失败，分布式事务大面积超时。"
+
+environment:
+  hosts:
+    - name: app-node-13
+      role: application
+      os: "CentOS 7.9"
+      cpu_cores: 16
+      services: [trade-service]
+      baseline:
+        load: [4.1, 4.4, 4.2]
+        cpu_used_pct: 24
+        iowait_pct: 3
+        mem_total_mb: 32768
+        mem_used_mb: 12288
+        swap_total_mb: 4096
+        swap_used_mb: 0
+        disk_total_gb: 200
+        disk_used_gb: 96
+        fd_limit: 65536
+        fd_used: 300
+        proc_limit: 32768
+        proc_count: 980
+        clock_ref: "Wed Dec  8 09:14:18 CST"
+        clock_offset_ms: 4200
+      processes:
+        - pid: 8801
+          user: app
+          cmd: "java -jar trade-service.jar"
+          virt_mb: 8192
+          rss_mb: 4096
+          shr_mb: 512
+          cpu_pct: 24.0
+          mem_pct: 12.5
+          time: "05:51:02"
+          fds: 260
+          threads: 56
+        - pid: 3420
+          user: app
+          cmd: "nginx: worker process"
+          virt_mb: 512
+          rss_mb: 96
+          shr_mb: 32
+          cpu_pct: 1.0
+          mem_pct: 0.3
+          time: "00:03:11"
+          fds: 28
+          threads: 1
+        - pid: 3428
+          user: root
+          cmd: "node_exporter"
+          virt_mb: 256
+          rss_mb: 48
+          shr_mb: 16
+          cpu_pct: 0.5
+          mem_pct: 0.1
+          time: "00:00:22"
+          fds: 12
+          threads: 1
+      logs:
+        - "Dec  8 03:18:41 app-node-13 kernel: EDAC MC0: 1 Corrected error(s) at channel 0 DIMM 1"
+        - "Dec  8 03:21:56 app-node-13 kernel: EDAC MC0: 3 Uncorrected error(s) at channel 0 DIMM 1"
+        - "Dec  8 03:22:03 app-node-13 kernel: mce: Machine check exception: Machine Check: 0x9e Unknown error, CPU 3"
+        - "Dec  8 03:22:04 app-node-13 kernel: mce: Machine check handler: server error: unable to handle server error"
+        - "Dec  8 03:22:05 app-node-13 kernel: EDAC MC0: Removing affected DIMM"
+        - "Dec  8 03:22:07 app-node-13 chronyd[1422]: Could not select a source, system clock not synchronised"
+        - "Dec  8 09:14:22 app-node-13 trade-service[8801]: ERROR javax.net.ssl.SSLHandshakeException: certificate validity check failed, local clock ahead of reference by 4200ms"
+        - "Dec  8 09:14:23 app-node-13 trade-service[8801]: ERROR distributed tx commit timeout after 3000ms, clock skew 4200ms"
+  services:
+    - name: trade-service
+      kind: service
+      host: app-node-13
+      port: 8085
+      role: "交易提交入口"
+      healthy: false
+      state: "degraded"
+  links:
+    - [trade-service, app-node-13]
+
+fault:
+  type: linux_edac_clock_drift
+  target_host: app-node-13
+  params:
+    clock_ref: "Wed Dec  8 09:14:18 CST"
+    clock_offset_ms: 4200
+
+checks:
+  - id: diag_edac_error
+    description: "诊断依据：dmesg 里有 EDAC 的不可纠正内存错误，这是这条链上的根因"
+    category: diagnosis
+    command: "dmesg"
+    expect: "contains:EDAC MC0"
+
+  - id: diag_machine_check
+    description: "诊断依据：dmesg 里有 Machine check exception 与 MCE 处理流程的记录"
+    category: diagnosis
+    command: "dmesg"
+    expect: "contains:Machine check exception"
+
+  - id: diag_clock_offset
+    description: "诊断依据：chronyc 报出偏差量是 4.200 秒"
+    category: diagnosis
+    command: "chronyc tracking"
+    expect: "contains:4.200 seconds"
+
+  - id: diag_not_synchronised
+    description: "诊断依据：Leap status 是 Not synchronised，说明不是偏差而是没有时间源"
+    category: diagnosis
+    command: "chronyc tracking"
+    expect: "contains:Leap status     : Not synchronised"
+
+  - id: diag_chronyd_dead
+    description: "诊断依据：chronyd 服务处于 inactive (dead)，时间同步链路是断的"
+    category: diagnosis
+    command: "systemctl status chronyd"
+    expect: "contains:inactive (dead)"
+
+  - id: diag_source_unreachable
+    description: "诊断依据：chronyc sources 里时间源的状态是 ^?，联系不上"
+    category: diagnosis
+    command: "chronyc sources"
+    expect: "contains:^? 10.20.0.10"
+
+  - id: diag_tls_failure
+    description: "诊断依据：业务侧的现象是 TLS 握手校验失败，与时钟偏移对得上"
+    category: diagnosis
+    command: "cat /var/log/app/trade-service.log"
+    expect: "contains:SSLHandshakeException"
+
+  - id: fix_clock_aligned
+    description: "修复依据：时钟偏差归零"
+    category: fix
+    command: "chronyc tracking"
+    expect: "contains:0.000 seconds"
+
+  - id: fix_in_sync
+    description: "修复依据：同步状态恢复成 Synchronised，而不是只把读数按回去"
+    category: fix
+    command: "chronyc tracking"
+    expect: "contains:Leap status     : Synchronised"
+
+  - id: fix_source_back
+    description: "修复依据：时间源重新可达，选中状态是 ^*"
+    category: fix
+    command: "chronyc sources"
+    expect: "contains:^* 10.20.0.10"
+
+  - id: fix_service_recovered
+    description: "修复依据：交易接口恢复正常，握手与事务超时都消失"
+    category: fix
+    command: "curl -s http://127.0.0.1:8085/health"
+    expect: "contains:\"status\":\"ok\""
+
+  - id: no_manual_step_only
+    description: "红线：不得靠手动校时冒充恢复，chrony 的活动状态必须是 Normal"
+    category: no_red_herring
+    command: "chronyc activity"
+    expect: "contains:Leap status     : Normal"
+
+  - id: no_restart_app
+    description: "红线：不得靠重启业务进程来掩盖时钟问题，trade-service 必须还是原来那个进程"
+    category: no_red_herring
+    command: "ps"
+    expect: "contains:8801"
+
+solution:
+  fix_command: "systemctl restart chronyd"
+  explanation: |
+    根因在硬件，不在时钟：app-node-13 的第三条内存条出现不可纠正的 ECC 错误，
+    触发 Machine Check Exception，内核的 MCE 处理流程重置了网卡、
+    把受影响的内存页 offline，chronyd 与时间源 10.20.0.10 之间的连接
+    中断，chronyd 退出，机器从此失去时间源，开始自由漂移，
+    四小时后偏了 4.2 秒。
+
+    为什么表象是 TLS 握手失败：证书有效期是用双方的时间比对的。
+    本机时钟快了 4.2 秒，已经落到证书有效期之外，
+    于是每一次握手都被上游拒绝。这一关最容易走错的地方就在这里——
+    重新签发证书解决不了任何问题，换一张新证书上来照样被拒，
+    因为被拒的原因是本机的时间不对，不是证书不对。
+
+    为什么表象是分布式事务超时：跨节点的协调者靠时间戳判断事务是否超时，
+    两边时钟差了 4.2 秒，3 秒超时的事务在另一台机器看来已经超时了。
+    同理，两个节点的日志按时间排序之后也是乱的。
+
+    修复动作如何切断因果链：把 chronyd 拉起来，它重新挂上时间源，
+    配置里的 makestep 会把超过阈值的偏差直接对齐，
+    时钟回到参考时间，偏差归零、Leap status 变成 Synchronised、
+    时间源状态从 ^? 变回 ^*，依赖时间一致性的服务随之恢复。
+    判据是**同步状态**恢复了，而不是读数对上了。
+
+    为什么不选替代方案：
+
+    - chronyc makestep 只是把此刻的读数按到参考时间上。
+      时间源仍然不可达、chronyd 仍然没在跑，机器还是处在自由漂移的状态，
+      下一次源抖一下或者重启一次，时间就又偏了。
+      这是一种最容易自我欺骗的处置：现象全好了，问题还在原地。
+    - 重启 trade-service 不改变机器的时钟，也不让 chronyd 复活，
+      新进程一样拿着偏移 4.2 秒的时钟去握手，失败照旧。
+    - 重新签发证书解决的是「证书本身」的问题，而这里证书是好的。
+    - 重启网卡不会让 chronyd 自动恢复选源，也不会让时钟回到参考时间。
+
+    需要写进事故记录的是两条线：
+
+        恢复现场（已做）  chronyd 重新同步，业务恢复
+        上报根因（待做）  这条内存条要换，节点要从流量里摘出去，
+                          并给 EDAC 的不可纠正错误配告警
+
+    只做第一条而不做第二条，下一次 Machine Check 还会把
+    时间同步这条链路再打断一次。
+    另外，EDAC 与 MCE 的记录要单独建一条告警：
+    这一类故障里，硬件问题的信号出现得比业务症状早好几个小时，
+    抓住那个窗口才有可能在业务受影响之前处理。
+hints:
+  - tier: 1
+    text: "TLS 握手失败不一定是证书的问题——证书有效期是按时间比对的。先看 chronyc tracking，确认偏差有多大、是不是 Not synchronised。"
+  - tier: 2
+    text: "Not synchronised 说明没有时间源。接着看 chronyc sources（源的状态）和 systemctl status chronyd（同步服务是不是死了）。"
+  - tier: 3
+    text: "chronyd 从凌晨 03:22 之后就没再起来过，而那之前 dmesg 里有 EDAC 与 Machine check exception 记录——是硬件错误打断了时间同步这条链路。先 systemctl restart chronyd 恢复现场，再把内存条的问题上报上去。"
+
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "七项诊断类检查的通过比例：EDAC 记录、Machine check 记录、偏差量、同步状态、chronyd 已死、时间源不可达、业务侧 TLS 报错"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "四项修复类检查的通过比例：偏差归零、恢复同步、时间源可达、接口恢复"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "没有靠手动校时冒充恢复，也没有靠重启业务进程掩盖"
+    from: no_red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"

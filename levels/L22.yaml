@@ -159,7 +159,7 @@ environment:
         disk_total_gb: 200
         disk_used_gb: 197
         fd_limit: 65536
-        fd_used: 940
+        fd_used: 247
         proc_limit: 32768
         proc_count: 640
       processes:

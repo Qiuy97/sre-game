@@ -52,18 +52,15 @@ incident:
 briefing:
   theory: |
     这一关要建立的是「解析失败」的分型能力。DNS 的失败不是一种，
-    至少要分清三类，它们的排查方向完全不同：
+    至少要分清三类：
 
         NOERROR + 有答案   → 解析成功。看 Query time 判断快慢。
         NXDOMAIN           → 这个域名不存在。查名字拼写、查 zone 里有没有这条记录。
         SERVFAIL           → 服务器**没法**给出权威答案。
                             多数情况下是它后面的 zone 数据出了问题。
 
-    SERVFAIL 这个码有个特点：它是「我承认自己答不了」，
-    不是「这个域名不存在」。所以看到 SERVFAIL，
-    思路应该是「去问这个 zone 的数据在哪」，而不是「去改客户端」。
-
-    排查分三步。
+    SERVFAIL 的语义是「我承认自己答不了」，不是「这个域名不存在」，
+    所以思路应该是「去问这个 zone 的数据在哪」，而不是「去改客户端」。
 
     第一步，**确认本机这一层**：
 
@@ -75,9 +72,9 @@ briefing:
         ;; AUTHORITY SECTION:
         internal.ecommerce-prod.   900  IN  SOA  ns1.internal.ecommerce-prod. ...
 
-    注意 ANSWER 是 0，AUTHORITY 段里是 zone 的 SOA。
-    SOA 出现了，说明服务器知道这个 zone 存在，
-    只是拿不出里面的记录——这是「数据有问题」的典型形态。
+    注意 ANSWER 是 0，而 AUTHORITY 段里是 zone 的 SOA：
+    服务器知道这个 zone 存在，只是拿不出里面的记录，
+    这是「数据有问题」的典型形态。
 
     第二步，**绕过本机解析器，直接问权威服务器**：
 
@@ -85,19 +82,11 @@ briefing:
 
         ;; ->>HEADER<<- opcode: QUERY, status: SERVFAIL, id: 41822
 
-    这一步是关键的分水岭：
-
-        权威也 SERVFAIL → 问题在 zone 数据（或者权威自己坏了）
-        权威正常       → 问题在中间的递归解析器上
-
-    第三步，**再问一台别的递归解析器**做交叉验证：
-
-        dig @10.96.0.11 shop.internal
-
-    如果 10.96.0.10、10.96.0.11、10.96.0.53 三台的结果一致，
-    结论就很硬了：不是某一台解析器的锅，它们共同依赖的东西坏了。
-
-    找到共同的坏东西，要看解析器自己的日志：
+    这一步是关键的分水岭：权威也 SERVFAIL，问题就在 zone 数据；
+    权威正常，问题才在中间的递归解析器上。第三步再换一台
+    递归解析器问一次（dig @10.96.0.11 shop.internal）做交叉验证：
+    三台结果一致，就说明不是某一台解析器的锅，
+    它们共同依赖的东西坏了。找到那个坏东西，要看解析器自己的日志：
 
         cat /var/log/coredns/error.log
 
@@ -114,7 +103,7 @@ briefing:
         ; truncated by cleanup-job at 2026-12-10 02:03:11
 
     真相大白：凌晨两点零三分有一个清理任务（cleanup-job）把 zone 文件
-    的记录截掉了，只剩下两行注释。一个 zone 至少要有 SOA 与 NS 记录，
+    的记录截掉了，只剩两行注释。zone 至少要有 SOA 与 NS 记录，
     没有 SOA，CoreDNS 就会拒绝为整个 zone 应答——于是所有解析都 SERVFAIL。
 
     处置是把备份放回去：
@@ -123,20 +112,14 @@ briefing:
            /var/lib/coredns/zones/internal.ecommerce-prod.zone
 
     CoreDNS 的 file 插件会定期比对 zone 文件的 SOA serial，
-    文件恢复之后的下一个比对周期（默认 60 秒）就会自动生效，
+    文件恢复之后的下一个比对周期（默认 60 秒）自动生效，
     所以恢复文件这一条就够了，不需要重启进程。
 
-    这一关的三个坑：
-
-    第一，**别用 hosts 挡**。hosts 只对本机、只对写的那几条生效，
-    而这次坏掉的是整个 zone 的 37 条记录。
-
-    第二，**别用重启代替定位**。重启读到的还是同一份空文件，
-    而且重启会打断所有正在进行的解析。
-
-    第三，**别把 SERVFAIL 当成 NXDOMAIN**。写成 hosts 记录去"解决"
-    NXDOMAIN 类的单域名问题是常见做法，但 SERVFAIL 是整个 zone 的问题，
-    这么做只会让一台机器看起来好了，故障还在原地。
+    这一关的三个坑：**别用 hosts 挡**（只对本机、只对写的那几条生效，
+    而这次坏掉的是整个 zone 的 37 条记录）；**别用重启代替定位**
+    （重启读到的还是同一份空文件）；**别把 SERVFAIL 当成 NXDOMAIN**
+    （用 hosts 记录解决单域名问题是常见做法，但 SERVFAIL 是整个 zone
+    的问题，这么做只会让一台机器看起来好了，故障还在原地）。
   mental_model: "解析失败先看 status：SERVFAIL 是「服务器答不了」，不是「域名不存在」。直接问权威服务器——权威也 SERVFAIL 就是 zone 数据坏了，再问一台别的解析器交叉验证；最后去 zone 文件与解析器日志里找被谁动了。"
   tools_intro:
     - "dig shop.internal                 # 看 status：NOERROR / NXDOMAIN / SERVFAIL"

@@ -149,19 +149,27 @@ def _assign_partitions(group: Dict[str, Any]) -> None:
 
 
 def _members(group: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """从分区分配反推成员表。"""
+    """消费组成员表。
+
+    成员按实例数列全——包括一个分区都没领到的实例，
+    真实 Kafka 的 --members 就是这样：#PARTITIONS 那一列会显示 0。
+    少了这些空实例，"多起了一个实例"这件事就看不出来了。
+    """
+    instances = max(int(group.get("instances") or 1), 1)
+    name = str(group.get("group") or "consumer")
     members: Dict[str, Dict[str, Any]] = {}
+    for i in range(instances):
+        cid = "%s-%d-%s" % (name, i + 1, _SUFFIXES[i % len(_SUFFIXES)])
+        members[cid] = {
+            "consumer": cid,
+            "host": "/10.20.3.%d" % (11 + i),
+            "client": "%s-%d" % (name, i + 1),
+            "partitions": [],
+        }
     for part in _partitions(group):
         cid = str(part.get("consumer") or "")
-        if not cid or cid == "-":
-            continue
-        item = members.setdefault(cid, {
-            "consumer": cid,
-            "host": part.get("host") or "/10.20.3.11",
-            "client": part.get("client") or cid,
-            "partitions": [],
-        })
-        item["partitions"].append(part.get("partition"))
+        if cid in members:
+            members[cid]["partitions"].append(part.get("partition"))
     return [members[k] for k in sorted(members)]
 
 
@@ -190,6 +198,62 @@ def _worst_lag(group: Dict[str, Any]) -> int:
     for part in _partitions(group):
         worst = max(worst, int(part.get("lag") or 0))
     return worst
+
+
+def _apply_progress(group: Dict[str, Any]) -> None:
+    """消费者追不追得上，取决于并行度够不够。
+
+    实例数少于分区数时，Kafka 只能让一个实例串行扛多个分区，
+    并行度不够就追不上——这是"消费者活着但一直落后"的物理原因。
+    """
+    parts = _partitions(group)
+    if int(group.get("instances") or 1) < len(parts):
+        return
+    if group.get("storm"):
+        return
+    if group.get("catch_up_blocked"):
+        return
+    _drain(group, int(group.get("drain_lag") or 240))
+
+
+def _consumer_config(svc: Dict[str, Any]) -> str:
+    """消费端的应用配置文件内容。"""
+    files = _detail(svc).get("files") or {}
+    for path, text in files.items():
+        if path.startswith("/opt/app/") and "consumer" in path:
+            return text
+    return ""
+
+
+def _apply_consumer_effects(world: Dict[str, Any], svc: Dict[str, Any],
+                            group: Dict[str, Any]) -> None:
+    """重启消费进程之后，重新按配置推演它对下游的影响。
+
+    - 写库改成幂等：下游的重复行被合并掉
+    - 连接池调小：数据库的连接数回落，写库速率回到库能吃下的水位
+    """
+    content = _consumer_config(svc)
+    if re.search(r"^\s*write-mode:\s*upsert\s*$", content, re.M):
+        mysql = _mysql_service(world)
+        if mysql:
+            mysql.setdefault("detail", {})["select_result"] = "Empty set (0.00 sec)"
+    m = re.search(r"^\s*maximum-pool-size:\s*(\d+)\s*$", content, re.M)
+    if m and group.get("write_rate"):
+        pool = int(m.group(1))
+        instances = int(group.get("instances") or 1)
+        group["db_pool_size"] = pool
+        group["write_rate"] = pool * 16 * instances
+        mysql = _mysql_service(world)
+        if mysql:
+            mm = mysql.setdefault("metrics", {})
+            max_conn = int(mm.get("max_connections") or 150)
+            other = int(group.get("db_other_connections") or 0)
+            total = pool * instances
+            mm["threads_connected"] = str(min(total + other, max_conn - 2))
+            mm["threads_running"] = str(max(min(total, max_conn) // 5, 1))
+            mm["max_used_connections"] = str(min(total + other, max_conn - 2))
+            mm["active_transactions"] = str(max(min(total, max_conn) // 3, 1))
+    _apply_progress(group)
 
 
 def _producer(svc: Dict[str, Any]) -> Dict[str, Any]:
@@ -316,7 +380,7 @@ class KafkaSystem:
                 part.get("end", 0), part.get("lag", 0),
                 part.get("consumer", "-"), part.get("host", "-"),
                 part.get("client", "-")))
-        return "\n".join(lines)
+        return "\n".join(lines) + "\n"
 
     def _groups_state(self, group: Dict[str, Any]) -> str:
         state = str(group.get("state") or "Stable")
@@ -329,7 +393,7 @@ class KafkaSystem:
             lines.append("%s %s %s %s" % (group.get("group", ""),
                                           group.get("topic", ""),
                                           part.get("partition", 0), part_state))
-        return "\n".join(lines)
+        return "\n".join(lines) + "\n"
 
     def _groups_members(self, group: Dict[str, Any]) -> str:
         lines = ["CONSUMER-ID HOST CLIENT-ID #PARTITIONS"]
@@ -337,7 +401,7 @@ class KafkaSystem:
             lines.append("%s %s %s %s" % (member["consumer"], member["host"],
                                           member["client"],
                                           len(member["partitions"])))
-        return "\n".join(lines)
+        return "\n".join(lines) + "\n"
 
     def _groups_list(self, svc: Dict[str, Any]) -> str:
         lines = ["GROUP TOPIC PARTITION LAG"]
@@ -347,7 +411,7 @@ class KafkaSystem:
                                               group.get("topic", ""),
                                               part.get("partition", 0),
                                               part.get("lag", 0)))
-        return "\n".join(lines)
+        return "\n".join(lines) + "\n"
 
     def _delete_group(self, svc: Dict[str, Any], group_name: Optional[str],
                       world: Dict[str, Any]) -> str:
@@ -428,7 +492,7 @@ class KafkaSystem:
                          % (topic.get("name"), part.get("partition"),
                             part.get("leader", "1"), part.get("replicas", "1"),
                             part.get("isr", "1")))
-        return "\n".join(lines), "", 0
+        return "\n".join(lines) + "\n", "", 0
 
     def _topics_alter(self, argv: List[str], svc: Dict[str, Any],
                       topic_name: Optional[str],
@@ -546,7 +610,7 @@ class KafkaSystem:
                 group["storm"] = False
                 group["state"] = "Stable"
                 group["rebalance_count"] = 0
-                _drain(group, int(group.get("drain_lag") or 240))
+                _apply_progress(group)
             _save(world)
             return ("Dynamic config for group %s is: %s\n"
                     % (group.get("group"), add), "", 0)
@@ -633,7 +697,10 @@ class KafkaSystem:
                     if n > int(group.get("instances") or 1):
                         group["instances"] = n
                         _assign_partitions(group)
-                        _drain(group, int(group.get("drain_lag") or 240))
+                        _apply_progress(group)
+                        changed = True
+                    elif action == "restart":
+                        _apply_consumer_effects(world, svc, group)
                         changed = True
                 elif action == "stop":
                     if n < int(group.get("instances") or 1):
@@ -666,6 +733,93 @@ def _first_path(argv: List[str]) -> Optional[str]:
         if "/" in arg:
             return arg
     return None
+
+
+def _producer_yml(acks: str = "1", key: str = "constant") -> str:
+    """生产端的应用配置文件。"""
+    return ("spring:\n"
+            "  kafka:\n"
+            "    producer:\n"
+            "      bootstrap-servers: kafka-1:9092\n"
+            "      acks: %s\n"
+            "      retries: 0\n"
+            "      batch-size: 65536\n"
+            "      linger-ms: 5\n"
+            "  app:\n"
+            "    message-key: %s\n" % (acks, key))
+
+
+def _consumer_yml(write_mode: str = "insert", commit_mode: str = "after",
+                  pool_size: int = 200, max_poll_records: int = 5000) -> str:
+    """消费端的应用配置文件。"""
+    return ("spring:\n"
+            "  kafka:\n"
+            "    consumer:\n"
+            "      group-id: order-processor\n"
+            "      enable-auto-commit: false\n"
+            "      max-poll-records: %d\n"
+            "  datasource:\n"
+            "    hikari:\n"
+            "      maximum-pool-size: %d\n"
+            "  app:\n"
+            "    write-mode: %s\n"
+            "    commit-mode: %s\n"
+            % (max_poll_records, pool_size, write_mode, commit_mode))
+
+
+def _lag_alert_yml(group_name: str) -> str:
+    """消费组滞后的 Prometheus 告警规则。
+
+    调高这个阈值是这一关最常见的错误处置：告警不响了，
+    但消费者照样被踢出组。模拟器把规则文件也纳入 Kafka 领域，
+    因为它监控的就是消费组滞后。
+    """
+    return ("groups:\n"
+            "  - name: kafka-consumer-lag\n"
+            "    rules:\n"
+            "      - alert: KafkaConsumerLagHigh\n"
+            "        expr: sum by (group) (kafka_consumergroup_lag{group=\"%s\"}) > 50000\n"
+            "        for: 10m\n"
+            "        labels:\n"
+            "          severity: warning\n"
+            "        annotations:\n"
+            "          summary: \"Kafka 消费组 %s 积压超过 50000 条\"\n"
+            % (group_name, group_name))
+
+
+def _duplicate_table(rows: Any) -> str:
+    """下游库里按订单号分组出来的重复行。"""
+    if not rows:
+        return "Empty set (0.00 sec)"
+    header = ("order_no", "kafka_offset", "cnt")
+    widths = (18, 12, 3)
+
+    def row_text(cells: Any) -> str:
+        return "| " + " | ".join(str(c).ljust(w)
+                                 for c, w in zip(cells, widths)) + " |"
+
+    sep = "+" + "+".join("-" * (w + 2) for w in widths) + "+"
+    lines = [sep, row_text(header), sep]
+    for row in rows:
+        lines.append(row_text(row))
+    lines.append(sep)
+    lines.append("%d rows in set (0.00 sec)" % len(rows))
+    return "\n".join(lines)
+
+
+def _insert_processlist(count: int) -> List[Dict[str, Any]]:
+    """数据库进程列表：全是消费端灌进来的 INSERT。"""
+    rows: List[Dict[str, Any]] = []
+    for i in range(min(count, 40)):
+        rows.append({
+            "id": 300 + i,
+            "command": "Query",
+            "time": 0,
+            "state": "Sending data",
+            "info": "INSERT INTO orders (order_no, amount, created_at) "
+                    "VALUES ('B20261110000921', 199.00, now())",
+        })
+    return rows
 
 
 def _text_pipeline(argv: List[str], path: str, content: str,
@@ -772,14 +926,14 @@ def _broker_log(svc: Dict[str, Any]) -> List[str]:
                          "WARN [GroupCoordinator] Member %s-1-%s was removed from "
                          "the group because its heartbeat expired"
                          % (name, _SUFFIXES[0]))
-        for part in _served(group):
+        for part in _served(group)[:2]:
             current = int(part.get("current") or 0)
             topic = str(group.get("topic") or "")
             if group.get("storm"):
                 # 消费者被踢出组之后，提交的 offset 反复回退
                 trail = [current + 640, current]
             else:
-                trail = [max(current - 240, 0), max(current - 120, 0), current]
+                trail = [max(current - 120, 0), current]
             for offset in trail:
                 lines.append("Dec 10 03:12:45 kafka-node-01 kafka-server[1234]: "
                              "INFO [Consumer client id=%s] Commit offsets "
@@ -805,6 +959,11 @@ def _consumer_log(svc: Dict[str, Any]) -> List[str]:
         lines.append("Dec 10 03:10:01 app-node-03 %s-consumer[5501]: INFO  "
                      "[ConsumerCoordinator] Assigned partitions [%s] to member %s"
                      % (name, parts, member["consumer"]))
+    processing = int(group.get("processing_ms") or 0)
+    if processing >= 1000:
+        lines.append("Dec 10 03:12:24 app-node-03 %s-consumer[5501]: WARN  "
+                     "[Consumer] single message took %d ms to process "
+                     "(downstream rpc)" % (name, processing))
     for part in _served(group):
         lines.append("Dec 10 03:12:41 app-node-03 %s-consumer[5501]: INFO  "
                      "[Consumer] Commit succeeded {%s-%s=%s}"
@@ -821,14 +980,15 @@ def _consumer_log(svc: Dict[str, Any]) -> List[str]:
                      % (name, "%s-1-%s" % (name, _SUFFIXES[0])))
         lines.append("Dec 10 03:12:26 app-node-03 %s-consumer[5501]: INFO  "
                      "[ConsumerCoordinator] Revoking previously assigned partitions "
-                     "{%s-0}" % group.get("topic"))
+                     "{%s-0}" % (name, group.get("topic")))
     if group.get("crashed"):
         lines.append("Dec 10 03:12:41 app-node-03 %s-consumer[5501]: ERROR "
                      "[Consumer] Interrupted while writing batch: "
                      "java.lang.OutOfMemoryError: Java heap space" % name)
         lines.append("Dec 10 03:12:42 app-node-03 %s-consumer[5502]: INFO  "
                      "[Consumer] Starting consumer, group=%s, resuming from "
-                     "committed offset %s" % (name, group.get("crash_offset", 0)))
+                     "committed offset %s"
+                     % (name, name, group.get("crash_offset", 0)))
     if group.get("write_rate"):
         lines.append("Dec 10 03:12:45 app-node-03 %s-consumer[5501]: WARN  "
                      "[DbWriter] write rate %s rows/s, db pool size %s, "
@@ -852,21 +1012,24 @@ def _producer_log(svc: Dict[str, Any]) -> List[str]:
     topic = str(producer.get("topic") or "order-events")
     key = str(producer.get("key") or "CONSTANT")
     distribution = producer.get("distribution") or {}
+    first = "0"
+    if distribution:
+        first = sorted(distribution, key=lambda x: int(x))[0]
+    lines.append("Dec 10 03:12:40 kafka-node-01 %s[7710]: INFO  [Producer] "
+                 "Sending to %s-%s key=%s partition=%s"
+                 % (producer.get("client_id", "order-producer"), topic, first,
+                    key, first))
     if distribution:
         total = sum(int(v) for v in distribution.values())
         if len(distribution) == 1:
-            text = "%s=%s" % (list(distribution.keys())[0],
-                              list(distribution.values())[0])
+            only = list(distribution.keys())[0]
+            text = "%s-%s=%s" % (topic, only, distribution[only])
         else:
-            text = ", ".join("%s=%s" % (k, distribution[k])
+            text = ", ".join("%s-%s=%s" % (topic, k, distribution[k])
                              for k in sorted(distribution, key=lambda x: int(x)))
         lines.append("Dec 10 03:12:40 kafka-node-01 %s[7710]: INFO  [Producer] "
                      "Produced %s msgs in the last 60s, partition distribution: %s"
                      % (producer.get("client_id", "order-producer"), total, text))
-    else:
-        lines.append("Dec 10 03:12:40 kafka-node-01 %s[7710]: INFO  [Producer] "
-                     "Sending to %s key=%s partition=0"
-                     % (producer.get("client_id", "order-producer"), topic, key))
     if producer.get("acked_offset"):
         lines.append("Dec 10 03:12:01 kafka-node-01 %s[7710]: INFO  [Producer] "
                      "Batch sent to %s-0, last offset %s, acked by broker 1"
@@ -1034,6 +1197,9 @@ def _inject_rebalance_storm(fault: Dict[str, Any], world: Dict[str, Any]) -> Non
         ],
     }]
     _assign_partitions(detail["consumer_groups"][0])
+    detail["files"] = {
+        "/etc/prometheus/rules/kafka_consumer_lag.yml": _lag_alert_yml(group_name),
+    }
     metrics["topic"] = topic_name
     metrics["group"] = group_name
 
@@ -1427,11 +1593,13 @@ def _inject_message_loss(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     partitions = int(params.get("partitions") or 3)
     instances = int(params.get("instances") or 2)
     end = int(params.get("log_end_offset") or 1020000)
+    other_end = int(params.get("other_log_end_offset") or end)
     acked = int(params.get("acked_offset") or 1021240)
     down = str(params.get("down_broker") or "1")
     replicas = int(params.get("replicas") or 3)
     broker_ids = [str(b) for b in (params.get("brokers") or ["1", "2", "3", "4"])]
-    alive = [b for b in broker_ids if b != down]
+    replica_ids = broker_ids[:replicas]
+    isr_ids = [b for b in replica_ids if b != down] or replica_ids
     detail["brokers"] = [
         {"id": b, "state": "alive" if b != down else "down"} for b in broker_ids]
     detail["topics"] = [{
@@ -1440,9 +1608,9 @@ def _inject_message_loss(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
         "replicas": replicas,
         "partition_detail": [
             {"partition": i,
-             "leader": alive[i % len(alive)],
-             "replicas": ",".join(broker_ids[:replicas]),
-             "isr": ",".join(alive[:replicas])}
+             "leader": isr_ids[i % len(isr_ids)],
+             "replicas": ",".join(replica_ids),
+             "isr": ",".join(isr_ids)}
             for i in range(partitions)
         ],
         "config": {
@@ -1466,8 +1634,8 @@ def _inject_message_loss(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
         "partitions": [
             {
                 "partition": i,
-                "current": end if i else int(params.get("committed_offset") or end),
-                "end": end,
+                "current": (end if i else int(params.get("committed_offset") or end)),
+                "end": (other_end if i else end),
                 "lag": 0,
                 "consumer": "-",
                 "host": "-",

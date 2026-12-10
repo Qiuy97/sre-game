@@ -647,7 +647,7 @@ def build_steps(level: Level) -> List[Dict[str, Any]]:
                                        _level_deployment_name(level)
                                        or _level_service_name(level),
                                        profile,
-                                       _repair_extra_fields(level)),
+                                       _repair_extra_fields(level, fix_cmd, profile)),
             "focus": FIX_FOCUS,
             "hint": hint_texts[1] if len(hint_texts) > 1 else "",
         })
@@ -826,19 +826,71 @@ def _is_mutating(command: str) -> bool:
     ))
 
 
-def _repair_extra_fields(level: Level) -> Dict[str, Any]:
+def _repair_extra_fields(level: Level, correct: str = "",
+                         profile: Optional[Dict[str, Any]] = None
+                         ) -> Dict[str, Any]:
     """修复选项模板里用到的额外变量（按技术栈不同）。
 
-    发布场景的模板里有 {revision}——回滚要回滚到哪个修订，
-    这个值来自关卡的故障声明，不是命令行能推出来的。
+    发布场景的模板里有 {revision}、Redis 场景里有 {key}——
+    这些值来自关卡的故障声明或标准解法本身，不是命令行能推出来的。
+
+    取值的优先级：
+      1. 关卡故障声明的 params（带别名映射）；
+      2. **标准解法命令本身**——`deployctl rollback 13` 里的 13 就是
+         {revision}，`redis-cli UNLINK report:sku:daily:20261110` 里的
+         key 就是 {key}。这是最可靠的来源：关卡作者写解法时用的就是它。
     """
     raw = getattr(level, "raw", {}) or {}
     params = (raw.get("fault") or {}).get("params") or {}
     fields: Dict[str, Any] = {}
-    revision = params.get("revision")
-    if revision:
-        fields["revision"] = str(revision)
+    # 参数名与模板占位符不一定同名，做一层别名映射
+    aliases = {
+        "revision": ("revision",),
+        "key": ("key", "bigkey_name", "hog_key", "bigkey"),
+        "pid": ("pid",),
+        "host": ("host", "target_host"),
+        "service": ("service", "target_service"),
+        "table": ("table",),
+    }
+    for name, sources in aliases.items():
+        for src in sources:
+            if params.get(src):
+                fields[name] = str(params[src])
+                break
+    if profile is not None:
+        fields.update(_infer_placeholders(profile, correct, fields))
     return fields
+
+
+def _infer_placeholders(profile: Dict[str, Any], correct: str,
+                        known: Dict[str, Any]) -> Dict[str, Any]:
+    """从标准解法命令里推断模板里还缺的占位符。
+
+    只处理两种最常见的：
+      - {revision} / {pid}：解法里最后一个纯数字 token
+      - {key}：解法里带冒号的 token（Redis 的 key 都长这样）
+    """
+    if not correct:
+        return {}
+    needed = set()
+    for group in ("repair_alternatives", "fallback_distractors"):
+        for tmpls in (profile.get(group) or {}).values() if group == "repair_alternatives" \
+                else [profile.get(group) or []]:
+            for tmpl in tmpls:
+                needed.update(re.findall(r"\{(\w+)\}", tmpl))
+    needed = {n for n in needed if n not in known}
+    if not needed:
+        return {}
+    tokens = correct.split()
+    numbers = [t for t in tokens if t.isdigit()]
+    keys = [t for t in tokens if ":" in t]
+    out: Dict[str, Any] = {}
+    for name in needed:
+        if name in ("revision", "pid") and numbers:
+            out[name] = numbers[-1]
+        elif name == "key" and keys:
+            out[name] = keys[-1]
+    return out
 
 
 def _level_service_name(level: Level) -> str:
