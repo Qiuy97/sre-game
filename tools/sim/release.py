@@ -180,6 +180,25 @@ class ReleaseSystem:
                             ev.get("message", "")))
         if not events:
             lines.append("(no events)")
+        # 错误按修订归因：灰度不一致这一类故障的判据就在这里——
+        # 错误是不是集中在某一个 revision 上，而不是整体错误率有多高。
+        rev_of: Dict[str, str] = {}
+        for inst in (rel.get("instances") or []):
+            rev_of[str(inst.get("name"))] = str(inst.get("revision"))
+        totals: Dict[str, int] = {}
+        for ev in events:
+            if str(ev.get("type")) != "error":
+                continue
+            rev = rev_of.get(str(ev.get("instance")), "?")
+            totals[rev] = totals.get(rev, 0) + int(ev.get("count") or 0)
+        revs = sorted({v for v in rev_of.values() if v})
+        if revs:
+            total = sum(totals.values())
+            lines.append("  errors by revision:")
+            for rev in revs:
+                count = totals.get(rev, 0)
+                share = (100.0 * count / total) if total else 0.0
+                lines.append("    revision %s: %d (%.1f%%)" % (rev, count, share))
         lines.append("10m error-rate: %s" % str(rel.get("error_rate", "0.0%")))
         return "\n".join(lines), "", 0
 

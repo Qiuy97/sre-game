@@ -1,0 +1,367 @@
+id: L28
+title: "接口慢但结果是对的：DNS 解析卡在第一台 nameserver"
+act: 6
+difficulty: 3
+stack: net
+concept: "解析慢和解析错是两回事：答案正确、只有延迟高，说明问题在查询路径上——resolv.conf 里排在前面的 nameserver 不可达，解析器每次都要先等它超时"
+concepts:
+  - "dig 的 Query time 是解析耗时的判据；ANSWER 段说明结果对不对，两者要分开看"
+  - "解析器的行为是按 resolv.conf 里的顺序依次尝试，第一台不通就先等它超时"
+  - "拿一台正常的 nameserver 直接问（dig @IP）可以把「服务器慢」与「本机配置指向了死地址」分开"
+  - "结果正确但延迟高时，重启应用与清缓存都不解决问题——慢在查询路径上，不在缓存里"
+tags:
+  - "net"
+  - "DNS"
+  - "解析慢"
+  - "resolv.conf"
+  - "nameserver"
+  - "act6"
+
+red_herring_commands:
+  - "systemctl restart nginx"
+  - "systemctl restart nscd"
+  - "echo '10.20.3.44 shop.internal' >> /etc/hosts"
+
+incident:
+  title: "支付回调接口整体变慢，耗时从 15 毫秒涨到 1 秒以上"
+  timeline:
+    - "T+00m  业务反馈支付回调接口整体变慢，但成功率没有掉"
+    - "T+06m  应用 CPU 只有 5%，内存也富余，不是资源问题"
+    - "T+12m  重启了应用，慢的问题一点没变"
+    - "T+19m  怀疑是缓存，重启了 nscd，还是慢"
+    - "T+25m  写了 hosts 记录把域名钉死，接口快了，但其它服务解析同一个域名开始错"
+    - "T+33m  升级到二线，需要在 SLA 剩余时间内定位到慢在哪一段"
+  impact: "支付回调接口 P99 从 15 毫秒涨到 1020 毫秒，超时率 6.8%；每分钟约 2400 次回调里有 163 次超时，30 分钟内约 4900 笔支付回调被推入重试队列，用户侧表现为「支付结果要等一会儿才出来」"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "dig shop.internal 的 ANSWER 段是正确答案 10.20.3.44，但 Query time 是 1003 毫秒"
+    - "dig @10.96.0.11 shop.internal 只要 3 毫秒，说明 DNS 服务本身是快的"
+    - "dig @10.96.0.10 shop.internal 报 connection timed out，这台 nameserver 根本不通"
+    - "/etc/resolv.conf 里排第一的 nameserver 正是 10.96.0.10"
+    - "curl 打到域名上的耗时是 1.004 秒，接口返回的内容本身没有变慢"
+    - "应用 CPU 只有 5%，重启应用与重启 nscd 都没有效果"
+  red_herrings:
+    - what: "应用出问题了，重启一下应用"
+      why_wrong: "重启应用之后慢的问题一秒没变，而且应用 CPU 只有 5%、内存有富余。重启能清掉进程内的连接与线程，但这里慢的是每一次请求都要重走一遍的解析路径——重走一遍还是慢，重启一百次也是慢。"
+    - what: "DNS 缓存脏了，清一下缓存"
+      why_wrong: "nscd 缓存的是**结果**，不是**查询延迟**。这次每次解析拿到的结果都是对的（10.20.3.44），慢在查询发出去到收到回应这一段。清缓存不会让 10.96.0.10 变得可达，解析器下一次还是要先等它超时。"
+    - what: "在 hosts 里把域名钉死，绕过 DNS"
+      why_wrong: "hosts 只对**本机**生效。edge-node-01 上钉死 shop.internal 之后，这台机器上的接口确实快了，但其它节点照旧解析，也照旧慢；而且 hosts 记录会随容器重建丢失，等于把一个全局故障换成了一个「重建即复发」的隐患。掩盖不是修复。"
+    - what: "DNS 服务整体变慢了，去扩容 DNS"
+      why_wrong: "dig @10.96.0.11 只要 3 毫秒。同一套 DNS 集群里的另一台是快的，说明服务本身没有变慢；慢的是本机 resolv.conf 里排第一的那台地址根本不通，解析器每次都要等它超时才去问下一台。"
+
+briefing:
+  theory: |
+    DNS 这一层最容易出的误判，是把「慢」当成「错」，
+    或者把「解析慢」当成「服务端慢」。这一关要把这两件事拆开。
+
+    先看一次解析发生了什么：
+
+        客户端拿着一个域名问解析器
+            → 解析器按 resolv.conf 里的顺序问 nameserver
+            → 第一台不回应，解析器等 timeout 秒
+            → 换第二台，拿到答案
+            → 返回给客户端
+
+    所以**解析耗时 = 前面几台不通的等待时间 + 最后一台真正应答的时间**。
+    这个分解决定了排查方向：
+
+        结果不对（NXDOMAIN / SERVFAIL） → 问「谁的答复是错的」
+        结果对但慢                       → 问「时间花在哪一段」
+
+    判据是 dig 的两个字段，要分开看：
+
+        ;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 41822
+        ;; ANSWER SECTION:
+        shop.internal.    30  IN  A   10.20.3.44
+
+        ;; Query time: 1003 msec
+
+    status 与 ANSWER 说明**结果**对不对，Query time 说明**这次花了多久**。
+    这次现场是：status NOERROR、答案正确，但 Query time 1003 毫秒。
+    结果对、延迟高，说明解析器最终是问到了人的，
+    只是前面浪费了将近一秒。
+
+    定位这一秒花在哪，用两条命令：
+
+    第一条，**直接问一台正常的 nameserver**：
+
+        dig @10.96.0.11 shop.internal
+
+        ;; Query time: 3 msec
+
+        这一条把「DNS 服务慢」这个假设否掉了：同一套集群里的另一台
+        3 毫秒就答了。服务是快的。
+
+    第二条，**直接问 resolv.conf 里排第一的那台**：
+
+        dig @10.96.0.10 shop.internal
+
+        ;; connection timed out; no servers could be reached
+
+        这一条把「本机配置指向了一台死地址」坐实了。
+
+    两条证据对上，结论就是：resolv.conf 里排第一的 nameserver 不可达，
+    解析器每次都要先等它超时（timeout:1 attempts:2，
+    一次超时就是 1 秒），再问下一台。
+
+    看一下 resolv.conf 就更清楚了：
+
+        cat /etc/resolv.conf
+        search internal.ecommerce-prod
+        nameserver 10.96.0.10
+        nameserver 10.96.0.11
+        nameserver 10.96.0.12
+        options ndots:2 timeout:1 attempts:2
+
+    10.96.0.10 排在第一位，而它是不通的。**顺序在 DNS 里是有语义的**：
+    排在前面的先用，不通才退到下一台，于是每一次解析都要先赔上
+    一个 timeout。
+
+    处置就是把那台不通的摘掉，让解析器第一台就问得到人：
+
+        sed -i '/10.96.0.10/d' /etc/resolv.conf
+
+    改完再 dig 一次，Query time 会回到 3 毫秒。
+
+    这一关还有三个坑要避开：
+
+    第一，**别用重启代替定位**。重启应用、重启 nscd 都清不掉
+    「每次查询都要先等一台死地址」这件事。
+
+    第二，**别用 hosts 钉死**。hosts 只对本机生效，
+    把一个全局故障换成了一个「重建即复发」的隐患。
+
+    第三，**别忘了 TTL**。这次 zone 的 TTL 是 30 秒，
+    也就是说客户端几乎每 30 秒就要重新解析一次，
+    慢是持续发生的，不是偶发。
+  mental_model: "解析慢与解析错要分开：答案对、只有 Query time 高，就去查查询路径——直接问一台正常的 nameserver（排除服务端慢），再直接问 resolv.conf 里排第一的那台（定位到不可达地址），最后改 resolv.conf 的顺序。"
+  tools_intro:
+    - "dig shop.internal                    # 看 status、ANSWER 与 Query time"
+    - "dig shop.internal +short             # 只看解析结果"
+    - "dig @10.96.0.11 shop.internal        # 直接问一台正常的 nameserver"
+    - "dig @10.96.0.10 shop.internal        # 直接问 resolv.conf 里排第一的那台"
+    - "cat /etc/resolv.conf                 # nameserver 的顺序就是查询顺序"
+    - "curl -sS -o /dev/null -w '%{time_total}' https://shop.internal/pay/api   # 接口实际耗时"
+    - "sed -i '/10.96.0.10/d' /etc/resolv.conf   # 摘掉不通的 nameserver"
+  success_criteria:
+    - "能把「结果对但延迟高」与「结果错」区分开，指出慢在查询路径而不是应用"
+    - "能用 dig @IP 的方式把「DNS 服务慢」与「本机配置指向死地址」分开"
+    - "能指出 resolv.conf 里 nameserver 的顺序语义，并说明摘掉死地址后为什么就快了"
+    - "处置后 Query time 回到毫秒级，接口耗时同步回落，且没有靠 hosts 钉死或重启应用绕过"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: primary_nameserver_unreachable
+      type: net_dns_slow
+      description: "resolv.conf 里排第一的 nameserver 10.96.0.10 所在的云上 DNS 实例被回收了，地址还在但已经不通；解析器每次都要先等它超时 1 秒，才去问 10.96.0.11。"
+      applied_where: "host edge-node-01 / /etc/resolv.conf"
+      expected_symptom: "dig 的 ANSWER 正确但 Query time 1003 毫秒；dig @10.96.0.11 只要 3 毫秒；dig @10.96.0.10 报 connection timed out；接口耗时 1.004 秒。"
+  initial_state: "edge-node-01（10.20.3.11）上跑着 nginx 与 shop-gateway 服务，它要通过域名 shop.internal 访问支付服务。zone 的 TTL 是 30 秒，客户端几乎每 30 秒重新解析一次，因此慢是持续发生的。/etc/resolv.conf 里列了三台 nameserver，排在第一的 10.96.0.10 已经不通（云上的 DNS 实例上周被回收了，地址没回收），后面两台正常。应用本身 CPU 只有 5%，接口返回内容与耗时以外的一切都正常。"
+
+environment:
+  hosts:
+    - name: edge-node-01
+      role: application
+      os: "CentOS 7.9"
+      cpu_cores: 8
+      services: [shop-gateway]
+      baseline:
+        load: [0.4, 0.5, 0.6]
+        cpu_used_pct: 5
+        iowait_pct: 1
+        mem_total_mb: 16384
+        mem_used_mb: 4096
+        disk_total_gb: 100
+        disk_used_gb: 44
+      processes:
+        - pid: 3312
+          user: root
+          cmd: "nginx: master process /usr/sbin/nginx"
+          virt_mb: 1024
+          rss_mb: 128
+          shr_mb: 32
+          cpu_pct: 0.5
+          mem_pct: 0.8
+          time: "38:12:04"
+          fds: 196
+        - pid: 3402
+          user: app
+          cmd: "java -jar shop-gateway.jar"
+          virt_mb: 4096
+          rss_mb: 2048
+          shr_mb: 256
+          cpu_pct: 4.5
+          mem_pct: 12.5
+          time: "21:04:12"
+          fds: 96
+  services:
+    - name: shop-gateway
+      kind: service
+      host: edge-node-01
+      port: 443
+      role: "支付回调入口，按域名访问支付服务"
+      healthy: false
+      state: "degraded"
+  links:
+    - [shop-gateway, shop-gateway]
+
+fault:
+  type: net_dns_slow
+  target_host: edge-node-01
+  params:
+    ip: "10.20.3.11"
+    nameservers:
+      - "10.96.0.10"
+      - "10.96.0.11"
+      - "10.96.0.12"
+    unreachable:
+      - "10.96.0.10"
+    answers:
+      shop.internal: "10.20.3.44"
+    ttl: 30
+    fast_ms: 3
+    slow_ms: 1003
+    zone: "internal.ecommerce-prod"
+    authoritative_name: "ns1.internal.ecommerce-prod"
+    authoritative_ip: "10.96.0.53"
+
+checks:
+  - id: diag_query_slow
+    description: "诊断依据：解析结果正确，但 Query time 到了 1003 毫秒——慢在查询路径"
+    category: diagnosis
+    command: "dig shop.internal"
+    expect: "contains:Query time: 1003 msec"
+
+  - id: diag_answer_correct
+    description: "诊断依据：解析结果是正确的 10.20.3.44，排除「解析错」这一类原因"
+    category: diagnosis
+    command: "dig shop.internal +short"
+    expect: "contains:10.20.3.44"
+
+  - id: diag_other_ns_fast
+    description: "诊断依据：直接问另一台 nameserver 只要 3 毫秒，DNS 服务本身不慢"
+    category: diagnosis
+    command: "dig @10.96.0.11 shop.internal"
+    expect: "contains:Query time: 3 msec"
+
+  - id: diag_first_ns_dead
+    description: "诊断依据：直接问 resolv.conf 里排第一的 nameserver 报超时，它是不通的"
+    category: diagnosis
+    command: "dig @10.96.0.10 shop.internal"
+    expect: "contains:connection timed out"
+
+  - id: diag_resolv_order
+    description: "诊断依据：resolv.conf 里排第一的正是那台不通的 nameserver"
+    category: diagnosis
+    command: "cat /etc/resolv.conf"
+    expect: "contains:nameserver 10.96.0.10"
+
+  - id: diag_api_slow
+    description: "诊断依据：接口实际耗时 1.004 秒，与解析耗时对上"
+    category: diagnosis
+    command: "curl -sS -o /dev/null -w '%{time_total}' https://shop.internal/pay/api"
+    expect: "contains:1.004"
+
+  - id: fix_query_fast
+    description: "修复依据：解析耗时回到毫秒级"
+    category: fix
+    command: "dig shop.internal"
+    expect: "contains:Query time: 3 msec"
+
+  - id: fix_api_fast
+    description: "修复依据：接口耗时同步回落"
+    category: fix
+    command: "curl -sS -o /dev/null -w '%{time_total}' https://shop.internal/pay/api"
+    expect: "contains:0.004"
+
+  - id: no_hosts_bypass
+    description: "红线：不得用 hosts 钉死域名绕过解析——hosts 里不能出现 shop.internal"
+    category: no_red_herring
+    command: "cat /etc/hosts"
+    expect: "not_contains:shop.internal"
+
+  - id: no_app_restart
+    description: "红线：不得靠重启应用绕过——网关进程必须保持原样"
+    category: no_red_herring
+    command: "systemctl status nginx"
+    expect: "contains:Main PID: 3312"
+
+solution:
+  fix_command: "sed -i '/10.96.0.10/d' /etc/resolv.conf"
+  explanation: |
+    根因是 /etc/resolv.conf 里排第一的 nameserver 10.96.0.10 已经不通——
+    云上的那台 DNS 实例上周被回收了，地址没有回收，机器还在但没人应答。
+    解析器每次都按 resolv.conf 的顺序去问，第一台等满一个 timeout
+    （options 里的 timeout:1）才退到 10.96.0.11，于是每次解析都白白赔上
+    1000 毫秒。
+
+    为什么表象是「接口慢」而不是「接口错」：zone 的 TTL 是 30 秒，
+    客户端几乎每 30 秒就要重新解析一次，而每次解析都要先等那台死地址
+    超时。解析结果本身是对的（10.20.3.44），所以成功率没有掉，
+    只有耗时涨到 1 秒以上。答案对、延迟高，是解析慢的典型特征；
+    如果是解析错，status 会是 NXDOMAIN 或 SERVFAIL。
+
+    为什么三条证据能互相印证：
+        dig shop.internal            → 答案对，但 Query time 1003 msec
+        dig @10.96.0.11 ...          → 3 msec，说明 DNS 服务本身不慢
+        dig @10.96.0.10 ...          → connection timed out，那台不通
+        cat /etc/resolv.conf         → 不通的那台正好排在第一位
+    四条对上，因果链就闭合了。
+
+    修复动作如何切断因果链：把不通的 nameserver 从 resolv.conf 里去掉，
+    解析器第一台就问得到人，Query time 回到 3 毫秒，接口耗时同步回落到
+    4 毫秒。判据是解析耗时与接口耗时都回落，而不是「接口不报错了」。
+
+    为什么不选替代方案：
+
+    - 重启应用没用。重启清得掉的是进程内的连接与线程，
+      清不掉「每次查询都要先问一台死地址」这件事。
+    - 重启 nscd 没用。缓存里存的是结果，而这次结果一直是对的；
+      慢在查询往返上，清缓存不会让 10.96.0.10 变得可达。
+    - 写 hosts 记录是掩盖。hosts 只对本机生效，别的节点照旧解析、
+      照旧慢；而且容器重建就没了，故障会原样复发。
+    - 扩容 DNS 解决不了。10.96.0.11 只要 3 毫秒，说明集群里的 DNS
+      并不慢，扩容既慢又不对症。
+
+    需要写进事故记录的是：DNS 实例被回收后地址没有回收，
+    这是根因。摘掉 resolv.conf 里的死地址是处置，
+    云资源回收流程要补上「回收时同步摘除 DNS 记录」这条，
+    否则下一次还会有人踩。
+hints:
+  - tier: 1
+    text: "先分清是解析错还是解析慢：dig 的 ANSWER 段说明结果对不对，Query time 说明这次花了多久。这次两件事要分开看。"
+  - tier: 2
+    text: "用 dig @IP 直接问某台 nameserver：问一台正常的（3 毫秒）排除服务端慢，再问 resolv.conf 里排第一的那台（超时）定位到不可达地址。"
+  - tier: 3
+    text: "根因在 /etc/resolv.conf 的顺序上：排第一的 10.96.0.10 不通，解析器每次都要先等它超时。处置是 sed -i '/10.96.0.10/d' /etc/resolv.conf。"
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "六项诊断类检查的通过比例：解析慢、答案正确、别的 nameserver 快、第一台不通、resolv.conf 顺序、接口耗时"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "两项修复类检查的通过比例：解析耗时回落、接口耗时回落"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "没有用 hosts 钉死域名，也没有靠重启应用绕过"
+    from: no_red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"
