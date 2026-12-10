@@ -464,3 +464,18 @@ body.no-gloss .means, body.no-gloss .cmd-means { display: none; }
   .rich h3 { column-span: all; }
   .rich p, .rich ul { break-inside: avoid; }
 }
+
+/* ---------------- 实战训练台 ---------------- */
+.cmd-bar { display: flex; gap: 8px; margin: 12px 0; flex-wrap: wrap; }
+.cmd-input { flex: 1; min-width: 260px; font-family: var(--mono); font-size: 13px; background: var(--raised); border: 1px solid var(--line); border-radius: 2px; color: var(--text); padding: 8px 12px; }
+.cmd-input:focus { outline: none; border-color: var(--p2); }
+.correction-box { border: 1px solid #E0CFA0; background: var(--warn-wash); color: var(--p1); font-size: 13px; line-height: 1.8; padding: 10px 14px; margin-bottom: 12px; }
+.mech-drawer { border: 1px solid var(--line); background: var(--raised); padding: 14px 18px; margin-bottom: 12px; max-height: 420px; overflow-y: auto; }
+.mech-drawer .rich { font-size: 14px; line-height: 1.8; columns: 1; }
+.review-queue { border: 1px solid var(--line); background: var(--panel); padding: 10px 16px; margin-bottom: 12px; }
+.review-queue:empty { display: none; }
+.rq-head { font-size: 13px; font-weight: 700; color: var(--p2); margin-bottom: 6px; }
+.rq-card { display: flex; align-items: center; gap: 12px; padding: 5px 0; border-bottom: 1px dashed var(--line); font-size: 13px; }
+.rq-card:last-child { border-bottom: 0; }
+.rq-gap { font-size: 12px; color: var(--dim); margin-top: 6px; }
+body.blind #choices, body.blind #btnHint, body.blind #btnMech, body.blind #btnScaffold, body.blind .focus-box { display: none; }

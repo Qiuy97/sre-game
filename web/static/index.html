@@ -36,6 +36,7 @@
 
   <!-- ==================== 事故队列 ==================== -->
   <section class="screen" id="screen-list">
+    <div class="review-queue" id="reviewQueue"></div>
     <div class="queue-duty">
       <span id="dutyCallsign">值班人-07</span>
       <span class="rank-wrap"><span class="rank-badge" id="dutyRank">见习值班</span><span class="rank-bar"><i id="dutyRankBar" style="width:0%"></i></span></span>
@@ -107,6 +108,16 @@
           <p class="task-desc" id="taskDesc"></p>
           <div class="focus-box" id="focusBox" hidden></div>
           <div class="choices" id="choices"></div>
+          <div class="cmd-bar">
+            <input id="cmdInput" class="cmd-input" type="text" autocomplete="off"
+                   placeholder="自己敲命令：kubectl get pods -n ecommerce-prod …（回车执行）">
+            <button class="primary-btn" id="btnRun" style="padding:8px 14px">执行</button>
+            <button class="ghost-btn" id="btnSolve" style="padding:8px 14px">结算</button>
+            <button class="ghost-btn" id="btnScaffold" style="padding:8px 14px">辅助选项 开</button>
+            <button class="ghost-btn" id="btnMech" style="padding:8px 14px">机制与判据</button>
+          </div>
+          <div class="correction-box" id="correctionBox" hidden></div>
+          <div class="mech-drawer" id="mechDrawer" hidden></div>
           <div class="task-foot">
             <button class="ghost-btn" id="btnHint">看提示</button>
             <span class="hint-box" id="hintBox" hidden></span>

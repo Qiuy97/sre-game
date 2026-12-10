@@ -189,7 +189,76 @@ class GameSession:
             code = result.returncode
         except Exception as exc:  # pragma: no cover - 兜底，别让网页崩掉
             stdout, stderr, code = "", "命令执行出错：%s" % exc, 1
+        stdout = self._noise(command, stdout)
+        self._evolve()
         return {"command": command, "stdout": stdout, "stderr": stderr, "code": code}
+
+    # -- 活现场：噪声与随时间演化 --------------------------------------
+    def _noise(self, command: str, stdout: str) -> str:
+        """日志混入无关 INFO：真实现场不是只给你需要的行。"""
+        if not stdout or "logs" not in command.split()[:2]:
+            return stdout
+        noise = [
+            "INFO  [scheduling-1] c.s.c.CacheRefresher : refresh tick ok, entries=412",
+            "INFO  [http-nio-8080-exec-3] c.s.o.AccessLog : GET /actuator/health 200 2ms",
+            "INFO  [scheduling-1] c.s.c.CacheRefresher : refresh tick ok, entries=412",
+        ]
+        lines = stdout.rstrip("\n").split("\n")
+        return "\n".join(lines[:2] + noise + lines[2:]) + "\n"
+
+    def _evolve(self) -> None:
+        """现场随时间演化：crashloop 重启数增长、BackOff 事件累积。"""
+        import fakek8s as fk
+        elapsed = time.time() - self.started_at
+        store = fk._memory_store()
+        if store is None:
+            return
+        ns_map = store.get("namespaces") or {}
+        changed = False
+        # 渲染从 meta.fault 推导 restartCount，演化要改 fault cfg 而非 pod status
+        meta_blob = store.get("meta")
+        if meta_blob:
+            meta = json.loads(meta_blob)
+            cfg = meta.get("fault") or {}
+            if cfg.get("type") == "crash_loop_backoff":
+                base = int(cfg.get("restart_count_base", cfg.get("restart_count", 6)))
+                cfg["restart_count_base"] = base
+                want = base + int(elapsed // 25)
+                if want != cfg.get("restart_count"):
+                    cfg["restart_count"] = want
+                    meta["fault"] = cfg
+                    store["meta"] = json.dumps(meta, ensure_ascii=False)
+                    changed = True
+        want_restarts = None
+        if meta_blob:
+            m2 = json.loads(store.get("meta") or "{}")
+            c2 = m2.get("fault") or {}
+            if c2.get("type") == "crash_loop_backoff":
+                want_restarts = int(c2.get("restart_count") or 6)
+        for ns, blob in ns_map.items():
+            data = json.loads(blob)
+            res = data.get("resources") or {}
+            if want_restarts is not None:
+                for pod in (res.get("pods") or {}).values():
+                    for cs in ((pod.get("status") or {}).get("containerStatuses") or []):
+                        if ((cs.get("state") or {}).get("waiting") or {}).get("reason") == "CrashLoopBackOff":
+                            if cs.get("restartCount") != want_restarts:
+                                cs["restartCount"] = want_restarts
+                                changed = True
+            if changed:
+                evs = res.setdefault("events", {})
+                key = "evolve-backoff-%d" % int(elapsed // 25)
+                if key not in evs:
+                    evs[key] = {
+                        "reason": "BackOff",
+                        "message": "Back-off restarting failed container",
+                        "type": "Warning",
+                        "lastTimestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        "involvedObject": {"kind": "Pod", "name": "checkout-service", "namespace": ns},
+                    }
+                ns_map[ns] = json.dumps(data, ensure_ascii=False)
+        if changed:
+            store["namespaces"] = ns_map
 
     # -- 记录一次观察 --------------------------------------------------
     def record(self, command: str, output: Dict[str, Any], step_id: str,
@@ -590,6 +659,35 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(self._session_state(session))
             return
 
+        if route == "/api/run":
+            sid = str(body.get("sid") or "")
+            with SESSION_LOCK:
+                session = SESSIONS.get(sid)
+            if not session:
+                self._send_json({"error": "会话不存在或已过期"}, 404)
+                return
+            command = str(body.get("command") or "").strip()
+            if not command:
+                self._send_json({"error": "缺少命令"}, 400)
+                return
+            output = session.run(command)
+            session.record(command, output, "free", False)
+            self._send_json({"output": output, "state": self._session_state(session)})
+            return
+
+        if route == "/api/solve":
+            sid = str(body.get("sid") or "")
+            with SESSION_LOCK:
+                session = SESSIONS.get(sid)
+            if not session:
+                self._send_json({"error": "会话不存在或已过期"}, 404)
+                return
+            session.finished = True
+            payload = {"finished": True, "score": _score_session(session),
+                       "state": self._session_state(session)}
+            self._send_json(payload)
+            return
+
         if route == "/api/action":
             sid = str(body.get("sid") or "")
             with SESSION_LOCK:
@@ -681,6 +779,12 @@ class Handler(BaseHTTPRequestHandler):
         else:
             session.wrong_choices.append(command)
             payload["message"] = "这个方向查下去现场就是这样。注意看输出里的现象。"
+            rh_cmds = levels_api._red_herring_commands(session.level)
+            rhs = (session.level.raw.get("incident") or {}).get("red_herrings") or []
+            if command in rh_cmds:
+                i = rh_cmds.index(command)
+                if i < len(rhs) and isinstance(rhs[i], dict):
+                    payload["correction"] = rhs[i].get("why_wrong") or ""
 
         payload["state"] = self._session_state(session)
         self._send_json(payload)

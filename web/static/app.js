@@ -36,6 +36,8 @@ const state = {
   run: null,
   sound: false,
   gloss: true,
+  blind: false,
+  scaffold: true,
   comboBest: 0,
 };
 
@@ -660,7 +662,8 @@ function renderQueue() {
       row.appendChild(stCell);
       row.addEventListener('click', () => {
         if (!unlocked && !entry) { toast('先处置上一班次的任意一单，这一班次才会触发。'); return; }
-        openBrief(lv.id);
+        setBlind();
+        openBrief(lv.id).then(() => startPlay()).catch((e) => toast(e.message));
       });
       wrap.appendChild(row);
     }
@@ -674,7 +677,7 @@ function renderQueue() {
     daily.textContent = c.daily.done ? '今日值班单已完成' : '今日值班单 · 经验 ×1.5';
     daily.disabled = c.daily.done;
     note.textContent = lv ? ('今日值班单：' + lv.id + ' ' + lv.title.slice(0, 28) + ' · 由日期种子选出，偏向最久未玩') : '';
-    daily.onclick = () => openBrief(c.daily.levelId);
+    daily.onclick = () => { setBlind(); openBrief(c.daily.levelId).then(() => startPlay()).catch((e) => toast(e.message)); };
   } else {
     daily.hidden = true;
     note.textContent = '';
@@ -684,11 +687,12 @@ function renderQueue() {
   if (state.lastLevel && state.levels.some((l) => l.id === state.lastLevel)) {
     cont.hidden = false;
     cont.textContent = (c.levels[state.lastLevel] ? '重看 ' : '继续 ') + state.lastLevel;
-    cont.onclick = () => openBrief(state.lastLevel);
+    cont.onclick = () => { setBlind(); openBrief(state.lastLevel).then(() => startPlay()).catch((e) => toast(e.message)); };
   } else {
     cont.hidden = true;
   }
   renderInboxPanel();
+  renderReviewQueue();
 }
 
 function renderInboxPanel() {
@@ -1051,6 +1055,13 @@ async function doAction(btn, command, cur) {
       }
     }
     toast(res.message || '这个方向查下去，现场就是这样。');
+    const cb = $('correctionBox');
+    if (res.correction) {
+      cb.hidden = false;
+      cb.textContent = '你的模型哪一步错了：' + res.correction;
+    } else {
+      cb.hidden = true;
+    }
     setTimeout(() => {
       all.forEach((b) => { b.disabled = false; });
       btn.classList.remove('is-wrong');
@@ -1295,6 +1306,7 @@ function finishPlay() {
     '。该评级只反映值班过程代价，与处置评级（引擎按集群状态计分）相互独立。';
   const entry0 = c.levels[s.level_id];
   if (entry0) entry0.rep = Math.max(entry0.rep || 0, run.rep);
+  scheduleReview(s.level_id, state.blind, score.total >= score.max);
 
   const sign = $('signRow');
   sign.innerHTML = '';
@@ -1405,6 +1417,134 @@ $('btnSound').addEventListener('click', () => {
   $('btnSound').textContent = state.sound ? '音效 开' : '音效 关';
   try { localStorage.setItem('kq-sound', state.sound ? '1' : '0'); } catch (e) { /* 忽略 */ }
   if (state.sound) beep(660, 0.08);
+});
+
+/* ---------------- 实战训练台：自由命令 / 盲诊 / 间隔提取 ---------------- */
+
+const REVIEW_KEY = 'kq-review-v1';
+
+function loadReview() {
+  try { return JSON.parse(localStorage.getItem(REVIEW_KEY) || '[]'); } catch (e) { return []; }
+}
+function saveReview(list) {
+  try { localStorage.setItem(REVIEW_KEY, JSON.stringify(list)); } catch (e) { /* 忽略 */ }
+}
+function scheduleReview(levelId, blind, passed) {
+  const list = loadReview();
+  let card = list.find((c) => c.id === levelId);
+  const now = Date.now();
+  if (!card) {
+    card = { id: levelId, interval: 1, due: now + 86400000, blindPass: false };
+    list.push(card);
+  }
+  if (blind) {
+    if (passed) {
+      card.blindPass = true;
+      card.interval = Math.min(8, (card.interval || 1) * 2);
+    } else {
+      card.blindPass = false;
+      card.interval = 1;
+    }
+    card.due = now + card.interval * 86400000;
+  }
+  saveReview(list);
+}
+function renderReviewQueue() {
+  const box = $('reviewQueue');
+  if (!box) return;
+  const list = loadReview();
+  const now = Date.now();
+  const due = list.filter((c) => c.due <= now);
+  const blindN = list.filter((c) => c.blindPass).length;
+  const scaffN = Object.keys(state.career.levels).length;
+  box.innerHTML = '';
+  if (due.length) {
+    box.appendChild(el('div', 'rq-head', '今日提取（' + due.length + '）——昨天修过的故障，今天盲诊回来'));
+    for (const c of due) {
+      const row = el('div', 'rq-card');
+      row.appendChild(el('span', null, c.id + ' · 间隔 ' + c.interval + ' 天' + (c.blindPass ? ' · 已盲诊掌握' : ' · 未盲诊')));
+      const b = el('button', 'ghost-btn', '盲诊');
+      b.style.padding = '4px 12px';
+      b.addEventListener('click', () => startBlind(c.id));
+      row.appendChild(b);
+      box.appendChild(row);
+    }
+  }
+  box.appendChild(el('div', 'rq-gap', '能力缺口：盲诊掌握 ' + blindN + ' / 脚手架通关 ' + scaffN +
+    '（盲诊=无选项无提示无机制抽屉，自己敲命令诊到恢复；能盲诊才算掌握）'));
+}
+function startBlind(levelId) {
+  state.blind = true;
+  document.body.classList.add('blind');
+  openBrief(levelId).then(() => startPlay()).catch((e) => toast(e.message));
+}
+function setBlind(off) {
+  state.blind = false;
+  document.body.classList.remove('blind');
+}
+async function freeRun() {
+  const input = $('cmdInput');
+  const command = (input.value || '').trim();
+  if (!command || !state.session) return;
+  input.value = '';
+  try {
+    const res = await post('/api/run', { sid: state.session.sid, command });
+    state.session = res.state;
+    appendTerminal(command, res.output || {});
+    refreshCluster();
+  } catch (e) { toast(e.message); }
+}
+async function freeSolve() {
+  if (!state.session) return;
+  try {
+    const res = await post('/api/solve', { sid: state.session.sid });
+    state.session = res.state;
+    finishPlay();
+  } catch (e) { toast(e.message); }
+}
+function renderMechDrawer() {
+  const d = $('mechDrawer');
+  const b = state.brief;
+  d.innerHTML = '';
+  if (!b) { d.appendChild(el('div', 'concept-note', '无简报数据')); return; }
+  d.appendChild(el('h3', 'side-title', '机制（按需读，不必先读完再动手）'));
+  d.appendChild(richText(b.theory || ''));
+  d.appendChild(el('h3', 'side-title', '观察判据表'));
+  const rows = b.criteria_table || [];
+  if (rows.length) {
+    const table = el('table', 'criteria-table');
+    const tbody = el('tbody');
+    for (const r of rows) {
+      const tr = el('tr');
+      tr.appendChild(el('td', 'ct-obs', r.observation));
+      tr.appendChild(el('td', 'ct-mean', r.meaning || '—'));
+      tr.appendChild(el('td', 'ct-next', r.next));
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    d.appendChild(table);
+  }
+  d.appendChild(el('h3', 'side-title', '误判排除'));
+  for (const item of (b.exclusion_table || [])) {
+    const box = el('div', 'excl-item');
+    box.appendChild(el('div', 'excl-what', item.what));
+    if (item.why) box.appendChild(el('div', 'excl-why', item.why));
+    d.appendChild(box);
+  }
+}
+
+$('btnRun').addEventListener('click', freeRun);
+$('cmdInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') freeRun(); });
+$('btnSolve').addEventListener('click', freeSolve);
+$('btnScaffold').addEventListener('click', () => {
+  state.scaffold = !state.scaffold;
+  $('btnScaffold').textContent = state.scaffold ? '辅助选项 开' : '辅助选项 关';
+  $('choices').style.display = state.scaffold ? '' : 'none';
+});
+$('btnMech').addEventListener('click', () => {
+  const d = $('mechDrawer');
+  d.hidden = !d.hidden;
+  if (!d.hidden) renderMechDrawer();
 });
 
 $('btnStart').addEventListener('click', () => {
