@@ -501,12 +501,12 @@ class KafkaSystem:
             if not group:
                 return ("Error while executing config command : "
                         "Group '%s' does not exist.\n" % (entity_name or ""), "", 1)
-            return ("\n".join(_group_config_lines(group)) + "\n", "", 0
+            return ("\n".join(_group_config_lines(group)) + "\n", "", 0)
         topic = _topic(svc, entity_name)
         if not topic:
             return ("Error while executing config command : "
                     "Topic '%s' does not exist.\n" % (entity_name or ""), "", 1)
-        return ("\n".join(_topic_config_lines(topic)) + "\n", "", 0
+        return ("\n".join(_topic_config_lines(topic)) + "\n", "", 0)
 
     def _configs_alter(self, argv: List[str], svc: Dict[str, Any], entity_type: str,
                        entity_name: Optional[str],
@@ -966,3 +966,561 @@ def _resolved_lag(world: Dict[str, Any]) -> Tuple[bool, str]:
     if worst <= threshold:
         return True, "消费滞后已降到 %d（阈值 %d）" % (worst, threshold)
     return False, "消费滞后仍是 %d，超过阈值 %d" % (worst, threshold)
+
+
+# --------------------------------------------------------------------------
+# 故障类型：消费组重平衡风暴
+# --------------------------------------------------------------------------
+
+@faults.register_injector("kafka_rebalance_storm")
+def _inject_rebalance_storm(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
+    """把"重平衡风暴"落到消费者组上。
+
+    现象要能互相印证：
+      - 会话超时与拉取间隔上限都小于处理单条消息的耗时
+      - 成员表里的实例数看着正常，但提交记录在反复回退
+      - 分区状态卡在 PreparingRebalance，不是 Stable
+    """
+    params = fault.get("params") or {}
+    svc = _kafka_service(world)
+    if not svc:
+        return
+    detail = svc.setdefault("detail", {})
+    metrics = svc.setdefault("metrics", {})
+    group_name = str(params.get("group") or "order-processor")
+    topic_name = str(params.get("topic") or "order-events")
+    partitions = int(params.get("partitions") or 3)
+    instances = int(params.get("instances") or partitions)
+    end = int(params.get("log_end_offset") or 1400000)
+    current = int(params.get("current_offset") or 1020000)
+    detail.setdefault("topics", [{
+        "name": topic_name,
+        "partitions": partitions,
+        "replicas": int(params.get("replicas") or 3),
+        "partition_detail": [
+            {"partition": i, "leader": "1", "replicas": "1,2,3", "isr": "1,2,3"}
+            for i in range(partitions)
+        ],
+        "config": {
+            "cleanup.policy": "delete",
+            "min.insync.replicas": str(params.get("min_insync_replicas") or 1),
+            "retention.ms": "604800000",
+        },
+    }])
+    detail["consumer_groups"] = [{
+        "group": group_name,
+        "topic": topic_name,
+        "instances": instances,
+        "state": "PreparingRebalance",
+        "storm": True,
+        "rebalance_count": int(params.get("rebalance_count") or 47),
+        "session_timeout_ms": int(params.get("session_timeout_ms") or 10000),
+        "max_poll_interval_ms": int(params.get("max_poll_interval_ms") or 12000),
+        "max_poll_records": int(params.get("max_poll_records") or 500),
+        "processing_ms": int(params.get("processing_ms") or 15000),
+        "drain_lag": int(params.get("drain_lag") or 240),
+        "offset_ops": [],
+        "partitions": [
+            {
+                "partition": i,
+                "current": current,
+                "end": end,
+                "lag": end - current,
+                "consumer": "-",
+                "host": "-",
+                "client": "-",
+            }
+            for i in range(partitions)
+        ],
+    }]
+    _assign_partitions(detail["consumer_groups"][0])
+    metrics["topic"] = topic_name
+    metrics["group"] = group_name
+
+
+@faults.register("kafka_rebalance_storm")
+def _resolved_rebalance_storm(world: Dict[str, Any]) -> Tuple[bool, str]:
+    """重平衡风暴解除了吗？
+
+    判据：会话超时盖过了单条消息的处理耗时——这是被踢出组的成因；
+    顺带看滞后是否真的开始下降。
+    """
+    svc = _kafka_service(world)
+    if not svc:
+        return False, "找不到故障对应的实例"
+    group = _group(svc)
+    if not group:
+        return False, "找不到消费组"
+    processing = int(group.get("processing_ms") or 0)
+    session = int(group.get("session_timeout_ms") or 0)
+    if session <= processing:
+        return False, ("会话超时 %dms 仍然小于单条消息处理耗时 %dms，"
+                       "消费者还会被踢出组" % (session, processing))
+    if group.get("storm"):
+        return False, "消费组仍在反复重平衡"
+    worst = _worst_lag(group)
+    threshold = int((world.get("fault") or {}).get("params", {}).get(
+        "lag_threshold") or 1000)
+    if worst > threshold:
+        return False, "重平衡停了，但消费滞后仍是 %d" % worst
+    return True, "消费者不再被踢出组，消费滞后降到 %d" % worst
+
+
+# --------------------------------------------------------------------------
+# 故障类型：分区倾斜
+# --------------------------------------------------------------------------
+
+@faults.register_injector("kafka_partition_skew")
+def _inject_partition_skew(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
+    """把"分区倾斜"落到 topic 与生产端上。
+
+    现象要能互相印证：
+      - 一个分区的 LAG 巨大，其它分区是 0
+      - 各分区的 log end offset 差距悬殊
+      - 生产端的分区键写死成一个常量，全部流量落在一个分区
+    """
+    params = fault.get("params") or {}
+    svc = _kafka_service(world)
+    if not svc:
+        return
+    detail = svc.setdefault("detail", {})
+    metrics = svc.setdefault("metrics", {})
+    group_name = str(params.get("group") or "order-processor")
+    topic_name = str(params.get("topic") or "order-events")
+    partitions = int(params.get("partitions") or 6)
+    instances = int(params.get("instances") or 3)
+    skew = int(params.get("skew_partition") or 0)
+    skew_end = int(params.get("skew_log_end_offset") or 4200000)
+    skew_current = int(params.get("skew_current_offset") or 1000000)
+    idle_end = int(params.get("idle_log_end_offset") or 40000)
+    parts = []
+    for i in range(partitions):
+        if i == skew:
+            parts.append({"partition": i, "current": skew_current, "end": skew_end,
+                          "lag": skew_end - skew_current})
+        else:
+            parts.append({"partition": i, "current": idle_end, "end": idle_end,
+                          "lag": 0})
+    detail["topics"] = [{
+        "name": topic_name,
+        "partitions": partitions,
+        "replicas": int(params.get("replicas") or 3),
+        "partition_detail": [
+            {"partition": i, "leader": "1", "replicas": "1,2,3", "isr": "1,2,3"}
+            for i in range(partitions)
+        ],
+        "config": {
+            "cleanup.policy": "delete",
+            "min.insync.replicas": str(params.get("min_insync_replicas") or 1),
+            "retention.ms": "604800000",
+        },
+    }]
+    detail["consumer_groups"] = [{
+        "group": group_name,
+        "topic": topic_name,
+        "instances": instances,
+        "state": "Stable",
+        "rebalance_count": 2,
+        "session_timeout_ms": 30000,
+        "max_poll_interval_ms": 300000,
+        "max_poll_records": 500,
+        "processing_ms": 120,
+        "drain_lag": int(params.get("drain_lag") or 240),
+        "offset_ops": [],
+        "partitions": parts,
+    }]
+    _assign_partitions(detail["consumer_groups"][0])
+    detail["producer"] = {
+        "client_id": str(params.get("client_id") or "order-producer"),
+        "topic": topic_name,
+        "key": str(params.get("key") or "CONSTANT"),
+        "acks": str(params.get("acks") or "1"),
+        "retries": "0",
+        "distribution": {str(skew): int(params.get("produce_rate") or 12600)},
+        "spread_per_partition": int(params.get("spread_per_partition") or 63000),
+    }
+    detail["files"] = {
+        "/opt/app/order-producer/application.yml": _producer_yml(
+            acks=str(params.get("acks") or "1"),
+            key=str(params.get("key") or "constant")),
+    }
+    metrics["topic"] = topic_name
+    metrics["group"] = group_name
+
+
+@faults.register("kafka_partition_skew")
+def _resolved_partition_skew(world: Dict[str, Any]) -> Tuple[bool, str]:
+    """分区倾斜解决了吗？
+
+    判据：生产端不再用常量分区键——这是倾斜的成因；
+    各分区的 log end offset 差距收敛到同一量级。
+    """
+    svc = _kafka_service(world)
+    if not svc:
+        return False, "找不到故障对应的实例"
+    producer = _producer(svc)
+    key = str(producer.get("key") or "")
+    if not key or key.upper() == "CONSTANT":
+        return False, "生产端仍然用常量分区键，新消息还会全落在一个分区"
+    group = _group(svc)
+    ends = [int(p.get("end") or 0) for p in _partitions(group)]
+    if not ends:
+        return False, "找不到分区"
+    spread = max(ends) - min(ends)
+    limit = int((world.get("fault") or {}).get("params", {}).get(
+        "spread_limit") or 100000)
+    if spread > limit:
+        return False, "各分区 log end offset 仍相差 %d，倾斜没有消除" % spread
+    return True, "生产端分区键改为 %s，各分区写入已经均匀" % key
+
+
+# --------------------------------------------------------------------------
+# 故障类型：重复消费
+# --------------------------------------------------------------------------
+
+@faults.register_injector("kafka_duplicate_consume")
+def _inject_duplicate_consume(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
+    """把"重复消费"落到消费者组与下游库上。
+
+    现象要能互相印证：
+      - 消费者处理到一半崩了，重启后从已提交的 offset 重新消费
+      - 下游库里同一张订单出现多行，且行上的 offset 大于已提交 offset
+      - 已提交 offset 停在崩溃前的位置，一直没往前走
+    """
+    params = fault.get("params") or {}
+    svc = _kafka_service(world)
+    if not svc:
+        return
+    detail = svc.setdefault("detail", {})
+    metrics = svc.setdefault("metrics", {})
+    group_name = str(params.get("group") or "order-processor")
+    topic_name = str(params.get("topic") or "order-events")
+    partitions = int(params.get("partitions") or 3)
+    instances = int(params.get("instances") or partitions)
+    end = int(params.get("log_end_offset") or 1400000)
+    committed = int(params.get("committed_offset") or 1020000)
+    parts = [
+        {
+            "partition": i,
+            "current": committed,
+            "end": end,
+            "lag": end - committed,
+            "consumer": "-",
+            "host": "-",
+            "client": "-",
+        }
+        for i in range(partitions)
+    ]
+    detail.setdefault("topics", [{
+        "name": topic_name,
+        "partitions": partitions,
+        "replicas": int(params.get("replicas") or 3),
+        "partition_detail": [
+            {"partition": i, "leader": "1", "replicas": "1,2,3", "isr": "1,2,3"}
+            for i in range(partitions)
+        ],
+        "config": {
+            "cleanup.policy": "delete",
+            "min.insync.replicas": str(params.get("min_insync_replicas") or 1),
+            "retention.ms": "604800000",
+        },
+    }])
+    detail["consumer_groups"] = [{
+        "group": group_name,
+        "topic": topic_name,
+        "instances": instances,
+        "state": "Stable",
+        "rebalance_count": 3,
+        "session_timeout_ms": 30000,
+        "max_poll_interval_ms": 300000,
+        "max_poll_records": int(params.get("max_poll_records") or 500),
+        "processing_ms": 120,
+        "drain_lag": int(params.get("drain_lag") or 240),
+        "crashed": True,
+        "crash_offset": committed,
+        "offset_ops": [],
+        "partitions": parts,
+    }]
+    _assign_partitions(detail["consumer_groups"][0])
+    detail["files"] = {
+        "/opt/app/order-consumer/application.yml": _consumer_yml(
+            write_mode=str(params.get("write_mode") or "insert"),
+            commit_mode=str(params.get("commit_mode") or "after")),
+    }
+    # 下游库里的重复数据
+    mysql = _mysql_service(world)
+    if mysql:
+        mysql.setdefault("detail", {})["select_result"] = _duplicate_table(
+            params.get("duplicates") or [])
+    metrics["topic"] = topic_name
+    metrics["group"] = group_name
+
+
+@faults.register("kafka_duplicate_consume")
+def _resolved_duplicate_consume(world: Dict[str, Any]) -> Tuple[bool, str]:
+    """重复消费解决了吗？
+
+    判据：下游库里的重复行没有了——这是重复消费的结果；
+    顺带确认写库已经改成幂等，不然下一次崩溃还会重来一遍。
+    """
+    svc = _kafka_service(world)
+    if not svc:
+        return False, "找不到故障对应的实例"
+    mysql = _mysql_service(world)
+    if not mysql:
+        return False, "找不到下游数据库"
+    result = str((mysql.get("detail") or {}).get("select_result") or "")
+    if "Empty set" not in result:
+        return False, "下游库里仍有重复订单行，重复消费还在继续"
+    files = _detail(svc).get("files") or {}
+    content = ""
+    for path, text in files.items():
+        if path.startswith("/opt/app/") and "consumer" in path:
+            content = text
+    if not re.search(r"^\s*write-mode:\s*upsert\s*$", content, re.M):
+        return False, "写库仍不是幂等的，下一次崩溃还会产生重复订单"
+    return True, "下游库已无重复订单，写库已改成幂等"
+
+
+# --------------------------------------------------------------------------
+# 故障类型：消息积压反压数据库
+# --------------------------------------------------------------------------
+
+@faults.register_injector("kafka_backpressure_db")
+def _inject_backpressure_db(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
+    """把"积压反压数据库"落到消费者与数据库两侧。
+
+    现象要能互相印证：
+      - 消费端的写库速率远高于数据库能吃的速率
+      - 数据库连接数贴着上限，活跃连接堆到九十几个
+      - 进程列表里全是消费端灌进来的 INSERT
+    """
+    params = fault.get("params") or {}
+    svc = _kafka_service(world)
+    if not svc:
+        return
+    detail = svc.setdefault("detail", {})
+    metrics = svc.setdefault("metrics", {})
+    group_name = str(params.get("group") or "order-processor")
+    topic_name = str(params.get("topic") or "order-events")
+    partitions = int(params.get("partitions") or 3)
+    instances = int(params.get("instances") or partitions)
+    end = int(params.get("log_end_offset") or 4000000)
+    current = int(params.get("current_offset") or 1600000)
+    pool = int(params.get("db_pool_size") or 200)
+    detail.setdefault("topics", [{
+        "name": topic_name,
+        "partitions": partitions,
+        "replicas": int(params.get("replicas") or 3),
+        "partition_detail": [
+            {"partition": i, "leader": "1", "replicas": "1,2,3", "isr": "1,2,3"}
+            for i in range(partitions)
+        ],
+        "config": {
+            "cleanup.policy": "delete",
+            "min.insync.replicas": str(params.get("min_insync_replicas") or 1),
+            "retention.ms": "604800000",
+        },
+    }])
+    detail["consumer_groups"] = [{
+        "group": group_name,
+        "topic": topic_name,
+        "instances": instances,
+        "state": "Stable",
+        "rebalance_count": 2,
+        "session_timeout_ms": 30000,
+        "max_poll_interval_ms": 300000,
+        "max_poll_records": int(params.get("max_poll_records") or 5000),
+        "processing_ms": 120,
+        "drain_lag": int(params.get("drain_lag") or 240),
+        "write_rate": int(params.get("write_rate") or 4200),
+        "db_pool_size": pool,
+        "db_other_connections": int(params.get("db_other_connections") or 6),
+        "catch_up_blocked": True,
+        "offset_ops": [],
+        "partitions": [
+            {
+                "partition": i,
+                "current": current,
+                "end": end,
+                "lag": end - current,
+                "consumer": "-",
+                "host": "-",
+                "client": "-",
+            }
+            for i in range(partitions)
+        ],
+    }]
+    _assign_partitions(detail["consumer_groups"][0])
+    detail["files"] = {
+        "/opt/app/order-consumer/application.yml": _consumer_yml(
+            pool_size=pool,
+            max_poll_records=int(params.get("max_poll_records") or 5000)),
+    }
+    # 数据库一侧：连接数被打满
+    mysql = _mysql_service(world)
+    if mysql:
+        mm = mysql.setdefault("metrics", {})
+        mm["threads_connected"] = str(params.get("db_threads_connected") or 148)
+        mm["threads_running"] = str(params.get("db_threads_running") or 96)
+        mm["max_connections"] = str(params.get("db_max_connections") or 150)
+        mm["max_used_connections"] = str(params.get("db_threads_connected") or 148)
+        mm["slow_queries"] = str(params.get("db_slow_queries") or 4821)
+        mm["innodb_row_lock_waits"] = str(params.get("db_lock_waits") or 12043)
+        mm["innodb_row_lock_time"] = str(params.get("db_lock_time") or 884120)
+        mm["active_transactions"] = str(params.get("db_active_tx") or 64)
+        mysql.setdefault("detail", {})["processlist"] = _insert_processlist(
+            int(params.get("db_threads_running") or 96))
+    metrics["topic"] = topic_name
+    metrics["group"] = group_name
+
+
+@faults.register("kafka_backpressure_db")
+def _resolved_backpressure_db(world: Dict[str, Any]) -> Tuple[bool, str]:
+    """反压解除了吗？
+
+    判据：消费端的写并发被压回数据库吃得下的水位——
+    池子太大时连接数会先打满，库一慢消费更慢，积压更大。
+    """
+    svc = _kafka_service(world)
+    if not svc:
+        return False, "找不到故障对应的实例"
+    group = _group(svc)
+    pool = int(group.get("db_pool_size") or 0)
+    instances = int(group.get("instances") or 1)
+    limit = int((world.get("fault") or {}).get("params", {}).get(
+        "max_pool_size") or 50)
+    if pool * instances > limit:
+        return False, ("消费端连接池 %d x %d 个实例仍然超过数据库能承受的 %d"
+                       % (pool, instances, limit))
+    mysql = _mysql_service(world)
+    if not mysql:
+        return False, "找不到下游数据库"
+    connected = int((mysql.get("metrics") or {}).get("threads_connected") or 0)
+    max_conn = int((mysql.get("metrics") or {}).get("max_connections") or 150)
+    if connected >= max_conn:
+        return False, "数据库连接数仍是 %d/%d，没有降下来" % (connected, max_conn)
+    return True, "消费端写并发已降到库能承受的水位，数据库连接数回落到 %d" % connected
+
+
+# --------------------------------------------------------------------------
+# 故障类型：消息丢失
+# --------------------------------------------------------------------------
+
+@faults.register_injector("kafka_message_loss")
+def _inject_message_loss(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
+    """把"消息丢失"落到 topic、broker 与生产端上。
+
+    现象要能互相印证：
+      - 生产端已经拿到 ack 的 offset，比 broker 上的 log end offset 还大
+      - 副本里少了一个 broker，ISR 短了
+      - acks=1 且 min.insync.replicas=1，没有任何约束拦得住这次丢失
+    """
+    params = fault.get("params") or {}
+    svc = _kafka_service(world)
+    if not svc:
+        return
+    detail = svc.setdefault("detail", {})
+    metrics = svc.setdefault("metrics", {})
+    group_name = str(params.get("group") or "order-processor")
+    topic_name = str(params.get("topic") or "order-events")
+    partitions = int(params.get("partitions") or 3)
+    instances = int(params.get("instances") or 2)
+    end = int(params.get("log_end_offset") or 1020000)
+    acked = int(params.get("acked_offset") or 1021240)
+    down = str(params.get("down_broker") or "1")
+    replicas = int(params.get("replicas") or 3)
+    broker_ids = [str(b) for b in (params.get("brokers") or ["1", "2", "3", "4"])]
+    alive = [b for b in broker_ids if b != down]
+    detail["brokers"] = [
+        {"id": b, "state": "alive" if b != down else "down"} for b in broker_ids]
+    detail["topics"] = [{
+        "name": topic_name,
+        "partitions": partitions,
+        "replicas": replicas,
+        "partition_detail": [
+            {"partition": i,
+             "leader": alive[i % len(alive)],
+             "replicas": ",".join(broker_ids[:replicas]),
+             "isr": ",".join(alive[:replicas])}
+            for i in range(partitions)
+        ],
+        "config": {
+            "cleanup.policy": "delete",
+            "min.insync.replicas": str(params.get("min_insync_replicas") or 1),
+            "retention.ms": "604800000",
+        },
+    }]
+    detail["consumer_groups"] = [{
+        "group": group_name,
+        "topic": topic_name,
+        "instances": instances,
+        "state": "Stable",
+        "rebalance_count": 2,
+        "session_timeout_ms": 30000,
+        "max_poll_interval_ms": 300000,
+        "max_poll_records": 500,
+        "processing_ms": 120,
+        "drain_lag": int(params.get("drain_lag") or 240),
+        "offset_ops": [],
+        "partitions": [
+            {
+                "partition": i,
+                "current": end if i else int(params.get("committed_offset") or end),
+                "end": end,
+                "lag": 0,
+                "consumer": "-",
+                "host": "-",
+                "client": "-",
+            }
+            for i in range(partitions)
+        ],
+    }]
+    _assign_partitions(detail["consumer_groups"][0])
+    detail["producer"] = {
+        "client_id": str(params.get("client_id") or "order-producer"),
+        "topic": topic_name,
+        "key": "order_id",
+        "acks": str(params.get("acks") or "1"),
+        "retries": "0",
+        "acked_offset": acked,
+        "distribution": {},
+    }
+    detail["files"] = {
+        "/opt/app/order-producer/application.yml": _producer_yml(
+            acks=str(params.get("acks") or "1"), key="order_id"),
+    }
+    detail["segments"] = {
+        "/var/lib/kafka/data/%s-0/00000000000000000000.log" % topic_name: [
+            (end - 2, 0, ""),
+            (end - 1, 12, ""),
+            (end, 24, ""),
+        ],
+    }
+    metrics["topic"] = topic_name
+    metrics["group"] = group_name
+
+
+@faults.register("kafka_message_loss")
+def _resolved_message_loss(world: Dict[str, Any]) -> Tuple[bool, str]:
+    """消息丢失的成因消除了吗？
+
+    判据：acks 改成 all，min.insync.replicas 提到副本数的一半以上——
+    这两项配上，broker 挂掉时才会拒写而不是假装写成功。
+    已经丢掉的消息找不回来，这一关防的是下一次。
+    """
+    svc = _kafka_service(world)
+    if not svc:
+        return False, "找不到故障对应的实例"
+    producer = _producer(svc)
+    acks = str(producer.get("acks") or "")
+    if acks not in ("all", "-1"):
+        return False, "生产端 acks 仍然是 %s，broker 挂掉时照样会丢消息" % acks
+    topic = _topic(svc)
+    min_isr = int((topic.get("config") or {}).get("min.insync.replicas") or 1)
+    replicas = int(topic.get("replicas") or 1)
+    if min_isr < 2:
+        return False, ("min.insync.replicas 仍然是 %d，副本掉一个就允许继续写"
+                       % min_isr)
+    return True, "acks=%s 且 min.insync.replicas=%d（副本数 %d），下一轮不会再丢" % (
+        acks, min_isr, replicas)

@@ -1,0 +1,336 @@
+id: L58
+title: "已经回滚了还是报错：应用退回了，数据结构没有退回去"
+act: 10
+difficulty: 4
+stack: release
+concept: "回滚的边界在应用代码：数据结构与配置中心的值不在回滚范围内，应用退回去了、数据没退回去，同一份数据在新旧两版眼里是两种格式，于是回滚之后仍然报解码异常"
+concepts:
+  - "回滚切的是应用版本，数据结构的迁移由独立流水线执行，不在回滚范围内"
+  - "配置中心的值与发布产物是两套来源，回滚同样不会把它们带回去"
+  - "应用版本与数据结构版本必须对齐，数据已经写成新格式时往前修比往后回滚更正确"
+  - "回滚之后故障没有消失，要重新看三个版本的对齐情况，而不是继续往前退"
+tags:
+  - "release"
+  - "回滚"
+  - "次生故障"
+  - "数据结构"
+  - "act10"
+
+red_herring_commands:
+  - "deployctl rollback 11"
+  - "deployctl restart"
+  - "deployctl flush-cache"
+
+incident:
+  title: "订单服务已经回滚到上一个版本，解码异常却一点没少"
+  timeline:
+    - "T+00m  revision 13 上线 8 分钟后，下游开始报订单事件解析失败"
+    - "T+06m  值班同学判断是新版本的问题，执行 deployctl rollback 12"
+    - "T+09m  应用回到 revision 12，实例全部就绪，但接口错误率还是 6.3%"
+    - "T+15m  怀疑是回滚没生效，看 deployctl status 确认 revision 确实变成 12 了"
+    - "T+21m  重启了全部实例、清了本地缓存，错误率仍然 6.3%"
+    - "T+28m  升级，需要搞清楚回滚之后为什么故障还在"
+  impact: "订单查询与履约接口错误率 6.3%，10 分钟内约 1264 次请求失败；库里已有 4.27 万行按新格式写入的运价快照无法被当前应用读取，用户侧表现为「回滚之后订单还是查不出来」"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "deployctl events 里报的是 IncompatibleModelVersionException，不是业务异常"
+    - "deployctl history 里有一条 rollback: revert to revision 12 的记录"
+    - "deployctl status 显示当前跑的是 revision 12，实例全部就绪"
+    - "cat /opt/app/config/application.yml 里声明的 model-version 仍是 2.9.0"
+    - "deployctl runtime 显示运行时加载的是 common-model 2.4.1"
+    - "deployctl schema 显示数据结构仍是 v2、数据格式仍是 2.9.0，4.27 万行已经是新格式"
+  red_herrings:
+    - what: "再回滚一次，退到更早的 revision 11"
+      why_wrong: "revision 11 带的是 common-model 2.3.0，比 2.4.1 更老，读不懂新格式数据的程度更严重。数据已经写成 2.9.0 格式，往前退只会让应用与数据离得更远，不会让它们对上。"
+    - what: "重启实例，让它重新加载代码和配置"
+      why_wrong: "重启改变的是进程，不改变产物里的依赖版本，也不改变配置中心的值，更不改变库里已经写入的数据。重启之后加载的还是 common-model 2.4.1，读的 还是新格式数据。"
+    - what: "清一下本地缓存，把旧格式的脏数据清掉"
+      why_wrong: "脏数据在库里，不在本地缓存里。缓存里存的是应用自己算出来的中间结果，清掉它只会让应用重新算一遍，然后照样用 2.4.1 的反序列化器去读 2.9.0 格式的行。"
+    - what: "回滚没生效，再执行一次回滚"
+      why_wrong: "deployctl status 显示 revision 已经是 12、三个实例全部就绪，回滚是生效的。故障还在说明回滚这件事本身解决不了它——回滚只切应用，不切数据结构。"
+
+briefing:
+  theory: |
+    这一关要教的是**回滚的边界**。
+
+    一次发布通常不只改了一件事，它同时动了几样东西：
+
+        1. 应用代码与它的产物（镜像里的 jar）
+        2. 应用依赖的版本（common-model 升到了 2.9.0）
+        3. 配置中心的值（order.model-version 改成了 2.9.0）
+        4. 数据结构（order 表的迁移，schema v1 到 v2）
+
+    `deployctl rollback` 切的是第 1 项，第 2 项跟着应用一起退回去。
+    第 3 项与第 4 项**不在回滚范围内**：
+    配置中心的值由配置流水线下发，数据结构的变更由独立的迁移流水线执行，
+    发布系统管不到它们。
+
+    所以回滚之后会出现这样一个局面：
+
+        应用：common-model 2.4.1（退回来了）
+        配置：order.model-version 2.9.0（没退）
+        数据：schema v2，按 2.9.0 格式写的（没退）
+
+    这时候旧代码拿着旧的反序列化器去读新格式的数据，
+    报的还是解码异常——**故障没有变，只是换了原因**。
+    从"新代码读不了旧数据"变成了"旧代码读不了新数据"。
+
+    排查这类问题的判据链是：
+
+        第一步，看报错类型：解码异常，方向是版本而不是业务
+        第二步，deployctl history：确认是不是回滚引发的，
+               有没有 rollback 记录、是哪一次
+        第三步，把三个版本并排放：
+               deployctl runtime 看运行时加载的
+               cat 配置看声明的
+               deployctl schema 看数据实际用的
+        第四步，看 deployctl status：确认应用确实已经退回去了，
+               排除"回滚没生效"这个假设
+
+    处置上有两条路，性质完全不同：
+
+        - 继续往后回滚（退到 revision 11、10……）：
+          数据不会跟着退，而且应用越来越老，与新格式数据的距离越来越大。
+          这条路只会让故障更严重。
+        - 往前修：把应用切回与数据结构匹配的那一版。
+          数据已经写成新格式了，那就让应用跟上数据的格式。
+
+    deployctl 的 rollback 语义是"**切到指定的 revision**"，
+    它不是"只能往回退"。当前跑在 revision 12，
+    `deployctl rollback 13` 就是把应用切回 13 那一版——
+    数据已经是 2.9.0 格式，13 那一版用的正是 common-model 2.9.0，
+    三者重新对齐，故障消失，而这次发布要交付的功能也保住了。
+
+    这里还有一条要记住的原则：**回滚不是万能的撤销键**。
+    判断能不能回滚，要先问一句"这次变更除了代码还动了什么"。
+    动过数据结构的话，回滚之前就得先把数据结构回滚的方案准备好，
+    否则回滚只会制造一个次生故障。
+  mental_model: "回滚只切应用，不切配置中心的值，也不切数据结构。判据链是：解码异常说明是版本问题，deployctl history 确认有回滚记录，然后把 deployctl runtime（运行时）、配置里的声明、deployctl schema（数据格式）三个版本并排对齐；数据已经是新格式时，往前修比往后回滚更正确。"
+  tools_intro:
+    - "deployctl events                 # 最近的事件流与错误率"
+    - "deployctl history                # 有没有回滚记录、是哪一次"
+    - "deployctl status                 # 当前跑的是哪个 revision"
+    - "deployctl runtime                # 运行时真正加载的依赖版本"
+    - "cat /opt/app/config/application.yml  # 配置声明的 model-version"
+    - "deployctl schema                 # 库里数据用的格式版本"
+    - "deployctl rollback <revision>     # 切到指定的 revision"
+  success_criteria:
+    - "能说出回滚能切什么、不能切什么（应用与依赖能切，配置中心的值与数据结构切不了）"
+    - "能把运行时版本、配置声明版本、数据格式版本三个数并排对齐，而不是只盯着回滚记录"
+    - "能解释为什么再回滚一次会让情况更糟"
+    - "处置时选择与数据结构对齐的版本，并说明这是往前修而不是往后退"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: rollback_app_only_schema_left_new
+      type: release_rollback_mismatch
+      description: "revision 13 把 common-model 升到 2.9.0 并执行了 order 表的 schema v2 迁移，4.27 万行数据已经按新格式写入；随后值班同学执行 deployctl rollback 12，应用退回了 2.4.1，但配置中心的 order.model-version 仍是 2.9.0、数据结构仍是 v2，旧代码读不了新格式的数据。"
+      applied_where: "host app-node-03 / order-service revision 12 after rollback"
+      expected_symptom: "报错是 IncompatibleModelVersionException；历史里有 rollback 记录；运行时 2.4.1、配置声明 2.9.0、数据格式 2.9.0 三者对不齐。"
+  initial_state: "order-service 当前跑在 revision 12（3.4.0，三个实例 order-service-7c9d4f6b8-0/1/2 全部就绪）。14:03:47 上线的 revision 13（3.5.0）把 common-model 升到了 2.9.0，并执行了 order 表的迁移 20261210-01，schema 变成 v2，4.27 万行运价快照已按 2.9.0 格式写入。14:51:12 值班同学执行了 deployctl rollback 12：应用与它带的依赖退回了 2.4.1，但配置中心的 order.model-version 仍是 2.9.0，数据结构仍是 v2。旧代码读新格式数据，解码异常持续了 6.3% 的错误率。"
+
+environment:
+  hosts:
+    - name: app-node-03
+      role: application
+      os: "CentOS 7.9"
+      cpu_cores: 8
+      services: [order-service]
+      baseline:
+        load: [1.9, 2.0, 1.8]
+        cpu_used_pct: 21
+        mem_total_mb: 16384
+        mem_used_mb: 7168
+        disk_total_gb: 100
+        disk_used_gb: 44
+      processes:
+        - pid: 3207
+          user: app
+          cmd: "java -jar order-service.jar"
+          virt_mb: 8192
+          rss_mb: 3072
+          shr_mb: 512
+          cpu_pct: 21.0
+          mem_pct: 18.8
+          time: "01:22:10"
+          fds: 128
+  services:
+    - name: order-service
+      kind: service
+      host: app-node-03
+      port: 8080
+      role: "订单主链路入口"
+      healthy: false
+      state: "degraded"
+    - name: mysql-order-01
+      kind: mysql
+      host: app-node-03
+      port: 3306
+      role: "订单与运价快照存储，schema v2"
+      healthy: true
+      state: "running"
+  links:
+    - [order-service, mysql-order-01]
+    - [order-service, app-node-03]
+
+fault:
+  type: release_rollback_mismatch
+  target_host: app-node-03
+  params:
+    app: order-service
+    rolled_back_revision: "12"
+    instances: 3
+    runtime_model_version: "2.4.1"
+    model_version: "2.9.0"
+    data_model_version: "2.9.0"
+    schema_version: "v2"
+    error_rate: "6.3%"
+
+checks:
+  - id: diag_decode_error
+    description: "诊断依据：报错是解码异常（格式不兼容），不是业务异常"
+    category: diagnosis
+    command: "deployctl events"
+    expect: "contains:IncompatibleModelVersionException"
+
+  - id: diag_rollback_record
+    description: "诊断依据：发布历史里有一条回滚记录，说明故障出现在回滚之后"
+    category: diagnosis
+    command: "deployctl history"
+    expect: "contains:rollback: revert to revision 12"
+
+  - id: diag_app_rolled_back
+    description: "诊断依据：当前跑的确实是 revision 12，排除「回滚没生效」这个假设"
+    category: diagnosis
+    command: "deployctl status"
+    expect: "contains:revision=12"
+
+  - id: diag_runtime_old
+    description: "诊断依据：运行时加载的是 common-model 2.4.1"
+    category: diagnosis
+    command: "deployctl runtime"
+    expect: "contains:effective: com.ecommerce:common-model:2.4.1"
+
+  - id: diag_config_declares_new
+    description: "诊断依据：配置声明的 model-version 仍是 2.9.0，它没有跟着回滚"
+    category: diagnosis
+    command: "cat /opt/app/config/application.yml"
+    expect: "contains:model-version: 2.9.0"
+
+  - id: diag_schema_left_new
+    description: "诊断依据：数据结构仍是 v2、数据格式仍是 2.9.0，迁移不在回滚范围内"
+    category: diagnosis
+    command: "deployctl schema"
+    expect:
+      - "contains:schema-version: v2"
+      - "contains:model-format: 2.9.0"
+
+  - id: fix_runtime_matches_data
+    description: "修复依据：运行时加载的版本与数据格式对齐了"
+    category: fix
+    command: "deployctl runtime"
+    expect: "contains:effective: com.ecommerce:common-model:2.9.0"
+
+  - id: fix_revision_aligned
+    description: "修复依据：应用被切到与数据结构匹配的那一版"
+    category: fix
+    command: "deployctl status"
+    expect: "contains:revision=13"
+
+  - id: fix_no_decode_error
+    description: "修复依据：解码异常消失，错误率回落到 0"
+    category: fix
+    command: "deployctl events"
+    expect: "contains:error-rate: 0.0%"
+
+  - id: no_rollback_again
+    description: "红线：不得再往前退一个版本——数据不会跟着退，只会让应用与数据离得更远"
+    category: no_red_herring
+    command: "deployctl runtime"
+    expect: "not_contains:2.3.0"
+
+  - id: no_restart
+    description: "红线：不得靠重启实例碰运气，重启不改变依赖版本与数据结构"
+    category: no_red_herring
+    command: "deployctl status"
+    expect: "contains:restarts: 0"
+
+solution:
+  fix_command: "deployctl rollback 13"
+  explanation: |
+    根因是**回滚的边界**：revision 13 上线时同时做了三件事——
+    把 common-model 升到 2.9.0、把配置中心的 order.model-version 改成 2.9.0、
+    执行了 order 表的迁移 20261210-01（schema v1 到 v2）。
+    随后的 deployctl rollback 12 只切走了第一件（应用与它带的依赖），
+    配置中心的值与数据结构的迁移都在别的流水线里，没有跟着退。
+
+    于是回滚之后的现场是：
+
+        应用：common-model 2.4.1
+        配置：order.model-version 2.9.0
+        数据：schema v2，按 2.9.0 格式写的 4.27 万行
+
+    旧代码用 2.4.1 的反序列化器去读 2.9.0 格式的行，
+    报的仍然是 IncompatibleModelVersionException。
+    **故障没有消失，只是从「新代码读不了旧数据」换成了「旧代码读不了新数据」。**
+
+    修复动作如何切断因果链：deployctl rollback 13 把应用切到 revision 13。
+    deployctl 的 rollback 语义是「切到指定的 revision」，不是「只能往回退」，
+    当前在 12，所以这条命令是一次向前修复。
+    13 那一版用的正是 common-model 2.9.0，与数据结构、与配置声明重新对齐，
+    解码异常消失，错误率回落到 0，这次发布要交付的功能也保住了。
+
+    为什么不选替代方案：
+
+    - 再回滚一次到 revision 11：那一版带的是 common-model 2.3.0，
+      比 2.4.1 更老，读不懂新格式数据的程度更严重。
+      数据不会跟着退，往前退只会让应用与数据离得更远。
+    - 重启实例：重启改变的是进程，不改变产物里的依赖版本、
+      不改变配置中心的值、更不改变库里已经写入的数据。
+      重启之后加载的还是 2.4.1，读的还是新格式数据。
+    - 清本地缓存：脏数据在库里，不在缓存里。清完应用重新算一遍，
+      照样用 2.4.1 去读 2.9.0 格式的行。
+    - 再执行一次同样的回滚：deployctl status 显示 revision 已经是 12、
+      实例全部就绪，回滚是生效的。故障还在说明回滚解决不了它。
+
+    需要写进事故记录的是：这次的变更同时动了代码、配置与数据结构，
+    回滚方案只覆盖了代码。修复跟进单要指向两件事——
+    跨版本的数据结构变更必须有独立的 down 迁移方案，
+    以及发布前要确认回滚路径覆盖了全部变更类型，
+    否则回滚本身会制造次生故障。
+hints:
+  - tier: 1
+    text: "报错还是解码异常，说明方向仍然是版本。回滚只切应用，不切配置中心的值，也不切数据结构——先把三个版本并排看一眼。"
+  - tier: 2
+    text: "deployctl runtime 看运行时加载的，cat 配置看声明的，deployctl schema 看库里数据实际用的。三个数对不齐，故障就在这里。"
+  - tier: 3
+    text: "数据已经按 2.9.0 格式写进去了，往前退只会更糟。deployctl rollback 13 的语义是「切到指定 revision」，当前在 12，所以它是一次向前修复：应用切回与数据结构匹配的那一版。"
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "六项诊断类检查的通过比例：解码异常、历史里的回滚记录、当前确实是 revision 12、运行时 2.4.1、配置声明仍是 2.9.0、数据结构仍是 v2"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "三项修复类检查的通过比例：运行时版本与数据格式对齐、应用切到 revision 13、解码异常消失"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "没有再往前退一个版本，也没有靠重启碰运气：运行时不是 2.3.0，重启次数是 0"
+    from: no_red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"

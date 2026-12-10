@@ -90,6 +90,7 @@ NET_FILES = (
     "/var/log/coredns/error.log",
     "/var/log/shop-gateway/gateway.log",
     "/etc/nginx/ssl/shop.internal.pem",
+    "/var/lib/coredns/zones/internal.ecommerce-prod.zone",
 )
 
 NET_DIRS = (
