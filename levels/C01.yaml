@@ -1,0 +1,338 @@
+id: C01
+title: 把单可用区改成多可用区：机房级故障不再一锅端
+act: 11
+difficulty: 2
+stack: cloud
+concept: 可用区是云上的故障域边界，多可用区不是买两台机器，而是网络、计算、接入、数据四层都要跨过去
+concepts:
+- VPC 跨可用区，vSwitch 绑定单个可用区，网段规划决定了后面能不能跨
+- SLB 的后端列表决定流量能不能落到第二个可用区，只建机器不挂后端等于没建
+- RDS 高可用版的主备可用区是采购时定下的决策，事后不能靠运维命令补
+- 多可用区的验收判据是四层各自跨区，而不是某一层跨了就算
+tags:
+- cloud
+- 多可用区
+- 架构设计
+- VPC
+- SLB
+- act11
+incident:
+  title: cn-hangzhou-a 单可用区部署，一次机房级抖动让整条下单链路归零
+  timeline:
+  - T+00m  云平台通告 cn-hangzhou-a 可用区出现网络抖动，部分 ECS 实例间丢包。
+  - T+03m  下单接口成功率从 99.9% 跌到 0，SLB 后端唯一一台 ECS 健康检查失败。
+  - T+08m  值班确认 RDS 主备切换正常完成，数据库在 cn-hangzhou-b 的备库接管了读写。
+  - T+12m  数据库活着但应用全在 a 区，应用连不上也接不到流量，链路仍然中断。
+  - T+18m  复盘结论指向架构：计算与接入层没有第二个可用区，数据库的跨区设计被架空。
+  - T+24m  交接给本关玩家，要求在 SLA 内把网络、计算、接入三层补成跨可用区。
+  impact: 下单接口成功率跌至 0，按模拟口径每分钟 1200 次下单请求估算，中断 24 分钟约 2.88 万笔请求失败；数据库主备切换本身只用了 30 秒，但应用层没有跨区冗余，这 30 秒的设计收益完全没有兑现。
+  sla_deadline_minutes: 30
+  symptoms:
+  - aliyun vpc DescribeVSwitches 的返回里只有一条 vsw-bp1a，ZoneId 为 cn-hangzhou-a，没有第二个可用区的交换机。
+  - aliyun ecs DescribeInstances 的返回里只有 i-bp1app01 一台应用实例，ZoneId 为 cn-hangzhou-a。
+  - aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web 的 BackendServers 列表只有 i-bp1app01
+    一个后端。
+  - aliyun rds DescribeDBInstances 显示 rm-bp1order 的 Category 为 HighAvailability，ZoneIdSlave1 为 cn-hangzhou-b，数据库层已经跨区。
+  - SLB 健康检查全部失败，七层监听对外返回 502，而 RDS 自身状态为 Running。
+  red_herrings:
+  - what: 数据库已经高可用了，说明架构没问题，是云平台这次抖动太严重。
+    why_wrong: RDS 的 HighAvailability 只保住了数据层。应用实例和 SLB 后端全部集中在 cn-hangzhou-a，a 区故障时没有任何一台应用能接流量，数据库活着也没有意义。多可用区必须四层各自成立，任何一层单点都会把其它层的冗余架空。
+  - what: 在 a 区再加一台 ECS，两台机器就有冗余了。
+    why_wrong: 同可用区的两台机器共享同一个故障域，机房级网络抖动会同时打中它们。冗余的单位是可用区而不是实例数，加机器不加可用区，爆炸半径没有任何变化。
+  - what: 给 SLB 多配一个监听端口就能分流。
+    why_wrong: 监听端口解决的是协议入口问题，不解决后端放置问题。BackendServers 列表里仍然只有 a 区的一台机器，无论开多少个监听，流量最终都落在同一个故障域里。
+  - what: 把 RDS 切回 a 区主库，等抖动过去再说。
+    why_wrong: 主备切换是数据库层的止血动作，已经自动完成且工作正常。把它切回去等于放弃唯一做对了的跨区设计，而且应用层的问题一点没动，链路照样中断。
+briefing:
+  theory: '先把云上的故障域边界讲清楚。地域（Region）是地理概念，比如 cn-hangzhou；
+
+    可用区（Zone）是同一地域内电力和网络互相独立的物理机房，比如 cn-hangzhou-a 和 cn-hangzhou-b。
+
+    云厂商承诺的是可用区之间的故障隔离：a 区断电或网络抖动，不应该波及 b 区。
+
+    所以云上做冗余，最小的有效单位是可用区，不是实例。
+
+    同一个可用区里放十台机器，机房级故障一来还是全部带走。
+
+
+    网络层的规则是：VPC 是地域级资源，天然跨可用区；vSwitch 是可用区级资源，
+
+    一个 vSwitch 只属于一个 ZoneId，ECS 创建时必须落在某个 vSwitch 里，
+
+    也就间接决定了它落在哪个可用区。这意味着多可用区的第一步永远是网段规划：
+
+    在 VPC 的 CIDR 里切出第二个网段，建到第二个可用区的 vSwitch。
+
+    没有这一步，后面想跨区都没有落点。本关 VPC 是 10.0.0.0/16，
+
+    a 区用了 10.0.1.0/24，b 区规划为 10.0.2.0/24，两个网段互不重叠。
+
+
+    计算层跟着网络走：在 vsw-bp1b 里 RunInstances，新实例的 ZoneId 就是 cn-hangzhou-b。
+
+    注意镜像、安全组、实例规格要与 a 区保持一致，否则两个可用区跑的不是同一个服务，
+
+    流量切过去会出第二类故障。
+
+
+    接入层是最容易漏的一步。SLB 本身是地域级服务，但它的流量只转发给
+
+    BackendServers 列表里的机器。只建了 b 区的 ECS 而不把它挂进 SLB 后端，
+
+    对外流量仍然全部落在 a 区，b 区的机器是一台空转的摆设。
+
+    所以 AddBackendServers 不是可选的收尾动作，而是多可用区成立的必要条件。
+
+
+    数据层要单独说。RDS 高可用版的主备可用区分布，是 CreateDBInstance 时
+
+    通过 ZoneId 和 ZoneIdSlave1 两个参数定下来的采购决策，实例建成之后
+
+    没有运维命令能把单可用区实例原地改成跨区主备。本关的 rm-bp1order
+
+    在采购时已经选了 HighAvailability 且备库在 cn-hangzhou-b，
+
+    这一层的决策是做对了的，玩家不需要也不应该去动它。
+
+    事故里它确实完成了主备切换，问题在于应用层没有跨区，
+
+    数据库的冗余被上层单点架空了。
+
+
+    于是本关的验收判据是四层各自成立：DescribeVSwitches 里有两个不同 ZoneId 的交换机，
+
+    DescribeInstances 里有两个不同 ZoneId 的实例，DescribeLoadBalancerAttribute 里
+
+    后端列表覆盖两个可用区的机器，DescribeDBInstances 里 Category 为 HighAvailability
+
+    且 ZoneIdSlave1 不等于 ZoneId。任何一层不满足，多可用区就只是一句口号。
+
+    '
+  mental_model: 多可用区按四层验收：网络有第二个 vSwitch、计算有第二区的实例、SLB 后端挂上了第二区、数据库主备跨区。漏掉任何一层，故障域都没有真正拆开。
+  tools_intro:
+  - 'aliyun vpc DescribeVSwitches                          # 看网段与可用区分布'
+  - 'aliyun ecs DescribeInstances                         # 看实例落在哪些 ZoneId'
+  - 'aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web   # 看后端列表'
+  - 'aliyun rds DescribeDBInstances                       # 看 Category 与主备可用区'
+  - 'aliyun vpc CreateVSwitch --VpcId vpc-bp1prod --ZoneId cn-hangzhou-b --CidrBlock 10.0.2.0/24 --VSwitchName
+    app-b   # 建 b 区交换机'
+  - 'aliyun ecs RunInstances --InstanceType ecs.c7.xlarge --ImageId m-bp1appv3 --SecurityGroupId sg-bp1web
+    --VSwitchId vsw-bp1b --InstanceChargeType PostPaid --SystemDisk.Category cloud_essd --SystemDisk.PerformanceLevel
+    PL1 --Amount 1   # 在 b 区起应用实例'
+  - 'aliyun slb AddBackendServers --LoadBalancerId lb-bp1web --BackendServers ''[{"ServerId":"i-bp1app02","Port":"80","Weight":"100"}]''   #
+    把 b 区实例挂进 SLB'
+  success_criteria:
+  - 能说出 VPC 跨可用区而 vSwitch 绑定可用区这一网络层规则，并解释为什么多可用区从网段规划开始
+  - 在 cn-hangzhou-b 建成 vsw-bp1b 并创建应用实例，DescribeInstances 出现两个不同 ZoneId
+  - 把 b 区实例加入 SLB 后端，DescribeLoadBalancerAttribute 的后端列表覆盖两个可用区
+  - 确认 RDS 主备跨区是采购时已定的决策，不对数据库做任何修改性操作
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+  - id: single_az_design
+    type: cloud_design_multi_az
+    description: 架构停留在单可用区：只有一个 a 区 vSwitch、一台 a 区应用实例、SLB 只挂一个后端。数据库层采购时已选高可用跨区，但计算与接入层的单点把数据库冗余架空。
+    applied_where: vpc vpc-bp1prod 的 vSwitch 布局 / ecs 实例放置 / slb lb-bp1web 后端列表
+    expected_symptom: a 区机房级抖动时下单链路整体中断，DescribeVSwitches 与 DescribeInstances 都只有 cn-hangzhou-a，SLB 后端只有一个
+      ServerId。
+  initial_state: 地域 cn-hangzhou，VPC vpc-bp1prod（10.0.0.0/16）下只有 vsw-bp1a（cn-hangzhou-a，10.0.1.0/24）。应用实例
+    i-bp1app01（ecs.c7.xlarge，按量付费，PL1 系统盘）在 a 区运行。SLB lb-bp1web 公网地址 47.98.12.34，按流量计费，80 监听后端端口 80，后端只有
+    i-bp1app01。RDS rm-bp1order 为 MySQL 8.0 高可用版，主库 cn-hangzhou-a、备库 cn-hangzhou-b，白名单已含两个网段。玩家尚未执行任何变更。
+environment:
+  cloud:
+    region: cn-hangzhou
+    vpcs:
+    - id: vpc-bp1prod
+      name: prod-vpc
+      cidr: 10.0.0.0/16
+    vswitches:
+    - id: vsw-bp1a
+      name: app-a
+      vpc: vpc-bp1prod
+      zone: cn-hangzhou-a
+      cidr: 10.0.1.0/24
+    sgs:
+    - id: sg-bp1web
+      name: web-sg
+      rules:
+      - direction: ingress
+        protocol: tcp
+        port: 80
+        source: 0.0.0.0/0
+        policy: Accept
+      - direction: ingress
+        protocol: tcp
+        port: 443
+        source: 0.0.0.0/0
+        policy: Accept
+      - direction: ingress
+        protocol: tcp
+        port: 22
+        source: 10.0.0.0/16
+        policy: Accept
+    instances:
+    - id: i-bp1app01
+      name: web-app-01
+      zone: cn-hangzhou-a
+      vswitch: vsw-bp1a
+      sg:
+      - sg-bp1web
+      family: ecs.c7.xlarge
+      vcpu: 4
+      mem_gb: 8
+      billing: PostPaid
+      disk:
+        category: cloud_essd
+        pl: PL1
+        size_gb: 100
+      status: Running
+    slbs:
+    - id: lb-bp1web
+      name: web-slb
+      address: 47.98.12.34
+      address_type: internet
+      internet_charge_type: paybytraffic
+      bandwidth_mbps: 200
+      listeners:
+      - port: 80
+        protocol: tcp
+        backend_port: 80
+        status: running
+      backends:
+      - instance: i-bp1app01
+        port: 80
+        weight: 100
+    rds:
+    - id: rm-bp1order
+      engine: MySQL
+      version: '8.0'
+      spec: mysql.x4.large.2c
+      category: HighAvailability
+      zone: cn-hangzhou-a
+      zone_slave: cn-hangzhou-b
+      whitelist:
+      - 10.0.1.0/24
+      - 10.0.2.0/24
+      connection: rm-bp1order.mysql.rds.aliyuncs.com
+      status: Running
+fault:
+  type: cloud_design_multi_az
+  params: {}
+  description: 单可用区架构：网络、计算、接入三层都只有 cn-hangzhou-a，数据库层虽已跨区但被上层单点架空。注入器为空操作，环境以不完整状态开局。
+  expected_symptom: a 区故障时整条链路中断，DescribeVSwitches 只有一个 ZoneId，SLB 后端只有一个 ServerId。
+  applied_where: vpc vpc-bp1prod / ecs 实例放置 / slb lb-bp1web 后端列表
+checks:
+- id: diag_single_vswitch
+  description: 诊断依据：vSwitch 列表里没有 cn-hangzhou-b，网络层没有第二个可用区的落点
+  category: diagnosis
+  command: aliyun vpc DescribeVSwitches
+  expect: 'not_contains:"ZoneId": "cn-hangzhou-b"'
+- id: diag_single_zone_instance
+  description: 诊断依据：实例列表里没有 cn-hangzhou-b 的机器，计算层是单可用区
+  category: diagnosis
+  command: aliyun ecs DescribeInstances
+  expect: 'not_contains:"ZoneId": "cn-hangzhou-b"'
+- id: diag_slb_single_backend
+  description: 诊断依据：SLB 后端列表里没有第二台机器，接入层流量全部落在 a 区
+  category: diagnosis
+  command: aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web
+  expect: 'not_contains:"ServerId": "i-bp1app02"'
+- id: diag_rds_ha
+  description: 诊断依据：RDS 的 Category 为 HighAvailability，数据层采购决策已经做对
+  category: diagnosis
+  command: aliyun rds DescribeDBInstances
+  expect: 'contains:"Category": "HighAvailability"'
+- id: diag_rds_cross_zone
+  description: 诊断依据：ZoneIdSlave1 为 cn-hangzhou-b 且不等于主库可用区，数据库主备确实跨区
+  category: diagnosis
+  command: aliyun rds DescribeDBInstanceAttribute --DBInstanceId rm-bp1order
+  expect: 'contains:"ZoneIdSlave1": "cn-hangzhou-b"'
+- id: fix_vswitch_b
+  description: 修复依据：cn-hangzhou-b 的 vSwitch 已建成，网络层跨区成立
+  category: fix
+  command: aliyun vpc DescribeVSwitches
+  expect: 'contains:"ZoneId": "cn-hangzhou-b"'
+- id: fix_instance_b
+  description: 修复依据：b 区已有应用实例，计算层跨区成立
+  category: fix
+  command: aliyun ecs DescribeInstances
+  expect: 'contains:"ZoneId": "cn-hangzhou-b"'
+- id: fix_slb_backend_b
+  description: 修复依据：b 区实例已挂进 SLB 后端，接入层流量可以落到第二个可用区
+  category: fix
+  command: aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web
+  expect: 'contains:"ServerId": "i-bp1app02"'
+scoring:
+  diagnosis_correct:
+    label: 定位到真实根因
+    weight: 70
+    description: 五项诊断类检查的通过比例：网络层单区、计算层单区、SLB 单后端、RDS 高可用已就位、RDS 主备确实跨区。
+    from: diagnosis
+  fix_applied:
+    label: 修复生效
+    weight: 30
+    description: 三项修复类检查的通过比例：b 区 vSwitch 建成、b 区实例创建、b 区实例挂入 SLB 后端。
+    from: fix
+hints:
+- tier: 1
+  text: 数据库主备切换成功了，链路却还是断的。问题不在数据层，往上数：应用实例在几个可用区？SLB 后端有几台机器？
+- tier: 2
+  text: 按四层逐一核对：DescribeVSwitches 看有没有 b 区交换机，DescribeInstances 看有没有 b 区实例，DescribeLoadBalancerAttribute
+    看后端列表。缺哪层补哪层，顺序是网络先行。
+- tier: 3
+  text: 先在 vpc-bp1prod 里建 cn-hangzhou-b 的 vSwitch（网段 10.0.2.0/24），再在 vsw-bp1b 里 RunInstances 起一台与 a 区同规格同镜像的实例，最后用
+    AddBackendServers 把它挂进 lb-bp1web。RDS 已经是跨区高可用，不要动它。
+solution:
+  fix_command: aliyun vpc CreateVSwitch --VpcId vpc-bp1prod --ZoneId cn-hangzhou-b --CidrBlock 10.0.2.0/24
+    --VSwitchName app-b && aliyun ecs RunInstances --InstanceType ecs.c7.xlarge --ImageId m-bp1appv3 --SecurityGroupId
+    sg-bp1web --VSwitchId vsw-bp1b --InstanceChargeType PostPaid --SystemDisk.Category cloud_essd --SystemDisk.PerformanceLevel
+    PL1 --Amount 1 && aliyun slb AddBackendServers --LoadBalancerId lb-bp1web --BackendServers '[{"ServerId":"i-bp1app02","Port":"80","Weight":"100"}]'
+  fix_sequence:
+  - aliyun vpc CreateVSwitch --VpcId vpc-bp1prod --ZoneId cn-hangzhou-b --CidrBlock 10.0.2.0/24 --VSwitchName
+    app-b
+  - aliyun ecs RunInstances --InstanceType ecs.c7.xlarge --ImageId m-bp1appv3 --SecurityGroupId sg-bp1web
+    --VSwitchId vsw-bp1b --InstanceChargeType PostPaid --SystemDisk.Category cloud_essd --SystemDisk.PerformanceLevel
+    PL1 --Amount 1
+  - aliyun slb AddBackendServers --LoadBalancerId lb-bp1web --BackendServers '[{"ServerId":"i-bp1app02","Port":"80","Weight":"100"}]'
+  explanation: '根因是架构停留在单可用区：网络层只有 a 区一个 vSwitch，计算层只有一台 a 区实例，
+
+    接入层 SLB 只挂一个后端。数据库层采购时已经选了高可用且备库在 b 区，
+
+    事故里主备切换正常完成，但应用层没有第二个可用区的落点，
+
+    数据库的冗余被上层单点完全架空。
+
+
+    修复按依赖顺序分三步。第一步建网络落点：在 vpc-bp1prod 里创建
+
+    cn-hangzhou-b 的 vSwitch，网段 10.0.2.0/24，与 a 区的 10.0.1.0/24 互不重叠。
+
+    vSwitch 绑定可用区，这一步决定了后面所有资源的故障域归属。
+
+    第二步在 vsw-bp1b 里创建应用实例，规格、镜像、安全组、磁盘与 a 区完全一致，
+
+    保证两个可用区跑的是同一个服务。第三步把新实例挂进 SLB 后端，
+
+    权重与 a 区相同，流量从此可以落到两个可用区。
+
+    第三步最容易被漏掉：不挂后端，b 区的机器只是空转，接入层的故障域没有拆开。
+
+
+    为什么不选替代方案：在 a 区加机器不改变故障域，机房级故障照样一锅端；
+
+    只加监听端口不解决后端放置问题；动 RDS 更是方向错误，
+
+    它是四层里唯一做对了的，主备可用区是采购决策，事后没有命令能原地补。
+
+
+    验收判据是四层各自跨区：两个 ZoneId 的 vSwitch、两个 ZoneId 的实例、
+
+    覆盖两区的 SLB 后端、HighAvailability 且 ZoneIdSlave1 不等于 ZoneId 的 RDS。
+
+    需要写进事故记录的是：多可用区是设计评审时的检查项，
+
+    不是事故后的补救项，上线前就要按这四层逐一验收。
+
+    '
+  lesson: 可用区是云上故障域的最小单位。多可用区要网络、计算、接入、数据四层各自跨区，漏掉任何一层，其它层的冗余都会被单点架空；数据库主备跨区是采购决策，必须在创建时定对。

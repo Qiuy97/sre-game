@@ -1214,6 +1214,38 @@ def level_review(level: Level) -> Dict[str, Any]:
 # 新增技术栈时在这里加一份档案即可，不必改 build_steps 的流程。
 # --------------------------------------------------------------------------
 
+def _cloud_classify(command: str) -> str:
+    """云命令按产品与动作分类，供步骤排序与候选动作生成。"""
+    c = command.lower()
+    if "describeinstancebill" in c or "queryinstancebill" in c:
+        return "bill"
+    if "describeprice" in c:
+        return "price"
+    if "securitygroup" in c:
+        return "sg"
+    if "slb" in c or "loadbalancer" in c or "backendservers" in c:
+        return "slb"
+    if "rds" in c or "dbinstance" in c or "securityips" in c:
+        return "rds"
+    if "snat" in c or "natgateway" in c:
+        return "snat"
+    if "vswitch" in c or "vpc" in c:
+        return "vpc"
+    if "scaling" in c:
+        return "ess"
+    if "cluster" in c or "nodepool" in c:
+        return "ack"
+    if "cdn" in c or "domain" in c:
+        return "cdn"
+    if "oss" in c or "acl" in c:
+        return "oss"
+    if "disk" in c:
+        return "disk"
+    if "instance" in c:
+        return "instances"
+    return "other"
+
+
 STACK_PROFILES: Dict[str, Dict[str, Any]] = {
     "k8s": {
         "commands": ("kubectl",),
@@ -1229,6 +1261,19 @@ STACK_PROFILES: Dict[str, Dict[str, Any]] = {
         "mutating": None,          # 用 k8s 那套 _is_mutating
         "repair_alternatives": REPAIR_ALTERNATIVES,
         "fallback_distractors": FALLBACK_DISTRACTORS,
+    },
+    "cloud": {
+        "commands": sp.CLOUD_COMMANDS,
+        "wellformed": _generic_is_wellformed(sp.CLOUD_COMMANDS),
+        "classify": _cloud_classify,
+        "diagnosis_order": sp.CLOUD_DIAGNOSIS_ORDER,
+        "fix_order": sp.CLOUD_FIX_ORDER,
+        "common_choices": sp.CLOUD_COMMON_CHOICES,
+        "focus": sp.CLOUD_FOCUS,
+        "titles": sp.CLOUD_TITLES,
+        "mutating": _generic_is_mutating(sp.CLOUD_MUTATING),
+        "repair_alternatives": sp.CLOUD_REPAIR_ALTERNATIVES,
+        "fallback_distractors": sp.CLOUD_FALLBACK_DISTRACTORS,
     },
     "linux": {
                 "commands": LINUX_COMMANDS,

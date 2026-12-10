@@ -489,3 +489,162 @@ RELEASE_FALLBACK_DISTRACTORS = [
     "deployctl rollback {revision}",
     "deployctl restart",
 ]
+
+# --------------------------------------------------------------------------
+# 云平台（阿里云）
+# --------------------------------------------------------------------------
+
+CLOUD_COMMANDS = ("aliyun",)
+
+CLOUD_DIAGNOSIS_ORDER = [
+    ("bill", 10), ("price", 12), ("instances", 15), ("sg", 20), ("slb", 25),
+    ("rds", 30), ("vpc", 35), ("snat", 38), ("ess", 40), ("ack", 45),
+    ("cdn", 50), ("oss", 55), ("disk", 60), ("other", 90),
+]
+
+CLOUD_FIX_ORDER = [
+    ("authorize", 10), ("modify", 15), ("create", 20), ("add", 25),
+    ("set", 30), ("run", 35), ("other", 90),
+]
+
+CLOUD_COMMON_CHOICES: Dict[str, List[str]] = {
+    "instances": [
+        "aliyun ecs DescribeInstances",
+        "aliyun ecs DescribeInstanceAttribute --InstanceId i-bp1app01",
+        "aliyun ecs DescribeDisks",
+    ],
+    "sg": [
+        "aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web",
+        "aliyun ecs DescribeSecurityGroups",
+        "aliyun ecs DescribeInstances",
+    ],
+    "slb": [
+        "aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web",
+        "aliyun slb DescribeLoadBalancers",
+        "aliyun ecs DescribeInstances",
+    ],
+    "rds": [
+        "aliyun rds DescribeDBInstanceAttribute --DBInstanceId rm-bp1order",
+        "aliyun rds DescribeDBInstances",
+        "aliyun ecs DescribeInstances",
+    ],
+    "vpc": [
+        "aliyun vpc DescribeVSwitches",
+        "aliyun vpc DescribeVpcs",
+        "aliyun ecs DescribeInstances",
+    ],
+    "snat": [
+        "aliyun vpc DescribeSnatTableEntries --NatGatewayId ngw-bp1out",
+        "aliyun vpc DescribeNatGateways",
+        "aliyun vpc DescribeVSwitches",
+    ],
+    "ess": [
+        "aliyun ess DescribeScalingConfigurations --ScalingGroupId asg-bp1web",
+        "aliyun ess DescribeScalingGroups",
+        "aliyun ecs DescribeInstances",
+    ],
+    "ack": [
+        "aliyun cs DescribeClusters",
+        "aliyun ecs DescribeInstances",
+        "aliyun ess DescribeScalingGroups",
+    ],
+    "cdn": [
+        "aliyun cdn DescribeUserDomains",
+        "aliyun slb DescribeLoadBalancers",
+        "aliyun ecs DescribeInstances",
+    ],
+    "oss": [
+        "aliyun oss GetAcl oss://prod-assets",
+        "aliyun oss Stat oss://prod-assets",
+        "aliyun cdn DescribeUserDomains",
+    ],
+    "disk": [
+        "aliyun ecs DescribeDisks",
+        "aliyun ecs DescribeInstanceAttribute --InstanceId i-bp1db01",
+        "aliyun ecs DescribeInstances",
+    ],
+    "bill": [
+        "aliyun bssopenapi DescribeInstanceBill --BillingCycle 2026-12",
+        "aliyun ecs DescribePrice --InstanceType ecs.c7.xlarge --PriceUnit Month",
+        "aliyun ecs DescribeInstances",
+    ],
+    "price": [
+        "aliyun ecs DescribePrice --InstanceType ecs.c7.xlarge --PriceUnit Month",
+        "aliyun ecs DescribePrice --InstanceType ecs.t6-c1m1.large --PriceUnit Month",
+        "aliyun bssopenapi DescribeInstanceBill --BillingCycle 2026-12",
+    ],
+}
+
+CLOUD_FOCUS: Dict[str, str] = {
+    "instances": "看 InstanceType 实例族、InstanceChargeType 计费方式、ZoneId 可用区",
+    "sg": "看 Permissions 里有没有目标端口的 ingress accept 规则",
+    "slb": "看 ListenerPortAndProtocol 的 BackendServerPort 与 BackendServer 的 Port 是否等于应用端口",
+    "rds": "看 SecurityIPList 含不含应用网段、Category 与 ZoneIdSlave1 是否主备跨区",
+    "vpc": "看 VSwitch 的 ZoneId 分布与 CidrBlock 规划",
+    "snat": "看 SnatTableEntry 的 SourceVSwitchId 覆盖哪些网段",
+    "ess": "看 ScalingConfiguration 的 ImageId 与 InstanceType",
+    "ack": "看 NodePools 的 InstanceType 与 DesiredSize",
+    "cdn": "看 Sources 的 Content 与 Port 指向哪个源站",
+    "oss": "看 ACL 是 private 还是 public-read",
+    "disk": "看 PerformanceLevel 与 IOPS 上限",
+    "bill": "看 PretaxAmount 与 SubscriptionType，对照采购判据",
+    "price": "看 TradePrice 月价与小时价，对照计费方式决策",
+    "other": "看 JSON 字段与期望状态的差",
+}
+
+CLOUD_TITLES: Dict[str, str] = {
+    "instances": "看实例清单与规格",
+    "sg": "看安全组规则",
+    "slb": "看监听与后端端口",
+    "rds": "看白名单与主备可用区",
+    "vpc": "看网络规划与可用区分布",
+    "snat": "看出网 SNAT 覆盖",
+    "ess": "看伸缩配置",
+    "ack": "看节点池规格",
+    "cdn": "看回源配置",
+    "oss": "看 Bucket ACL",
+    "disk": "看磁盘性能级",
+    "bill": "看账单构成",
+    "price": "看价目对照",
+}
+
+CLOUD_MUTATING = (
+    "AuthorizeSecurityGroup", "RevokeSecurityGroup", "RunInstances", "ModifyInstanceSpec",
+    "ModifyInstanceChargeType", "CreateVpc", "CreateVSwitch", "CreateSnatEntry",
+    "AddBackendServers", "SetBackendServers", "RemoveBackendServers", "CreateLoadBalancer",
+    "ModifySecurityIps", "CreateDBInstance", "ModifyScalingGroup", "ModifyScalingConfiguration",
+    "ModifyClusterNodePool", "ModifyDomain", "SetAcl",
+)
+
+CLOUD_REPAIR_ALTERNATIVES: Dict[str, List[str]] = {
+    "authorize": [
+        "aliyun ecs RevokeSecurityGroup --SecurityGroupId sg-bp1web --IpProtocol tcp --PortRange 80/80 --SourceCidrIp 0.0.0.0/0",
+        "aliyun ecs RunInstances --InstanceType ecs.c7.xlarge --ImageId m-bp1appv3 --SecurityGroupId sg-bp1web --VSwitchId vsw-bp1a --Amount 2",
+    ],
+    "modify": [
+        "aliyun ecs ModifyInstanceChargeType --InstanceId i-bp1app01 --InstanceChargeType PrePaid",
+        "aliyun ess ModifyScalingGroup --ScalingGroupId asg-bp1web --MaxSize 20",
+    ],
+    "set": [
+        "aliyun slb RemoveBackendServers --LoadBalancerId lb-bp1web --BackendServers '[{\"ServerId\":\"i-bp1app01\",\"Port\":\"80\",\"Weight\":\"100\"}]'",
+        "aliyun oss SetAcl oss://prod-assets public-read",
+    ],
+    "create": [
+        "aliyun rds CreateDBInstance --Engine MySQL --EngineVersion 8.0 --DBInstanceClass mysql.n2.small.1c --Category Basic --ZoneId cn-hangzhou-a",
+        "aliyun slb CreateLoadBalancer --AddressType internet --LoadBalancerSpec slb.s2.small --InternetChargeType paybybandwidth --Bandwidth 1",
+    ],
+    "add": [
+        "aliyun slb AddBackendServers --LoadBalancerId lb-bp1web --BackendServers '[{\"ServerId\":\"i-bp1app01\",\"Port\":\"8080\",\"Weight\":\"100\"}]'",
+        "aliyun ecs RunInstances --InstanceType ecs.t6-c1m1.large --ImageId m-bp1appv3 --SecurityGroupId sg-bp1web --VSwitchId vsw-bp1a --Amount 2",
+    ],
+    "run": [
+        "aliyun ecs RunInstances --InstanceType ecs.t6-c1m1.large --ImageId m-bp1appv3 --SecurityGroupId sg-bp1web --VSwitchId vsw-bp1a --Amount 2",
+        "aliyun ecs RunInstances --InstanceType ecs.c7.xlarge --ImageId m-bp1appv2-old --SecurityGroupId sg-bp1web --VSwitchId vsw-bp1a --Amount 2",
+    ],
+}
+
+CLOUD_FALLBACK_DISTRACTORS = [
+    "aliyun ecs DescribeInstances",
+    "aliyun ecs RevokeSecurityGroup --SecurityGroupId sg-bp1web --IpProtocol tcp --PortRange 443/443 --SourceCidrIp 0.0.0.0/0",
+    "aliyun ess ModifyScalingGroup --ScalingGroupId asg-bp1web --MaxSize 20",
+]

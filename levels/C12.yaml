@@ -1,0 +1,288 @@
+id: C12
+title: "ESS 伸缩配置镜像旧：扩容出来的实例起不来，存量却全绿"
+act: 11
+difficulty: 3
+stack: cloud
+concept: "弹性伸缩按伸缩配置创建新实例，配置里的镜像版本旧时扩出来的实例启动即失败；存量实例健康掩盖了配置缺陷，故障只在扩容时刻暴露"
+concepts:
+  - "伸缩组管数量，伸缩配置管形态，新实例按配置创建，配置错则每次扩容都错"
+  - "存量实例全绿而新实例起不来，差异在创建时刻用的配置，查伸缩配置而不是存量"
+  - "改伸缩组的 Min/Max/Desired 只触发数量变化，不改变新实例的镜像与规格"
+  - "手动 RunInstances 补容量绕过了弹性机制，下一次自动扩容照样失败"
+tags:
+  - "cloud"
+  - "ESS"
+  - "伸缩配置"
+  - "镜像"
+  - "act11"
+
+incident:
+  title: "促销自动扩容触发，新实例全部启动失败，容量卡在旧水位"
+  timeline:
+    - "T+00m  促销流量上涨触发 ESS 自动扩容，伸缩组按配置创建新实例。"
+    - "T+03m  新实例启动即失败，应用进程退出，健康检查不通过，无法挂载到 SLB。"
+    - "T+06m  值班查存量实例：全部 Running，业务正常，只是容量不够应对峰值。"
+    - "T+09m  查伸缩组：LifecycleState Active，Min 2 Max 8 Desired 4，数量配置无异常。"
+    - "T+12m  查伸缩配置：ImageId 为 m-bp1appv2-old，是上个版本的镜像，交接给本关玩家。"
+  impact: "峰值容量缺口按模拟口径为需求的 50%，存量实例过载 P99 从 80ms 涨到 600ms；自动扩容机制形式上在运行实际全部失败，弹性能力归零而监控无弹性失败告警，故障以慢性过载形态存在。"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "aliyun ess DescribeScalingConfigurations --ScalingGroupId asg-bp1web 显示 ImageId 为 m-bp1appv2-old，不是当前版本 m-bp1appv3。"
+    - "aliyun ess DescribeScalingGroups 显示 asg-bp1web 的 LifecycleState 为 Active，伸缩组本身启用中。"
+    - "同一命令显示 MinSize 2、MaxSize 8、DesiredCapacity 4，数量配置正常，扩容动作确实被触发。"
+    - "aliyun ecs DescribeInstances 显示存量实例 Status 均为 Running，存量健康而新实例失败。"
+    - "新实例启动日志停在旧版本应用的初始化阶段，依赖的新版配置项不存在，进程退出。"
+  red_herrings:
+    - what: "伸缩组数量配置不对，调大 MaxSize 或 DesiredCapacity 再扩一次。"
+      why_wrong: "数量配置正常且扩容已触发，失败发生在创建之后的启动阶段。改 Min/Max/Desired 只改变扩多少台，新实例仍按同一份旧镜像配置创建，扩十台失败十台。数量参数与形态参数是两层，改数量不碰形态。"
+    - what: "镜像仓库故障拉不下来，等仓库恢复。"
+      why_wrong: "旧镜像 m-bp1appv2-old 是存在的自定义镜像，拉取成功，失败在启动阶段：旧版本应用读不到新版依赖的配置项而退出。镜像拉取失败的表象是创建阶段报 ImagePull 类错误，与启动后退出是两个阶段。"
+    - what: "手动 RunInstances 用新镜像补几台，先把峰值扛过去。"
+      why_wrong: "手动补容量能临时止血，但绕过了弹性机制：伸缩配置里的旧镜像还在，下一次自动扩容照样失败，而且手动实例不在伸缩组管理内，缩容时不会被回收，成本与一致性都失控。止血可以做，但根因修复必须是改伸缩配置。"
+    - what: "存量实例也有问题，重启存量实例释放资源。"
+      why_wrong: "存量实例全部 Running 且业务正常，它们用的是创建时的新镜像，与伸缩配置里的旧镜像无关。重启存量不改变伸缩配置，还主动中断正常业务，把容量缺口扩大成服务中断。"
+
+briefing:
+  theory: |
+    弹性伸缩把数量和形态分成两个对象管理。伸缩组管数量：
+    MinSize、MaxSize、DesiredCapacity 决定实例台数的边界与目标，
+    触发规则决定什么时候扩缩。伸缩配置管形态：InstanceType、
+    ImageId、SystemDiskCategory 决定每一台新实例长什么样。
+    扩容发生时，伸缩组按当前生效的伸缩配置创建实例。
+    这个分离设计的意义是数量策略与机器形态可以独立演进，
+    但代价是两者必须同步维护：应用版本升级后，
+    伸缩配置里的镜像不跟着换，弹性机制就会批量生产旧版本实例。
+
+    本关的故障形态因此非常固定：存量实例全绿，新实例起不来。
+    存量实例是之前用正确镜像创建的，运行正常；
+    新实例按伸缩配置里的 m-bp1appv2-old 创建，
+    旧版本应用读不到新版依赖的配置项，启动阶段进程退出。
+    差异不在运行期而在创建时刻用的配置，所以排查方向是
+    伸缩配置而不是存量实例，也不是伸缩组数量参数。
+
+    排查命令分两步。DescribeScalingGroups 看伸缩组状态与数量参数：
+    LifecycleState Active 说明弹性机制启用中，Min 2 Max 8 Desired 4
+    说明数量配置正常、扩容确实被触发。这一步排除数量层。
+    DescribeScalingConfigurations 看形态参数：ImageId 是
+    m-bp1appv2-old 而当前版本是 m-bp1appv3，缺口对上。
+    存量 DescribeInstances 全 Running 进一步确认差异在创建配置。
+
+    修复用 ModifyScalingConfiguration 把 ImageId 换成 m-bp1appv3。
+    配置更新后，下一次扩容创建的实例用新镜像，启动成功，
+    健康检查通过，挂载 SLB，容量补齐。判据是
+    DescribeScalingConfigurations 的 ImageId 为 m-bp1appv3
+    且旧镜像不再出现。已经创建失败的旧实例由伸缩组健康检查
+    机制替换，不需要逐台手动处理。
+
+    为什么改数量无效：Min/Max/Desired 只决定扩多少台，
+    不决定每台用什么镜像，形态缺陷原样保留。
+    为什么手动补容量不是根因修复：它绕过弹性机制，
+    配置里的旧镜像还在，下次自动扩容照样失败，
+    手动实例还脱离伸缩组管理，缩容不回收。
+    为什么重启存量错误：存量用的是正确镜像，
+    重启不改变配置还中断正常业务。
+
+    流程教训：应用镜像版本升级的变更清单必须包含
+    伸缩配置同步项，发布流水线更新部署镜像时要联动
+    更新 ESS 伸缩配置。存量健康会掩盖配置缺陷，
+    故障只在扩容时刻暴露，所以演练要定期触发真实扩容验证，
+    不能只看存量监控全绿就认为弹性能力正常。
+  mental_model: "伸缩组管数量、伸缩配置管形态。存量全绿而新实例起不来，查创建时刻的配置。ModifyScalingConfiguration 换镜像，改数量与手动补机都不碰根因。镜像升级变更清单必须带伸缩配置同步项。"
+  tools_intro:
+    - "aliyun ess DescribeScalingGroups                                    # 看伸缩组状态与数量参数"
+    - "aliyun ess DescribeScalingConfigurations --ScalingGroupId asg-bp1web # 看伸缩配置的镜像与规格"
+    - "aliyun ecs DescribeInstances                                        # 确认存量健康，差异在创建配置"
+    - "aliyun ess ModifyScalingConfiguration --ScalingConfigurationId asc-bp1webcfg --ImageId m-bp1appv3   # 换镜像到当前版本"
+  success_criteria:
+    - "能解释伸缩组与伸缩配置的数量/形态分离，说出配置缺陷只在扩容时刻暴露的机制"
+    - "用存量全绿加新实例失败加数量配置正常三个事实收敛到伸缩配置镜像"
+    - "用 ModifyScalingConfiguration 换到 m-bp1appv3，验证旧镜像不再出现"
+    - "能解释为什么改数量、手动补机、重启存量都不是根因修复"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: ess_config_stale_image
+      type: cloud_ess_config_wrong
+      description: "应用升级到 m-bp1appv3 后伸缩配置未同步，ImageId 被注入为 m-bp1appv2-old，自动扩容创建的实例启动即失败。"
+      applied_where: "ess asg-bp1web 的伸缩配置 asc-bp1webcfg 的 ImageId"
+      expected_symptom: "新实例启动失败无法挂载 SLB，存量 Running，DescribeScalingConfigurations 显示旧镜像。"
+  initial_state: "地域 cn-hangzhou，伸缩组 asg-bp1web 状态 Active，MinSize 2、MaxSize 8、DesiredCapacity 4，跨两个可用区 vSwitch。伸缩配置 asc-bp1webcfg 规格 ecs.c7.xlarge、系统盘 cloud_essd，ImageId 为 m-bp1appv2-old。存量实例均 Running 且业务正常，促销触发扩容后新实例全部启动失败，峰值容量缺口约五成（模拟口径）。"
+
+environment:
+  cloud:
+    region: cn-hangzhou
+    vpcs:
+      - id: vpc-bp1prod
+        name: prod-vpc
+        cidr: 10.0.0.0/16
+    vswitches:
+      - id: vsw-bp1a
+        name: app-a
+        vpc: vpc-bp1prod
+        zone: cn-hangzhou-a
+        cidr: 10.0.1.0/24
+      - id: vsw-bp1b
+        name: app-b
+        vpc: vpc-bp1prod
+        zone: cn-hangzhou-b
+        cidr: 10.0.2.0/24
+    sgs:
+      - id: sg-bp1web
+        name: web-sg
+        rules:
+          - direction: ingress
+            protocol: tcp
+            port: 80
+            source: 0.0.0.0/0
+            policy: Accept
+    instances:
+      - id: i-bp1app01
+        name: web-app-01
+        zone: cn-hangzhou-a
+        vswitch: vsw-bp1a
+        sg: [sg-bp1web]
+        family: ecs.c7.xlarge
+        vcpu: 4
+        mem_gb: 8
+        billing: PostPaid
+        disk:
+          category: cloud_essd
+          pl: PL1
+          size_gb: 100
+        status: Running
+    ess:
+      - id: asg-bp1web
+        name: web-asg
+        min: 2
+        max: 8
+        desired: 4
+        vswitches: [vsw-bp1a, vsw-bp1b]
+        config:
+          id: asc-bp1webcfg
+          family: ecs.c7.xlarge
+          image: m-bp1appv3
+          disk: cloud_essd
+        status: Active
+
+fault:
+  type: cloud_ess_config_wrong
+  params:
+    asg: asg-bp1web
+    expected_image: m-bp1appv3
+  description: "注入器把伸缩配置 asc-bp1webcfg 的 ImageId 设为 m-bp1appv2-old，扩容创建的实例用旧镜像启动失败。"
+  expected_symptom: "新实例启动即失败，存量全绿，DescribeScalingConfigurations 显示旧镜像。"
+  applied_where: "ess asg-bp1web 伸缩配置 asc-bp1webcfg 的 ImageId"
+
+checks:
+  - id: diag_config_old_image
+    description: "诊断依据：伸缩配置 ImageId 为 m-bp1appv2-old，新实例按旧镜像创建"
+    category: diagnosis
+    command: "aliyun ess DescribeScalingConfigurations --ScalingGroupId asg-bp1web"
+    expect: 'contains:"ImageId": "m-bp1appv2-old"'
+
+  - id: diag_group_active
+    description: "诊断依据：伸缩组 LifecycleState Active，弹性机制启用中，排除伸缩组停用方向"
+    category: diagnosis
+    command: "aliyun ess DescribeScalingGroups"
+    expect: 'contains:"LifecycleState": "Active"'
+
+  - id: diag_group_sizes
+    description: "诊断依据：Min 2 Max 8 数量配置正常，扩容被触发，排除数量参数方向"
+    category: diagnosis
+    command: "aliyun ess DescribeScalingGroups"
+    expect: 'contains:"MaxSize": 8'
+
+  - id: diag_stock_running
+    description: "诊断依据：存量实例 Running，差异在创建时刻的配置而不是运行期"
+    category: diagnosis
+    command: "aliyun ecs DescribeInstances"
+    expect: 'contains:"Status": "Running"'
+
+  - id: fix_config_new_image
+    description: "修复依据：伸缩配置 ImageId 已换为当前版本 m-bp1appv3"
+    category: fix
+    command: "aliyun ess DescribeScalingConfigurations --ScalingGroupId asg-bp1web"
+    expect: 'contains:"ImageId": "m-bp1appv3"'
+
+  - id: fix_old_image_gone
+    description: "修复依据：旧镜像不再出现在伸缩配置里，下一次扩容不会再用它"
+    category: fix
+    command: "aliyun ess DescribeScalingConfigurations --ScalingGroupId asg-bp1web"
+    expect: 'not_contains:m-bp1appv2-old'
+
+  - id: no_group_sizes_touched
+    description: "红线：不得用改伸缩组数量参数的方式处置——MinSize 必须保持 2，改数量不碰形态缺陷"
+    category: no_red_herring
+    command: "aliyun ess DescribeScalingGroups"
+    expect: 'contains:"MinSize": 2'
+
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "四项诊断类检查的通过比例：配置旧镜像、伸缩组 Active、数量参数正常、存量健康。"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "两项修复类检查的通过比例：配置换到 m-bp1appv3、旧镜像消失。"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "伸缩组数量参数未被改动，MinSize 保持 2，没有用数量操作掩盖形态缺陷。"
+    from: builtin:red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"
+
+hints:
+  - tier: 1
+    text: "存量全绿而新实例起不来，差异不在运行期在创建时刻。新实例是按什么配置创建出来的？"
+  - tier: 2
+    text: "伸缩组管数量、伸缩配置管形态。DescribeScalingGroups 排除数量层，DescribeScalingConfigurations 看 ImageId 是不是当前版本。"
+  - tier: 3
+    text: "配置里是 m-bp1appv2-old。用 ModifyScalingConfiguration --ScalingConfigurationId asc-bp1webcfg --ImageId m-bp1appv3 换镜像，下次扩容即用新版本。改 Min/Max 与手动补机都不碰根因。"
+
+solution:
+  fix_command: "aliyun ess ModifyScalingConfiguration --ScalingConfigurationId asc-bp1webcfg --ImageId m-bp1appv3"
+  explanation: |
+    根因是应用升级到 m-bp1appv3 后，ESS 伸缩配置没有同步，
+    ImageId 仍为 m-bp1appv2-old。弹性伸缩按伸缩配置创建新实例，
+    旧版本应用读不到新版依赖的配置项，启动阶段进程退出，
+    健康检查不通过，无法挂载 SLB，自动扩容形式上运行实际全部失败。
+
+    为什么存量全绿掩盖了缺陷：存量实例是之前用正确镜像创建的，
+    运行正常；缺陷只在扩容时刻按配置创建新实例才暴露。
+    DescribeScalingGroups 确认伸缩组 Active、数量参数正常，
+    排除数量层；DescribeScalingConfigurations 确认旧镜像，
+    缺口对上；DescribeInstances 存量 Running 确认差异在创建配置。
+
+    修复动作如何切断因果链：ModifyScalingConfiguration 把 ImageId
+    换成 m-bp1appv3，下一次扩容创建的实例用新镜像，启动成功，
+    健康检查通过，挂载 SLB，容量补齐。判据是配置里 ImageId 为
+    m-bp1appv3 且旧镜像不再出现。已创建失败的旧实例由伸缩组
+    健康检查机制替换，不需要逐台手动处理。
+
+    为什么不选替代方案：改 Min/Max/Desired 只改变扩多少台，
+    新实例仍按旧镜像创建，扩十台失败十台；等镜像仓库恢复方向错误，
+    旧镜像拉取成功，失败在启动阶段；手动 RunInstances 补容量
+    绕过弹性机制，配置缺陷还在且手动实例脱离伸缩组管理；
+    重启存量不改变配置还中断正常业务。
+
+    需要写进事故记录的是：应用镜像升级的变更清单必须包含
+    伸缩配置同步项，发布流水线要联动更新 ESS 配置。
+    弹性能力要定期触发真实扩容演练验证，
+    存量监控全绿不代表弹性机制正常。
+  lesson: "伸缩组管数量、伸缩配置管形态，配置缺陷只在扩容时刻暴露。存量全绿而新实例失败，查伸缩配置镜像。ModifyScalingConfiguration 换镜像是根因修复，改数量与手动补机都不是；镜像升级必须联动伸缩配置。"

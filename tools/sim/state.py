@@ -95,6 +95,9 @@ def build_world(level: Any) -> Dict[str, Any]:
         if isinstance(link, (list, tuple)) and len(link) >= 2:
             world["links"].append([str(link[0]), str(link[1])])
 
+    # 云栈：整个阿里云账号的资源状态原样带入世界，命令在其上 CRUD。
+    world["cloud"] = copy.deepcopy(env.get("cloud") or {})
+
     world["fault"] = _make_fault(fault, world)
     return world
 
@@ -127,6 +130,7 @@ def _make_host(spec: Dict[str, Any]) -> Dict[str, Any]:
         "tcp_retrans_pct": float(baseline.get("tcp_retrans_pct") or 0.02),
         "clock_offset_ms": int(baseline.get("clock_offset_ms") or 0),
         "processes": list(spec.get("processes") or []),
+        "mounts": copy.deepcopy(spec.get("mounts") or []),
         "kernel_errors": list(spec.get("kernel_errors") or []),
         "logs": list(spec.get("logs") or []),
     }
@@ -240,6 +244,8 @@ def snapshot(world: Dict[str, Any]) -> Dict[str, Any]:
             "kind": str(svc.get("kind") or "Service"),
         })
 
+    rows.extend(_cloud_rows(world))
+
     unhealthy = [r["name"] for r in rows if r["health"] != "healthy"]
     catalog = []
     for name, host in sorted(world.get("hosts", {}).items()):
@@ -250,6 +256,9 @@ def snapshot(world: Dict[str, Any]) -> Dict[str, Any]:
         catalog.append({"name": name, "role": svc.get("role", ""),
                         "replicas": 1, "depends": _depends_of(world, name),
                         "kind": str(svc.get("kind") or "Service")})
+    for r in _cloud_rows(world):
+        catalog.append({"name": r["name"], "role": r["role"], "replicas": 1,
+                        "depends": r["depends"], "kind": r["kind"]})
     return {
         "namespace": world.get("stack", ""),
         "services": rows,
@@ -261,7 +270,7 @@ def snapshot(world: Dict[str, Any]) -> Dict[str, Any]:
             "no_endpoints": 0,
         },
         "impact": {
-            "root_cause": world.get("fault", {}).get("target", ""),
+            "root_cause": world.get("fault", {}).get("target", "") or _cloud_fault_target(world),
             "unhealthy": sorted(unhealthy),
             "direct_impact": sorted({
                 dep for name in unhealthy
@@ -306,3 +315,60 @@ def _host_status(host: Dict[str, Any]) -> str:
 
 def clone(world: Dict[str, Any]) -> Dict[str, Any]:
     return copy.deepcopy(world)
+
+CLOUD_KINDS = [
+    ("vpcs", "Vpc", "id"), ("vswitches", "VSwitch", "id"), ("sgs", "SecurityGroup", "id"),
+    ("instances", "ECS", "id"), ("slbs", "SLB", "id"), ("rds", "RDS", "id"),
+    ("ess", "ESS", "id"), ("oss", "OSS", "bucket"), ("nats", "NAT", "id"),
+    ("snats", "SNAT", "id"), ("acks", "ACK", "id"), ("cdns", "CDN", "domain"),
+]
+
+
+def _cloud_fault_target(world: Dict[str, Any]) -> str:
+    p = (world.get("fault") or {}).get("params") or {}
+    for key in ("sg", "slb", "rds", "instance", "bucket", "domain", "cluster", "asg", "nat", "vswitch"):
+        if p.get(key):
+            return str(p[key])
+    return ""
+
+
+def _cloud_rows(world: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """云账号资源总览：形状与 host/service 行一致，前端表格不分叉。"""
+    cloud = world.get("cloud") or {}
+    if not cloud:
+        return []
+    fault = world.get("fault") or {}
+    ftype = str(fault.get("type") or "")
+    unresolved = ftype.startswith("cloud_") and not fault.get("resolved")
+    target = _cloud_fault_target(world)
+    design_open = unresolved and ftype in ("cloud_design_multi_az", "cloud_procurement_wrong", "cloud_deploy_incomplete")
+    rows = []
+    for coll, kind, idkey in CLOUD_KINDS:
+        for o in cloud.get(coll) or []:
+            name = str(o.get(idkey) or "")
+            if design_open:
+                health = "degraded"
+            elif unresolved and target and name == target:
+                health = "failed"
+            else:
+                health = "healthy"
+            depends = []
+            if kind == "ECS":
+                depends = [str(o.get("vswitch"))] if o.get("vswitch") else []
+            elif kind == "SLB":
+                depends = [str(b.get("instance")) for b in o.get("backends") or []]
+            elif kind == "SNAT":
+                depends = [str(o.get("nat"))] if o.get("nat") else []
+            rows.append({
+                "name": name,
+                "ready": "1/1" if health == "healthy" else "0/1",
+                "replicas": 1,
+                "ready_count": 1 if health == "healthy" else 0,
+                "health": health,
+                "statuses": [kind],
+                "restarts": 0,
+                "role": kind,
+                "depends": depends,
+                "kind": kind,
+            })
+    return rows

@@ -1,0 +1,176 @@
+id: C15
+title: "实例 Stopped：先读系统事件，再决定按哪个按钮"
+act: 11
+difficulty: 2
+concept: "实例状态机与系统事件：平台侧停止与 guest 崩溃是两类事，判据在 HistoryEvents"
+concepts:
+  - "ECS 实例状态机：Pending/Starting/Running/Stopping/Stopped，平台侧操作与事件驱动"
+  - "系统事件（SystemFailure/InstanceExpiration/SecurityPunish）记录平台为什么动了实例"
+  - "guest 内崩溃不会让实例状态变 Stopped，只会让业务进程消失"
+  - "Stopped 的处置取决于事件类型：故障停止可 Start，欠费停止先充值，惩罚停止先申诉"
+tags:
+  - "ecs"
+  - "instance-lifecycle"
+  - "system-events"
+  - "act11"
+stack: cloud
+incident:
+  title: "应用实例 Stopped：底层宿主机故障事件后的停止状态"
+  timeline:
+    - "T+00m  监控报 i-bp1app01 上的服务全部不可达，实例状态 Stopped。"
+    - "T+02m  值班第一反应是 guest 内进程崩了，云助手登录失败（实例已停止）。"
+    - "T+05m  交接给本关玩家：先读平台事件再决定操作。"
+  impact: "实例停止期间该节点承载的请求全部失败，SLB 已摘除后端；恢复前损失按分钟累计（模拟口径）。"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "aliyun ecs DescribeInstanceStatus 显示 i-bp1app01 状态 Stopped。"
+    - "aliyun ecs DescribeInstanceHistoryEvents 有 SystemFailure.Reboot 事件，CycleStatus Executed。"
+    - "aliyun ecs DescribeInstances 的 Status 为 Stopped，其余实例 Running。"
+    - "guest 侧命令全部不可用：实例停止时云助手与 SSH 都不通，这不是 guest 故障的证据。"
+  red_herrings:
+    - what: "以为是 guest 内应用崩溃，试图云助手/SSH 进去 restart 服务。"
+      why_wrong: "实例 Stopped 时 guest 根本没在运行，任何 guest 内操作都不可达；进程崩溃不会改变实例状态，状态变 Stopped 一定是平台侧动作或事件。"
+    - what: "直接更换系统盘或重置实例，试图\"修好系统\"。"
+      why_wrong: "系统盘更换会丢数据且不改变停止原因；本例事件是底层宿主机故障后的保护性停止，StartInstance 即可恢复，重置是破坏性操作。"
+    - what: "怀疑欠费，直接去充值而不读事件类型。"
+      why_wrong: "欠费停止的事件类型是 InstanceExpiration 类，本例是 SystemFailure.Reboot；不读事件就充值既浪费钱也修不好状态。"
+briefing:
+  theory: |
+    ECS 实例状态机是平台侧的：Pending → Starting → Running → Stopping → Stopped。
+    状态变化只由平台操作（Start/Stop/Reboot）或平台事件（宿主机故障、欠费、安全惩罚）驱动。
+    guest 内进程崩溃、内核 panic 都不会把实例状态变成 Stopped——guest 崩溃时实例仍 Running，
+    只是业务没了。所以"实例 Stopped"这一个字段就把故障域划到了平台侧。
+
+    平台为什么停止实例，答案在 DescribeInstanceHistoryEvents：
+    SystemFailure.* 是底层硬件或宿主机故障后的保护性动作，通常 Executed 后实例可 Start 恢复；
+    InstanceExpiration.* 是欠费停止，Start 之前必须先恢复账户状态；
+    SecurityPunish.* 是安全惩罚停止，需要先申诉解封。
+    同一个 Stopped，三种事件类型对应三种完全不同的处置顺序——不读事件就按按钮是赌。
+
+    本例事件是 SystemFailure.Reboot 且已 Executed：底层故障处理完毕，实例处于可启动的停止态。
+    处置就是 StartInstance，然后验证状态回 Running、SLB 后端重新健康。
+    恢复后还要做一件事：检查 guest 内服务是否随启动自启（systemd enabled），
+    因为保护性重启后 guest 是冷启动，不自启的服务不会自己回来。
+  tools_intro:
+    - "aliyun ecs DescribeInstanceStatus：读实例状态机当前态"
+    - "aliyun ecs DescribeInstanceHistoryEvents：读平台为什么动了实例"
+    - "aliyun ecs DescribeInstances：对照其余实例排除账号级事件"
+    - "aliyun ecs StartInstance：事件处理完毕后的恢复操作"
+  success_criteria:
+    - "读到 Stopped 状态与 SystemFailure.Reboot 事件，并排除欠费/惩罚类型"
+    - "StartInstance 后状态回 Running"
+lab:
+  namespace: "ecommerce-prod"
+  manifests: []
+  injected_faults:
+    - id: "instance_stopped_after_host_failure"
+      type: "cloud_instance_stopped"
+      description: "底层宿主机故障触发保护性重启事件，事件执行完毕后实例处于 Stopped。"
+      applied_where: "instance i-bp1app01 status / history_events"
+      expected_symptom: "DescribeInstanceStatus Stopped；HistoryEvents 有 SystemFailure.Reboot Executed。"
+  initial_state: "i-bp1app01 因 SystemFailure.Reboot 事件后 Stopped；其余实例 Running；EIP 与磁盘配置不变。"
+environment:
+  cloud:
+    region: cn-hangzhou
+    vpcs:
+      - {id: vpc-bp1prod, name: prod-vpc, cidr: 10.0.0.0/16}
+    vswitches:
+      - {id: vsw-bp1a, name: app-a, vpc: vpc-bp1prod, zone: cn-hangzhou-a, cidr: 10.0.1.0/24}
+    sgs:
+      - id: sg-bp1web
+        name: web-sg
+        rules:
+          - {direction: ingress, protocol: tcp, port: "80", source: 0.0.0.0/0, policy: accept}
+    instances:
+      - id: i-bp1app01
+        name: app-01
+        zone: cn-hangzhou-a
+        vswitch: vsw-bp1a
+        sg: [sg-bp1web]
+        family: ecs.c7.xlarge
+        billing: PostPaid
+        disk: {category: cloud_essd, pl: PL1, size_gb: 100}
+        status: Running
+        eip: 47.98.12.34
+        eip_alloc: eip-bp1app
+      - id: i-bp1app02
+        name: app-02
+        zone: cn-hangzhou-b
+        vswitch: vsw-bp1b
+        sg: [sg-bp1web]
+        family: ecs.c7.xlarge
+        billing: PostPaid
+        disk: {category: cloud_essd, pl: PL1, size_gb: 100}
+        status: Running
+    eips:
+      - {id: eip-bp1app, ip: 47.98.12.34, status: InUse, bound: i-bp1app01}
+    slbs: []
+    rds: []
+    ess: []
+    oss: []
+    nats: []
+    snats: []
+    acks: []
+    cdns: []
+  hosts: []
+  services: []
+  links: []
+fault:
+  type: "cloud_instance_stopped"
+  params: {instance: i-bp1app01, event_code: SystemFailure.Reboot, event_name: 实例因底层宿主机故障被重启后停止}
+  description: "SystemFailure.Reboot 事件执行完毕后实例 Stopped，属可启动的保护性停止。"
+  expected_symptom: "Status Stopped；HistoryEvents SystemFailure.Reboot Executed。"
+  applied_where: "instance i-bp1app01"
+checks:
+  - id: "c15_status_stopped"
+    description: "实例状态机当前态 Stopped：故障域在平台侧"
+    category: "diagnosis"
+    command: "aliyun ecs DescribeInstanceStatus"
+    expect: "contains:Stopped"
+  - id: "c15_event_systemfailure"
+    description: "系统事件为 SystemFailure.Reboot：底层故障保护性动作，非欠费非惩罚"
+    category: "diagnosis"
+    command: "aliyun ecs DescribeInstanceHistoryEvents"
+    expect: "contains:SystemFailure.Reboot"
+  - id: "c15_others_running"
+    description: "其余实例 Running：排除账号级欠费/惩罚事件"
+    category: "diagnosis"
+    command: "aliyun ecs DescribeInstances"
+    expect: "contains:Running"
+  - id: "c15_status_running"
+    description: "StartInstance 后状态回 Running"
+    category: "fix"
+    command: "aliyun ecs DescribeInstanceStatus"
+    expect: "contains:Running"
+scoring:
+  diagnosis_correct:
+    label: "停止原因判定正确"
+    weight: 40
+    description: "状态 Stopped、事件 SystemFailure.Reboot、其余实例 Running 三项判据。"
+    from: diagnosis
+  fix_applied:
+    label: "实例恢复"
+    weight: 30
+    description: "StartInstance 后状态 Running。"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "没有换系统盘、没有盲目充值、没有试图 guest 内操作。"
+    from: builtin:red_herring
+  time_bonus:
+    label: "SLA 内完成"
+    weight: 15
+    description: "按 SLA 剩余比例"
+    from: builtin:time_bonus
+hints:
+  - tier: 1
+    text: "实例 Stopped 一定是平台侧动作或事件，guest 崩溃不会改变实例状态。先读 HistoryEvents。"
+  - tier: 2
+    text: "事件类型决定处置顺序：SystemFailure 可 Start；InstanceExpiration 先充值；SecurityPunish 先申诉。"
+  - tier: 3
+    text: "本例 SystemFailure.Reboot 已 Executed，StartInstance --InstanceId i-bp1app01 即可恢复。"
+solution:
+  fix_command: "aliyun ecs StartInstance --InstanceId i-bp1app01"
+  explanation: "保护性停止且事件已执行完毕，StartInstance 恢复；恢复后检查 guest 服务自启配置。"
+  lesson: "实例状态机把故障域划清：Stopped 查平台事件，Running 但业务没了才查 guest。事件类型决定处置顺序。"

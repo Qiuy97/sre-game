@@ -1,0 +1,300 @@
+id: C07
+title: "突发性能实例积分耗尽：CPU 被基线锁死，应用越忙越慢"
+act: 11
+difficulty: 3
+stack: cloud
+concept: "t 系突发性能实例的 CPU 能力由基线加积分构成，积分耗尽后性能被强制锁回基线；这是形态问题不是容量问题，重启和扩容同族实例都救不回来"
+concepts:
+  - "t 系实例低于基线时攒积分、高于基线时花积分，积分耗尽 CPU 被锁在基线百分比"
+  - "CPU 使用率贴着一条水平线不动是积分耗尽的指纹，真实负载的 CPU 曲线是波动的"
+  - "生产核心链路负载持续高于基线，t 系的形态假设根本不成立"
+  - "修复是换实例族到 c 系持续性能形态，ModifyInstanceSpec 变更规格，而不是重启或加 t6"
+tags:
+  - "cloud"
+  - "突发性能"
+  - "CPU积分"
+  - "实例族"
+  - "act11"
+
+incident:
+  title: "促销开始十分钟，应用 CPU 被锁在 20%，吞吐跌到两成"
+  timeline:
+    - "T+00m  促销活动开始，下单流量涨到日常的三倍，应用负载持续高于 t6 实例的 CPU 基线。"
+    - "T+04m  CPU 积分余额耗尽，实例性能被强制锁回基线 20%，应用 P99 从 80ms 涨到 2s。"
+    - "T+07m  值班看监控：CPU 使用率贴着 20% 一条水平线，负载再涨也不动。"
+    - "T+10m  第一次尝试重启实例，重启后短暂恢复，积分再次耗尽后重新锁死。"
+    - "T+14m  确认实例规格为 ecs.t6-c1m1.large，突发性能形态，交接给本关玩家。"
+  impact: "应用吞吐跌到基线算力的 20%，按模拟口径促销峰值每分钟 3600 次下单请求估算，14 分钟约 5 万次请求中八成超时或被限流；CPU 积分耗尽期间实例并未宕机，监控无宕机告警，故障以慢性劣化形态存在，发现即已损失。"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "aliyun ecs DescribeInstances 显示 i-bp1app01 的 InstanceType 为 ecs.t6-c1m1.large，突发性能实例族。"
+    - "aliyun ecs DescribeInstanceAttribute --InstanceId i-bp1app01 确认规格为 t6 系，CPU 积分余额为 0。"
+    - "监控里 CPU 使用率贴着 20% 水平线不动，负载上涨曲线与 CPU 曲线完全脱钩。"
+    - "aliyun ecs DescribePrice --InstanceType ecs.t6-c1m1.large --PriceUnit Month 的月价约为 c7 的一半，差价对应的是积分机制让渡的持续算力。"
+    - "aliyun ecs DescribePrice --InstanceType ecs.c7.xlarge --PriceUnit Month 给出计算型持续性能的月价。"
+    - "重启实例后短暂恢复随即再次锁死，恢复时长与积分攒回基线以上所需时间吻合。"
+  red_herrings:
+    - what: "应用代码有死循环或性能缺陷，CPU 才下不来，去查代码。"
+      why_wrong: "方向反了。CPU 不是下不来而是上不去：使用率被锁在 20% 水平线，负载再涨也不动，这是平台强制限速的形态。代码缺陷导致的 CPU 高是贴着 100% 且随负载波动，与被锁在基线的水平线形态完全不同。"
+    - what: "重启实例释放资源，恢复性能。"
+      why_wrong: "重启不补充 CPU 积分。重启后短暂恢复是因为启动阶段负载低于基线攒了一点积分，负载回到峰值后积分再次耗尽，重新锁死。时间线里已经验证过一次，重启只是把故障推迟几分钟。"
+    - what: "再加两台 t6 实例分摊负载。"
+      why_wrong: "每台 t6 都有自己的积分账户，促销负载下每台都会独立耗尽积分独立锁死。加同族实例是把一份形态错误复制成三份，钱花了故障照旧。形态问题不能靠数量补偿。"
+    - what: "升配到更大的 t6 规格，基线更高。"
+      why_wrong: "更大 t6 的基线确实更高，但积分机制还在，负载持续高于新基线时照样耗尽锁死，只是把故障推迟。生产核心链路的负载形态是持续高负载，与 t 系的设计假设根本不匹配，正确动作是换到 c 系持续性能形态。"
+
+briefing:
+  theory: |
+    突发性能实例的设计假设是：负载大部分时间低于一条基线，
+    偶尔突发高于基线。为了把这个假设做成产品，t 系引入了 CPU 积分：
+    实际使用低于基线时，差额攒成积分；高于基线时，超出部分花积分；
+    积分耗尽后，CPU 被强制锁回基线，比如 20%，直到重新攒出积分。
+    这个机制让云厂商可以把空闲算力超卖，所以 t 系单价约为 c 系一半。
+    便宜的不是算力，是持续使用算力的权利。
+
+    于是 t 系的适用边界非常清楚：开发机、低负载站点、
+    大部分时间空闲偶尔跑任务的场景。生产核心链路恰恰相反，
+    负载持续高于基线，积分只出不进，耗尽是时间问题而不是概率问题。
+    促销开始十分钟锁死，不是意外，是这个形态在错误场景下的必然。
+
+    积分耗尽的监控指纹值得记住：CPU 使用率贴着一条水平线不动。
+    真实负载的 CPU 曲线随流量波动，而被限速的 CPU 曲线是平的，
+    负载上涨曲线与 CPU 曲线完全脱钩。看到水平线，
+    先问实例是不是突发性能族，再看积分余额。
+    这个形态与代码缺陷导致的 CPU 打满正好相反：
+    一个是上不去，一个是下不来，方向判断错了排查就全错。
+
+    排查命令：DescribeInstances 看 InstanceType 是否 t 系，
+    DescribeInstanceAttribute 确认规格与积分状态，
+    DescribePrice 对比 t6 与 c7 的月价，差价就是持续算力的价格。
+    这三个命令把形态、状态、成本三个事实都拿到，决策依据就齐了。
+
+    修复是换形态：ModifyInstanceSpec 把实例规格变更到 ecs.c7.xlarge，
+    c 系是计算型，CPU 能力持续稳定，没有积分机制，
+    负载多高就用多少，直到规格上限。注意规格变更通常需要
+    实例停机或重启生效，要安排在流量低谷或先摘除 SLB 后端，
+    这是变更操作本身的爆炸半径控制。
+
+    为什么其它处置都无效：重启不补积分，短暂恢复后再次锁死；
+    加 t6 实例是把形态错误复制多份，每台独立耗尽；
+    升配更大 t6 只是抬高基线推迟耗尽，积分机制还在。
+    形态问题不能靠数量、容量或重启补偿，只能换形态。
+
+    采购层面的教训回到选型判据：实例族看负载形态。
+    核心链路在采购时就不应该进 t 系，省下的差价会在第一次
+    促销峰值以十倍代价还回来。已上线的 t 系核心链路要主动排查迁移，
+    不要等积分耗尽那天。
+  mental_model: "CPU 贴着水平线不动是积分耗尽的指纹，与代码缺陷的 CPU 打满方向相反。t 系便宜的是持续算力的权利，核心链路负载持续高于基线，形态假设不成立。修复换 c 系，重启加机升配同族都无效。"
+  tools_intro:
+    - "aliyun ecs DescribeInstances                                          # 看 InstanceType 是否 t 系"
+    - "aliyun ecs DescribeInstanceAttribute --InstanceId i-bp1app01           # 确认规格与积分状态"
+    - "aliyun ecs DescribePrice --InstanceType ecs.t6-c1m1.large --PriceUnit Month   # t6 月价"
+    - "aliyun ecs DescribePrice --InstanceType ecs.c7.xlarge --PriceUnit Month       # c7 月价，差价即持续算力价格"
+    - "aliyun ecs ModifyInstanceSpec --InstanceId i-bp1app01 --InstanceType ecs.c7.xlarge   # 换到计算型持续性能形态"
+  success_criteria:
+    - "能解释积分机制的攒与花，说出积分耗尽后 CPU 被锁回基线的因果关系"
+    - "用 CPU 水平线指纹与实例族确认积分耗尽，排除代码缺陷方向"
+    - "用 ModifyInstanceSpec 换到 ecs.c7.xlarge，理解规格变更需要停机或摘流量"
+    - "能解释为什么重启、加 t6、升配 t6 都无效，形态问题只能换形态"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: burstable_credit_exhausted
+      type: cloud_burstable_credit
+      description: "i-bp1app01 被注入为 ecs.t6-c1m1.large 突发性能实例且 CPU 积分余额为 0，促销负载持续高于基线，CPU 被锁在 20%。"
+      applied_where: "ecs i-bp1app01 的 InstanceType 与积分余额"
+      expected_symptom: "CPU 使用率贴 20% 水平线，应用 P99 从 80ms 涨到 2s，重启后短暂恢复随即再次锁死。"
+  initial_state: "地域 cn-hangzhou，应用实例 i-bp1app01 在 vsw-bp1a（cn-hangzhou-a），当前规格 ecs.t6-c1m1.large，CPU 积分余额 0，CPU 使用率被锁在基线 20%。SLB lb-bp1web 公网地址 47.98.12.34，后端挂着这台实例。促销流量为日常三倍，应用 P99 2s。安全组与 RDS 均正常。"
+
+environment:
+  cloud:
+    region: cn-hangzhou
+    vpcs:
+      - id: vpc-bp1prod
+        name: prod-vpc
+        cidr: 10.0.0.0/16
+    vswitches:
+      - id: vsw-bp1a
+        name: app-a
+        vpc: vpc-bp1prod
+        zone: cn-hangzhou-a
+        cidr: 10.0.1.0/24
+    sgs:
+      - id: sg-bp1web
+        name: web-sg
+        rules:
+          - direction: ingress
+            protocol: tcp
+            port: 80
+            source: 0.0.0.0/0
+            policy: Accept
+          - direction: ingress
+            protocol: tcp
+            port: 443
+            source: 0.0.0.0/0
+            policy: Accept
+    instances:
+      - id: i-bp1app01
+        name: web-app-01
+        zone: cn-hangzhou-a
+        vswitch: vsw-bp1a
+        sg: [sg-bp1web]
+        family: ecs.c7.xlarge
+        vcpu: 4
+        mem_gb: 8
+        billing: PostPaid
+        disk:
+          category: cloud_essd
+          pl: PL1
+          size_gb: 100
+        status: Running
+    slbs:
+      - id: lb-bp1web
+        name: web-slb
+        address: 47.98.12.34
+        address_type: internet
+        internet_charge_type: paybytraffic
+        bandwidth_mbps: 200
+        listeners:
+          - port: 80
+            protocol: tcp
+            backend_port: 80
+            status: running
+        backends:
+          - instance: i-bp1app01
+            port: 80
+            weight: 100
+    rds:
+      - id: rm-bp1order
+        engine: MySQL
+        version: "8.0"
+        spec: mysql.x4.large.2c
+        category: HighAvailability
+        zone: cn-hangzhou-a
+        zone_slave: cn-hangzhou-b
+        whitelist:
+          - 10.0.1.0/24
+        connection: rm-bp1order.mysql.rds.aliyuncs.com
+        status: Running
+
+fault:
+  type: cloud_burstable_credit
+  params:
+    instance: i-bp1app01
+    expected_family: ecs.c7.xlarge
+  description: "注入器把 i-bp1app01 的规格设为 ecs.t6-c1m1.large 且积分余额为 0，CPU 被锁在基线。"
+  expected_symptom: "CPU 贴 20% 水平线，吞吐跌到两成，DescribeInstances 显示 t6 规格。"
+  applied_where: "ecs i-bp1app01 的 InstanceType 与 CPU 积分余额"
+
+checks:
+  - id: diag_instance_t6
+    description: "诊断依据：实例规格为 ecs.t6-c1m1.large，突发性能形态"
+    category: diagnosis
+    command: "aliyun ecs DescribeInstances"
+    expect: 'contains:"InstanceType": "ecs.t6-c1m1.large"'
+
+  - id: diag_attribute_t6
+    description: "诊断依据：实例详情确认 t6 规格，积分机制存在"
+    category: diagnosis
+    command: "aliyun ecs DescribeInstanceAttribute --InstanceId i-bp1app01"
+    expect: 'contains:"InstanceType": "ecs.t6-c1m1.large"'
+
+  - id: diag_price_t6
+    description: "诊断依据：t6 月价约为 c7 一半，差价对应积分机制让渡的持续算力"
+    category: diagnosis
+    command: "aliyun ecs DescribePrice --InstanceType ecs.t6-c1m1.large --PriceUnit Month"
+    expect: 'contains:"TradePrice"'
+
+  - id: diag_price_c7
+    description: "诊断依据：c7 计算型月价拿到，换形态的成本增量可量化"
+    category: diagnosis
+    command: "aliyun ecs DescribePrice --InstanceType ecs.c7.xlarge --PriceUnit Month"
+    expect: 'contains:"Currency": "CNY"'
+
+  - id: fix_family_c7
+    description: "修复依据：实例规格已变更为 ecs.c7.xlarge，持续性能形态，积分机制不再存在"
+    category: fix
+    command: "aliyun ecs DescribeInstances"
+    expect: 'contains:"InstanceType": "ecs.c7.xlarge"'
+
+  - id: fix_attribute_c7
+    description: "修复依据：实例详情确认规格变更生效"
+    category: fix
+    command: "aliyun ecs DescribeInstanceAttribute --InstanceId i-bp1app01"
+    expect: 'contains:"InstanceType": "ecs.c7.xlarge"'
+
+  - id: no_more_t6
+    description: "红线：不得用再加 t6 实例的方式扩容——实例列表里不应再有任何 t 系规格，形态错误不能复制"
+    category: no_red_herring
+    command: "aliyun ecs DescribeInstances"
+    expect: 'not_contains:ecs.t6'
+
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "四项诊断类检查的通过比例：实例列表 t6 规格、实例详情确认、t6 与 c7 月价对比。"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "两项修复类检查的通过比例：实例列表与详情均确认规格已换到 ecs.c7.xlarge。"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "没有新增 t6 实例扩容，实例列表无任何 t 系规格，没有把形态错误复制成多份。"
+    from: builtin:red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"
+
+hints:
+  - tier: 1
+    text: "CPU 不是打满而是被锁在 20% 水平线，负载涨它不涨。这不是代码问题，是平台在限速。什么实例形态会被平台限速？"
+  - tier: 2
+    text: "DescribeInstances 看 InstanceType，t 系是突发性能实例，积分耗尽后 CPU 锁回基线。DescribePrice 对比 t6 与 c7 月价，差价就是持续算力的价格。"
+  - tier: 3
+    text: "用 ModifyInstanceSpec --InstanceId i-bp1app01 --InstanceType ecs.c7.xlarge 换到计算型。c 系没有积分机制，性能持续稳定。重启、加 t6、升配 t6 都无效，形态问题只能换形态。"
+
+solution:
+  fix_command: "aliyun ecs ModifyInstanceSpec --InstanceId i-bp1app01 --InstanceType ecs.c7.xlarge"
+  explanation: |
+    根因是生产核心链路跑在 ecs.t6-c1m1.large 突发性能实例上。
+    t 系的 CPU 能力由基线加积分构成：低于基线攒积分，高于基线花积分，
+    积分耗尽后 CPU 被强制锁回基线 20%。促销负载是日常的三倍，
+    持续高于基线，积分只出不进，耗尽是必然结果。
+
+    监控指纹是 CPU 使用率贴着 20% 水平线不动，负载上涨曲线与
+    CPU 曲线完全脱钩。这与代码缺陷导致的 CPU 打满方向相反：
+    一个是平台上限速上不去，一个是应用自身下不来。
+    DescribeInstances 与 DescribeInstanceAttribute 确认 t6 规格，
+    DescribePrice 对比确认差价对应的是持续算力的让渡。
+
+    修复动作如何切断因果链：ModifyInstanceSpec 把规格变更到
+    ecs.c7.xlarge 计算型。c 系没有积分机制，CPU 能力持续稳定，
+    负载多高就用多少直到规格上限，限速的因果链从根上消失。
+    判据是实例列表与详情都显示 ecs.c7.xlarge。
+    规格变更需要停机或重启生效，操作前先摘除 SLB 后端或安排低谷，
+    控制变更本身的爆炸半径。
+
+    为什么不选替代方案：重启不补积分，短暂恢复后再次锁死，
+    时间线里已验证；加 t6 实例每台独立耗尽积分，是把形态错误复制多份；
+    升配更大 t6 只抬高基线推迟耗尽，积分机制还在；
+    查代码方向错误，CPU 是被锁住而不是被打满。
+
+    需要写进事故记录的是：核心链路采购时就不应进 t 系，
+    实例族选型判据是负载形态，持续高负载与突发性能的设计假设不匹配。
+    已上线的 t 系核心链路要主动迁移，不要等积分耗尽。
+  lesson: "t 系突发性能实例积分耗尽后 CPU 锁回基线，指纹是 CPU 贴水平线不动。这是形态问题不是容量问题，重启、加同族、升配同族都无效，只能换 c 系持续性能形态。核心链路采购时就不应进 t 系。"

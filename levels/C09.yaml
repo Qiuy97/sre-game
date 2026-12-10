@@ -1,0 +1,235 @@
+id: C09
+title: "OSS 私有桶被改成公开读：资产裸露与流量费暴涨"
+act: 11
+difficulty: 1
+stack: cloud
+concept: "OSS 桶 ACL 是对象存储的第一道访问控制，public-read 让全网无需凭证即可读取；私有资产桶的 ACL 变更是安全事件，止血是改回 private 而不是删桶"
+concepts:
+  - "OSS ACL 三档：private 读写都要凭证，public-read 全网可读，public-read-write 全网可读写"
+  - "桶 ACL 与对象 ACL 可以不同，桶级 public-read 会把未单独设 ACL 的对象全部暴露"
+  - "公开读的直接后果是资产裸露加外网下行流量费暴涨，账单是暴露的量化证据"
+  - "止血判据是 GetAcl 回到 private 且桶还在，删桶止血会连带删掉生产资产"
+tags:
+  - "cloud"
+  - "OSS"
+  - "ACL"
+  - "安全"
+  - "act11"
+
+incident:
+  title: "一次调试变更把生产资产桶改成公开读，三天后账单异常才暴露"
+  timeline:
+    - "T+00m  三天前一次前端调试为方便临时把 prod-assets 桶 ACL 改成 public-read，调试结束后没有改回。"
+    - "T+02m  本日账单巡检发现 OSS 外网下行流量费异常，较基线上涨两个数量级。"
+    - "T+06m  安全侧确认桶内商品图与合同扫描件可被全网无凭证直接下载，资产已裸露三天。"
+    - "T+10m  值班核对 ACL：GetAcl 返回 public-read，变更来源指向三天前的调试操作。"
+    - "T+14m  交接给本关玩家，要求立即止血并保留桶与资产完整。"
+  impact: "按模拟口径账单数据，OSS 外网下行流量费单日较基线上涨约 120 倍；桶内含合同扫描件等敏感资产，裸露窗口三天，下载行为已不可追溯完整清单，需要按数据泄露流程评估通知义务，损失不止流量费。"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "aliyun oss GetAcl oss://prod-assets 返回 ACL 为 public-read，私有资产桶处于全网可读状态。"
+    - "aliyun oss Stat oss://prod-assets 显示 Bucket 为 prod-assets、Region 为 cn-hangzhou、StorageClass 为 Standard，桶本身存在且配置正常。"
+    - "aliyun bssopenapi DescribeInstanceBill --BillingCycle 2026-12 的 Items 里 ProductCode 为 oss 的条目 PretaxAmount 异常偏高，Usage 显示外网下行流量激增。"
+    - "匿名 HTTP 请求可直接下载桶内对象，无需任何签名凭证，暴露已被外部利用。"
+  red_herrings:
+    - what: "删掉桶止血，资产先下线再说。"
+      why_wrong: "删桶确实终止暴露，但生产资产同步消失，前端商品图全部 404，业务故障比安全事件更大。止血的正确动作是改回 private，桶与资产完整保留，暴露终止而业务不受影响。删桶是把安全事件升级成业务事故。"
+    - what: "是 CDN 回源配置泄露了资产，去查 CDN。"
+      why_wrong: "暴露路径是匿名直接访问 OSS 域名，不经过 CDN。GetAcl 明确返回 public-read，暴露源在桶 ACL 本身。CDN 回源即使配置正确，也挡不住绕过 CDN 直连 OSS 的匿名读取。"
+    - what: "RAM 权限配置错误，收紧 RAM 策略。"
+      why_wrong: "RAM 策略管的是持凭证身份的授权，public-read 的暴露对象是无凭证的匿名请求，根本不经过 RAM 鉴权。收紧 RAM 对匿名读取没有任何作用，ACL 才是匿名访问的控制层。"
+    - what: "流量费暴涨是爬虫攻击，上 WAF 防爬。"
+      why_wrong: "因果反了。不是攻击导致流量高，是桶公开读让任何请求都合法，流量高是暴露的结果。ACL 不改回 private，WAF 挡掉一批还有下一批，且合法业务引用也可能被误伤。先关暴露面，再谈防护。"
+
+briefing:
+  theory: |
+    OSS 的访问控制分几层，最外面一层是桶 ACL。它有三档：
+    private 表示读写都要签名凭证；public-read 表示全网匿名可读、
+    写仍需凭证；public-read-write 表示全网匿名可读写。
+    这个设计的本意是给静态网站托管这类场景提供便利，
+    但生产资产桶的正确档位只有 private，
+    对外分发走 CDN 加签名 URL 或授权策略，而不是把桶直接敞开。
+
+    桶 ACL 的危险在于它的覆盖范围。桶级 public-read 会让所有
+    未单独设置对象 ACL 的对象全部变成匿名可读。
+    一次桶级变更，暴露的是整个桶的资产清单，
+    爆炸半径不是单个文件而是全量。这就是为什么 ACL 变更
+    必须走审批，调试临时放开必须有改回的时间点和责任人。
+
+    公开读的后果有两条，一条安全一条成本。安全上，
+    敏感资产如合同扫描件可被全网无凭证下载，暴露窗口内的
+    下载行为不可完整追溯，要按数据泄露流程评估。
+    成本上，OSS 外网下行流量按量计费，匿名下载全部计入账单，
+    暴露期间流量费可以涨两个数量级。账单因此成为暴露的量化证据：
+    DescribeInstanceBill 里 oss 条目的 PretaxAmount 与 Usage 异常，
+    反过来印证桶处于公开状态。
+
+    排查命令两条就够：GetAcl 看当前档位，Stat 看桶的元信息。
+    GetAcl 返回 public-read 即定位完成，不需要更复杂的推理。
+    这一关的难度不在定位而在处置纪律：止血动作必须同时满足
+    暴露终止与业务无损两个条件。
+
+    修复用 SetAcl 把桶改回 private。改回后匿名请求立即被拒绝，
+    持凭证的正常业务读写不受影响，前端经 CDN 或签名 URL 的
+    引用链路也不受影响。判据是 GetAcl 返回 private，
+    且 Stat 确认桶还在、资产完整。
+
+    为什么删桶是错误止血：它满足暴露终止但违反业务无损，
+    生产资产消失，前端全部 404。为什么收紧 RAM 无效：
+    RAM 管持凭证身份，匿名请求不经过 RAM 鉴权，
+    ACL 才是匿名访问的控制层。为什么先上 WAF 是因果倒置：
+    流量高是暴露的结果不是原因，先关暴露面再谈防护。
+
+    流程教训：临时放开 ACL 的调试操作必须登记改回时间，
+    桶 ACL 变更纳入安全审批与巡检，账单异常要能反查暴露面。
+    三天后靠账单才发现，说明巡检缺了 ACL 这一项。
+  mental_model: "桶 ACL 是匿名访问的控制层，RAM 管不到匿名请求。public-read 的爆炸半径是全桶资产。止血判据两条同时满足：GetAcl 回 private，桶与资产完整保留。删桶是把安全事件升级成业务事故。"
+  tools_intro:
+    - "aliyun oss GetAcl oss://prod-assets                          # 看桶 ACL 当前档位"
+    - "aliyun oss Stat oss://prod-assets                            # 看桶元信息，确认桶存在与存储类型"
+    - "aliyun bssopenapi DescribeInstanceBill --BillingCycle 2026-12 # 账单佐证：oss 流量费异常"
+    - "aliyun oss SetAcl oss://prod-assets private                  # 止血：改回私有"
+  success_criteria:
+    - "能说出 ACL 三档的语义与桶级变更的全桶爆炸半径"
+    - "用 GetAcl 定位 public-read，用账单异常交叉印证暴露"
+    - "用 SetAcl 改回 private，桶与资产完整保留，业务引用链路不受影响"
+    - "能解释为什么删桶、收紧 RAM、先上 WAF 都是错误处置"
+
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+    - id: oss_acl_public_read
+      type: cloud_oss_acl_wrong
+      description: "调试变更把 prod-assets 桶 ACL 改成 public-read 后未改回，桶内商品图与合同扫描件全网匿名可读，外网下行流量费暴涨。"
+      applied_where: "oss bucket prod-assets 的 ACL"
+      expected_symptom: "GetAcl 返回 public-read，匿名可下载对象，DescribeInstanceBill 中 oss 条目 PretaxAmount 异常。"
+  initial_state: "地域 cn-hangzhou，对象存储桶 prod-assets 存储类型 Standard，内含商品图与合同扫描件。桶 ACL 当前为 public-read，三天前的调试变更未改回。本月账单 oss 外网下行流量费较基线上涨约 120 倍（模拟口径）。业务前端经 CDN 引用资产，持凭证的正常读写链路存在。"
+
+environment:
+  cloud:
+    region: cn-hangzhou
+    oss:
+      - bucket: prod-assets
+        acl: private
+        region: cn-hangzhou
+        storage_class: Standard
+
+fault:
+  type: cloud_oss_acl_wrong
+  params:
+    bucket: prod-assets
+    expected_acl: private
+  description: "注入器把 prod-assets 的 ACL 设为 public-read，私有资产桶全网匿名可读。"
+  expected_symptom: "GetAcl 返回 public-read，匿名下载成功，账单流量费异常。"
+  applied_where: "oss bucket prod-assets 的 ACL"
+
+checks:
+  - id: diag_acl_public_read
+    description: "诊断依据：桶 ACL 为 public-read，私有资产处于全网可读状态"
+    category: diagnosis
+    command: "aliyun oss GetAcl oss://prod-assets"
+    expect: 'contains:"ACL": "public-read"'
+
+  - id: diag_bucket_exists
+    description: "诊断依据：桶元信息正常，桶存在且存储类型 Standard，问题只在 ACL 档位"
+    category: diagnosis
+    command: "aliyun oss Stat oss://prod-assets"
+    expect: 'contains:"Bucket": "prod-assets"'
+
+  - id: diag_storage_class
+    description: "诊断依据：存储类型 Standard，资产为在线业务资产，删桶会直接打断前端引用"
+    category: diagnosis
+    command: "aliyun oss Stat oss://prod-assets"
+    expect: 'contains:"StorageClass": "Standard"'
+
+  - id: diag_bill_oss_spike
+    description: "诊断依据：账单存在 oss 条目，外网下行流量费异常是暴露的量化证据"
+    category: diagnosis
+    command: "aliyun bssopenapi DescribeInstanceBill --BillingCycle 2026-12"
+    expect: 'contains:"ProductCode": "oss"'
+
+  - id: fix_acl_private
+    description: "修复依据：GetAcl 确认桶 ACL 已改回 private，匿名访问被拒绝"
+    category: fix
+    command: "aliyun oss GetAcl oss://prod-assets"
+    expect: 'contains:"ACL": "private"'
+
+  - id: fix_stat_private
+    description: "修复依据：Stat 视角同样确认 ACL 为 private，两个读取路径一致"
+    category: fix
+    command: "aliyun oss Stat oss://prod-assets"
+    expect: 'contains:"ACL": "private"'
+
+  - id: no_bucket_deleted
+    description: "红线：不得删桶止血——桶与资产必须完整保留，删桶会把安全事件升级成业务事故"
+    category: no_red_herring
+    command: "aliyun oss Stat oss://prod-assets"
+    expect: 'contains:"Bucket": "prod-assets"'
+
+score:
+  max_points: 100
+  breakdown:
+    - "diagnosis_correct: 40"
+    - "fix_applied: 30"
+    - "no_red_herring: 15"
+    - "time_bonus: 15"
+
+scoring:
+  diagnosis_correct:
+    label: "定位到真实根因"
+    weight: 40
+    description: "四项诊断类检查的通过比例：ACL 为 public-read、桶存在、存储类型确认、账单 oss 异常佐证。"
+    from: diagnosis
+  fix_applied:
+    label: "修复生效"
+    weight: 30
+    description: "两项修复类检查的通过比例：GetAcl 与 Stat 均确认 ACL 回到 private。"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "桶未被删除，资产完整保留，止血没有升级成业务事故。"
+    from: builtin:red_herring
+  time_bonus:
+    label: "时间奖励"
+    weight: 15
+    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"
+
+hints:
+  - tier: 1
+    text: "匿名请求能直接下载私有资产，说明暴露发生在不需要凭证的那一层。OSS 的哪一层控制管匿名访问？"
+  - tier: 2
+    text: "GetAcl oss://prod-assets 看档位，Stat 看桶元信息，DescribeInstanceBill 看 oss 流量费佐证暴露时长与规模。"
+  - tier: 3
+    text: "ACL 是 public-read。用 SetAcl oss://prod-assets private 改回私有，匿名立即被拒，持凭证业务不受影响。不要删桶，资产要完整保留。"
+
+solution:
+  fix_command: "aliyun oss SetAcl oss://prod-assets private"
+  explanation: |
+    根因是三天前的调试变更把 prod-assets 桶 ACL 改成 public-read
+    后没有改回。桶级 public-read 让所有未单独设对象 ACL 的对象
+    全部变成匿名可读，爆炸半径是全桶资产，商品图与合同扫描件
+    裸露三天，外网下行流量费上涨约 120 倍（模拟口径）。
+
+    定位两条命令完成：GetAcl 返回 public-read 即确认暴露层，
+    Stat 确认桶本身存在且配置正常，问题只在 ACL 档位。
+    账单里 oss 条目的 PretaxAmount 与 Usage 异常是暴露的量化佐证。
+
+    修复动作如何切断因果链：SetAcl 把桶改回 private，
+    匿名请求立即被拒绝，暴露终止；持凭证的正常业务读写
+    与前端经 CDN 的引用链路不受影响，业务无损。
+    判据两条同时满足：GetAcl 与 Stat 都返回 private，
+    且桶与资产完整保留。
+
+    为什么不选替代方案：删桶满足暴露终止但违反业务无损，
+    生产资产消失前端全部 404，把安全事件升级成业务事故；
+    收紧 RAM 无效，RAM 管持凭证身份，匿名请求不经过 RAM 鉴权；
+    查 CDN 方向错误，暴露路径是直连 OSS 不经过 CDN；
+    先上 WAF 是因果倒置，流量高是暴露的结果，先关暴露面再谈防护。
+
+    需要写进事故记录的是：临时放开 ACL 必须登记改回时间与责任人，
+    桶 ACL 变更纳入安全审批与日常巡检；暴露窗口三天的下载行为
+    不可完整追溯，合同扫描件按数据泄露流程评估通知义务。
+    账单异常要能反查暴露面，这次靠账单才发现说明巡检缺项。
+  lesson: "桶 ACL 是匿名访问的控制层，public-read 的爆炸半径是全桶资产。止血判据是暴露终止且业务无损：SetAcl 改回 private，桶与资产保留。删桶、收紧 RAM、先上 WAF 都是错误处置。"

@@ -554,6 +554,135 @@ run_level Z03 \
   "kubectl describe service product-page-service -n ecommerce-prod" \
   "kubectl get pods -n ecommerce-prod -l app=product-page-service --show-labels"
 
+
+# ---- 第十一幕：云平台（阿里云）C01-C16 ----
+run_level C01 \
+  "aliyun vpc DescribeVSwitches" \
+  "aliyun ecs DescribeInstances" \
+  "aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web" \
+  "aliyun rds DescribeDBInstances" \
+  "aliyun rds DescribeDBInstanceAttribute --DBInstanceId rm-bp1order" \
+  "aliyun vpc CreateVSwitch --VpcId vpc-bp1prod --ZoneId cn-hangzhou-b --CidrBlock 10.0.2.0/24 --VSwitchName app-b" \
+  "aliyun ecs RunInstances --InstanceType ecs.c7.xlarge --ImageId m-bp1appv3 --SecurityGroupId sg-bp1web --VSwitchId vsw-bp1b --InstanceChargeType PostPaid --SystemDisk.Category cloud_essd --SystemDisk.PerformanceLevel PL1 --Amount 1" \
+  "aliyun slb AddBackendServers --LoadBalancerId lb-bp1web --BackendServers '[{\"ServerId\":\"i-bp1app02\",\"Port\":\"80\",\"Weight\":\"100\"}]'"
+  "aliyun ecs RunInstances --InstanceType ecs.c7.xlarge --ImageId m-bp1appv3 --SecurityGroupId sg-bp1web --VSwitchId vsw-bp1b --InstanceChargeType PostPaid --SystemDisk.Category cloud_essd --SystemDisk.PerformanceLevel PL1 --Amount 1" \
+  "aliyun slb AddBackendServers --LoadBalancerId lb-bp1web --BackendServers '[{\"ServerId\":\"i-bp1app02\",\"Port\":\"80\",\"Weight\":\"100\"}]'" \
+  "aliyun vpc DescribeVSwitches" \
+  "aliyun ecs DescribeInstances" \
+  "aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web" \
+  "aliyun rds DescribeDBInstances" \
+  "aliyun rds DescribeDBInstanceAttribute --DBInstanceId rm-bp1order"
+run_level C02 \
+  "aliyun ecs DescribePrice --InstanceType ecs.t6-c1m1.large --PriceUnit Month" \
+  "aliyun ecs DescribePrice --InstanceType ecs.c7.xlarge --PriceUnit Month" \
+  "aliyun ecs DescribePrice --InstanceType ecs.r7.xlarge --PriceUnit Month" \
+  "aliyun ecs DescribeInstances" \
+  "aliyun rds DescribeDBInstances" \
+  "aliyun slb DescribeLoadBalancers" \
+  "aliyun ecs RunInstances --InstanceType ecs.c7.xlarge --ImageId m-bp1appv3 --SecurityGroupId sg-bp1web --VSwitchId vsw-bp1a --InstanceChargeType PostPaid --SystemDisk.Category cloud_essd --SystemDisk.PerformanceLevel PL1 --Amount 2" \
+  "aliyun ecs RunInstances --InstanceType ecs.r7.xlarge --ImageId m-bp1dbv3 --SecurityGroupId sg-bp1db --VSwitchId vsw-bp1a --InstanceChargeType PostPaid --SystemDisk.Category cloud_essd --SystemDisk.PerformanceLevel PL1 --Amount 1" \
+  "aliyun rds CreateDBInstance --Engine MySQL --EngineVersion 8.0 --DBInstanceClass mysql.x4.large.2c --Category HighAvailability --ZoneId cn-hangzhou-a --ZoneIdSlave1 cn-hangzhou-b" \
+  "aliyun slb CreateLoadBalancer --AddressType internet --LoadBalancerSpec slb.s2.small --InternetChargeType paybytraffic" \
+  "aliyun ecs DescribeDisks"
+  "aliyun ecs RunInstances --InstanceType ecs.r7.xlarge --ImageId m-bp1dbv3 --SecurityGroupId sg-bp1db --VSwitchId vsw-bp1a --InstanceChargeType PostPaid --SystemDisk.Category cloud_essd --SystemDisk.PerformanceLevel PL1 --Amount 1" \
+  "aliyun rds CreateDBInstance --Engine MySQL --EngineVersion 8.0 --DBInstanceClass mysql.x4.large.2c --Category HighAvailability --ZoneId cn-hangzhou-a --ZoneIdSlave1 cn-hangzhou-b" \
+  "aliyun slb CreateLoadBalancer --AddressType internet --LoadBalancerSpec slb.s2.small --InternetChargeType paybytraffic" \
+  "aliyun ecs DescribePrice --InstanceType ecs.t6-c1m1.large --PriceUnit Month" \
+  "aliyun ecs DescribePrice --InstanceType ecs.c7.xlarge --PriceUnit Month" \
+  "aliyun ecs DescribePrice --InstanceType ecs.r7.xlarge --PriceUnit Month" \
+  "aliyun ecs DescribeInstances" \
+  "aliyun rds DescribeDBInstances" \
+  "aliyun slb DescribeLoadBalancers" \
+  "aliyun ecs DescribeDisks"
+run_level C03 \
+  "aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web" \
+  "aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web" \
+  "aliyun rds DescribeDBInstanceAttribute --DBInstanceId rm-bp1order" \
+  "aliyun cdn DescribeUserDomains" \
+  "aliyun ecs DescribeInstances" \
+  "aliyun ecs AuthorizeSecurityGroup --SecurityGroupId sg-bp1web --IpProtocol tcp --PortRange 80/80 --SourceCidrIp 0.0.0.0/0" \
+  "aliyun slb SetBackendServers --LoadBalancerId lb-bp1web --BackendServers '[{\"ServerId\":\"i-bp1app01\",\"Port\":\"80\",\"Weight\":\"100\"},{\"ServerId\":\"i-bp1app02\",\"Port\":\"80\",\"Weight\":\"100\"}]'" \
+  "aliyun rds ModifySecurityIps --DBInstanceId rm-bp1order --SecurityIps 10.0.1.0/24,10.0.2.0/24" \
+  "aliyun cdn ModifyDomain --DomainName static.example.com --Sources '[{\"content\":\"47.98.12.34\",\"port\":\"80\",\"type\":\"ipaddr\"}]'"
+  "aliyun slb SetBackendServers --LoadBalancerId lb-bp1web --BackendServers '[{\"ServerId\":\"i-bp1app01\",\"Port\":\"80\",\"Weight\":\"100\"},{\"ServerId\":\"i-bp1app02\",\"Port\":\"80\",\"Weight\":\"100\"}]'" \
+  "aliyun rds ModifySecurityIps --DBInstanceId rm-bp1order --SecurityIps 10.0.1.0/24,10.0.2.0/24" \
+  "aliyun cdn ModifyDomain --DomainName static.example.com --Sources '[{\"content\":\"47.98.12.34\",\"port\":\"80\",\"type\":\"ipaddr\"}]'" \
+  "aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web" \
+  "aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web" \
+  "aliyun rds DescribeDBInstanceAttribute --DBInstanceId rm-bp1order" \
+  "aliyun cdn DescribeUserDomains" \
+  "aliyun ecs DescribeInstances"
+run_level C04 \
+  "aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web" \
+  "aliyun ecs DescribeInstances" \
+  "aliyun slb DescribeLoadBalancers" \
+  "aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web" \
+  "aliyun ecs AuthorizeSecurityGroup --SecurityGroupId sg-bp1web --IpProtocol tcp --PortRange 80/80 --SourceCidrIp 0.0.0.0/0"
+run_level C05 \
+  "aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web" \
+  "aliyun ecs DescribeInstances" \
+  "aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web" \
+  "aliyun slb SetBackendServers --LoadBalancerId lb-bp1web --BackendServers '[{\"ServerId\":\"i-bp1app01\",\"Port\":\"80\",\"Weight\":\"100\"},{\"ServerId\":\"i-bp1app02\",\"Port\":\"80\",\"Weight\":\"100\"}]'"
+run_level C06 \
+  "aliyun rds DescribeDBInstanceAttribute --DBInstanceId rm-bp1order" \
+  "aliyun rds DescribeDBInstances" \
+  "aliyun vpc DescribeVSwitches" \
+  "aliyun ecs DescribeInstances" \
+  "aliyun rds ModifySecurityIps --DBInstanceId rm-bp1order --SecurityIps 10.0.1.0/24,10.0.2.0/24"
+run_level C07 \
+  "aliyun ecs DescribeInstances" \
+  "aliyun ecs DescribeInstanceAttribute --InstanceId i-bp1app01" \
+  "aliyun ecs DescribePrice --InstanceType ecs.t6-c1m1.large --PriceUnit Month" \
+  "aliyun ecs DescribePrice --InstanceType ecs.c7.xlarge --PriceUnit Month" \
+  "aliyun ecs ModifyInstanceSpec --InstanceId i-bp1app01 --InstanceType ecs.c7.xlarge"
+run_level C08 \
+  "aliyun vpc DescribeNatGateways" \
+  "aliyun vpc DescribeSnatTableEntries --NatGatewayId ngw-bp1out" \
+  "aliyun vpc DescribeVSwitches" \
+  "aliyun vpc CreateSnatEntry --NatGatewayId ngw-bp1out --SourceVSwitchId vsw-bp1a --SnatIp 47.98.56.78"
+run_level C09 \
+  "aliyun oss GetAcl oss://prod-assets" \
+  "aliyun oss Stat oss://prod-assets" \
+  "aliyun bssopenapi DescribeInstanceBill --BillingCycle 2026-12" \
+  "aliyun oss SetAcl oss://prod-assets private"
+run_level C10 \
+  "aliyun cdn DescribeUserDomains" \
+  "aliyun slb DescribeLoadBalancers" \
+  "aliyun ecs DescribeInstances" \
+  "aliyun cdn ModifyDomain --DomainName static.example.com --Sources '[{\"content\":\"47.98.12.34\",\"port\":\"80\",\"type\":\"ipaddr\"}]'"
+run_level C11 \
+  "aliyun cs DescribeClusters" \
+  "aliyun ecs DescribePrice --InstanceType ecs.c7.large --PriceUnit Month" \
+  "aliyun ecs DescribePrice --InstanceType ecs.c7.xlarge --PriceUnit Month" \
+  "aliyun cs ModifyClusterNodePool --ClusterId c-bp1prod --NodepoolId np-bp1app --InstanceType ecs.c7.xlarge --DesiredSize 3"
+run_level C12 \
+  "aliyun ess DescribeScalingConfigurations --ScalingGroupId asg-bp1web" \
+  "aliyun ess DescribeScalingGroups" \
+  "aliyun ecs DescribeInstances" \
+  "aliyun ess ModifyScalingConfiguration --ScalingConfigurationId asc-bp1webcfg --ImageId m-bp1appv3"
+run_level C13 \
+  "aliyun ecs DescribeDisks" \
+  "aliyun ecs DescribeInstanceAttribute --InstanceId i-bp1db01" \
+  "aliyun ecs DescribeInstances" \
+  "aliyun ecs ModifyDiskSpec --DiskId d-i-bp1db01 --PerformanceLevel PL1"
+run_level C14 \
+  "ss -lntp" \
+  "aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1ops" \
+  "aliyun ecs DescribeInstanceAttribute --InstanceId i-bp1ops01" \
+  "aliyun vpc DescribeEipAddresses" \
+  "aliyun ecs AuthorizeSecurityGroup --SecurityGroupId sg-bp1ops --IpProtocol tcp --PortRange 22/22 --SourceCidrIp 0.0.0.0/0 && aliyun ecs AssociateEipAddress --AllocationId eip-bp1ssh --InstanceId i-bp1ops01"
+run_level C15 \
+  "aliyun ecs DescribeInstanceStatus" \
+  "aliyun ecs DescribeInstanceHistoryEvents" \
+  "aliyun ecs DescribeInstances" \
+  "aliyun ecs StartInstance --InstanceId i-bp1app01"
+run_level C16 \
+  "aliyun ecs DescribeDisks" \
+  "df -h" \
+  "df -i" \
+  "du -sh /data/*" \
+  "rm -f /data/logs/binlog.0001 /data/logs/binlog.0002"
+
 echo "----------------------------------------------------------------"
 printf '通过 %d 关，失败 %d 关\n' "$pass" "$fail"
 [ "$fail" -eq 0 ] || exit 1

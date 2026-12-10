@@ -1,0 +1,189 @@
+id: C14
+title: "SSH 连不上：guest 在监听，平台链路断在哪一环"
+act: 11
+difficulty: 2
+concept: "SSH 连接链：EIP → 安全组 → guest sshd，逐环对照而不是重装系统"
+concepts:
+  - "SSH 可达需要三环同时成立：公网入口（EIP）、安全组放行 22、guest 内 sshd 监听"
+  - "guest 内 ss 看到 22 监听只证明最后一环，前两环在平台侧"
+  - "安全组是平台侧状态ful过滤，guest 内 iptables 是另一层，两者独立"
+  - "连不上先分环定位，重装系统会丢现场且修不好平台侧配置"
+tags:
+  - "ecs"
+  - "ssh"
+  - "security-group"
+  - "eip"
+  - "act11"
+stack: cloud
+incident:
+  title: "运维跳板机 SSH 超时：guest 正常但平台链路断了两环"
+  timeline:
+    - "T+00m  值班反馈跳板机 i-bp1ops01 SSH 连接超时，业务进程本身正常。"
+    - "T+03m  云助手登录 guest 确认 sshd 在监听 22，排除 guest 侧。"
+    - "T+06m  交接给本关玩家：按连接链逐环定位平台侧断点。"
+  impact: "跳板机不可达期间运维操作全部改走云助手，处置效率下降；无直接业务损失。本关训练连接链分环判据。"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "guest 内 ss -lntp 显示 0.0.0.0:22 在 LISTEN，sshd 进程存活。"
+    - "aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1ops 的 Permissions 只有 80/443，没有 22/22。"
+    - "aliyun ecs DescribeInstanceAttribute --InstanceId i-bp1ops01 的 EipAddress.IpAddress 为空字符串。"
+    - "aliyun vpc DescribeEipAddresses 显示 eip-bp1ssh 状态 Available 未绑定。"
+  red_herrings:
+    - what: "怀疑 guest 内 sshd 挂了或防火墙拦了，反复 systemctl restart sshd 与 iptables -F。"
+      why_wrong: "ss 已证明 22 在监听，guest 侧最后一环是通的；断点在平台侧的安全组与 EIP，重启 guest 服务不改变平台状态。"
+    - what: "怀疑实例本身故障，StopInstance 再 StartInstance 甚至更换系统盘。"
+      why_wrong: "实例状态 Running 且 guest 正常，重启不重建安全组规则也不绑定 EIP；换系统盘还会丢现场与数据。"
+    - what: "怀疑密钥或密码错误，反复重置实例密码。"
+      why_wrong: "密码错误表现为认证失败（Permission denied）而不是连接超时；超时说明 TCP 握手都没完成，断在网络路径而非认证。"
+briefing:
+  theory: |
+    SSH 可达是一条三环链：公网入口（EIP 或公网 IP）→ 平台安全组放行 → guest 内 sshd 监听。
+    任何一环断，客户端看到的都是"连不上"，但三环的判据完全不同。
+
+    第一环看入口：DescribeInstanceAttribute 的 EipAddress 与 PublicIpAddress。
+    没有公网入口时，互联网客户端根本没有目标地址，表现为超时。
+    第二环看安全组：DescribeSecurityGroupAttribute 的 Permissions 里有没有 22/22 的 ingress accept。
+    安全组在平台侧丢包，guest 内完全看不到痕迹——这是它和 guest 防火墙的根本区别。
+    第三环看 guest：ss -lntp 有没有 22 监听、systemctl status sshd 是否 active。
+
+    分环的顺序从 guest 往外推最便宜：云助手或 VNC 进 guest 看 ss，一条命令排除最后一环；
+    剩下两环都在平台侧，用两条 Describe 对照。本关 guest 是通的，断的是前两环：
+    安全组缺 22、EIP 被解绑。修复因此是两条平台侧命令，而不是任何 guest 内操作。
+
+    超时与拒绝也要分开：超时（timeout）通常是路径丢包（安全组/路由/入口缺失），
+    拒绝（connection refused）通常是目标端口没人监听。认证失败才是密钥/密码问题。
+    这三种客户端报错对应链上不同位置，先读报错类型再选查哪一环。
+  tools_intro:
+    - "ss -lntp：guest 内看 22 是否监听（最后一环）"
+    - "aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1ops：看 22/22 放行规则"
+    - "aliyun ecs DescribeInstanceAttribute --InstanceId i-bp1ops01：看 EipAddress 是否为空"
+    - "aliyun vpc DescribeEipAddresses：看 EIP 绑定状态"
+  success_criteria:
+    - "三环判据全部观察到：guest 监听、安全组缺 22、EIP 未绑定"
+    - "修复后安全组含 22/22 且 EIP 已绑定实例"
+lab:
+  namespace: "ecommerce-prod"
+  manifests: []
+  injected_faults:
+    - id: "ssh_chain_broken_two_links"
+      type: "cloud_ssh_chain"
+      description: "安全组 sg-bp1ops 的 22 放行规则被回收，同时跳板机 EIP 被解绑，SSH 链断两环。"
+      applied_where: "security group sg-bp1ops / instance i-bp1ops01 eip"
+      expected_symptom: "guest 22 监听正常；安全组无 22/22；EipAddress 为空；EIP 状态 Available。"
+  initial_state: "跳板机 i-bp1ops01 Running，guest sshd 监听 22；安全组仅 80/443；eip-bp1ssh 未绑定。"
+environment:
+  cloud:
+    region: cn-hangzhou
+    vpcs:
+      - {id: vpc-bp1prod, name: prod-vpc, cidr: 10.0.0.0/16}
+    vswitches:
+      - {id: vsw-bp1a, name: app-a, vpc: vpc-bp1prod, zone: cn-hangzhou-a, cidr: 10.0.1.0/24}
+    sgs:
+      - id: sg-bp1ops
+        name: ops-sg
+        rules:
+          - {direction: ingress, protocol: tcp, port: "80", source: 0.0.0.0/0, policy: accept}
+          - {direction: ingress, protocol: tcp, port: "443", source: 0.0.0.0/0, policy: accept}
+          - {direction: ingress, protocol: tcp, port: "22", source: 0.0.0.0/0, policy: accept}
+    instances:
+      - id: i-bp1ops01
+        name: ops-jumpserver
+        zone: cn-hangzhou-a
+        vswitch: vsw-bp1a
+        sg: [sg-bp1ops]
+        family: ecs.c7.xlarge
+        billing: PrePaid
+        disk: {category: cloud_essd, pl: PL1, size_gb: 100}
+        status: Running
+        eip: 47.98.77.12
+        eip_alloc: eip-bp1ssh
+    eips:
+      - {id: eip-bp1ssh, ip: 47.98.77.12, status: InUse, bound: i-bp1ops01}
+    slbs: []
+    rds: []
+    ess: []
+    oss: []
+    nats: []
+    snats: []
+    acks: []
+    cdns: []
+  hosts:
+    - name: ops-node-01
+      role: jumpserver
+      cpu_cores: 4
+      baseline: {cpu_used_pct: 6, mem_used_pct: 30, disk_used_pct: 41, load: [0.3, 0.4, 0.3]}
+      processes:
+        - {pid: 901, user: root, cmd: /usr/sbin/sshd -D, cpu_pct: 0.2, mem_pct: 0.4, rss_mb: 12, fds: 8, virt_mb: 120, shr_mb: 6, time: "10:02:11"}
+      services: [sshd]
+  services:
+    - {name: sshd, kind: daemon, host: ops-node-01, port: 22, role: ssh, healthy: true, state: running}
+  links: []
+fault:
+  type: "cloud_ssh_chain"
+  params: {sg: sg-bp1ops, port: "22", instance: i-bp1ops01}
+  description: "安全组 22 规则被回收且 EIP 解绑，SSH 链断两环；guest 侧正常。"
+  expected_symptom: "ss 有 22 监听；安全组无 22/22；EipAddress 空；EIP Available。"
+  applied_where: "sg-bp1ops rules / i-bp1ops01 eip"
+checks:
+  - id: "c14_guest_listening"
+    description: "guest 内 22 在监听：最后一环是通的，断点不在 guest"
+    category: "diagnosis"
+    command: "ss -lntp"
+    expect: "contains::22"
+  - id: "c14_sg_no_22"
+    description: "安全组没有 22/22 放行：平台侧第一断点"
+    category: "diagnosis"
+    command: "aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1ops"
+    expect: "not_contains:22/22"
+  - id: "c14_eip_empty"
+    description: "实例 EipAddress 为空：公网入口缺失，第二断点"
+    category: "diagnosis"
+    command: "aliyun ecs DescribeInstanceAttribute --InstanceId i-bp1ops01"
+    expect: 'contains:"IpAddress": ""'
+  - id: "c14_eip_available"
+    description: "EIP 状态 Available 未绑定：入口资源在但没接上"
+    category: "diagnosis"
+    command: "aliyun vpc DescribeEipAddresses"
+    expect: "contains:Available"
+  - id: "c14_sg_fixed"
+    description: "安全组已含 22/22 放行"
+    category: "fix"
+    command: "aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1ops"
+    expect: "contains:22/22"
+  - id: "c14_eip_bound"
+    description: "EIP 已绑定回实例，公网入口恢复"
+    category: "fix"
+    command: "aliyun ecs DescribeInstanceAttribute --InstanceId i-bp1ops01"
+    expect: "contains:47.98.77.12"
+scoring:
+  diagnosis_correct:
+    label: "连接链断点定位正确"
+    weight: 40
+    description: "四项诊断检查：guest 监听、安全组缺 22、EIP 空、EIP 未绑定。"
+    from: diagnosis
+  fix_applied:
+    label: "链路恢复"
+    weight: 30
+    description: "安全组含 22/22 且 EIP 绑定恢复。"
+    from: fix
+  no_red_herring:
+    label: "未被错误线索误导"
+    weight: 15
+    description: "没有重启 sshd、没有重启实例、没有重置密码。"
+    from: builtin:red_herring
+  time_bonus:
+    label: "SLA 内完成"
+    weight: 15
+    description: "按 SLA 剩余比例"
+    from: builtin:time_bonus
+hints:
+  - tier: 1
+    text: "SSH 是三环链：EIP → 安全组 → guest sshd。先用 ss 排除 guest，再查平台两环。"
+  - tier: 2
+    text: "DescribeSecurityGroupAttribute 看有没有 22/22；DescribeInstanceAttribute 看 EipAddress 是否为空。"
+  - tier: 3
+    text: "AuthorizeSecurityGroup 放行 22/22，再 AssociateEipAddress 把 eip-bp1ssh 绑回 i-bp1ops01。"
+solution:
+  fix_command: "aliyun ecs AuthorizeSecurityGroup --SecurityGroupId sg-bp1ops --IpProtocol tcp --PortRange 22/22 --SourceCidrIp 0.0.0.0/0 && aliyun ecs AssociateEipAddress --AllocationId eip-bp1ssh --InstanceId i-bp1ops01"
+  explanation: "断点在平台侧两环：安全组缺 22 放行、EIP 解绑。guest 自始至终正常，任何 guest 内操作都修不好平台状态。"
+  lesson: "连不上先分环：超时查路径（入口/安全组/路由），拒绝查监听，认证失败查密钥。guest 监听正常就把注意力移到平台侧。"

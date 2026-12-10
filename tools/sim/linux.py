@@ -315,9 +315,19 @@ class LinuxSystem:
             return ("8.1G\t./logs\n4.2G\t./data\n1.3G\t./app\n%s\t.\n"
                     % _human(max(used - 14, 0))), "", 0
         picked = [(path, size) for path, size in entries.items()
-                  if path == want or path.startswith(want + "/")]
+                  if _path_match(path, want)]
         if not picked:
             return ("0\t%s\n" % want), "", 0
+        if want.endswith("*"):
+            # 真实 shell 先展开 glob：du -sh /data/* 逐子目录出行
+            prefix = want[:-1]
+            children: Dict[str, float] = {}
+            for path, size in picked:
+                rest = path[len(prefix):]
+                top = rest.split("/")[0]
+                children[top] = children.get(top, 0.0) + float(size)
+            return "".join("%s\t%s%s\n" % (_human_gb(v), prefix, k)
+                           for k, v in sorted(children.items())), "", 0
         total = sum(float(size) for _path, size in picked)
         return ("%s\t%s\n" % (_human_gb(total), want)), "", 0
 
@@ -333,6 +343,19 @@ class LinuxSystem:
     def _cmd_ss(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
         host = self._host(argv, world)
         retrans = float(host.get("tcp_retrans_pct") or 0.0)
+        if any(a.startswith("-") and "l" in a.lstrip("-") for a in argv[1:]):
+            # ss -lntp：只看 LISTEN，来源是该主机上存活的服务端口
+            lines = ["Netid  State      Recv-Q   Send-Q     Local Address:Port      Peer Address:Port"]
+            for name, svc in sorted((world.get("services") or {}).items()):
+                if svc.get("host") != host.get("name") or not svc.get("port"):
+                    continue
+                if not svc.get("healthy", True):
+                    continue
+                lines.append("tcp    LISTEN     0        128        0.0.0.0:%-5d      0.0.0.0:*"
+                             % int(svc["port"]))
+            if len(lines) == 1:
+                lines.append("tcp    LISTEN     0        128        0.0.0.0:8080       0.0.0.0:*")
+            return "\n".join(lines) + "\n", "", 0
         return ("Netid  State      Recv-Q   Send-Q     Local Address:Port      Peer Address:Port\n"
                 "tcp    ESTAB      0        0      10.20.3.11:8080        10.20.3.44:52310\n"
                 "tcp    ESTAB      0        0      10.20.3.11:8080        10.20.3.52:51822\n"
@@ -1815,3 +1838,28 @@ def _resolved_edac_clock_drift(world: Dict[str, Any]) -> Tuple[bool, str]:
     if offset != 0:
         return False, "时钟仍偏移 %.1f 秒" % (offset / 1000.0)
     return True, "时间源已恢复同步，时钟回到参考时间"
+
+@faults.register("linux_disk_block_full")
+def _disk_block_full(world):
+    """guest 内文件系统块满：判据落在挂载点层，与 inode 满分开。"""
+    for host in (world.get("hosts") or {}).values():
+        for mnt in _mounts(host):
+            total = max(int(mnt.get("total_gb") or 0), 1)
+            used = int(mnt.get("used_gb") or 0)
+            if used * 100 // total >= 98:
+                return False, "guest 文件系统仍接近满（Use% >= 98）"
+    return True, "guest 文件系统已回落安全水位"
+
+
+@faults.register_injector("linux_disk_block_full")
+def _disk_block_full_inject(fault, world):
+    target = fault.get("target") or fault.get("params", {}).get("host") or ""
+    for name, host in (world.get("hosts") or {}).items():
+        if target and name != target:
+            continue
+        host["disk_used_gb"] = int(int(host.get("disk_total_gb") or 200) * 0.98)
+        for mnt in _mounts(host):
+            mnt["used_gb"] = int(int(mnt.get("total_gb") or 100) * 0.98)
+        for svc in (world.get("services") or {}).values():
+            if svc.get("host") == name:
+                svc["healthy"] = False

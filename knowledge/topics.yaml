@@ -23,6 +23,7 @@ meta:
     - 消息与中间件
     - 运行时与性能
     - 发布与变更
+    - 云平台 · 阿里云
 topics:
 - id: obj-pod-container
   group: 对象模型
@@ -3714,3 +3715,512 @@ topics:
   - question: Pod Pending 但节点资源空闲，可能是什么原因？
     answer: scheduler 按 requests 账本而非实时用量过滤：已分配 requests 之和接近 allocatable 时即使实际使用率低也放不下；此外污点未被容忍、节点亲和不匹配、卷拓扑限制、命名空间
       ResourceQuota 触顶都会导致 Pending。判据是 FailedScheduling 事件 message 里的淘汰分类计数，对照 Pod 与节点两侧声明定位是哪一类。
+- id: cloud-arch-vpc
+  group: 云平台 · 阿里云
+  title: VPC 与 vSwitch：云上私有网络的故障域边界
+  levels:
+  - C01
+  - C03
+  - C08
+  what: VPC 是地域级的私有网络，定义一个 CIDR 网段，天然跨可用区；vSwitch 是可用区级的子网， 一个 vSwitch 只属于一个 ZoneId，ECS 创建时必须落在某个 vSwitch
+    里，也就间接决定了它所在的可用区。 同 VPC 内网互通，出公网需要 NAT 网关或 EIP。
+  why: 把网络拆成地域级 VPC 与可用区级 vSwitch 两层，是为了让网段规划与故障域规划解耦： VPC 统一地址空间，vSwitch 把地址空间切到具体机房。这样多可用区部署不需要多个网络，
+    只需要在同一 VPC 里多建几个不同可用区的 vSwitch。如果 vSwitch 也跨可用区， 子网就无法表达故障域边界，网段规划与机房冗余会互相纠缠。
+  failure_signs:
+  - 想跨可用区部署却发现没有第二个可用区的 vSwitch，实例无处可落
+  - 两个 vSwitch 网段重叠，路由冲突导致部分内网访问异常
+  - 实例内网互通正常但出公网全失败，VPC 缺出网路径
+  diagnostics:
+  - aliyun vpc DescribeVpcs：看 VPC 的 CidrBlock 与地域
+  - aliyun vpc DescribeVSwitches：看每个 vSwitch 的 ZoneId 与 CidrBlock，确认故障域分布
+  - aliyun vpc DescribeNatGateways：确认 VPC 是否有出网网关
+  interview:
+  - question: VPC 和 vSwitch 是什么关系？为什么多可用区部署要先建 vSwitch？
+    answer: VPC 是地域级私有网络，定义统一 CIDR，天然跨可用区；vSwitch 是可用区级子网， 一个 vSwitch 绑定一个 ZoneId。ECS 必须创建在某个 vSwitch
+      里，所以实例的可用区归属 由 vSwitch 决定。多可用区部署的第一步是在同一 VPC 里切出不重叠的第二个网段、 建到第二个可用区的 vSwitch，没有这个网络落点，后面的计算与接入层都跨不过去。
+      这个两层设计的意义是网段规划与故障域规划解耦：地址空间统一在 VPC，机房边界表达在 vSwitch。
+- id: cloud-arch-multi-az
+  group: 云平台 · 阿里云
+  title: 多可用区架构：四层各自跨区才算冗余
+  levels:
+  - C01
+  what: 可用区是同一地域内电力与网络互相独立的物理机房，云厂商承诺可用区间故障隔离。 多可用区架构要求网络、计算、接入、数据四层各自跨区：两个可用区的 vSwitch、 两个可用区的实例、SLB
+    后端覆盖两区、RDS 主备分布两区。
+  why: 冗余的最小有效单位是故障域而不是实例。同可用区十台机器共享同一电力与网络， 机房级故障全部带走。四层必须各自跨区的原因是任何一层单点都会架空其它层的冗余： 数据库主备跨区但应用全在一区时，数据库切换成功而应用接不到流量，
+    数据层的冗余设计收益为零。RDS 的主备可用区是创建时的采购决策，事后无法用运维命令补。
+  failure_signs:
+  - 单可用区机房级抖动导致整条链路中断，而数据库主备切换本身正常完成
+  - 建了第二可用区的实例但没挂进 SLB 后端，流量仍全部落在原可用区
+  - RDS 高可用版但主备同可用区，机房故障时主备一起不可用
+  diagnostics:
+  - aliyun vpc DescribeVSwitches：确认存在两个不同 ZoneId 的 vSwitch
+  - aliyun ecs DescribeInstances：确认实例分布在两个 ZoneId
+  - aliyun rds DescribeDBInstances：确认 Category 为 HighAvailability 且 ZoneIdSlave1 不等于 ZoneId
+  interview:
+  - question: 怎么验收一个系统真的做到了多可用区？数据库已经是高可用版够不够？
+    answer: 不够，要按四层逐一验收。网络层：DescribeVSwitches 里有两个不同可用区的交换机； 计算层：DescribeInstances 里有两个不同可用区的实例；接入层：DescribeLoadBalancerAttribute
+      的后端列表覆盖两个可用区的机器；数据层：DescribeDBInstances 里 Category 为 HighAvailability 且 ZoneIdSlave1 不等于 ZoneId。任何一层单点都会架空其它层冗余，典型反例是数据库主备跨区
+      但应用全在一区，机房故障时数据库切换成功而链路照样中断。另外 RDS 主备可用区是创建时 的采购决策，事后没有命令能原地补，必须在采购时定对。
+- id: cloud-arch-three-tier
+  group: 云平台 · 阿里云
+  title: 云上三层架构：接入、计算、数据各自的托管形态
+  levels:
+  - C01
+  - C03
+  what: 电商系统的云上三层是接入层 SLB、计算层 ECS 或 ACK、数据层 RDS 与 OSS。 SLB 做流量分发与健康检查，ECS 跑应用进程，RDS 托管数据库主备，OSS 存对象资产。
+    每层有独立的配置面与独立的访问控制。
+  why: 分层的意义是每层可以独立演进与独立冗余：接入层换规格不影响应用， 计算层扩缩容不影响数据库，数据层主备切换不需要应用改配置。 托管形态把各层的运维复杂度交给云平台：SLB 的健康检查摘除、RDS
+    的主备切换、 OSS 的多副本都是平台内置机制。代价是层与层之间的对齐关系要自己维护， 后端端口与应用监听、白名单与应用网段、回源地址与源站地址，这些跨层一致性是故障高发区。
+  failure_signs:
+  - 某一层变更后端到端链路中断，而各层自身状态全部健康
+  - SLB 后端端口与应用实际监听不一致，健康检查全失败
+  - 源站地址迁移后 CDN 回源仍指向旧地址，边缘 502
+  diagnostics:
+  - aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web：看监听与后端端口、后端列表
+  - aliyun ecs DescribeInstances：看计算层实例状态与网络归属
+  - aliyun rds DescribeDBInstanceAttribute --DBInstanceId rm-bp1order：看白名单与连接串
+  interview:
+  - question: 云上三层架构各层的职责边界是什么？跨层故障为什么难查？
+    answer: 接入层 SLB 负责流量分发与健康检查，计算层 ECS 或 ACK 负责跑应用， 数据层 RDS 与 OSS 负责持久化。每层有独立配置面，平台内置各层的高可用机制。 跨层故障难查是因为各层自身状态都健康，问题出在层间对齐关系上：
+      SLB 后端端口要等于应用实际监听，RDS 白名单要包含应用网段，CDN 回源要等于源站当前地址。 排查方法是逐层 Describe 确认本层健康，再核对层间配置的一致性， 故障边界落在哪两层之间就查哪两层的对齐项。
+- id: cloud-proc-family
+  group: 云平台 · 阿里云
+  title: 实例族选型：形态先于规格
+  levels:
+  - C02
+  - C07
+  - C11
+  what: 阿里云 ECS 实例族按负载形态划分：t 系突发性能（基线加积分）、c 系计算型（CPU 内存 1:2）、 r 系内存型（1:8）、g 系通用型（1:4）。族决定性能形态，规格决定容量大小，
+    选型顺序是先按负载形态定族，再按容量定规格。
+  why: 族选错时加规格无法补偿，因为形态缺陷不是容量缺陷。t 系的积分机制假设负载大部分时间 低于基线，生产核心链路负载持续高于基线，积分只出不进，耗尽后 CPU 被锁回基线， 升配更大 t6 只是推迟耗尽。数据库吃内存选
+    r 系，应用吃 CPU 选 c 系， 形态匹配让每一分钱买到的资源都用得上。
+  failure_signs:
+  - t 系实例 CPU 贴着基线水平线不动，负载上涨曲线与 CPU 曲线脱钩
+  - 数据库跑在 c 系上内存不足频繁换页，而 CPU 空闲
+  - 节点池规格小于单 Pod requests，Pod 全部 Pending 而节点数量充足
+  diagnostics:
+  - aliyun ecs DescribeInstances：看 InstanceType 确认实例族
+  - aliyun ecs DescribePrice --InstanceType ecs.c7.xlarge --PriceUnit Month：对比族间价格差
+  - aliyun cs DescribeClusters：看 ACK 节点池的 InstanceType 与 DesiredSize
+  interview:
+  - question: 突发性能实例为什么不能用于生产核心链路？选实例族的判据是什么？
+    answer: t 系的 CPU 能力由基线加积分构成：低于基线攒积分，高于基线花积分， 积分耗尽后 CPU 被强制锁回基线。它的便宜来自让渡持续使用算力的权利， 设计假设是负载大部分时间空闲。生产核心链路负载持续高于基线，积分只出不进，
+      耗尽是必然而不是概率，促销峰值十分钟就能锁死。选族判据是负载形态： 持续高负载应用选 c 系计算型，吃内存的数据库缓存选 r 系内存型， 开发机与低负载站点才用 t 系。族选错是形态问题，升配同族只推迟故障，必须换族。
+- id: cloud-proc-billing
+  group: 云平台 · 阿里云
+  title: 计费方式决策：按量与包年包月的边界是负载曲线
+  levels:
+  - C02
+  what: 按量付费按秒计量按小时结算，随时释放，单价高但无承诺；包年包月预付换折扣， 单价低但退订有代价。InstanceChargeType 的 PostPaid 与 PrePaid 在创建时选定，
+    事后可用 ModifyInstanceChargeType 转换。
+  why: 两种计费对应两种成本曲线：按量是变动成本随用量走，包年包月是固定成本换折扣。 判据是负载曲线而不是单价：长期稳定的基线负载用包年包月锁折扣， 波动与弹性部分用按量保留退出权利。新业务负载未知时全部包年包月，
+    等于把不确定性锁死成沉没成本，缩容退订还要扣手续费。
+  failure_signs:
+  - 弹性扩容的实例全部包年包月，缩容时无法释放只能空转计费
+  - 长期稳定基线负载全部按量，账单比包年包月高出折扣差额
+  - 账单里 SubscriptionType 与负载形态不匹配，成本结构失控
+  diagnostics:
+  - aliyun ecs DescribeInstances：看 InstanceChargeType 分布
+  - aliyun ecs DescribePrice --InstanceType ecs.r7.xlarge --PriceUnit Month：拿包月报价做对比
+  - aliyun bssopenapi DescribeInstanceBill --BillingCycle 2026-12：按 SubscriptionType 核对账单结构
+  interview:
+  - question: 按量付费和包年包月怎么选？全部包年包月拿最大折扣对不对？
+    answer: 判据是负载曲线而不是折扣率。长期稳定的基线负载用包年包月，预付换折扣， 成本可预测；波动与弹性部分用按量付费，保留随时释放的权利。全部包年包月不对， 因为弹性部分的价值就在于能缩回去，包年包月把这部分锁死成沉没成本，
+      缩容时退订还要扣手续费，折扣收益被退订代价吃掉。新业务负载曲线未知， 正确做法是先按量跑出资用画像，再把确认稳定的基线转包年包月。 上线后用 DescribeInstanceBill 按 SubscriptionType
+      核对账单结构与负载形态是否匹配。
+- id: cloud-proc-disk-bandwidth
+  group: 云平台 · 阿里云
+  title: 磁盘 PL 与带宽计费：两个容易被单价掩盖的性能决策
+  levels:
+  - C02
+  - C13
+  what: ESSD 云盘按性能等级 PL 分档，IOPS 上限公式为 min{1800 + 50 × 容量GB, PL上限}， PL0 封顶 10000、PL1 封顶 50000。SLB 公网计费分按固定带宽与按流量两种：
+    固定带宽买硬上限，超出丢弃；按流量计费带宽弹性到峰值，成本随用量走。
+  why: 这两个决策的便宜都来自性能让渡，单价排序会掩盖代价。PL0 的低价对应 IOPS 封顶， 数据库随机 IO 触顶后慢查询堆积而 CPU 空闲；当容量公式值已超过 PL 封顶时， 扩容量对 IOPS
+    没有任何提升，要换的是 PL。固定带宽的低价对应硬上限， 电商突发流量超出部分直接丢包，账单可控换来业务不可用。
+  failure_signs:
+  - 数据库慢而 CPU 空闲，磁盘 IOPS 贴着 PL 封顶值水平线
+  - 磁盘扩容后 IOPS 上限不变，因为公式值早已被 PL 封顶
+  - 促销峰值 SLB 带宽打满，超出固定上限的流量全部丢弃
+  diagnostics:
+  - aliyun ecs DescribeDisks：看 Category、PerformanceLevel、Size、IOPS
+  - aliyun ecs DescribeInstanceAttribute --InstanceId i-bp1db01：看 SystemDisk 段的性能等级
+  - aliyun slb DescribeLoadBalancers：看 InternetChargeType 与 Bandwidth
+  interview:
+  - question: 500GB 的 ESSD PL0 和 PL1 差多少？为什么扩容量救不了 PL0 的数据库？
+    answer: 按官方公式 min{1800 + 50 × 容量GB, PL上限}，500GB 的公式值是 26800。 PL0 封顶 10000，取 10000；PL1 封顶 50000，取 26800，差
+      2.68 倍。 扩容量救不了是因为公式值 26800 早已超过 PL0 的封顶 10000， 扩到 1TB 公式值 51800 仍被 10000 封顶，IOPS 上限一点不变。 数据库是随机
+      IO 密集负载，触顶后 IO 在存储队列排队，表现为慢查询堆积而 CPU 空闲， 处置是升级 PL 而不是扩容量或升配 CPU。同理 SLB 固定带宽是硬上限， 突发流量超出即丢包，电商场景应选按流量计费让带宽弹到峰值。
+- id: cloud-proc-cost-traps
+  group: 云平台 · 阿里云
+  title: 云成本陷阱：便宜选项背后的性能让渡
+  levels:
+  - C02
+  - C07
+  - C09
+  what: 云上每个低价选项都对应一项性能或权利的让渡：t 系让渡持续算力，共享型数据库让渡 CPU 确定性， PL0 让渡 IOPS 上限，固定带宽让渡弹性，public-read 让渡访问控制。
+    成本优化的判据是让渡项是否被业务需要，而不是单价排序。
+  why: 云厂商的定价是形态定价，低价不是同质的便宜。共享型数据库的 CPU 与邻居租户争抢， 延迟不确定；t 系积分耗尽锁基线；PL0 封顶 IOPS。这些让渡在低负载场景无感， 在生产核心链路会在峰值兑现，损失远大于省下的差价。另外公开读桶的流量费暴涨说明
+    安全配置错误也会直接变成成本事件，账单异常要能反查暴露面。
+  failure_signs:
+  - 成本优化变更后核心链路性能劣化，省下的差价远小于业务损失
+  - 共享型数据库延迟随邻居负载波动，P99 不可预测
+  - OSS 外网下行流量费异常暴涨，反查发现桶处于公开读状态
+  diagnostics:
+  - aliyun ecs DescribePrice --InstanceType ecs.t6-c1m1.large --PriceUnit Month：量化低价选项的差价
+  - aliyun rds DescribeDBInstances：看 DBInstanceClass 是否共享型
+  - aliyun bssopenapi DescribeInstanceBill --BillingCycle 2026-12：账单异常反查配置暴露面
+  interview:
+  - question: 云成本优化应该按什么判据做？举几个低价陷阱。
+    answer: 判据是让渡项是否被业务需要，不是单价排序。云上每个低价选项都对应一项让渡： t 系突发性能让渡持续算力，积分耗尽锁基线，核心链路不能用；共享型数据库让渡 CPU 确定性， 与邻居争抢导致
+      P99 不可预测，订单库不能用；ESSD PL0 让渡 IOPS 上限，封顶 10000， 数据库随机 IO 触顶；SLB 固定带宽让渡弹性，峰值超出即丢包。这些让渡在低负载无感， 在峰值兑现，损失远大于差价。正确做法是基线部分包年包月锁折扣、形态按负载选对、
+      安全配置不省钱，账单异常要能反查配置暴露面，比如 OSS 流量费暴涨反查出公开读桶。
+- id: cloud-deploy-order
+  group: 云平台 · 阿里云
+  title: 云上部署顺序：依赖链决定验证顺序
+  levels:
+  - C03
+  what: 云上部署是一条依赖链：网络先行（VPC、vSwitch、安全组）、计算随后（ECS 与应用监听）、 接入对齐（SLB 后端端口）、数据放行（RDS 白名单）、边缘回源（CDN Sources）。
+    每层有独立的验证命令，修完一层验证一层再进下一层。
+  why: 顺序的意义不是流程美观而是验证可信：缺陷会相互掩盖。安全组不放行时， 后端端口改对了健康检查照样失败，无法验证端口修复是否生效；白名单不放行时应用起不来， 接入层修好也没有健康后端。一次性改完再统一验证，失败时无法定位哪层没改对。
+    逐层修复逐层验证让每一步的验证结果都可信，这是部署顺序真正的工程价值。
+  failure_signs:
+  - 新环境上线即全站不可用，而各层资源自身状态全部健康
+  - 多个配置缺陷叠加，表象互相掩盖，逐层排查耗时成倍增加
+  - 一次性改完所有配置后统一验证失败，无法定位是哪层没改对
+  diagnostics:
+  - aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web：验证网络层放行
+  - aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web：验证接入层端口对齐
+  - aliyun cdn DescribeUserDomains：验证边缘层回源指向
+  interview:
+  - question: 云上部署为什么必须按网络、计算、接入、数据、边缘的顺序？一起改完再验证行不行？
+    answer: 不行，因为缺陷会相互掩盖，验证结果不可信。安全组没放行时，SLB 健康检查包进不去， 后端端口改对了健康检查照样失败，你无法验证端口修复是否生效；白名单没放行时应用连不上库， 接入层修好也没有健康后端。按依赖顺序逐层修复、每层修完立刻用对应
+      Describe 验证， 每一步的验证结果才可信，最后失败时能精确定位是哪层没改对。 部署清单每一步都要带验证命令，执行完一步验证一步，不允许整单执行完再统一验收。
+- id: cloud-deploy-sg
+  group: 云平台 · 阿里云
+  title: 安全组：实例级防火墙与最小放行
+  levels:
+  - C03
+  - C04
+  what: 安全组是工作在实例网卡之前的实例级防火墙，规则按方向、协议、端口范围、源地址四元组匹配， 入方向默认拒绝，每条放行显式声明。它与操作系统内 iptables 是串联关系，任何一层拒绝都不通。
+    SLB 健康检查包与业务包走同一条路，都要过安全组。
+  why: 把访问控制从操作系统抽到云平台层的意义是双向兜底：实例内 iptables 被误清空时安全组仍挡着， 安全组没开的端口即使实例内全放行也进不来。入方向默认拒绝是最小暴露面原则的实现。 放行必须精确到业务端口，开
+    1/65535 全端口会把管理端口与数据库端口全部暴露， 爆炸半径从一条规则扩大到整个实例。
+  failure_signs:
+  - ECS Running 且本机 curl 200，而经 SLB 访问 502，健康检查全失败
+  - 安全组规则整理变更后特定端口丢失，443 还在而 80 没了
+  - 为快速恢复放行全端口，暴露面扩大引入安全隐患
+  diagnostics:
+  - aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web：看 Permissions 缺哪条入方向规则
+  - aliyun ecs DescribeInstances：确认计算层健康，排除应用方向
+  - aliyun ecs AuthorizeSecurityGroup --SecurityGroupId sg-bp1web --IpProtocol tcp --PortRange 80/80 --SourceCidrIp
+    0.0.0.0/0：精确放行业务端口
+  interview:
+  - question: 本机 curl 正常而外部访问 502，怎么定位到安全组？放行时要注意什么？
+    answer: 本机 curl 不经过安全组所以正常，外部流量必须过安全组，两个事实一夹， 方向收敛到实例级访问控制层。用 DescribeSecurityGroupAttribute 看 Permissions
+      列表， 对照业务端口找缺失的入方向 Accept 规则。SLB 健康检查包与业务包同路， 安全组没放行时探测全失败、后端全摘除、对外 502，而 ECS 完全健康。 放行要精确到业务端口：协议
+      tcp、PortRange 80/80、源按业务需要定。 红线是不开 1/65535 全端口，那会把管理端口与数据库端口全部暴露， 止血不能以扩大爆炸半径为代价。安全组变更要带前后规则清单 diff
+      审核。
+- id: cloud-deploy-whitelist
+  group: 云平台 · 阿里云
+  title: RDS 白名单：数据库独立的来源过滤层
+  levels:
+  - C03
+  - C06
+  what: RDS 白名单是数据库自己的访问控制层，声明接受哪些来源 IP 或网段的连接， 与安全组相互独立、串联生效。白名单过滤发生在连接建立阶段，不在名单里的来源 SYN 包被静默丢弃，客户端表现为
+    connection timeout 而非 access denied。
+  why: 数据库有独立暴露面控制的意义是不依赖计算层防火墙配置是否正确： 即使安全组全放行，白名单仍能挡住非法来源。timeout 与 denied 的形态差异是排查分水岭： 超时指向来源过滤或网络路径，拒绝指向账号认证。ModifySecurityIps
+    是整体替换语义， 所有需要的网段一次写全；0.0.0.0/0 等于取消来源过滤，是红线。
+  failure_signs:
+  - 应用连接全部 connection timeout，而 RDS 实例 Running、连接串正常
+  - 故障按来源网段划分整齐边界，老网段正常新网段全超时
+  - 白名单停留在创建默认的 127.0.0.1，新应用网段上线才暴露
+  diagnostics:
+  - aliyun rds DescribeDBInstanceAttribute --DBInstanceId rm-bp1order：看 SecurityIPList 与 ConnectionString
+  - aliyun ecs DescribeInstances：看应用实例的 VSwitchId 确认来源
+  - aliyun vpc DescribeVSwitches：看应用网段 CidrBlock，与白名单对照找缺口
+  interview:
+  - question: 应用连 RDS 超时但数据库一切正常，怎么查？白名单配置有什么纪律？
+    answer: 先分清错误形态：connection timeout 是包被静默丢弃，指向来源过滤或网络路径； access denied 是认证失败，指向账号密码。再看故障边界：如果按来源网段整齐划分，
+      实例故障和路由问题都不认识网段边界，只有白名单这种来源过滤才会，直接查 DescribeDBInstanceAttribute 的 SecurityIPList。用 DescribeInstances
+      与 DescribeVSwitches 确认应用实际来源网段，与白名单对照找缺口。配置纪律三条：ModifySecurityIps 是整体替换， 所有网段一次写全；按网段放行不写 0.0.0.0/0，那等于取消来源过滤；
+      新网段上线的变更清单必须包含白名单更新，网段规划与白名单同源维护。
+- id: cloud-fault-sg-slb
+  group: 云平台 · 阿里云
+  title: 接入层两类 502：安全组丢弃与后端端口错配
+  levels:
+  - C04
+  - C05
+  what: SLB 对外 502 而 ECS 全绿有两类根因：安全组没放行业务端口，探测包被丢弃； SLB 后端端口与应用实际监听不一致，探测包到达实例但目标端口无进程监听被拒绝。 两类都触发健康检查摘除后端，但失败形态不同：丢弃是无响应超时，拒绝是立即
+    RST。
+  why: 区分两类的价值是排查方向不跑偏：安全组类查 DescribeSecurityGroupAttribute 的规则缺失， 端口类查 DescribeLoadBalancerAttribute
+    的 BackendServerPort 与后端 Port 是否等于应用监听。 ListenerPort 与 BackendServerPort 可以不同，前端 80 转后端 8080 合法， 唯一硬约束是后端端口等于应用实际监听。SetBackendServers
+    是整体替换，全部后端一次写对。
+  failure_signs:
+  - 安全组类：本机 curl 200、外部 502，Permissions 缺业务端口规则
+  - 端口类：安全组规则齐全，BackendServerPort 与应用监听不一致
+  - 两类共同表象：ECS Running、SLB active、健康检查全失败、后端全摘除
+  diagnostics:
+  - aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web：排查规则缺失
+  - aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web：核对两处后端端口
+  - aliyun slb DescribeLoadBalancers：确认 SLB 实例自身 active，排除实例故障
+  interview:
+  - question: SLB 对外 502 而 ECS 全绿，有哪两类根因？怎么区分？
+    answer: 两类：安全组没放行业务端口，健康检查包在实例网卡前被丢弃； SLB 后端端口与应用实际监听不一致，包到达实例但目标端口无进程监听被操作系统拒绝。 区分靠两步：DescribeSecurityGroupAttribute
+      看业务端口入方向规则在不在， 规则缺失是安全组类；规则齐全则 DescribeLoadBalancerAttribute 看监听的 BackendServerPort 与后端列表的 Port
+      是否一致且等于应用实际监听，不一致是端口类。 抓包形态也能区分：安全组丢弃是无响应超时，端口拒绝是立即 RST。 修复分别用 AuthorizeSecurityGroup 精确放行与 SetBackendServers
+      整体替换对齐端口， 两类都不需要重启应用或重建 SLB。
+- id: cloud-fault-credit
+  group: 云平台 · 阿里云
+  title: CPU 积分耗尽：平台限速的监控指纹
+  levels:
+  - C07
+  what: t 系突发性能实例积分耗尽后 CPU 被强制锁回基线，监控指纹是 CPU 使用率贴着一条水平线不动， 负载上涨曲线与 CPU 曲线完全脱钩。这与代码缺陷导致的 CPU 打满方向相反：一个是上不去，一个是下不来。
+  why: 积分机制让云厂商超卖空闲算力，t 系单价约为 c 系一半，便宜的是持续使用算力的权利。 生产核心链路负载持续高于基线，积分只出不进，耗尽是必然。重启不补积分， 加同族实例每台独立耗尽，升配同族只推迟耗尽，形态问题只能换形态：
+    ModifyInstanceSpec 换到 c 系持续性能规格。
+  failure_signs:
+  - CPU 贴基线水平线，负载再涨也不动，应用 P99 劣化而实例未宕机
+  - 重启后短暂恢复随即再次锁死，恢复时长与攒积分时间吻合
+  - 无宕机告警，故障以慢性劣化形态存在，发现即已损失
+  diagnostics:
+  - aliyun ecs DescribeInstances：看 InstanceType 是否 t 系
+  - aliyun ecs DescribeInstanceAttribute --InstanceId i-bp1app01：确认规格与积分状态
+  - aliyun ecs DescribePrice --InstanceType ecs.c7.xlarge --PriceUnit Month：量化换形态的成本增量
+  interview:
+  - question: CPU 使用率贴着 20% 水平线不动是什么故障？为什么重启和扩容都无效？
+    answer: 这是突发性能实例积分耗尽、CPU 被平台锁回基线的指纹。t 系低于基线攒积分、 高于基线花积分，耗尽后强制限速，负载再涨 CPU 也不动，与代码缺陷的 CPU 打满方向相反。 重启无效因为不补充积分，启动期短暂攒的积分在负载回峰后再次耗尽；
+      加 t6 实例无效因为每台有独立积分账户，各自耗尽各自锁死，是把形态错误复制多份； 升配更大 t6 只抬高基线推迟耗尽，机制还在。正确处置是 ModifyInstanceSpec 换到 c 系计算型，没有积分机制，性能持续稳定。核心链路采购时就不应进
+      t 系。
+- id: cloud-fault-nat-oss
+  group: 云平台 · 阿里云
+  title: 出网与暴露：SNAT 条目缺失与 OSS 公开读
+  levels:
+  - C08
+  - C09
+  what: VPC 出网靠 NAT 网关的 SNAT 条目按 vSwitch 粒度做源地址转换，条目缺失的网段没有出网路径； OSS 桶 ACL 的 public-read 让全网匿名可读，爆炸半径是全桶资产。
+    两类故障的共同点是平台资源健康而配置粒度上缺了一环。
+  why: SNAT 条目级粒度的意义是网段级统一出网、共享一个公网身份，外部白名单集中管理； 网关 Available 不代表所有网段能出网，故障按交换机划分边界时查条目表。 OSS ACL 是匿名访问的控制层，RAM
+    管不到匿名请求；公开读的流量费暴涨是暴露的量化证据。 止血判据都是精确补配置而不是重建资源：补 SNAT 条目共享 EIP，SetAcl 改回 private 保留桶。
+  failure_signs:
+  - 一个交换机出网全失败而另一个正常，NAT 网关 Available
+  - 内网访问正常而出公网全超时，缺的是源地址转换
+  - OSS 匿名可下载私有资产，账单外网下行流量费暴涨两个数量级
+  diagnostics:
+  - aliyun vpc DescribeSnatTableEntries --NatGatewayId ngw-bp1out：看条目表缺哪个 vSwitch
+  - aliyun oss GetAcl oss://prod-assets：看桶 ACL 档位
+  - aliyun bssopenapi DescribeInstanceBill --BillingCycle 2026-12：oss 流量费异常佐证暴露
+  interview:
+  - question: NAT 网关正常为什么还有网段出不了网？OSS 公开读怎么止血？
+    answer: NAT 网关的出网能力按 SNAT 条目逐网段生效，条目声明某个 vSwitch 用哪个 EIP 做源地址转换，没有条目的网段包到网关也没有转换规则。网关 Available 只说明网关健康，
+      不代表所有网段能出网；故障按交换机划分边界时查 DescribeSnatTableEntries， 用 CreateSnatEntry 补条目并共享同一 EIP，外部白名单不用动，不重建网关不逐台绑
+      EIP。 OSS 公开读的止血是 SetAcl 改回 private，判据两条同时满足：匿名访问被拒、 桶与资产完整保留。删桶是把安全事件升级成业务事故；收紧 RAM 无效因为匿名请求 不经过
+      RAM 鉴权；先上 WAF 是因果倒置，流量高是暴露的结果。
+- id: cloud-fault-cdn-ack
+  group: 云平台 · 阿里云
+  title: 指向关系与容量形态：CDN 回源错配与 ACK 节点池过小
+  levels:
+  - C10
+  - C11
+  what: CDN 回源是边缘节点按 Sources 配置向源站发起请求，指向关系不自动跟随源站变化， 源站迁移后回源配置必须同步；ACK 节点池规格决定单节点容量， Kubernetes 调度按单节点放置
+    Pod，小节点加数量拼不出大节点。
+  why: 两类故障的共同结构是两端健康而关系或形态错配。CDN 边缘 502 而直连源站 200， 故障在两段链路之间的指向，核对 Sources 的 Content 与 Port； ACK Pod
+    全 Pending 而节点充足，缺口在单节点容量，调度器不跨节点拼资源。 修复都是改配置参数而不是重建资源：ModifyDomain 重写回源， ModifyClusterNodePool 换节点规格，停用域名与重建节点池都会扩大故障。
+  failure_signs:
+  - 经 CDN 访问 502 而直连源站 200，DomainStatus online
+  - Pod 全 Pending 报 Insufficient cpu，节点 Ready 且数量充足
+  - 加 DesiredSize 扩出的新节点同样规格，Pod 照样 Pending
+  diagnostics:
+  - aliyun cdn DescribeUserDomains：看 Sources 的 Content 与 Port 是否等于源站当前地址
+  - aliyun cs DescribeClusters：看节点池 InstanceType 与 DesiredSize
+  - aliyun slb DescribeLoadBalancers：拿源站当前真实公网地址做对照
+  interview:
+  - question: 边缘 502 而源站直连正常怎么查？Pod 全 Pending 但节点数量够是什么原因？
+    answer: 边缘 502 而直连 200 说明两端健康，故障在回源指向：CDN 按 Sources 配置回源， 源站迁移后配置没同步就指向旧地址。DescribeUserDomains 核对
+      Content 与 Port 是否等于源站当前地址与监听端口，ModifyDomain 一次改对，不停用域名， 停用会把静态流量全压到源站引发二次故障。Pod 全 Pending 而节点充足是单节点容量缺口：
+      调度器按单节点放置，Pod requests 超过单节点可分配就永远落不下， 三台 2 核节点拼不出一个 6 核环境。DescribeClusters 看节点池 InstanceType， ModifyClusterNodePool
+      换规格，加数量无效因为扩出的还是小节点， 降 requests 是把调度问题转嫁成运行期限流与驱逐。
+- id: cloud-fault-ess-iops
+  group: 云平台 · 阿里云
+  title: 弹性与存储的形态缺陷：ESS 旧镜像与 ESSD 低 PL
+  levels:
+  - C12
+  - C13
+  what: ESS 伸缩组管数量、伸缩配置管形态，新实例按配置创建，配置镜像旧则每次扩容都产出失败实例； ESSD 的 IOPS 上限由 PL 与容量共同决定，PL0 触顶后 IO 排队，数据库慢而
+    CPU 空闲。 两类缺陷都被存量健康掩盖，只在特定时刻暴露。
+  why: 数量与形态分离让两者独立演进，代价是必须同步维护：应用镜像升级不联动伸缩配置， 弹性机制就批量生产旧版本实例，故障只在扩容时刻暴露。磁盘 PL 是性能形态决策， 公式值超过 PL 封顶时扩容量无效。排查都靠指纹：新实例失败而存量全绿查创建配置，
+    IOPS 贴水平线而 CPU 空闲查 PerformanceLevel。修复都换形态： ModifyScalingConfiguration 换镜像，磁盘升级 PL 或换 PL1 主机。
+  failure_signs:
+  - 自动扩容的新实例启动即失败，存量实例全部 Running
+  - 数据库慢查询堆积而 CPU 空闲，IOPS 贴 PL 封顶水平线
+  - 磁盘扩容后性能无提升，因为公式值早已被 PL 封顶
+  diagnostics:
+  - aliyun ess DescribeScalingConfigurations --ScalingGroupId asg-bp1web：看 ImageId 是否当前版本
+  - aliyun ecs DescribeDisks：看 PerformanceLevel 与 IOPS
+  - aliyun ess DescribeScalingGroups：确认伸缩组 Active 与数量参数正常，排除数量层
+  interview:
+  - question: 存量实例全绿为什么弹性扩容还是失败？数据库慢而 CPU 空闲怎么定位到磁盘？
+    answer: ESS 的数量与形态分两个对象：伸缩组管 Min/Max/Desired，伸缩配置管镜像与规格， 新实例按配置创建。应用升级后配置镜像没同步，扩出来的就是旧版本实例，启动即失败，
+      而存量是之前用正确镜像创建的所以全绿，缺陷只在扩容时刻暴露。 改数量参数无效，ModifyScalingConfiguration 换镜像才是根因修复， 镜像升级变更清单必须带伸缩配置同步项，弹性能力要定期真实扩容演练。
+      数据库慢先分层：CPU 空闲排除算力，IO 等待高锁定存储，IOPS 贴水平线是 PL 封顶指纹， 对照公式 min{1800+50×容量, PL上限} 与 DescribeDisks 的 PerformanceLevel。
+      注意与锁等待区分：IO 排队慢查询日志满，锁等待慢查询日志空。换 PL 是根因修复， 升配 CPU、扩容量、重启都无效。
+- id: cloud-vs-idc
+  group: 云平台 · 阿里云
+  title: 云上运维与 IDC 的思维差异：买形态、查配置、按故障域冗余
+  levels:
+  - C01
+  - C02
+  - C06
+  what: IDC 买硬件，云上买形态：同一价钱可以买到不同性能形态、成本曲线与 IO 天花板。 IDC 故障多在硬件与进程，云上故障多在配置粒度与层间对齐：安全组规则、白名单网段、 SNAT 条目、回源指向、伸缩配置。冗余单位从机房变成可用区，访问控制从单层变成多层串联。
+  why: 云平台把硬件运维托管了，故障形态随之上移到配置面。资源自身健康不代表链路健康， 因为层间对齐关系要自己维护；平台内置机制（健康检查摘除、主备切换、积分限速） 会制造独特的监控指纹。云上排查的基本功是识别故障边界的形状：
+    按网段划分查来源过滤，按交换机划分查 SNAT 条目，按访问路径划分查回源， 按创建时刻划分查伸缩配置，边界形状直接指向配置粒度。
+  failure_signs:
+  - 各层资源状态全绿而端到端链路中断，故障在层间对齐配置
+  - 故障呈现整齐的网段、可用区或访问路径边界，指向特定配置粒度
+  - 用 IDC 思维处置：重启进程、加机器、换硬件，对配置缺陷全部无效
+  diagnostics:
+  - aliyun ecs DescribeInstances：确认计算层健康，把嫌疑推向配置面
+  - aliyun rds DescribeDBInstanceAttribute --DBInstanceId rm-bp1order：核对白名单与连接串
+  - aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web：核对层间端口对齐
+  interview:
+  - question: 从 IDC 运维转到云上运维，排查思维要做哪些转变？
+    answer: 三个转变。第一，采购从买硬件变成买形态：实例族、计费方式、磁盘 PL、带宽计费 是四个独立决策，每项低价背后都有性能让渡，判据是负载形态而不是单价排序。 第二，排查从硬件进程转向配置粒度：云上资源自身健康不代表链路健康，
+      故障多在层间对齐与配置粒度上，要识别故障边界的形状，按网段划分查白名单， 按交换机划分查 SNAT 条目，按访问路径划分查 CDN 回源，按创建时刻划分查伸缩配置。 第三，冗余单位从机房变成可用区，多可用区要网络、计算、接入、数据四层各自跨区，
+      任何一层单点都架空其它层冗余。重启进程、加机器这类 IDC 处置对云上配置缺陷全部无效， 修复落点是精确的配置变更，且止血不能扩大爆炸半径。
+- id: cloud-ecs-lifecycle
+  group: 云平台 · 阿里云
+  title: ECS 实例状态机：平台侧的生死簿
+  levels:
+  - C15
+  what: ECS 实例状态机是平台侧对象状态：Pending（创建中）→ Starting → Running → Stopping → Stopped，另有 Locked 等锁定态。状态变化只由平台操作（Start/Stop/Reboot）或平台事件（宿主机故障、欠费、安全惩罚）驱动。guest
+    内进程崩溃、内核 panic 都不改变实例状态——guest 崩溃时实例仍 Running，只是业务没了。DescribeInstanceStatus 读当前态，DescribeInstanceHistoryEvents
+    读平台为什么动过实例。
+  why: 把实例生死与 guest 生死分成两层，是云平台的責任边界：平台保证虚拟机在跑，guest 内服务自启与自愈是用户责任。因此「实例 Stopped」一个字段就把故障域划到平台侧，而「Running
+    但业务没了」才进 guest 排查。保护性停止（SystemFailure）事件执行完毕后实例可 Start 恢复；欠费停止要先恢复账户；惩罚停止要先申诉——同一个 Stopped，事件类型决定处置顺序。
+  failure_signs:
+  - 实例 Stopped 但值班误以为 guest 崩溃，反复尝试 SSH/云助手登录
+  - 不读事件类型直接 Start，欠费实例启动失败
+  - 保护性重启后 guest 服务不自启，实例 Running 但业务仍不可用
+  diagnostics:
+  - aliyun ecs DescribeInstanceStatus：读状态机当前态
+  - aliyun ecs DescribeInstanceHistoryEvents：读事件类型与 CycleStatus
+  - aliyun ecs DescribeInstances：对照其余实例排除账号级事件
+  interview:
+  - question: ECS 实例 Stopped 和 guest 内服务崩溃有什么区别？如何判定？
+    answer: 实例状态是平台侧对象状态，Stopped 只由平台操作或平台事件驱动；guest 内崩溃不改变实例状态，实例仍 Running。判定先读 DescribeInstanceStatus：Stopped
+      则故障域在平台侧，再读 DescribeInstanceHistoryEvents 定事件类型（SystemFailure 可 Start、InstanceExpiration 先充值、SecurityPunish
+      先申诉）；Running 但业务不可用才进 guest 查进程与自启配置。保护性重启后还要检查 systemd enabled，否则冷启动后服务不回来。
+- id: cloud-ecs-ssh-chain
+  group: 云平台 · 阿里云
+  title: SSH 连接链：EIP、安全组、guest sshd 三环
+  levels:
+  - C14
+  what: SSH 可达需要三环同时成立：公网入口（EIP 或固定公网 IP）→ 平台安全组放行 22 → guest 内 sshd 监听 22。任何一环断客户端都表现为连不上，但判据不同：入口缺失与安全组丢包表现为超时（TCP
+    握手未完成），guest 无人监听表现为 connection refused，密钥/密码问题表现为认证失败（Permission denied）。guest 内 ss -lntp 只能证明最后一环；前两环用
+    DescribeInstanceAttribute 的 EipAddress 与 DescribeSecurityGroupAttribute 的 Permissions 对照。
+  why: 安全组在平台侧做状态ful过滤，丢包不在 guest 留任何痕迹，这是它与 guest 内 iptables 的根本区别：guest 防火墙能看到计数与日志，安全组只能从平台 API 读规则。因此「guest
+    里什么都正常但连不上」几乎必然指向平台侧两环。分环顺序从 guest 往外推最便宜：云助手或 VNC 进 guest 一条 ss 排除最后一环，剩下两条 Describe 定位平台断点。
+  failure_signs:
+  - SSH 超时却反复重启 guest sshd 或 flush iptables
+  - EIP 解绑后误判实例故障去重启实例
+  - 把认证失败当网络问题查安全组
+  diagnostics:
+  - ss -lntp：guest 内 22 是否监听
+  - aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId <sg>：有无 22/22 ingress accept
+  - aliyun ecs DescribeInstanceAttribute --InstanceId <i>：EipAddress 是否为空
+  interview:
+  - question: ECS SSH 连不上，你的排查顺序是什么？
+    answer: 先读客户端报错类型：超时查路径（入口/安全组/路由），拒绝查监听，认证失败查密钥。路径类从 guest 往外分环：云助手或 VNC 进 guest 用 ss -lntp 确认 22
+      监听（排除最后一环）；再 DescribeInstanceAttribute 看 EipAddress/PublicKey 有无公网入口；再 DescribeSecurityGroupAttribute
+      看 22/22 放行规则。guest 监听正常就把注意力全部移到平台侧，重启 guest 服务或重装系统都修不好平台状态且丢现场。
+- id: cloud-ecs-platform-vs-guest
+  group: 云平台 · 阿里云
+  title: 平台与 guest 的责任边界：云监控看不到的那一半
+  levels:
+  - C16
+  what: 云平台对 ECS 的可见性止于虚拟化层：实例状态、云盘块设备指标（容量配额/IOPS/吞吐）、网络流量、平台事件。guest 内的文件系统使用率、inode、进程、负载、应用日志都不在云监控默认指标里（装云监控插件后才部分可见）。因此「云监控一切正常」与「guest
+    报 No space left / 负载打满」可以同时成立且不矛盾。存储尤其分两层：云盘是块设备，guest 在其上建分区与文件系统；扩容云盘只扩块设备，guest 内还需 growpart 与
+    resize2fs/xfs_growfs 扩文件系统。
+  why: 边界来自虚拟化隔离：hypervisor 看不到 guest 文件系统语义，只看到块读写。这决定了排查工具的分层：平台侧用 aliyun API 与云监控，guest 侧用 df/du/top/ss
+    或云助手 RunCommand。跨层故障（guest 满而平台正常、平台限流而 guest 看似空闲）必须两侧对照才能定界，单侧数据永远只能排除一半假设。
+  failure_signs:
+  - 云监控磁盘正常就否定 guest 磁盘满
+  - 扩容云盘后 guest Use% 不变（没扩文件系统）
+  - 平台 IOPS 限流误判为 guest 内 IO 瓶颈
+  diagnostics:
+  - aliyun ecs DescribeDisks：块设备层 Category/PerformanceLevel/IOPS
+  - df -h 与 df -i：guest 文件系统块与 inode 水位
+  - du -sh /data/*：guest 内增长主体
+  interview:
+  - question: 云监控磁盘指标正常但应用报 No space left on device，可能吗？为什么？
+    answer: 可能。云监控默认磁盘指标是块设备层（容量配额、IOPS、吞吐），guest 文件系统使用率不在其中；guest 内 df -h 满而平台块层正常是跨层故障的典型形态。处置在 guest
+      侧：df -h 定块满、df -i 排除 inode 满、du 定增长主体、清理可再生文件；扩容是后手且扩完块设备还必须在 guest 内扩分区与文件系统，否则 Use% 不变。
+- id: cloud-ecs-events
+  group: 云平台 · 阿里云
+  title: 系统事件与维护窗口：平台动作的提前通知
+  levels:
+  - C15
+  what: DescribeInstanceHistoryEvents 记录平台对实例的动作与计划：SystemFailure.*（底层故障）、SystemMaintenance.*（计划维护，带 NotBefore
+    窗口）、InstanceExpiration.*（欠费）、SecurityPunish.*（安全惩罚）。计划维护事件给出 NotBefore 时间，用户可在窗口内自选时间重启迁移以避免业务高峰被动中断；事件
+    CycleStatus 区分 Scheduled/Executing/Executed/Failed。订阅事件通知（云监控事件订阅或 EventBridge）能把被动故障变成主动安排。
+  why: 底层硬件故障与计划维护不可避免，平台能给的补偿是提前通知与自选窗口。不读事件的代价是业务高峰被保护性重启打断；读事件并订阅通知的代价几乎为零。事件类型还决定处置顺序：SystemFailure
+    执行完毕可 Start，SystemMaintenance 可在窗口内主动 Reboot 迁移，欠费与惩罚各有前置条件。
+  failure_signs:
+  - 业务高峰被计划维护重启打断，事后才发现事件早已 Scheduled
+  - 保护性停止后不读事件直接换系统盘
+  - 欠费停止误判为硬件故障
+  diagnostics:
+  - aliyun ecs DescribeInstanceHistoryEvents：事件类型/CycleStatus/NotBefore
+  - aliyun ecs DescribeInstanceStatus：当前态与事件对照
+  - 云监控事件订阅配置：是否覆盖 SystemMaintenance 与 SystemFailure
+  interview:
+  - question: 如何避免 ECS 计划维护影响业务高峰？
+    answer: 订阅系统事件（云监控事件订阅或 EventBridge），对 SystemMaintenance 类事件在 NotBefore 窗口内自选低峰时间主动 Reboot 完成迁移；对
+      SystemFailure 类事件建立自动告警与恢复预案（事件 Executed 后 StartInstance 并验证 guest 服务自启）。同时多可用区部署保证单实例维护期间流量有得去，把平台动作的业务影响降到零。
+- id: cloud-ecs-assistant-vnc
+  group: 云平台 · 阿里云
+  title: 云助手与 VNC：guest 失联时的两条平台通道
+  levels:
+  - C14
+  - C16
+  what: guest 网络失联或 sshd 坏掉时仍有两条平台通道：云助手（Cloud Assistant）通过 guest 内 agent 走平台内部通道执行命令（RunCommand/DescribeInvocationResults），不依赖
+    SSH 与公网；VNC 管理终端通过平台侧串口/图形通道直连 guest 控制台，连 agent 坏掉时也能进。云助手前提是实例 Running 且 agent 存活；VNC 前提是实例 Running（Stopped
+    时两者都不通）。DescribeCloudAssistantStatus 可读 agent 状态。
+  why: 这两条通道的存在意义是把「guest 网络/服务故障」与「实例故障」分开：SSH 不通不等于 guest 不可达，云助手能进就说明 guest 活着、断的是网络路径或 sshd。反之云助手也进不去且实例
+    Running，才怀疑 agent 或 guest 内核问题，此时 VNC 是最后手段。通道分层让 SSH 故障的定界多了一个独立证据源。
+  failure_signs:
+  - SSH 不通就判定实例坏了去重启
+  - 云助手命令超时误判为 guest 死机（实际 agent 未装或离线）
+  - 实例 Stopped 时反复试云助手与 VNC
+  diagnostics:
+  - aliyun ecs DescribeCloudAssistantStatus --InstanceId <i>：agent 是否存活
+  - aliyun ecs RunCommand --InstanceId <i> --CommandContent 'ss -lntp'：平台通道进 guest
+  - VNC 管理终端：agent 也失效时的最后通道
+  interview:
+  - question: SSH 连不上时如何判断 guest 是否还活着？
+    answer: 用独立于 SSH 的平台通道验证：先 DescribeCloudAssistantStatus 看 agent 状态，再 RunCommand 执行 ss -lntp 或 uptime；能返回结果说明
+      guest 活着、断的是 SSH 路径（入口/安全组/sshd），不能返回且实例 Running 才怀疑 agent 或内核问题，此时用 VNC 管理终端直连控制台确认。实例 Stopped
+      时两条通道都不通，那是平台侧状态问题而非 guest 问题。
+- id: cloud-ecs-disk-snapshot
+  group: 云平台 · 阿里云
+  title: 云盘、快照与扩容：块设备层的操作边界
+  levels:
+  - C13
+  - C16
+  what: 云盘是网络块设备：category 决定介质（cloud_essd/cloud_efficiency），ESSD 的 PerformanceLevel（PL0-PL3）决定 IOPS 与吞吐上限，PL
+    可通过 ModifyDiskSpec 在线变更。快照是块设备某时刻的只读副本，用于清理/变更前的保险与回滚；自动快照策略按周期打点。扩容（ResizeDisk）只扩块设备容量，guest 内分区与文件系统需另行扩展；在线扩容要求实例
+    Running 且 guest 内核支持在线 rescan。
+  why: 块设备与文件系统的分离意味着容量操作是两步：平台扩块、guest 扩文件系统，漏第二步就是「扩了没生效」的最常见来源。PL 与容量的区别也在此：PL 决定性能上限（IOPS/吞吐），容量决定空间；数据库慢而
+    CPU 空闲可能是 PL 太低限了 IOPS，不是空间不够。快照把破坏性操作（清理、换盘、扩文件系统）变成可回滚，是云上操作纪律的底座。
+  failure_signs:
+  - ResizeDisk 后 guest df 容量不变
+  - 数据库 IOPS 触顶误判为磁盘空间问题
+  - 清理前不打快照误删后无法回滚
+  diagnostics:
+  - aliyun ecs DescribeDisks：Category/PerformanceLevel/IOPS/Size
+  - aliyun ecs DescribeSnapshots --DiskId <d>：快照保险是否存在
+  - df -h 与 lsblk：guest 内文件系统与块设备容量对照
+  interview:
+  - question: ESSD 云盘数据库慢、CPU 空闲，可能的原因与处置？
+    answer: 先分清空间与性能：df -h 看 guest 空间，DescribeDisks 看 PL 与 IOPS 上限。空间不满而 IOPS 触顶（guest iostat %util 高、await
+      高）是 PL 性能上限问题，ModifyDiskSpec 在线提 PL 即可，无需换机；空间满则清理或扩容，扩容后 guest 内 growpart+resize2fs 扩文件系统。任何破坏性操作前先打快照。PL
+      决定性能、容量决定空间，两者判据与处置都不同。

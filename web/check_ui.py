@@ -223,6 +223,16 @@ def main() -> int:
     m = re.search(r'id="fixHead"([^>]*)>', html)
     check(bool(m) and "hidden" in m.group(1), "观察关公文隐藏处置动作节")
 
+    # ---- 云平台幕 ----
+    print("\n[云平台幕 C04]")
+    html = dump(BASE + "?probe=play&level=C04")
+    check(len(re.findall(r'class="choice"', html)) >= 3, "C04 候选动作已渲染")
+    check("aliyun" in html, "C04 云命令进入候选")
+    html = dump(BASE + "?probe=review&level=C04")
+    check("100/100" in text_of(html, "reviewFields"), "C04 满分结算")
+    html = dump(BASE + "?probe=knowledge")
+    check("云平台" in html, "知识库含云平台分类")
+
     print("\n" + "=" * 62)
     if FAILED:
         print("  失败 %d 项" % FAILED)
