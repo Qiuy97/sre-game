@@ -450,6 +450,9 @@ class Handler(BaseHTTPRequestHandler):
         # 所以给 immutable 长缓存，二次访问连问都不问（DESIGN.md 字体策略）。
         if os.path.basename(os.path.dirname(path)) == "fonts":
             self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+        elif os.path.basename(path) == "index.html":
+            # 入口页绝不缓存：避免旧 tab/bfcache 残留已移除的顶栏装饰
+            self.send_header("Cache-Control", "no-store")
         else:
             self.send_header("Cache-Control", "no-cache")
         self.end_headers()
