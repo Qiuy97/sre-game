@@ -13,6 +13,11 @@ from typing import Any, Dict, List
 
 ACTS: List[Dict[str, Any]] = [
     {
+        "no": 0,
+        "title": "第零幕 · 零基础观察",
+        "desc": "不修复，只练读：健康基线、崩溃现场、静默故障三种现场各读一遍",
+    },
+    {
         "no": 1,
         "title": "第一幕 · 基础观察",
         "desc": "读懂集群状态，分清 Pod、容器与 Deployment",

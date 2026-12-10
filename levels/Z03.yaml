@@ -1,0 +1,109 @@
+id: Z03
+title: "只读不修：全绿集群里的静默故障"
+act: 0
+difficulty: 1
+concept: "静默故障读法：Pod 全绿不等于有流量，endpoints 与 label 对照是判据"
+concepts:
+  - "Service 存在不等于有后端：selector 精确匹配 Pod 标签"
+  - "endpoints 为 <none> 时请求直接失败，而 Pod 表格全绿"
+  - "容器层没有信号的故障，要查流量路径而不是继续看 Pod"
+  - "对照两组字符串：Service 的 selector 与 Pod 的 labels"
+tags:
+  - "service"
+  - "endpoints"
+  - "silent-failure"
+  - "basics"
+  - "act0"
+
+incident:
+  title: "product-page-service 全绿但请求全失败：本关只读不修"
+  timeline:
+    - "T+00m  商品详情页接口错误率 100%，但集群表格没有任何红色。"
+    - "T+04m  现场保留供训练：本关只观察流量路径，不修改任何对象。"
+  impact: "本关为观察训练，现场已保留但不要求修复，无新增业务损失。目的是练「全绿但坏」这类静默故障的读法：容器层没有信号时查流量路径。"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "kubectl get pods -n ecommerce-prod -l app=product-page-service 表格全为 READY 1/1、STATUS Running。"
+    - "kubectl get service product-page-service -n ecommerce-prod 存在，类型 ClusterIP，有集群 IP。"
+    - "kubectl get endpoints product-page-service -n ecommerce-prod 的 ENDPOINTS 列为 <none>。"
+    - "kubectl describe service product-page-service -n ecommerce-prod 的 selector 含 version=v1.3，而 Pod 标签是 version=v1.3.0。"
+  red_herrings: []
+briefing:
+  theory: |
+    有一类故障容器层完全健康：Pod 全绿、节点正常、事件安静，但业务请求全部失败。
+    这类故障的信号不在容器层，在流量路径上：Service → selector → endpoints → Pod。
+
+    读法是把这条链逐环对照。第一环 Service 存在且有集群 IP，说明入口对象在；
+    第二环 endpoints 是否为 <none>：为空说明 selector 没选中任何就绪 Pod，流量无处可去；
+    第三环对照两组字符串：describe service 的 selector 与 get pods --show-labels 的标签，
+    精确匹配意味着 v1.3 与 v1.3.0 不相等，一个字符之差就是全部病因。
+
+    为什么 Pod 全绿：就绪探针只问容器自己好不好，不问 Service 选不选得中它。
+    两套判断互相独立，所以「容器健康」与「能被访问」是两件事。
+    这就是为什么全绿故障要继续看 Pod 状态得不到任何信息——该查的是链，不是容器。
+
+    本关不修。修复版在 L03；这里只练把链读通、把两组字符串对照出来。
+  tools_intro:
+    - "kubectl get pods -n ecommerce-prod -l app=product-page-service：确认容器层全绿"
+    - "kubectl get service product-page-service -n ecommerce-prod：确认入口对象存在"
+    - "kubectl get endpoints product-page-service -n ecommerce-prod：读 ENDPOINTS 是否为 <none>"
+    - "kubectl describe service product-page-service -n ecommerce-prod 与 kubectl get pods -n ecommerce-prod -l app=product-page-service --show-labels：对照 selector 与 labels"
+  success_criteria:
+    - "流量路径四环全部观察到：Pod 全绿、Service 存在、endpoints 为空、selector 与 label 不匹配"
+    - "本关不要求任何修复动作"
+lab:
+  namespace: "ecommerce-prod"
+  manifests:
+    - path: "lab/manifests/L03/deployment.yaml"
+      purpose: "product-page-service 的健康 Deployment，Pod 标签 version=v1.3.0。"
+    - path: "lab/manifests/L03/service.yaml"
+      purpose: "带故障点的 Service：selector 的 version 写成 v1.3，与 Pod 标签不匹配。"
+fault:
+  type: "service_no_endpoints"
+  namespace: "ecommerce-prod"
+  target_deployment: "product-page-service"
+  target_service: "product-page-service"
+  description: "与 L03 同一故障：selector 的 version=v1.3 与 Pod 标签 version=v1.3.0 不匹配，端点为空。本关只观察不修复。"
+  expected_symptom: "Pod 全绿 Running 1/1，Service 存在，ENDPOINTS 为 <none>。"
+  applied_where: "service product-page-service 的 spec.selector"
+checks:
+  - id: "z03_pods_all_green"
+    description: "容器层全绿：READY 1/1 且 Running，说明信号不在容器层"
+    category: "diagnosis"
+    command: "kubectl get pods -n ecommerce-prod -l app=product-page-service"
+    expect: "contains:1/1"
+  - id: "z03_service_exists"
+    description: "Service 存在且有集群 IP：入口对象在，故障不在对象缺失"
+    category: "diagnosis"
+    command: "kubectl get service product-page-service -n ecommerce-prod"
+    expect: "contains:ClusterIP"
+  - id: "z03_endpoints_none"
+    description: "ENDPOINTS 为 <none>：selector 没选中任何就绪 Pod，流量无处可去"
+    category: "diagnosis"
+    command: "kubectl get endpoints product-page-service -n ecommerce-prod"
+    expect: "contains:<none>"
+  - id: "z03_selector_short"
+    description: "selector 的 version 是 v1.3：对照的一半"
+    category: "diagnosis"
+    command: "kubectl describe service product-page-service -n ecommerce-prod"
+    expect: "contains:version=v1.3"
+  - id: "z03_pod_label_full"
+    description: "Pod 标签的 version 是 v1.3.0：对照的另一半，精确匹配不相等"
+    category: "diagnosis"
+    command: "kubectl get pods -n ecommerce-prod -l app=product-page-service --show-labels"
+    expect: "contains:version=v1.3.0"
+scoring:
+  diagnosis_correct:
+    label: "静默故障流量路径读通"
+    weight: 100
+    description: "五项观察类检查的通过比例：全绿、Service 存在、endpoints 空、selector 与 label 对照。"
+    from: "diagnosis"
+hints:
+  - tier: 1
+    text: "全绿但坏时不要继续看 Pod。按链读：Service → endpoints → selector 与 labels 对照。"
+  - tier: 2
+    text: "endpoints 为 <none> 后，把 describe service 的 selector 和 get pods --show-labels 的标签逐字符比，version 一个差 v1.3 一个 v1.3.0。"
+solution:
+  fix_command: ""
+  explanation: "本关为观察训练，不存在修复动作。同一现场的修复版在 L03，读熟之后再去。"
+  lesson: "容器健康与能被访问是两件事：就绪探针不问 Service 选不选得中。全绿故障查流量路径，endpoints 与 label 对照是判据。"

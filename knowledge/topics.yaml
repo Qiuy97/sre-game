@@ -3581,3 +3581,136 @@ topics:
   - question: 集群全绿但业务报错，排查应该怎么走？
     answer: 容器层全绿说明 Pod 存活与就绪信号正常，故障在容器层之外：先查 Service 与 endpoints 确认流量路径，再查依赖（数据库、缓存、下游服务）与配置正确性，最后看业务指标与
       trace 定段。这类故障没有容器层信号，继续看 Pod 状态得不到信息；判据要从业务事实（错误率、重复扣款、超时分布）反推该查哪一层。
+- id: zero-kubectl-map
+  group: 零基础入门
+  title: kubectl 命令地图：六类动作各管什么
+  levels:
+  - Z01
+  what: kubectl 的命令按动作分六类，入门先认类再认命令。读类：get 看表格、describe 看单对象详情、logs 看容器日志、top 看用量。写类：apply 提交声明、set/patch/scale
+    改局部、delete 删对象、rollout 管发布推进与回退。辅助类：explain 查字段语义、api-resources 查对象类型、config 管 kubeconfig 上下文。排查几乎只用读类加
+    explain：get 定大类、describe 定成因、logs 看应用自述、events 看集群自述。写类在训练里由候选动作给出，真实值班里写之前必须先读够。
+  why: 按类记而不是按命令背，是因为排查时的问题是「我该读哪一层」而不是「我该敲哪个词」。知道 get 与 describe 的分工（表格与详情）、logs 与 events 的分工（应用视角与集群视角），就能在陌生故障面前选出正确的下一步，而不是把熟命令轮一遍。
+  failure_signs:
+  - 把 logs 当第一命令，在应用日志里找调度失败的答案
+  - 用 get 看单对象细节，表格没有的字段以为不存在
+  - 写类命令先于读类执行，改完才发现改错对象
+  diagnostics:
+  - kubectl explain deployment.spec.template.spec.containers：逐层查字段语义
+  - kubectl get pods -n <ns> 与 kubectl describe pod <pod> -n <ns>：表格与详情分工
+  - kubectl logs <pod> -n <ns> --previous：看上一个已死实例的日志
+  interview:
+  - question: get 和 describe 的区别是什么？
+    answer: get 输出对象集合的表格摘要，列是固定几个关键字段，用于快速定大类与比较多个对象；describe 输出单对象的详情，把 spec 与 status 翻译成人读字段并附 Events
+      段，用于定成因。表格没有的字段（探针配置、环境变量、退出码）只在 describe 或 -o yaml 里，因此「get 看不到」不等于「不存在」。
+- id: zero-events-reading
+  group: 零基础入门
+  title: 读事件流：reason 是分类，message 才是病因
+  levels:
+  - Z02
+  - L01
+  what: kubectl get events 输出集群各组件对对象做过什么与为什么做：LAST SEEN 是时间、TYPE 是 Normal 或 Warning、REASON 是动作分类（Scheduled/Pulled/Created/Started/BackOff/Failed/Unhealthy/FailedScheduling）、OBJECT
+    是挂在谁身上、MESSAGE 是具体原因。读法是先按时间排序看最近发生了什么，再按 REASON 分类，最后读 MESSAGE 定病因。事件的价值一半在于排除：没有 ErrImagePull 就排除拉镜像方向，没有
+    FailedScheduling 就排除调度方向，没有 OOMKilling 就排除内存杀。
+  why: 事件是集群自己的叙述，比应用日志更接近「集群认为发生了什么」：调度失败、拉镜像失败、探针失败都只在这里有信号，应用日志里完全看不到。同时事件有保留期限（默认约一小时），老故障的事件会消失，所以「没有事件」不等于「没发生过」，要结合对象年龄与重启次数判断。
+  failure_signs:
+  - 事件按默认顺序看，漏掉最近的关键 Warning
+  - 看到 BackOff 就以为镜像问题，实际 BackOff 只说明重启退避
+  - 老故障查不到事件就以为集群没报过错
+  diagnostics:
+  - kubectl get events -n <ns> --sort-by=.lastTimestamp：按时间看最近动作
+  - kubectl get events -n <ns> --field-selector type=Warning：只看警告
+  - kubectl describe pod <pod> -n <ns>：对象级 Events 段看挂在它身上的事件
+  interview:
+  - question: 事件里 BackOff 和 Failed 分别说明什么？
+    answer: BackOff 是 kubelet 的重启退避：容器反复失败后按指数间隔等待重试，它描述的是重启行为而不是死因；Failed 是容器启动或运行失败的记录，MESSAGE 里才写具体原因（如应用以退出码
+      1 结束）。因此看到 BackOff 要继续找 Failed 的 message 或 describe 的 Last State 定死因，不能停在 BackOff 下结论。
+- id: zero-describe-reading
+  group: 零基础入门
+  title: 逐段读 describe：State、Last State、Environment、Events
+  levels:
+  - Z02
+  what: describe pod 的输出按段读。Conditions 段看 Pod 级条件（Ready/ContainersReady）；Containers 段每个容器有 State（当前：Running/Waiting/Terminated
+    及 reason）、Last State（上一次退出：Reason 与 Exit Code）、Ready 与 Restart Count；Limits/Requests 段看资源声明；Environment
+    段看环境变量与来源（直接值或 configMapKeyRef）；Mounts 段看卷；Events 段看集群对该对象的动作。崩溃类故障的关键在 Last State：Exit Code 1 应用自退、137
+    被内存杀、143 被 SIGTERM。
+  why: describe 是把对象 YAML 的 spec 与 status 翻译成人读字段并补上事件，是「定成因」层的主工具。分段读的意义是每段回答一个固定问题：State 回答现在怎样、Last
+    State 回答上次怎么死、Environment 回答配置给了什么、Events 回答集群做过什么。按段提问就不会在长输出里迷路。
+  failure_signs:
+  - 只看 State 不看 Last State，崩溃容器当前是 Waiting 就以为没启动过
+  - Environment 段缺项没注意，漏掉配置类根因
+  - 把 Restart Count 当当前状态，实际是历史累计
+  diagnostics:
+  - kubectl describe pod <pod> -n <ns>：按 Conditions/Containers/Environment/Events 段读
+  - kubectl get pod <pod> -n <ns> -o yaml：status.containerStatuses.lastState 读原始退出信息
+  - kubectl describe deployment <dep> -n <ns>：Replicas 行与 Conditions 看控制器侧
+  interview:
+  - question: State 和 Last State 的区别是什么？
+    answer: State 是容器当前状态：Running、Waiting（含 reason 如 CrashLoopBackOff）或 Terminated；Last State 是上一次终止的记录，含
+      Reason 与 Exit Code。崩溃循环中的容器当前 State 是 Waiting（退避等待），死因在 Last State 里：Exit Code 1 是应用自退、137 是 OOMKilled、143
+      是 SIGTERM。只读 State 会漏掉死因。
+- id: zero-logs-reading
+  group: 零基础入门
+  title: 读容器日志：当前实例与上一个实例
+  levels:
+  - L01
+  what: kubectl logs 读容器标准输出：--tail 限行数、-f 跟随、--previous 读上一个已终止实例的日志。崩溃循环的容器当前实例可能还没输出或正在退避，死因日志在上一个实例里，必须
+    --previous。日志是应用自己的叙述：启动期 INFO/ERROR 行说明它读到什么配置、连什么依赖失败；业务期日志说明请求处理情况。多容器 Pod 要用 -c 指定容器名。日志与事件互补：日志说应用视角，事件说集群视角，调度与拉镜像类故障日志里没有信号。
+  why: 分清当前与上一个实例是崩溃类故障的关键：容器每次重启是一个新实例，旧实例日志默认不显示。「logs 没报错」可能只是看错了实例。同时日志有轮转与保留限制，老故障日志可能已丢，所以日志是佐证而不是唯一证据，定死因仍以
+    Last State 的 Exit Code 为准。
+  failure_signs:
+  - 崩溃容器 logs 为空就以为应用没启动，实际要看 --previous
+  - 在应用日志里找调度或拉镜像失败的答案
+  - 多容器 Pod 不指定 -c，读到侧车日志误判主容器
+  diagnostics:
+  - kubectl logs <pod> -n <ns> --tail=50：当前实例最近输出
+  - kubectl logs <pod> -n <ns> --previous：上一个已死实例的输出
+  - kubectl logs <pod> -n <ns> -c <container>：多容器指定容器
+  interview:
+  - question: 为什么崩溃的 Pod 用 logs 看不到错误？
+    answer: 因为崩溃循环中当前容器实例处于退避等待或刚启动，错误发生在上一个已终止实例里。kubectl logs 默认读当前实例，加 --previous 才读上一个实例的日志。若上一个实例日志也已轮转丢失，则回退到
+      describe 的 Last State Exit Code 与事件 message 定死因。
+- id: zero-storage-basics
+  group: 零基础入门
+  title: 存储入门：卷、PVC 与「数据放哪」
+  levels:
+  - L09
+  what: 容器可写层随容器删除消失，持久数据要放卷。卷分两类：临时卷（emptyDir，Pod 删除即消失，用于缓存与共享 scratch）与持久卷（PersistentVolume，独立于 Pod
+    生命周期）。Pod 不直接绑 PV，而是通过 PersistentVolumeClaim 声明「我要多大、什么访问模式」，由集群绑定匹配的 PV。StorageClass 提供动态供给：PVC 提交后自动创建
+    PV。访问模式 ReadWriteOnce 表示单节点读写，ReadWriteMany 表示多节点读写，后者依赖存储后端能力（如 NFS/CephFS）。
+  why: PVC 这一层间接是为了把「应用要什么存储」与「集群有什么存储」解耦：应用声明需求，供给由 StorageClass 决定。代价是绑定可能失败或延迟：WaitForFirstConsumer
+    模式下 PVC 会等到 Pod 调度才绑定，所以「PVC Pending」不一定是故障，可能是在等调度；而 PVC 一直 Pending 加 Pod ContainerCreating 才是供给或匹配问题。
+  failure_signs:
+  - PVC Pending 就以为存储坏了，实际是 WaitForFirstConsumer 在等调度
+  - Pod ContainerCreating 查不到原因，实际是引用的 PVC 不存在或未绑定
+  - 把 emptyDir 当持久存储，Pod 重建后数据消失
+  diagnostics:
+  - kubectl get pvc -n <ns>：STATUS 是 Bound 还是 Pending
+  - kubectl describe pvc <name> -n <ns>：Events 看绑定失败或等待原因
+  - kubectl describe pod <pod> -n <ns>：Events 里 FailedMount/FailedAttach 看卷问题
+  interview:
+  - question: PVC 和 PV 的关系是什么？
+    answer: PV 是集群里一块实际存储资源的对象，PVC 是用户对存储的需求声明（容量、访问模式、StorageClass）。控制器把满足需求的 PV 绑定给 PVC，Pod 通过引用 PVC
+      使用存储。这层间接让应用不关心存储后端细节，并支持动态供给。绑定失败或延迟会表现为 PVC Pending 与 Pod ContainerCreating，是存储类故障的第一查点。
+- id: zero-scheduling-basics
+  group: 零基础入门
+  title: 调度入门：Pod 为什么 Pending
+  levels:
+  - L08
+  - L17
+  what: scheduler 给 Pod 选节点分两步：过滤掉不满足硬条件的节点（资源 requests 余量、污点容忍、节点亲和、卷拓扑），再在剩余节点里打分选最优。Pending 加 FailedScheduling
+    事件说明过滤后没有节点剩下，事件 message 会写每类原因各淘汰了多少节点（如 Insufficient memory、node(s) had untolerated taint）。入门先读
+    message 的分类计数，再对照 Pod 的 requests、tolerations、affinity 与节点的 labels/taints/allocatable。
+  why: 调度是「声明对声明」的匹配：Pod 声明需求与容忍，节点声明容量与污点，两边字符串与数值对上才放得下。因此调度故障几乎总是对照题：把 Pod 侧声明与节点侧声明摆在一起比。节点实时使用率低不代表能调度，因为
+    scheduler 看的是 requests 账本不是实时用量，这是入门最常误判的一点。
+  failure_signs:
+  - 节点 CPU 空闲就以为能调度，实际 requests 账本已满
+  - Pending 不看 FailedScheduling message，盲目加节点
+  - 污点与亲和方向搞反：toleration 是容忍污点，affinity 是要求标签
+  diagnostics:
+  - kubectl get events -n <ns> --field-selector reason=FailedScheduling：读淘汰分类计数
+  - kubectl describe node <node>：Allocated resources 与 Taints 段看节点侧声明
+  - kubectl get pod <pod> -n <ns> -o yaml：spec 的 resources/tolerations/affinity 看 Pod 侧声明
+  interview:
+  - question: Pod Pending 但节点资源空闲，可能是什么原因？
+    answer: scheduler 按 requests 账本而非实时用量过滤：已分配 requests 之和接近 allocatable 时即使实际使用率低也放不下；此外污点未被容忍、节点亲和不匹配、卷拓扑限制、命名空间
+      ResourceQuota 触顶都会导致 Pending。判据是 FailedScheduling 事件 message 里的淘汰分类计数，对照 Pod 与节点两侧声明定位是哪一类。

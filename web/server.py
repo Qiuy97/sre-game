@@ -668,7 +668,8 @@ class Handler(BaseHTTPRequestHandler):
                 session.finished = True
                 payload["finished"] = True
                 payload["score"] = _score_session(session)
-                payload["message"] = "修复动作已生效，正在结算。"
+                payload["message"] = ("修复动作已生效，正在结算。" if step["kind"] == "fix"
+                                      else "观察完成，正在结算。")
             else:
                 payload["message"] = "这一步查到了该看的东西。"
         else:
@@ -694,6 +695,7 @@ class Handler(BaseHTTPRequestHandler):
             "hints_used": session.hints_used,
             "wrong_count": len(session.wrong_choices),
             "current": _public_step(current, session) if current else None,
+            "has_fix_step": any(s["kind"] == "fix" for s in steps),
             "output": session.history[-1]["output"] if session.history else None,
         }
         if session.finished:

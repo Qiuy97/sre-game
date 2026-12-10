@@ -1,0 +1,85 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout-service
+  namespace: ecommerce-prod
+  labels:
+    app: checkout-service
+    version: v1.3.0
+    component: checkout
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app: checkout-service
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: checkout-service
+        version: v1.3.0
+        component: checkout
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: checkout-service
+          image: registry.internal.ecommerce-prod/checkout-service:v1.3.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            # 健康基线版本：DATABASE_URL 完整存在，供第零幕观察训练使用。
+            - name: PAYMENT_GATEWAY_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: checkout-service-config
+                  key: payment-gateway-url
+            - name: DATABASE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: checkout-service-config
+                  key: database-url
+            - name: JAVA_OPTS
+              value: "-Xms512m -Xmx1024m"
+            - name: SPRING_PROFILES_ACTIVE
+              value: "prod"
+          envFrom:
+            - configMapRef:
+                name: checkout-service-config
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
+          volumeMounts:
+            - name: app-config
+              mountPath: /etc/checkout
+              readOnly: true
+      volumes:
+        - name: app-config
+          configMap:
+            name: checkout-service-config

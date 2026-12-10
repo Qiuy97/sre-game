@@ -115,7 +115,7 @@ components:
 ## Overview
 
 **Creative North Star:** 界面结构本身就是值班现场——开场即待认领的工单队列，修复成功时界面安静下来，复盘是一份盖朱红章的公文。fiction 靠结构与真实运维工件词（班次/值班单/通报/复盘报告/印章），不靠主题招牌；界面命名一律功能词：队列 › 简报 › 处置 › 复盘。
-**Product context:** 《值班》ON CALL，中文 SRE 故障排查实战训练游戏（工程标识 k8s-quest），59 关十幕；玩家是中国电商公司的值班 SRE；同类参照是真实 NOC 大促值班现场与 SOC 应急控制台，不是西方 sci-fi 黑客终端。
+**Product context:** 《值班》ON CALL，中文 SRE 故障排查实战训练游戏（工程标识 k8s-quest），62 关十一幕（含第零幕观察关）；玩家是中国电商公司的值班 SRE；同类参照是真实 NOC 大促值班现场与 SOC 应急控制台，不是西方 sci-fi 黑客终端。
 **Mode per surface:** 队列首页 Experience / 处置 Operate / 原理与知识库 Read / 复盘公文 Read。
 **Reference sites:** 无外部竞品调研；参照系为用户真实工作中的 NOC 大促值班现场、Grafana 水位大盘与 SOC 应急控制台。
 **Key characteristics:**
@@ -192,7 +192,7 @@ components:
 - 连续值班 + 调休卡：每满 7 天发一张 shields，漏一天自动消耗保连值。
 - 未读通报：首通写入 deliverAt=+1 天的后续通报（模板 + 关卡 lesson 摘录），次日队列顶栏未读方点。
 - 职级五档：见习值班 → 值班工程师 → 高级值班 → 值班长 → 大促总指挥；XP 只来自引擎 score（含 daily 加成）。
-- 评级章 S/A/B/C 映射引擎分数（满分 S / ≥80% A / ≥60% B / 其余 C），只做展示映射；零提示/零误判作章边注记；「S 级 n/59」收集账本进过滤签。
+- 评级章 S/A/B/C 映射引擎分数（满分 S / ≥80% A / ≥60% B / 其余 C），只做展示映射；零提示/零误判作章边注记；「S 级 n/62」收集账本进过滤签。
 
 ## Decisions Log
 | Date | Decision | Rationale |

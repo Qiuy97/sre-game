@@ -212,6 +212,17 @@ def main() -> int:
             capture_output=True, text=True).stdout
         check(expect in raw, "%s 主题关键词正确（%s）" % (lid, expect))
 
+    # ---- 第零幕观察关 ----
+    print("\n[第零幕观察关]")
+    html = dump(BASE + "?probe=play&level=Z01")
+    check(len(re.findall(r'class="choice"', html)) >= 3, "Z01 候选动作已渲染")
+    check("观察" not in text_of(html, "stepBadge") and "诊断" in text_of(html, "stepBadge"),
+          "Z01 为观察步骤而非修复步骤")
+    html = dump(BASE + "?probe=review&level=Z02")
+    check("100/100" in text_of(html, "reviewFields"), "Z02 观察关满分结算")
+    m = re.search(r'id="fixHead"([^>]*)>', html)
+    check(bool(m) and "hidden" in m.group(1), "观察关公文隐藏处置动作节")
+
     print("\n" + "=" * 62)
     if FAILED:
         print("  失败 %d 项" % FAILED)

@@ -1,0 +1,115 @@
+id: Z02
+title: "只读不修：把一次崩溃现场读完整"
+act: 0
+difficulty: 1
+concept: "崩溃现场的三层读法：表格定大类、describe 定死因、events 定责任侧"
+concepts:
+  - "CrashLoopBackOff 是 kubelet 的重启退避状态，不是错误码本身"
+  - "Exit Code 1 是应用自己退出，137 是被 SIGKILL，143 是被 SIGTERM"
+  - "events 的 reason 是分类，message 才是病因"
+  - "先诊断后修复：证据只在故障还在时存在"
+tags:
+  - "crashloopbackoff"
+  - "observability"
+  - "basics"
+  - "act0"
+
+incident:
+  title: "checkout-service 反复崩溃：本关只要求读完整，不要求修"
+  timeline:
+    - "T+00m  发布后 checkout-service 两个副本反复重启，订单接口 503。"
+    - "T+05m  值班已完成止血，现场保留供训练：本关只观察，不修改任何对象。"
+  impact: "本关为观察训练，现场已保留但不要求修复，无新增业务损失。目的是把崩溃现场的三层读法练熟：表格、describe、events。"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "kubectl get pods -n ecommerce-prod -l app=checkout-service 表格为 READY 0/1、STATUS CrashLoopBackOff、RESTARTS 6。"
+    - "kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod 的 Last State 为 Terminated，Exit Code 1，Reason Error。"
+    - "kubectl describe deployment checkout-service -n ecommerce-prod 的 Environment 段没有 DATABASE_URL。"
+    - "kubectl get events -n ecommerce-prod 只有 BackOff/Failed/Started，Failed 的 message 是应用以退出码 1 结束。"
+  red_herrings: []
+briefing:
+  theory: |
+    崩溃现场按三层读，每层回答一个问题。
+
+    第一层表格定大类：READY 0/1 加 STATUS CrashLoopBackOff 加 RESTARTS 持续涨，说明容器「起来又死」，
+    而不是「起不来」（那是 Pending/ContainerCreating）也不是「全绿但坏」（那是 Running 加业务错误）。
+    大类定错，后面所有努力都在错方向上。
+
+    第二层 describe 定死因：Last State 的 Exit Code 是分水岭。1 是应用进程自己以状态码 1 退出，
+    通常是启动期读配置或连依赖失败；137 是被内核 SIGKILL，对应内存超 limits；143 是被 SIGTERM，
+    对应探针或优雅停机。Reason 字段与 Exit Code 互相印证：Error 配 1，OOMKilled 配 137。
+    再读 Environment 段缺了什么，死因就有了候选解释。
+
+    第三层 events 定责任侧：reason 是分类（BackOff/Failed/Started），message 才是病因。
+    没有 ErrImagePull 就排除拉镜像方向，没有 FailedScheduling 就排除调度方向。
+    events 的价值在于排除：它告诉你集群自己认为发生了什么，没发生的同样重要。
+
+    本关不修。修复是下一幕的事；这里只练把三层读完整，因为真实值班里读错现场比修错代码更贵。
+  tools_intro:
+    - "kubectl get pods -n ecommerce-prod -l app=checkout-service：第一层定大类"
+    - "kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod：第二层读 Exit Code 与 Reason"
+    - "kubectl describe deployment checkout-service -n ecommerce-prod：读 Environment 段缺项"
+    - "kubectl get events -n ecommerce-prod：第三层读 reason 与 message，做排除"
+  success_criteria:
+    - "三层读数全部观察到：表格大类、Exit Code 1、env 缺项、events 无拉镜像与调度失败"
+    - "本关不要求任何修复动作"
+lab:
+  namespace: "ecommerce-prod"
+  manifests:
+    - path: "lab/manifests/L01/deployment.yaml"
+      purpose: "带故障点的 Deployment：env 段缺 DATABASE_URL，与 L01 同一现场。"
+    - path: "lab/manifests/L01/configmap.yaml"
+      purpose: "配置源，database-url key 存在但 Deployment 未引用。"
+    - path: "lab/manifests/L01/service.yaml"
+      purpose: "selector 正确的 Service，端点为空是因为后端未就绪。"
+fault:
+  type: "crash_loop_backoff"
+  namespace: "ecommerce-prod"
+  target_deployment: "checkout-service"
+  target_container: "checkout-service"
+  exit_code: 1
+  restart_count: 6
+  description: "与 L01 同一故障：env 缺 DATABASE_URL，应用启动失败以退出码 1 结束。本关只观察不修复。"
+  expected_symptom: "CrashLoopBackOff，Last State Exit Code 1，Reason Error，env 段无 DATABASE_URL。"
+  applied_where: "deployment checkout-service 的 containers[0].env"
+checks:
+  - id: "z02_table_crashloop"
+    description: "表格读到大类：READY 0/1 加 CrashLoopBackOff，属于起来又死"
+    category: "diagnosis"
+    command: "kubectl get pods -n ecommerce-prod -l app=checkout-service"
+    expect: "contains:CrashLoopBackOff"
+  - id: "z02_exit_code_one"
+    description: "describe 读到死因：Exit Code 1，应用自己退出，不是被杀"
+    category: "diagnosis"
+    command: "kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod"
+    expect: "contains:Exit Code: 1"
+  - id: "z02_env_missing"
+    description: "Environment 段缺 DATABASE_URL：死因的候选解释"
+    category: "diagnosis"
+    command: "kubectl describe deployment checkout-service -n ecommerce-prod"
+    expect: "not_contains:DATABASE_URL"
+  - id: "z02_no_image_pull"
+    description: "events 无 ErrImagePull：排除拉镜像方向"
+    category: "diagnosis"
+    command: "kubectl get events -n ecommerce-prod"
+    expect: "not_contains:ErrImagePull"
+  - id: "z02_no_failed_scheduling"
+    description: "events 无 FailedScheduling：排除调度方向"
+    category: "diagnosis"
+    command: "kubectl get events -n ecommerce-prod"
+    expect: "not_contains:FailedScheduling"
+scoring:
+  diagnosis_correct:
+    label: "崩溃现场三层读完整"
+    weight: 100
+    description: "五项观察类检查的通过比例：表格大类、Exit Code、env 缺项、两项排除。"
+    from: "diagnosis"
+hints:
+  - tier: 1
+    text: "按三层顺序：先 get pods 定大类，再 describe pod 读 Exit Code，最后 get events 做排除。"
+  - tier: 2
+    text: "Exit Code 1 配 Reason Error 是应用自己退出；137 才是被内存杀。Environment 段对照配置源看缺了哪个 key。"
+solution:
+  fix_command: ""
+  explanation: "本关为观察训练，不存在修复动作。同一现场的修复版在 L01，读熟之后再去。"
+  lesson: "崩溃现场三层读法：表格定大类、describe 定死因（Exit Code 是分水岭）、events 定责任侧并做排除。读完整再动手。"

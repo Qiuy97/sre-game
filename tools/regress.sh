@@ -536,6 +536,24 @@ run_level L55 \
   'deployctl history' \
   'deployctl rollback 11'
 
+# ---- 第零幕：零基础观察关（只观察不修复，solve 直接结算观察项） ----
+run_level Z01 \
+  "kubectl get pods -n ecommerce-prod -l app=checkout-service" \
+  "kubectl get endpoints checkout-service -n ecommerce-prod" \
+  "kubectl describe deployment checkout-service -n ecommerce-prod" \
+  "kubectl get nodes"
+run_level Z02 \
+  "kubectl get pods -n ecommerce-prod -l app=checkout-service" \
+  "kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod" \
+  "kubectl describe deployment checkout-service -n ecommerce-prod" \
+  "kubectl get events -n ecommerce-prod"
+run_level Z03 \
+  "kubectl get pods -n ecommerce-prod -l app=product-page-service" \
+  "kubectl get service product-page-service -n ecommerce-prod" \
+  "kubectl get endpoints product-page-service -n ecommerce-prod" \
+  "kubectl describe service product-page-service -n ecommerce-prod" \
+  "kubectl get pods -n ecommerce-prod -l app=product-page-service --show-labels"
+
 echo "----------------------------------------------------------------"
 printf '通过 %d 关，失败 %d 关\n' "$pass" "$fail"
 [ "$fail" -eq 0 ] || exit 1

@@ -1,0 +1,111 @@
+id: Z01
+title: "没有故障的一次观察：健康集群长什么样"
+act: 0
+difficulty: 1
+concept: "健康基线：READY、STATUS、endpoints、副本收敛四个读数正常时各自的样子"
+concepts:
+  - "READY 1/1 表示容器通过就绪检查，STATUS Running 表示容器活着，两者含义不同"
+  - "endpoints 有地址表示 Service 选中了就绪的后端 Pod"
+  - "Deployment 的 desired/updated/ready/available 四个数相等表示收敛完成"
+  - "先记住正常的样子，异常才有对照物"
+tags:
+  - "observability"
+  - "basics"
+  - "act0"
+
+incident:
+  title: "大促前巡检：确认 checkout-service 处于健康基线"
+  timeline:
+    - "T+00m  大促封网前最后一次巡检，值班要求确认核心链路处于健康基线。"
+    - "T+02m  交接给本关玩家：只观察，不修改任何对象。"
+  impact: "本关为观察训练，集群无故障、无业务损失。目的是建立「正常长什么样」的基线读数，后续所有故障判据都以此为对照物。"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "kubectl get pods -n ecommerce-prod -l app=checkout-service 的表格里两个副本都是 READY 1/1、STATUS Running、RESTARTS 0。"
+    - "kubectl get endpoints checkout-service -n ecommerce-prod 的 ENDPOINTS 列有两个地址，端口 8080。"
+    - "kubectl describe deployment checkout-service -n ecommerce-prod 的 Replicas 行为 2 desired | 2 updated | 2 total | 2 ready | 2 available。"
+    - "kubectl get nodes 的所有节点 STATUS 为 Ready。"
+  red_herrings: []
+briefing:
+  theory: |
+    排障的第一步不是找故障，而是知道正常长什么样。没有基线，任何输出都读不出异常。
+
+    健康集群有四个便宜读数。第一是 Pod 表格的 READY 与 STATUS：READY 1/1 表示容器通过了就绪检查，
+    STATUS Running 表示容器活着；RESTARTS 0 表示它从启动到现在没死过。第二是 endpoints：
+    Service 的 ENDPOINTS 列有地址，说明 selector 选中了就绪的后端，流量有地方去。
+    第三是 Deployment 的 Replicas 行：desired、updated、total、ready、available 五个数相等，
+    说明期望副本全部就绪，控制器没有欠账。第四是节点：get nodes 全 Ready，执行侧可用。
+
+    这四个读数对应四条因果链：容器就绪探针通过 → READY 1/1；Pod 就绪且 label 匹配 → endpoints 有地址；
+    副本全部就绪 → Replicas 五数相等；kubelet 心跳正常 → 节点 Ready。
+    后面每一关的判据表，都是这四条链上某一环断掉时的样子。本关只练把链读通，不练修。
+  tools_intro:
+    - "kubectl get pods -n ecommerce-prod -l app=checkout-service：读 READY/STATUS/RESTARTS 三列"
+    - "kubectl get endpoints checkout-service -n ecommerce-prod：读 ENDPOINTS 列有没有地址"
+    - "kubectl describe deployment checkout-service -n ecommerce-prod：读 Replicas 行五个数"
+    - "kubectl get nodes：读 STATUS 列"
+  success_criteria:
+    - "四个健康读数全部观察到并读对含义"
+    - "本关不要求任何修复动作"
+lab:
+  namespace: "ecommerce-prod"
+  manifests:
+    - path: "lab/manifests/Z01/deployment.yaml"
+      purpose: "健康基线版本的 checkout-service Deployment，DATABASE_URL 完整存在。"
+    - path: "lab/manifests/Z01/configmap.yaml"
+      purpose: "配置源，含 database-url 与 payment-gateway-url 两个 key。"
+    - path: "lab/manifests/Z01/service.yaml"
+      purpose: "selector 与 Pod 标签完全一致的 Service，端点正常填充。"
+    - path: "lab/manifests/Z01/node-1.yaml"
+      purpose: "健康基线节点一，Ready 无污点。"
+    - path: "lab/manifests/Z01/node-2.yaml"
+      purpose: "健康基线节点二，Ready 无污点。"
+    - path: "lab/manifests/Z01/node-3.yaml"
+      purpose: "健康基线节点三，Ready 无污点。"
+fault:
+  type: "none"
+  namespace: "ecommerce-prod"
+  description: "本关不注入故障，集群保持健康基线，训练观察而非修复。"
+  expected_symptom: "全部读数正常：READY 1/1、Running、endpoints 有地址、Replicas 五数相等、节点 Ready。"
+  applied_where: "无"
+checks:
+  - id: "z01_pods_ready"
+    description: "两个副本都 READY 1/1：就绪检查通过，容器可以接流量"
+    category: "diagnosis"
+    command: "kubectl get pods -n ecommerce-prod -l app=checkout-service"
+    expect: "contains:1/1"
+  - id: "z01_pods_running"
+    description: "STATUS 为 Running：容器活着，且 RESTARTS 为 0 表示没死过"
+    category: "diagnosis"
+    command: "kubectl get pods -n ecommerce-prod -l app=checkout-service"
+    expect: "contains:Running"
+  - id: "z01_endpoints_filled"
+    description: "endpoints 有地址：Service 选中了就绪后端，流量有地方去"
+    category: "diagnosis"
+    command: "kubectl get endpoints checkout-service -n ecommerce-prod"
+    expect: "contains::8080"
+  - id: "z01_replicas_converged"
+    description: "Replicas 行 ready 与 available 等于 desired：控制器没有欠账"
+    category: "diagnosis"
+    command: "kubectl describe deployment checkout-service -n ecommerce-prod"
+    expect: "contains:2 ready | 2 available"
+  - id: "z01_nodes_ready"
+    description: "节点全 Ready：执行侧可用，kubelet 心跳正常"
+    category: "diagnosis"
+    command: "kubectl get nodes"
+    expect: "contains:Ready"
+scoring:
+  diagnosis_correct:
+    label: "健康基线读数全部读对"
+    weight: 100
+    description: "五项观察类检查的通过比例：READY、STATUS、endpoints、Replicas 收敛、节点 Ready。"
+    from: "diagnosis"
+hints:
+  - tier: 1
+    text: "本关没有故障。按四个读数的顺序看：Pod 表格、endpoints、Deployment 的 Replicas 行、节点。"
+  - tier: 2
+    text: "READY 看就绪、STATUS 看存活、RESTARTS 看历史；endpoints 看有没有地址；Replicas 看五个数是否相等。"
+solution:
+  fix_command: ""
+  explanation: "本关为观察训练，不存在修复动作。结算只依据五项健康读数是否观察到。"
+  lesson: "先建立基线再谈异常：READY/STATUS/endpoints/Replicas/节点五个读数正常时的样子，是后面所有故障判据的对照物。"

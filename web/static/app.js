@@ -209,8 +209,11 @@ function rankInfo() {
 
 function actUnlocked(actNo) {
   if (actNo <= 1) return true;
-  const prev = state.levels.filter((l) => Number(l.act) === actNo - 1);
-  return prev.some((l) => state.career.levels[l.id]);
+  const prev = actNo - 1;
+  // 第零幕是可选入门观察关，不作为第一幕的前置门。
+  if (prev === 0) return true;
+  const prevLevels = state.levels.filter((l) => Number(l.act) === prev);
+  return prevLevels.some((l) => state.career.levels[l.id]);
 }
 
 function pickDaily() {
@@ -632,7 +635,8 @@ function renderStep() {
   if (!cur) { finishPlay(); return; }
 
   const isFix = cur.kind === 'fix';
-  $('stepBadge').textContent = isFix ? '修复' : ('诊断 ' + (s.step_index + 1) + ' / ' + (s.total_steps - 1));
+  const diagTotal = s.has_fix_step ? s.total_steps - 1 : s.total_steps;
+  $('stepBadge').textContent = isFix ? '修复' : ('诊断 ' + (s.step_index + 1) + ' / ' + diagTotal);
   $('taskTitle').textContent = cur.title;
   $('taskDesc').textContent = cur.description || '';
 
@@ -744,7 +748,8 @@ function renderProgress() {
   const total = s.total_steps;
   for (let i = 0; i < total; i++) {
     const li = el('li');
-    const label = i === total - 1 ? '修复动作' : ('诊断 ' + (i + 1));
+    const isFixSlot = s.has_fix_step && i === total - 1;
+    const label = isFixSlot ? '修复动作' : ('诊断 ' + (i + 1));
     if (i < s.step_index) { li.className = 'done'; li.textContent = label; }
     else if (i === s.step_index) { li.className = 'current'; li.textContent = label + '（当前）'; }
     else li.textContent = label;
@@ -826,14 +831,21 @@ function runRecoverySequence() {
     state.finalLoss = state.loss;
     $('tensionBar').classList.add('stopped');
     renderLoss();
-    $('lossValue').textContent += ' · 已止损';
+    if (!state.lossRate || state.lossRate.kind === 'none') {
+      $('lossValue').textContent = '观察完成';
+    } else {
+      $('lossValue').textContent += ' · 已止损';
+    }
   }, 800);
   setTimeout(() => { $('vignette').style.opacity = '0'; }, 1100);
   setTimeout(() => {
     const d = new Date();
-    const msg = '【恢复通报】' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds()) +
-      ' ' + (impact.root_cause || state.brief.id) + ' 副本就绪，链路恢复，影响时长 ' +
-      mmss(state.finalElapsed).replace(':', ' 分 ') + ' 秒。';
+    const stamp = pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+    const obs = !state.lossRate || state.lossRate.kind === 'none';
+    const msg = obs
+      ? '【观察通报】' + stamp + ' 现场读数已读完整，本关为观察训练，不执行修复。'
+      : '【恢复通报】' + stamp + ' ' + (impact.root_cause || state.brief.id) + ' 副本就绪，链路恢复，影响时长 ' +
+        mmss(state.finalElapsed).replace(':', ' 分 ') + ' 秒。';
     const n = $('noticeLine');
     let i = 0;
     const t = setInterval(() => {
@@ -921,7 +933,7 @@ function finishPlay() {
   const rows = [
     ['故障等级', sev.toUpperCase(), '影响时长', mmss(elapsed)],
     ['影响面', '直接 ' + (impact.direct_impact || []).length + ' 服务 · 间接 ' + (impact.indirect_impact || []).length + ' 服务',
-      '资损估算', state.lossRate && state.lossRate.kind === 'money' ? fmtMoney(loss) : Math.floor(loss) + ' 笔'],
+      '资损估算', state.lossRate && state.lossRate.kind === 'money' ? fmtMoney(loss) : (state.lossRate && state.lossRate.kind === 'orders' ? Math.floor(loss) + ' 笔' : '—（观察关）')],
     ['根因分类', (state.brief && state.brief.concept) || '—', '处置评级', grade + '（' + score.total + '/' + score.max + '）'],
   ];
   for (const [k1, v1, k2, v2] of rows) {
@@ -951,6 +963,8 @@ function finishPlay() {
 
   $('fixCmd').textContent = review.fix_command || '';
   $('fixCmd').style.display = review.fix_command ? '' : 'none';
+  const fixHead = $('fixHead');
+  if (fixHead) fixHead.hidden = !review.fix_command;
 
   const deduct = $('reviewDeduct');
   deduct.innerHTML = '';
@@ -1031,6 +1045,7 @@ function finishPlay() {
   chip.hidden = false;
   chip.textContent = s.level_id + ' ' + score.total + ' / ' + score.max;
   chip.classList.toggle('good', score.total >= score.max);
+  state.paperReady = true;
 
   showScreen('review');
 }
@@ -1038,13 +1053,29 @@ function finishPlay() {
 /* ---------------- 事件绑定 ---------------- */
 
 document.querySelectorAll('.nav-step').forEach((n) => {
-  if (n.dataset.nav === 'knowledge') {
-    n.style.cursor = 'pointer';
-    n.addEventListener('click', () => openKnowledge());
-  } else if (n.dataset.nav === 'list') {
-    n.style.cursor = 'pointer';
-    n.addEventListener('click', () => { showScreen('list'); renderQueue(); });
-  }
+  const nav = n.dataset.nav;
+  n.style.cursor = 'pointer';
+  n.addEventListener('click', () => {
+    if (nav === 'knowledge') { openKnowledge(); return; }
+    if (nav === 'list') { showScreen('list'); renderQueue(); return; }
+    if (nav === 'brief') {
+      if (state.brief) { showScreen('brief'); return; }
+      const lid = state.lastLevel || (state.levels[0] && state.levels[0].id);
+      if (lid) openBrief(lid).catch((e) => toast(e.message));
+      else toast('关卡还在加载，稍后再点。');
+      return;
+    }
+    if (nav === 'play') {
+      if (state.session && state.screen !== 'review') { showScreen('play'); renderStep(); return; }
+      if (state.session && state.session.finished) { showScreen('play'); renderStep(); return; }
+      toast('先在队列里认领一单，才能进入处置。');
+      return;
+    }
+    if (nav === 'review') {
+      if (state.paperReady) { showScreen('review'); return; }
+      toast('完成一次处置并查看复盘报告后，这里才能回看。');
+    }
+  });
 });
 
 $('btnInbox').addEventListener('click', () => {
@@ -1124,6 +1155,9 @@ $('btnNextLevel').addEventListener('click', () => {
         while (state.session && state.session.current && guard++ < 15) {
           const cur = state.session.current;
           if (cur.kind === 'fix') break;
+          // 观察关没有修复步：停在最后一步观察，保留候选动作供核对。
+          if (!state.session.has_fix_step &&
+              state.session.step_index >= state.session.total_steps - 1) break;
           const r = await post('/api/action', { sid: state.session.sid, command: cur.choices[0].command });
           state.session = r.state;
           state.actionLog.push({ t: 0, command: cur.choices[0].command, correct: !!r.correct });

@@ -1,0 +1,12 @@
+# 健康基线节点：Ready、无污点，供第零幕观察训练读取节点状态。
+apiVersion: v1
+kind: Node
+metadata:
+  name: node-1
+  labels:
+    kubernetes.io/hostname: node-1
+    node-role: worker
+    disk: ssd
+    zone: zone-a
+spec:
+  providerID: ecs://cn-hangzhou-i-ecs-001
