@@ -1,110 +1,144 @@
 id: I04
-title: "技术侧止血了，客服还在说「不清楚」：通报缺位把故障放大成舆情"
+title: 技术侧止血了，客服还在说「不清楚」：通报缺位把故障放大成舆情
 act: 13
-difficulty: 2
+difficulty: 3
 stack: ic
-concept: "通报是故障处理的组成部分而不是善后：固定节奏与单一渠道消除信息真空，真空会被猜测和社交媒体填满；客服、业务、管理层三类受众需要不同口径，但必须出自同一个信息出口"
+concept: 通报是故障处理的组成部分而不是善后：固定节奏与单一渠道消除信息真空，真空会被猜测和社交媒体填满；客服、业务、管理层三类受众需要不同口径，但必须出自同一个信息出口
 concepts:
-  - "信息真空不会保持真空：没有官方口径时，客服只能答「不清楚」，用户猜测与社交媒体截图会替指挥体系定义事故"
-  - "通报节奏跟随定级：P0 每 5 分钟、P1 每 10 到 15 分钟，节奏过疏制造真空，过密把值班时间耗在写通报上"
-  - "单一渠道单一出口：comms 统一发布，一个事实源分发到客服群、业务群、管理层，避免多头口径冲突"
-  - "通报内容是事实与趋势而不是只有好消息：影响面、当前动作、下一次通报时间，没有进展也要按时报"
+- 信息真空不会保持真空：没有官方口径时，客服只能答「不清楚」，用户猜测与社交媒体截图会替指挥体系定义事故
+- 通报节奏跟随定级：P0 每 5 分钟、P1 每 10 到 15 分钟，节奏过疏制造真空，过密把值班时间耗在写通报上
+- 单一渠道单一出口：comms 统一发布，一个事实源分发到客服群、业务群、管理层，避免多头口径冲突
+- 通报内容是事实与趋势而不是只有好消息：影响面、当前动作、下一次通报时间，没有进展也要按时报
 tags:
-  - "ic"
-  - "指挥"
-  - "通报"
-  - "comms"
-  - "act13"
-
+- ic
+- 指挥
+- 通报
+- comms
+- act13
 incident:
-  title: "优惠券服务超时已降级，但指挥状态里通报节奏为零、渠道为空"
+  title: 优惠券服务超时已降级，但指挥状态里通报节奏为零、渠道为空
   timeline:
-    - "T+00m  优惠券服务依赖的下游超时，领券与用券接口错误率上升，定级 P1，war-room 建立。"
-    - "T+05m  ops 执行降级决策：关闭优惠券实时校验，改为异步补发，下单主链路保住。"
-    - "T+09m  客服侧咨询量上升，客服在值班群问对外口径，消息刷过去没有人回应——comms 虽有人选但通报机制没有建立。"
-    - "T+14m  业务方连续三次追问影响面与预计恢复时间，值班各自回复了三个不一致的说法。"
-    - "T+18m  管理层在社交媒体上看到用户截图「优惠券又崩了」，反过来质问 war-room 为什么没有通报。"
-    - "T+21m  指挥权交接给本关玩家，要求立即建立通报节奏与统一渠道。"
-  impact: "按模拟口径优惠券相关请求每分钟 4,000 次、降级前错误率 12% 估算，每分钟约 480 次领券或用券失败；通报缺位的 21 分钟里客服累计积压约 1,260 通咨询（按每分钟 60 通口径），业务方收到三个不一致口径，管理层从社交媒体而非指挥渠道获知事故，舆情截图扩散按模拟口径触达约 5 万次。"
+  - T+00m  优惠券服务依赖的下游超时，领券与用券接口错误率上升，定级 P1，war-room 建立。
+  - T+05m  ops 执行降级决策：关闭优惠券实时校验，改为异步补发，下单主链路保住。
+  - T+09m  客服侧咨询量上升，客服在值班群问对外口径，消息刷过去没有人回应——comms 虽有人选但通报机制没有建立。
+  - T+14m  业务方连续三次追问影响面与预计恢复时间，值班各自回复了三个不一致的说法。
+  - T+18m  管理层在社交媒体上看到用户截图「优惠券又崩了」，反过来质问 war-room 为什么没有通报。
+  - T+21m  指挥权交接给本关玩家，要求立即建立通报节奏与统一渠道。
+  impact: 按模拟口径优惠券相关请求每分钟 4,000 次、降级前错误率 12% 估算，每分钟约 480 次领券或用券失败；通报缺位的 21 分钟里客服累计积压约 1,260 通咨询（按每分钟 60
+    通口径），业务方收到三个不一致口径，管理层从社交媒体而非指挥渠道获知事故，舆情截图扩散按模拟口径触达约 5 万次。
   sla_deadline_minutes: 30
   symptoms:
-    - "ic status 的 CadenceMin 为 0，通报节奏从未建立，21 分钟里没有一次定期通报。"
-    - "ic status 的 Channel 为空字符串，没有统一通报渠道，值班在三个群各自回复且口径不一致。"
-    - "ic status 的 Decisions 里已有 degrade 决策，技术侧止血完成，但对外信息出口没有承接止血进展。"
-    - "ic status 的 Sev 为 P1，按口径应 10 到 15 分钟通报一次，实际一次都没有。"
-    - "客服工单按模拟口径每分钟约 60 通「优惠券不能用」咨询，客服无口径只能回复「不清楚」，投诉升级率上升。"
+  - ic status 的 CadenceMin 为 0，通报节奏从未建立，21 分钟里没有一次定期通报。
+  - ic status 的 Channel 为空字符串，没有统一通报渠道，值班在三个群各自回复且口径不一致。
+  - ic status 的 Decisions 里已有 degrade 决策，技术侧止血完成，但对外信息出口没有承接止血进展。
+  - ic status 的 Sev 为 P1，按口径应 10 到 15 分钟通报一次，实际一次都没有。
+  - 客服工单按模拟口径每分钟约 60 通「优惠券不能用」咨询，客服无口径只能回复「不清楚」，投诉升级率上升。
   red_herrings:
-    - what: "等彻底恢复了再一次性通报，中间过程就不要打扰业务和管理层了。"
-      why_wrong: "信息真空不会保持真空。没有官方口径的 21 分钟里，客服只能答「不清楚」，用户把猜测发上社交媒体，管理层从截图而不是从指挥渠道获知事故——事故的定义权已经旁落。通报的内容是事实与趋势，不是只有好消息：影响面、当前动作、下一次通报时间都是内容，没有进展也要按时报「仍在处理，下次通报时间不变」。"
-    - what: "通报越勤越好，每 2 分钟发一次，显得我们很重视。"
-      why_wrong: "节奏过密把值班时间耗在写通报上，排查与止血的人被文书打断，而且高频通报里大部分是没有信息量的重复，受众会开始忽略它，真正重要的更新反而被淹没。节奏要与定级匹配：P0 每 5 分钟、P1 每 10 到 15 分钟，这是信息新鲜度与协调成本的平衡点，不是态度问题。"
-    - what: "客服群、业务群、管理层群各派一个人分别回复，谁的地盘谁负责。"
-      why_wrong: "多头出口必然口径冲突，现场已经发生了：业务方收到三个不一致的说法。三类受众需要的是同一事实的不同切面——客服要对外话术与预计恢复时间，业务要影响面与决策，管理层要趋势与资源请求——但事实源必须只有一个。正确结构是 comms 单一出口产出通报，再分发到各渠道，而不是三个人各写一份。"
-    - what: "故障还没恢复，现在没什么可通报的，等有结论再说。"
-      why_wrong: "「没有结论」本身就是可以通报的事实。当前影响面多大、已经执行了什么止血动作、降级后哪些功能受限、下一次通报几点，这些都不需要等恢复结论。受众要的是可预期性：知道指挥体系在运转、知道什么时候会有下一条消息，恐慌与猜测就失去燃料。等结论再通报，等于把可预期性拱手让给社交媒体。"
-
+  - what: 等彻底恢复了再一次性通报，中间过程就不要打扰业务和管理层了。
+    why_wrong: 信息真空不会保持真空。没有官方口径的 21 分钟里，客服只能答「不清楚」，用户把猜测发上社交媒体，管理层从截图而不是从指挥渠道获知事故——事故的定义权已经旁落。通报的内容是事实与趋势，不是只有好消息：影响面、当前动作、下一次通报时间都是内容，没有进展也要按时报「仍在处理，下次通报时间不变」。
+  - what: 通报越勤越好，每 2 分钟发一次，显得我们很重视。
+    why_wrong: 节奏过密把值班时间耗在写通报上，排查与止血的人被文书打断，而且高频通报里大部分是没有信息量的重复，受众会开始忽略它，真正重要的更新反而被淹没。节奏要与定级匹配：P0 每 5
+      分钟、P1 每 10 到 15 分钟，这是信息新鲜度与协调成本的平衡点，不是态度问题。
+  - what: 客服群、业务群、管理层群各派一个人分别回复，谁的地盘谁负责。
+    why_wrong: 多头出口必然口径冲突，现场已经发生了：业务方收到三个不一致的说法。三类受众需要的是同一事实的不同切面——客服要对外话术与预计恢复时间，业务要影响面与决策，管理层要趋势与资源请求——但事实源必须只有一个。正确结构是
+      comms 单一出口产出通报，再分发到各渠道，而不是三个人各写一份。
+  - what: 故障还没恢复，现在没什么可通报的，等有结论再说。
+    why_wrong: 「没有结论」本身就是可以通报的事实。当前影响面多大、已经执行了什么止血动作、降级后哪些功能受限、下一次通报几点，这些都不需要等恢复结论。受众要的是可预期性：知道指挥体系在运转、知道什么时候会有下一条消息，恐慌与猜测就失去燃料。等结论再通报，等于把可预期性拱手让给社交媒体。
 briefing:
-  theory: |
-    通报不是故障处理的善后，而是故障处理的组成部分。
+  theory: '通报不是故障处理的善后，而是故障处理的组成部分。
+
     事故同时发生在两个战场：技术战场是错误率与止血动作，
+
     信息战场是口径与预期。技术战场止血成功而信息战场失守，
+
     事故照样升级：客服没有口径只能答「不清楚」，
+
     用户把猜测发上社交媒体，管理层从截图而不是从指挥渠道获知事故，
+
     舆情压力反过来挤占技术战场的资源。本关的现场正是如此：
+
     降级决策已经执行、下单主链路已经保住，但 CadenceMin 为 0、
+
     Channel 为空，21 分钟里信息战场完全失守。
 
+
     信息真空的机制要讲清楚：真空不会保持真空。
+
     受影响的用户、追问的业务、焦虑的管理层都需要一个解释，
+
     官方口径缺位时，这个解释就由猜测、截图和转发来提供。
+
     事故的定义权一旦旁落，后续即使技术恢复，
+
     指挥体系也要花数倍力气夺回叙事。固定节奏通报的本质
+
     是持续供给可预期性：受众知道下一条消息什么时候来，
+
     猜测就失去燃料。所以「没有进展」也要按时通报，
+
     内容写「仍在处理，影响面未扩大，下次通报时间不变」，
+
     节奏本身就是信息。
 
+
     节奏与定级匹配是成本平衡：P0 每 5 分钟，因为错误预算按分钟烧录、
+
     决策层需要近实时态势；P1 每 10 到 15 分钟，因为影响可控、
+
     过密的通报会把值班时间耗在文书上。节奏过疏制造真空，
+
     过密制造噪音，两端都会让通报失效。
+
     本关定级 P1，正确节奏是 10 分钟一档。
 
+
     渠道的结构是单一事实源、多路分发。三类受众要同一事实的不同切面：
+
     客服要对外话术与预计恢复时间，业务要影响面与已做决策，
+
     管理层要趋势、资损口径与资源请求。切面不同但事实源必须唯一，
+
     由 comms 角色统一产出，再分发到客服群、业务群与管理层渠道。
+
     多头出口必然口径冲突——业务方收到三个不一致说法就是证据。
+
     ic comms 命令同时设置节奏与渠道，渠道名就是统一事实源的落点，
+
     本世界的大促统一渠道是 war-room-双12。
 
-    验证方式是 ic status：CadenceMin 为 10、Channel 非空。
-    通报机制建立的标志不是「发过一条消息」，
-    而是节奏与渠道两个字段都落进了指挥状态，
-    此后每一条通报按节奏产出、从单一出口分发。
-  mental_model: "通报是第二战场：技术止血而信息失守，事故照样升级。真空会被猜测填满，节奏给受众可预期性，单一出口保口径一致。P1 节奏 10 分钟，判据是 ic status 的 CadenceMin 与 Channel 两个字段。"
-  tools_intro:
-    - "ic status                                      # 看 CadenceMin 与 Channel：节奏是否建立、渠道是否存在"
-    - "ic comms --cadence 10 --channel war-room-双12   # 建立通报节奏与统一渠道，P1 口径 10 到 15 分钟"
-    - "ic assign --role comms --person 李娜            # 通报角色是单一信息出口的负责人"
-    - "ic decide --action degrade --reason <判断依据>   # 止血决策进日志后，通报内容要同步承接进展"
-  success_criteria:
-    - "能解释信息真空为什么会被猜测与社交媒体填满，以及固定节奏如何供给可预期性"
-    - "能说出三类受众的口径切面差异，并解释为什么事实源必须唯一"
-    - "用 ic comms 建立与 P1 匹配的 10 分钟节奏与统一渠道 war-room-双12"
-    - "修复后回到 ic status 验证 CadenceMin 为 10、Channel 非空，理解没有进展也要按时通报"
 
+    验证方式是 ic status：CadenceMin 为 10、Channel 非空。
+
+    通报机制建立的标志不是「发过一条消息」，
+
+    而是节奏与渠道两个字段都落进了指挥状态，
+
+    此后每一条通报按节奏产出、从单一出口分发。
+
+    '
+  mental_model: 通报是第二战场：技术止血而信息失守，事故照样升级。真空会被猜测填满，节奏给受众可预期性，单一出口保口径一致。P1 节奏 10 分钟，判据是 ic status 的 CadenceMin
+    与 Channel 两个字段。
+  tools_intro:
+  - 'ic status                                      # 看 CadenceMin 与 Channel：节奏是否建立、渠道是否存在'
+  - 'ic comms --cadence 10 --channel war-room-双12   # 建立通报节奏与统一渠道，P1 口径 10 到 15 分钟'
+  - 'ic assign --role comms --person 李娜            # 通报角色是单一信息出口的负责人'
+  - 'ic decide --action degrade --reason <判断依据>   # 止血决策进日志后，通报内容要同步承接进展'
+  success_criteria:
+  - 能解释信息真空为什么会被猜测与社交媒体填满，以及固定节奏如何供给可预期性
+  - 能说出三类受众的口径切面差异，并解释为什么事实源必须唯一
+  - 用 ic comms 建立与 P1 匹配的 10 分钟节奏与统一渠道 war-room-双12
+  - 修复后回到 ic status 验证 CadenceMin 为 10、Channel 非空，理解没有进展也要按时通报
 lab:
   namespace: ecommerce-prod
   manifests: []
   injected_faults:
-    - id: comms_cadence_absent
-      type: ic_no_comms
-      description: "设计型缺陷：P1 事故技术侧已执行降级止血，但指挥状态里通报节奏为 0、渠道为空，客服无口径、业务收到三个不一致说法、管理层从社交媒体获知事故。"
-      applied_where: "environment.ic 的 cadence_min 与 channel 字段"
-      expected_symptom: "ic status 的 CadenceMin 为 0、Channel 为空字符串，Decisions 已有 degrade 而对外 21 分钟零通报，客服咨询积压。"
-  initial_state: "双 12 大促 war-room，定级 P1。周正任 commander，李娜任 comms，王强任 ops，角色在位但通报机制未建立：cadence_min 为 0，channel 为空。优惠券服务下游超时，领券与用券错误率按模拟口径 12%，每分钟约 480 次失败；ops 已执行降级决策，关闭优惠券实时校验改为异步补发，下单主链路保住。客服咨询按每分钟约 60 通积压，业务方收到三个不一致口径，管理层从社交媒体截图获知事故。事故未关闭，无升级记录。"
-
+  - id: comms_cadence_absent
+    type: ic_no_comms
+    description: 设计型缺陷：P1 事故技术侧已执行降级止血，但指挥状态里通报节奏为 0、渠道为空，客服无口径、业务收到三个不一致说法、管理层从社交媒体获知事故。
+    applied_where: environment.ic 的 cadence_min 与 channel 字段
+    expected_symptom: ic status 的 CadenceMin 为 0、Channel 为空字符串，Decisions 已有 degrade 而对外 21 分钟零通报，客服咨询积压。
+  initial_state: 双 12 大促 war-room，定级 P1。周正任 commander，李娜任 comms，王强任 ops，角色在位但通报机制未建立：cadence_min 为 0，channel
+    为空。优惠券服务下游超时，领券与用券错误率按模拟口径 12%，每分钟约 480 次失败；ops 已执行降级决策，关闭优惠券实时校验改为异步补发，下单主链路保住。客服咨询按每分钟约 60 通积压，业务方收到三个不一致口径，管理层从社交媒体截图获知事故。事故未关闭，无升级记录。
 environment:
   ic:
     sev: P1
@@ -113,123 +147,134 @@ environment:
       comms: 李娜
       ops: 王强
     cadence_min: 0
-    channel: ""
+    channel: ''
     decisions:
-      - action: degrade
-        reason: "关闭优惠券实时校验，降级为异步补发，保住下单主链路"
+    - action: degrade
+      reason: 关闭优惠券实时校验，降级为异步补发，保住下单主链路
     escalations: []
     closed: false
-    postmortem: ""
-
+    postmortem: ''
 fault:
   type: ic_no_comms
   params:
     expect_cadence_max: 10
-  description: "设计型缺陷，注入器无操作：起始通报节奏为 0、渠道为空，技术止血进展没有对外信息出口承接。"
-  expected_symptom: "ic status 的 CadenceMin 为 0、Channel 为空，客服无口径、多头回复口径冲突、管理层从社交媒体获知事故。"
-  applied_where: "environment.ic.cadence_min 与 environment.ic.channel"
-
+  description: 设计型缺陷，注入器无操作：起始通报节奏为 0、渠道为空，技术止血进展没有对外信息出口承接。
+  expected_symptom: ic status 的 CadenceMin 为 0、Channel 为空，客服无口径、多头回复口径冲突、管理层从社交媒体获知事故。
+  applied_where: environment.ic.cadence_min 与 environment.ic.channel
 checks:
-  - id: diag_cadence_zero
-    description: "诊断依据：通报节奏为 0，21 分钟里没有一次定期通报，信息真空已经形成"
-    category: diagnosis
-    command: "ic status"
-    expect: 'contains:"CadenceMin": 0'
-
-  - id: diag_channel_empty
-    description: "诊断依据：统一渠道为空字符串，没有单一事实源，值班在多个群各自回复"
-    category: diagnosis
-    command: "ic status"
-    expect: 'contains:"Channel": ""'
-
-  - id: diag_degrade_done
-    description: "诊断依据：降级止血决策已在日志里，技术侧有进展而对外零通报，两个战场脱节"
-    category: diagnosis
-    command: "ic status"
-    expect: 'contains:"degrade"'
-
-  - id: diag_sev_p1
-    description: "诊断依据：Sev 为 P1，按口径应 10 到 15 分钟通报一次，实际节奏缺位"
-    category: diagnosis
-    command: "ic status"
-    expect: 'contains:"Sev": "P1"'
-
-  - id: fix_cadence_10
-    description: "修复依据：通报节奏建立为 10 分钟，与 P1 定级匹配，可预期性开始供给"
-    category: fix
-    command: "ic status"
-    expect: 'contains:"CadenceMin": 10'
-
-  - id: fix_channel_set
-    description: "修复依据：统一渠道 war-room-双12 建立，单一事实源落点存在，多头口径冲突被收敛"
-    category: fix
-    command: "ic status"
-    expect: 'contains:"Channel": "war-room-双12"'
-
+- id: diag_cadence_zero
+  description: 诊断依据：通报节奏为 0，21 分钟里没有一次定期通报，信息真空已经形成
+  category: diagnosis
+  command: ic status
+  expect: 'contains:"CadenceMin": 0'
+- id: diag_channel_empty
+  description: 诊断依据：统一渠道为空字符串，没有单一事实源，值班在多个群各自回复
+  category: diagnosis
+  command: ic status
+  expect: 'contains:"Channel": ""'
+- id: diag_degrade_done
+  description: 诊断依据：降级止血决策已在日志里，技术侧有进展而对外零通报，两个战场脱节
+  category: diagnosis
+  command: ic status
+  expect: contains:"degrade"
+- id: diag_sev_p1
+  description: 诊断依据：Sev 为 P1，按口径应 10 到 15 分钟通报一次，实际节奏缺位
+  category: diagnosis
+  command: ic status
+  expect: 'contains:"Sev": "P1"'
+- id: fix_cadence_10
+  description: 修复依据：通报节奏建立为 10 分钟，与 P1 定级匹配，可预期性开始供给
+  category: fix
+  command: ic status
+  expect: 'contains:"CadenceMin": 10'
+- id: fix_channel_set
+  description: 修复依据：统一渠道 war-room-双12 建立，单一事实源落点存在，多头口径冲突被收敛
+  category: fix
+  command: ic status
+  expect: 'contains:"Channel": "war-room-双12"'
 score:
   max_points: 100
   breakdown:
-    - "diagnosis_correct: 40"
-    - "fix_applied: 30"
-    - "no_red_herring: 15"
-    - "time_bonus: 15"
-
+  - 'diagnosis_correct: 40'
+  - 'fix_applied: 30'
+  - 'no_red_herring: 15'
+  - 'time_bonus: 15'
 scoring:
   diagnosis_correct:
-    label: "定位到真实根因"
+    label: 定位到真实根因
     weight: 40
-    description: "四项诊断类检查的通过比例：节奏为零、渠道为空、止血已做而通报脱节、P1 口径下节奏缺位。"
+    description: 四项诊断类检查的通过比例：节奏为零、渠道为空、止血已做而通报脱节、P1 口径下节奏缺位。
     from: diagnosis
   fix_applied:
-    label: "修复生效"
+    label: 修复生效
     weight: 30
-    description: "两项修复类检查的通过比例：CadenceMin 建立为 10、Channel 设为 war-room-双12。"
+    description: 两项修复类检查的通过比例：CadenceMin 建立为 10、Channel 设为 war-room-双12。
     from: fix
   no_red_herring:
-    label: "未被错误线索误导"
+    label: 未被错误线索误导
     weight: 15
-    description: "没有等恢复再通报，没有把节奏加密到制造噪音，没有多头出口各写一份，没有以「无结论」为由停报。"
+    description: 没有等恢复再通报，没有把节奏加密到制造噪音，没有多头出口各写一份，没有以「无结论」为由停报。
     from: builtin:red_herring
   time_bonus:
-    label: "时间奖励"
+    label: 时间奖励
     weight: 15
-    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"
+    description: 按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。
     from: builtin:time_bonus
-
 hints:
-  - tier: 1
-    text: "技术侧已经降级止血，客服却还在说「不清楚」。问题不在排查，在信息出口：看 ic status 的 CadenceMin 和 Channel 是不是空的。"
-  - tier: 2
-    text: "信息真空会被猜测和社交媒体填满。P1 的节奏口径是 10 到 15 分钟，渠道要单一事实源。用 ic comms 一次把节奏和渠道都建起来。"
-  - tier: 3
-    text: "执行 ic comms --cadence 10 --channel war-room-双12。完成后 ic status 的 CadenceMin 为 10、Channel 非空。记住没有进展也要按时通报：影响面、当前动作、下次通报时间都是内容。"
-
+- tier: 1
+  text: 技术侧已经降级止血，客服却还在说「不清楚」。问题不在排查，在信息出口：看 ic status 的 CadenceMin 和 Channel 是不是空的。
+- tier: 2
+  text: 信息真空会被猜测和社交媒体填满。P1 的节奏口径是 10 到 15 分钟，渠道要单一事实源。用 ic comms 一次把节奏和渠道都建起来。
+- tier: 3
+  text: 执行 ic comms --cadence 10 --channel war-room-双12。完成后 ic status 的 CadenceMin 为 10、Channel 非空。记住没有进展也要按时通报：影响面、当前动作、下次通报时间都是内容。
 solution:
-  fix_command: "ic comms --cadence 10 --channel war-room-双12"
-  explanation: |
-    根因是通报机制缺位而不是止血失败：降级决策已经执行，
+  fix_command: ic comms --cadence 10 --channel war-room-双12
+  explanation: '根因是通报机制缺位而不是止血失败：降级决策已经执行，
+
     下单主链路保住，但 CadenceMin 为 0、Channel 为空，
+
     技术战场的进展没有进入信息战场。21 分钟的信息真空里，
+
     客服无口径只能答「不清楚」，业务方收到三个不一致说法，
+
     管理层从社交媒体截图获知事故，事故定义权旁落，
+
     舆情压力反过来挤占排查资源。
 
+
     修复动作如何切断因果链：ic comms --cadence 10 建立与 P1 匹配的
+
     10 分钟节奏，受众获得可预期性，猜测失去燃料；
+
     --channel war-room-双12 建立单一事实源，三类受众的口径切面
+
     由 comms 统一产出再多路分发，多头冲突被收敛。
+
     判据是 ic status 的 CadenceMin 为 10、Channel 非空。
+
     此后即使没有进展，也按节奏通报影响面、当前动作与下次通报时间。
 
+
     为什么不选替代方案：等恢复再一次性通报，等于把真空期拱手让给
+
     猜测与截图，事后夺回叙事的成本数倍于按时通报；
+
     每 2 分钟一报把值班时间耗在文书上，重复信息制造噪音，
+
     重要更新反而被淹没；三个群各派一人回复正是口径冲突的来源，
+
     事实源必须唯一；「没有结论就不报」混淆了结论与事实，
+
     影响面与已做决策不需要等恢复结论就可以通报。
 
+
     需要写进事故记录的是：通报机制要与定级联动建立，
+
     declare 之后立刻核对 CadenceMin 与 Channel 两个字段；
+
     客服口径模板、业务影响面模板、管理层趋势模板由 comms 统一维护；
+
     值班交接清单把「上一次通报时间与下一次通报时间」列为必核对项。
-  lesson: "通报是第二战场，真空会被猜测填满。节奏与定级匹配、渠道单一事实源、没有进展也按时报；判据是 ic status 的 CadenceMin 与 Channel，而不是「发过一条消息」。"
+
+    '
+  lesson: 通报是第二战场，真空会被猜测填满。节奏与定级匹配、渠道单一事实源、没有进展也按时报；判据是 ic status 的 CadenceMin 与 Channel，而不是「发过一条消息」。

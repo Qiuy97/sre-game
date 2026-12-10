@@ -1,136 +1,175 @@
 id: S01
-title: "没有 SLO 的大促：错误率多少算坏没人说得清"
+title: 没有 SLO 的大促：错误率多少算坏没人说得清
 act: 12
-difficulty: 1
+difficulty: 4
 stack: obs
-concept: "SLO 把「够不够稳」变成一笔可计算的账：SLI 是测量口径，目标是承诺，错误预算是 1 减目标的余量，政策是预算烧完时的强制动作；四者缺一，告警与变更门禁就都失去判据"
+concept: SLO 把「够不够稳」变成一笔可计算的账：SLI 是测量口径，目标是承诺，错误预算是 1 减目标的余量，政策是预算烧完时的强制动作；四者缺一，告警与变更门禁就都失去判据
 concepts:
-  - "SLI 是测量口径，SLO 是目标承诺，错误预算 = 1 - target，三者先于任何告警存在"
-  - "烧录率 = 实际错误率 / 预算错误率，它把「错误率偏高」翻译成「预算还能撑多久」"
-  - "错误预算政策是预算耗尽时的强制动作，大促关键链路用 freeze 冻结非必要变更"
-  - "目标定 1.0 让预算归零、定 0.99 让预算永远烧不完，两个极端都让政策失去意义"
-  - "CPU 是原因信号，回答不了「用户还能不能下单」，症状告警必须建立在 SLI 上"
+- SLI 是测量口径，SLO 是目标承诺，错误预算 = 1 - target，三者先于任何告警存在
+- 烧录率 = 实际错误率 / 预算错误率，它把「错误率偏高」翻译成「预算还能撑多久」
+- 错误预算政策是预算耗尽时的强制动作，大促关键链路用 freeze 冻结非必要变更
+- 目标定 1.0 让预算归零、定 0.99 让预算永远烧不完，两个极端都让政策失去意义
+- CPU 是原因信号，回答不了「用户还能不能下单」，症状告警必须建立在 SLI 上
 tags:
-  - "obs"
-  - "SLO"
-  - "错误预算"
-  - "预防轴"
-  - "act12"
-
+- obs
+- SLO
+- 错误预算
+- 预防轴
+- act12
 incident:
-  title: "大促备战评审：checkout-service 的稳定性承诺是一片空白"
+  title: 大促备战评审：checkout-service 的稳定性承诺是一片空白
   timeline:
-    - "T+00m  大促 T-7 天备战评审调出 checkout-service 的告警配置，只有 CPU 与重启次数两条原因类告警。"
-    - "T+06m  评审追问「错误率目标是多少」，无人能答；上次大促错误率 0.5% 持续 40 分钟，值班与发布团队就是否回滚争执不下。"
-    - "T+12m  slo show 确认 Target 为 0、Policy 为空、Windows 为空，SLO 三要素全部未定义。"
-    - "T+18m  promql 实测近 5 分钟错误率 0.0004，SLI 数据链路是通的，缺的是目标与政策。"
-    - "T+24m  评审决议：大促前必须定义 SLO 与错误预算政策，作为告警与变更门禁的统一判据，交接给本关玩家。"
-  impact: "没有 SLO 意味着「多坏算坏」没有判据：上次大促 checkout 错误率 0.5% 持续 40 分钟，按峰值 12000 QPS 口径估算约 2880 万次请求中 14.4 万次失败，期间是否回滚全靠现场争论；本次大促所有告警分级与发布门禁都悬空，本关的决策是后续一切预防动作的地基。"
+  - T+00m  大促 T-7 天备战评审调出 checkout-service 的告警配置，只有 CPU 与重启次数两条原因类告警。
+  - T+06m  评审追问「错误率目标是多少」，无人能答；上次大促错误率 0.5% 持续 40 分钟，值班与发布团队就是否回滚争执不下。
+  - T+12m  slo show 确认 Target 为 0、Policy 为空、Windows 为空，SLO 三要素全部未定义。
+  - T+18m  promql 实测近 5 分钟错误率 0.0004，SLI 数据链路是通的，缺的是目标与政策。
+  - T+24m  评审决议：大促前必须定义 SLO 与错误预算政策，作为告警与变更门禁的统一判据，交接给本关玩家。
+  impact: 没有 SLO 意味着「多坏算坏」没有判据：上次大促 checkout 错误率 0.5% 持续 40 分钟，按峰值 12000 QPS 口径估算约 2880 万次请求中 14.4 万次失败，期间是否回滚全靠现场争论；本次大促所有告警分级与发布门禁都悬空，本关的决策是后续一切预防动作的地基。
   sla_deadline_minutes: 30
   symptoms:
-    - "slo show 的 Target 为 0、Policy 为空字符串、Windows 为空列表，SLO 三要素全部未定义。"
-    - "promql query 'sum(rate(checkout_errors_total[5m])) / sum(rate(checkout_requests_total[5m]))' 返回 0.0004，SLI 测量链路正常，缺的不是数据而是承诺。"
-    - "amtool alert list 里只有 CheckoutCPUHigh 与 CheckoutPodRestarts 两条告警，Signal 均为 cause，没有任何 symptom 告警。"
-    - "slo show 的 ErrorRate 字段记录着 0.0004，但 Target 为 0 时错误预算无法成立，烧录率失去分母。"
-    - "上次大促复盘记录写明：错误率 0.5% 时就是否回滚争执 40 分钟，根因是事先没有定义目标与预算政策。"
+  - slo show 的 Target 为 0、Policy 为空字符串、Windows 为空列表，SLO 三要素全部未定义。
+  - promql query 'sum(rate(checkout_errors_total[5m])) / sum(rate(checkout_requests_total[5m]))' 返回 0.0004，SLI
+    测量链路正常，缺的不是数据而是承诺。
+  - amtool alert list 里只有 CheckoutCPUHigh 与 CheckoutPodRestarts 两条告警，Signal 均为 cause，没有任何 symptom 告警。
+  - slo show 的 ErrorRate 字段记录着 0.0004，但 Target 为 0 时错误预算无法成立，烧录率失去分母。
+  - 上次大促复盘记录写明：错误率 0.5% 时就是否回滚争执 40 分钟，根因是事先没有定义目标与预算政策。
   red_herrings:
-    - what: "目标定 1.0，零错误才是大促该有的追求。"
-      why_wrong: "target 为 1.0 时错误预算 1 - target 等于 0，烧录率的分母为零，任何一次 5xx 都算预算烧穿。依赖链路上任何一个下游抖动都会触发政策，freeze 会常年生效，政策失去弹性也就失去意义。100% 可用性在分布式依赖下物理上不可达，承诺一个不可达的目标等于没有承诺。"
-    - what: "目标定 0.99 宽松一点，给大促留足余地。"
-      why_wrong: "0.99 允许 1% 错误，按峰值 12000 QPS 口径即每秒 120 次失败都被视为正常；实测错误率 0.0004 对应的烧录率只有 0.04，预算永远烧不完，freeze 政策永远不触发。过松的目标让错误预算失去约束力，等价于没有 SLO，上次大促 0.5% 错误率的争论在 0.99 目标下依然无解。"
-    - what: "继续用 CPU 告警就好，CPU 最直观也最好配。"
-      why_wrong: "CPU 是原因信号，回答不了「用户还能不能下单」：CPU 高而错误率正常说明余量在被消耗但用户无感，不该半夜叫醒人；CPU 低而错误率飙升（下游超时）才是真事故，CPU 告警对此完全失明。症状告警必须建立在错误率这类 SLI 上，而 SLI 告警的阈值来自 SLO，绕不开本关的定义动作。"
-    - what: "政策设成 ticket，预算烧完发个工单记录一下。"
-      why_wrong: "checkout-service 在大促关键路径上，预算耗尽意味着用户体验承诺已经失守，必须立即冻结非必要变更防止继续恶化。ticket 级没有强制力，工单排到第二天处理时预算早已烧穿，下一个发布照常上线。政策的价值在于它是自动触发的强制动作，不是一条备忘。"
-
+  - what: 目标定 1.0，零错误才是大促该有的追求。
+    why_wrong: target 为 1.0 时错误预算 1 - target 等于 0，烧录率的分母为零，任何一次 5xx 都算预算烧穿。依赖链路上任何一个下游抖动都会触发政策，freeze
+      会常年生效，政策失去弹性也就失去意义。100% 可用性在分布式依赖下物理上不可达，承诺一个不可达的目标等于没有承诺。
+  - what: 目标定 0.99 宽松一点，给大促留足余地。
+    why_wrong: 0.99 允许 1% 错误，按峰值 12000 QPS 口径即每秒 120 次失败都被视为正常；实测错误率 0.0004 对应的烧录率只有 0.04，预算永远烧不完，freeze
+      政策永远不触发。过松的目标让错误预算失去约束力，等价于没有 SLO，上次大促 0.5% 错误率的争论在 0.99 目标下依然无解。
+  - what: 继续用 CPU 告警就好，CPU 最直观也最好配。
+    why_wrong: CPU 是原因信号，回答不了「用户还能不能下单」：CPU 高而错误率正常说明余量在被消耗但用户无感，不该半夜叫醒人；CPU 低而错误率飙升（下游超时）才是真事故，CPU 告警对此完全失明。症状告警必须建立在错误率这类
+      SLI 上，而 SLI 告警的阈值来自 SLO，绕不开本关的定义动作。
+  - what: 政策设成 ticket，预算烧完发个工单记录一下。
+    why_wrong: checkout-service 在大促关键路径上，预算耗尽意味着用户体验承诺已经失守，必须立即冻结非必要变更防止继续恶化。ticket 级没有强制力，工单排到第二天处理时预算早已烧穿，下一个发布照常上线。政策的价值在于它是自动触发的强制动作，不是一条备忘。
 briefing:
-  theory: |
-    先把四个概念的因果链讲清楚：SLI、SLO、错误预算、预算政策。
+  theory: '先把四个概念的因果链讲清楚：SLI、SLO、错误预算、预算政策。
+
 
     SLI 是测量口径，回答「实际发生了什么」。本关的 SLI 是checkout 请求的
+
     成功比例，用 promql 表达就是错误请求速率除以总请求速率，实测 0.0004，
+
     即万分之四的请求失败。SLI 必须是比例而不是绝对数：每分钟 100 个错误
+
     在 1000 QPS 下是 10% 的灾难，在 12000 QPS 下是 0.8% 的异常，绝对数
+
     脱离流量口径就没有意义。
 
+
     SLO 是目标承诺，回答「多少算够好」。target 0.999 表示承诺 99.9% 的
+
     请求成功。错误预算是 1 减 target，即 0.001：允许千分之一的请求失败。
+
     这个设计的意义是把稳定性从道德问题变成账务问题——预算之内，失败是
+
     被允许的代价，发布可以继续；预算烧完，承诺已经失守，必须停下变更。
+
     没有这笔账，「错误率 0.5% 算不算事故」就永远是立场之争。
 
+
     烧录率把账变成速度：烧录率 = 实际错误率 / 预算错误率。实测 0.0004
+
     除以预算 0.001 等于 0.4，含义是按当前错误率，30 天滚动预算在 30 天里
+
     只会消耗 40%，余量充足。若错误率涨到 0.005，烧录率就是 5.0，30 天
+
     预算 6 天烧完，这就是必须立即介入的信号。注意烧录率的分母来自 target：
+
     target 未定义时 1 - target 等于 1，烧录率被算成 0.0004 约等于 0，
+
     看起来天下太平——这正是 SLO 缺失最危险的地方，监控数字还在，
+
     但数字失去了参照系。
 
+
     政策是预算耗尽时的强制动作。freeze 表示冻结非必要变更：预算烧穿后
+
     发布流水线门禁自动落闸，只允许止血类变更。大促关键链路选 freeze
+
     而不是 ticket，因为 ticket 没有强制力，而大促期间每一次非必要发布
+
     都在往已经失守的承诺上加风险。page 与 ticket 则分别对应需要立即
+
     响应与可以白天处理的场景，政策的本质是把「预算状态」映射成
+
     「组织动作」，让稳定性约束可执行而不是停留在口号。
 
+
     目标值的选取是两个极端之间的工程判断。定 1.0 预算归零，任何失败
+
     都违约，政策常年触发等于没有政策；定 0.99 预算过松，实测错误率
+
     永远烧不完，政策永不触发也等于没有政策。0.999 的口径下峰值 12000 QPS
+
     每秒允许 12 次失败，既承认依赖链路的现实抖动，又对真实事故保持敏感。
+
     windows 定义观察预算消耗的时间窗口，1h 与 6h 双窗口是后续 burn-rate
+
     告警的基础，本关一并定义，避免只有单一长窗口导致快烧发现迟钝。
 
-    决策完成后的验证不是只看 slo show 字段非空，还要确认三要素自洽：
-    target 0.999 与实测错误率 0.0004 之间烧录率 0.4 有余量，policy freeze
-    与关键链路定位匹配，windows 覆盖长短两个时间尺度。这套定义是后续
-    告警分级、容量决策、变更门禁的共同判据，预防轴的所有关卡都挂在这上面。
-  mental_model: "SLI 是测量，SLO 是承诺，错误预算是 1 减目标的余量，政策是预算烧完时的强制动作。先有账再有告警：target 缺失时烧录率失去分母，监控数字再全也是失明。"
-  tools_intro:
-    - "slo show                                                                        # 看 Target/Policy/Windows 三要素是否定义"
-    - "promql query 'sum(rate(checkout_errors_total[5m])) / sum(rate(checkout_requests_total[5m]))'    # 测量错误率 SLI"
-    - "slo burn --window 1h                                                             # 看烧录率与预算消耗速度"
-    - "amtool alert list                                                                # 看现有告警是症状还是原因"
-    - "slo set --target 0.999 --policy freeze --windows 1h,6h                            # 定义 SLO 与错误预算政策"
-  success_criteria:
-    - "能说清 SLI、SLO、错误预算、预算政策四者的因果顺序，解释为什么 target 缺失时烧录率失去意义"
-    - "能算出本关口径下的错误预算 0.001 与烧录率 0.4，并解释 1.0 与 0.99 两个极端目标为何都让政策失效"
-    - "用 slo set 一次性定义 target 0.999、policy freeze、windows 1h,6h，三要素自洽"
-    - "修复后回到 slo show 验证三要素写入，理解这套定义是后续告警与变更门禁的统一判据"
 
+    决策完成后的验证不是只看 slo show 字段非空，还要确认三要素自洽：
+
+    target 0.999 与实测错误率 0.0004 之间烧录率 0.4 有余量，policy freeze
+
+    与关键链路定位匹配，windows 覆盖长短两个时间尺度。这套定义是后续
+
+    告警分级、容量决策、变更门禁的共同判据，预防轴的所有关卡都挂在这上面。
+
+    '
+  mental_model: SLI 是测量，SLO 是承诺，错误预算是 1 减目标的余量，政策是预算烧完时的强制动作。先有账再有告警：target 缺失时烧录率失去分母，监控数字再全也是失明。
+  tools_intro:
+  - 'slo show                                                                        # 看 Target/Policy/Windows
+    三要素是否定义'
+  - 'promql query ''sum(rate(checkout_errors_total[5m])) / sum(rate(checkout_requests_total[5m]))''    #
+    测量错误率 SLI'
+  - 'slo burn --window 1h                                                             # 看烧录率与预算消耗速度'
+  - 'amtool alert list                                                                # 看现有告警是症状还是原因'
+  - 'slo set --target 0.999 --policy freeze --windows 1h,6h                            # 定义 SLO 与错误预算政策'
+  success_criteria:
+  - 能说清 SLI、SLO、错误预算、预算政策四者的因果顺序，解释为什么 target 缺失时烧录率失去意义
+  - 能算出本关口径下的错误预算 0.001 与烧录率 0.4，并解释 1.0 与 0.99 两个极端目标为何都让政策失效
+  - 用 slo set 一次性定义 target 0.999、policy freeze、windows 1h,6h，三要素自洽
+  - 修复后回到 slo show 验证三要素写入，理解这套定义是后续告警与变更门禁的统一判据
 lab:
   namespace: ecommerce-prod
   manifests: []
   injected_faults:
-    - id: slo_undefined_checkout
-      type: obs_slo_undefined
-      description: "checkout-service 从未定义 SLO：Target 为 0、Policy 为空、Windows 为空，错误预算与烧录率失去参照系，现有告警全部是原因信号，大促变更门禁没有判据。"
-      applied_where: "environment.obs.slo 的 Target/Policy/Windows 字段（设计缺陷态，注入器无操作）"
-      expected_symptom: "slo show 显示 Target 0、Policy 空串、Windows 空列表；promql 能测到错误率 0.0004 但算不出有意义的烧录率；amtool alert list 无 symptom 告警。"
-  initial_state: "大促 T-7 天，checkout-service 当前 QPS 6000，实测错误率 0.0004（近 5 分钟口径）。SLO 三要素全部未定义：Target 0、Policy 空、Windows 空。告警只有 CheckoutCPUHigh（page）与 CheckoutPodRestarts（ticket）两条原因类。容量现状 10 副本、单实例实测容量 800 QPS、峰值预估 12000 QPS、余量要求 30%。上次大促因无 SLO 导致回滚决策争执 40 分钟。"
-
+  - id: slo_undefined_checkout
+    type: obs_slo_undefined
+    description: checkout-service 从未定义 SLO：Target 为 0、Policy 为空、Windows 为空，错误预算与烧录率失去参照系，现有告警全部是原因信号，大促变更门禁没有判据。
+    applied_where: environment.obs.slo 的 Target/Policy/Windows 字段（设计缺陷态，注入器无操作）
+    expected_symptom: slo show 显示 Target 0、Policy 空串、Windows 空列表；promql 能测到错误率 0.0004 但算不出有意义的烧录率；amtool
+      alert list 无 symptom 告警。
+  initial_state: 大促 T-7 天，checkout-service 当前 QPS 6000，实测错误率 0.0004（近 5 分钟口径）。SLO 三要素全部未定义：Target 0、Policy
+    空、Windows 空。告警只有 CheckoutCPUHigh（page）与 CheckoutPodRestarts（ticket）两条原因类。容量现状 10 副本、单实例实测容量 800 QPS、峰值预估
+    12000 QPS、余量要求 30%。上次大促因无 SLO 导致回滚决策争执 40 分钟。
 environment:
   obs:
     slo:
       service: checkout-service
       target: 0
       error_rate: 0.0004
-      policy: ""
+      policy: ''
       windows: []
     metrics:
-      "sum(rate(checkout_errors_total[5m])) / sum(rate(checkout_requests_total[5m]))": "0.0004"
-      "sum(rate(checkout_requests_total[1m]))": "6000"
+      sum(rate(checkout_errors_total[5m])) / sum(rate(checkout_requests_total[5m])): '0.0004'
+      sum(rate(checkout_requests_total[1m])): '6000'
     alerts:
-      - name: CheckoutCPUHigh
-        expr: "node_cpu_usage_percent > 80"
-        signal: cause
-        severity: page
-        receiver: noc-oncall
-      - name: CheckoutPodRestarts
-        expr: "kube_pod_container_status_restarts_total > 5"
-        signal: cause
-        severity: ticket
-        receiver: noc-tickets
+    - name: CheckoutCPUHigh
+      expr: node_cpu_usage_percent > 80
+      signal: cause
+      severity: page
+      receiver: noc-oncall
+    - name: CheckoutPodRestarts
+      expr: kube_pod_container_status_restarts_total > 5
+      signal: cause
+      severity: ticket
+      receiver: noc-tickets
     cap:
       service: checkout-service
       peak_qps: 12000
@@ -138,131 +177,144 @@ environment:
       replicas: 10
       headroom_pct: 30
       plan_replicas: 10
-
 fault:
   type: obs_slo_undefined
   params:
     expect_target: 0.999
     expect_policy: freeze
-    expect_windows: ["1h", "6h"]
+    expect_windows:
+    - 1h
+    - 6h
     error_rate: 0.0004
-  description: "设计缺陷态：SLO 三要素未定义，错误预算政策缺失。注入器无操作，玩家用 slo set 完成定义决策。"
-  expected_symptom: "slo show 的 Target 为 0、Policy 为空、Windows 为空；烧录率因分母为 1 而失真趋近 0；告警体系无症状信号。"
-  applied_where: "environment.obs.slo"
-
+  description: 设计缺陷态：SLO 三要素未定义，错误预算政策缺失。注入器无操作，玩家用 slo set 完成定义决策。
+  expected_symptom: slo show 的 Target 为 0、Policy 为空、Windows 为空；烧录率因分母为 1 而失真趋近 0；告警体系无症状信号。
+  applied_where: environment.obs.slo
 checks:
-  - id: diag_target_zero
-    description: "诊断依据：Target 为 0，SLO 目标未定义，错误预算失去参照系"
-    category: diagnosis
-    command: "slo show"
-    expect: 'contains:"Target": 0,'
-
-  - id: diag_policy_empty
-    description: "诊断依据：Policy 为空字符串，预算耗尽时没有任何强制动作"
-    category: diagnosis
-    command: "slo show"
-    expect: 'contains:"Policy": ""'
-
-  - id: diag_windows_empty
-    description: "诊断依据：Windows 为空列表，没有任何观察窗口，burn-rate 告警无从建立"
-    category: diagnosis
-    command: "slo show"
-    expect: 'contains:"Windows": []'
-
-  - id: diag_sli_measurable
-    description: "诊断依据：错误率 SLI 实测 0.0004，测量链路正常，缺的是承诺而不是数据"
-    category: diagnosis
-    command: "promql query 'sum(rate(checkout_errors_total[5m])) / sum(rate(checkout_requests_total[5m]))'"
-    expect: 'contains:"0.0004"'
-
-  - id: diag_no_symptom_alert
-    description: "诊断依据：告警列表里没有任何 symptom 信号，用户体验完全没有被告警覆盖"
-    category: diagnosis
-    command: "amtool alert list"
-    expect: 'not_contains:"Signal": "symptom"'
-
-  - id: fix_target_defined
-    description: "修复依据：Target 已定义为 0.999，错误预算 0.001 成立"
-    category: fix
-    command: "slo show"
-    expect: 'contains:"Target": 0.999'
-
-  - id: fix_policy_freeze
-    description: "修复依据：Policy 为 freeze，预算烧穿时冻结非必要变更，门禁有强制力"
-    category: fix
-    command: "slo show"
-    expect: 'contains:"Policy": "freeze"'
-
-  - id: fix_windows_multi
-    description: "修复依据：Windows 为 1h 与 6h 双窗口，长短两个时间尺度齐备"
-    category: fix
-    command: "slo show"
-    expect: "contains:\"1h\",\n    \"6h\""
-
+- id: diag_target_zero
+  description: 诊断依据：Target 为 0，SLO 目标未定义，错误预算失去参照系
+  category: diagnosis
+  command: slo show
+  expect: 'contains:"Target": 0,'
+- id: diag_policy_empty
+  description: 诊断依据：Policy 为空字符串，预算耗尽时没有任何强制动作
+  category: diagnosis
+  command: slo show
+  expect: 'contains:"Policy": ""'
+- id: diag_windows_empty
+  description: 诊断依据：Windows 为空列表，没有任何观察窗口，burn-rate 告警无从建立
+  category: diagnosis
+  command: slo show
+  expect: 'contains:"Windows": []'
+- id: diag_sli_measurable
+  description: 诊断依据：错误率 SLI 实测 0.0004，测量链路正常，缺的是承诺而不是数据
+  category: diagnosis
+  command: promql query 'sum(rate(checkout_errors_total[5m])) / sum(rate(checkout_requests_total[5m]))'
+  expect: contains:"0.0004"
+- id: diag_no_symptom_alert
+  description: 诊断依据：告警列表里没有任何 symptom 信号，用户体验完全没有被告警覆盖
+  category: diagnosis
+  command: amtool alert list
+  expect: 'not_contains:"Signal": "symptom"'
+- id: fix_target_defined
+  description: 修复依据：Target 已定义为 0.999，错误预算 0.001 成立
+  category: fix
+  command: slo show
+  expect: 'contains:"Target": 0.999'
+- id: fix_policy_freeze
+  description: 修复依据：Policy 为 freeze，预算烧穿时冻结非必要变更，门禁有强制力
+  category: fix
+  command: slo show
+  expect: 'contains:"Policy": "freeze"'
+- id: fix_windows_multi
+  description: 修复依据：Windows 为 1h 与 6h 双窗口，长短两个时间尺度齐备
+  category: fix
+  command: slo show
+  expect: "contains:\"1h\",\n    \"6h\""
 score:
   max_points: 100
   breakdown:
-    - "diagnosis_correct: 40"
-    - "fix_applied: 30"
-    - "no_red_herring: 15"
-    - "time_bonus: 15"
-
+  - 'diagnosis_correct: 40'
+  - 'fix_applied: 30'
+  - 'no_red_herring: 15'
+  - 'time_bonus: 15'
 scoring:
   diagnosis_correct:
-    label: "定位到真实根因"
+    label: 定位到真实根因
     weight: 40
-    description: "五项诊断类检查的通过比例：Target 为 0、Policy 为空、Windows 为空、SLI 可测、无症状告警。"
+    description: 五项诊断类检查的通过比例：Target 为 0、Policy 为空、Windows 为空、SLI 可测、无症状告警。
     from: diagnosis
   fix_applied:
-    label: "修复生效"
+    label: 修复生效
     weight: 30
-    description: "三项修复类检查的通过比例：target 0.999 写入、policy freeze 写入、双窗口 1h,6h 写入。"
+    description: 三项修复类检查的通过比例：target 0.999 写入、policy freeze 写入、双窗口 1h,6h 写入。
     from: fix
   no_red_herring:
-    label: "未被错误线索误导"
+    label: 未被错误线索误导
     weight: 15
-    description: "没有选择 1.0 或 0.99 的极端目标，没有沿用纯 CPU 告警，没有把政策降级为 ticket。"
+    description: 没有选择 1.0 或 0.99 的极端目标，没有沿用纯 CPU 告警，没有把政策降级为 ticket。
     from: builtin:red_herring
   time_bonus:
-    label: "时间奖励"
+    label: 时间奖励
     weight: 15
-    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"
+    description: 按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。
     from: builtin:time_bonus
-
 hints:
-  - tier: 1
-    text: "监控能测到错误率 0.0004，但没人能回答「多少算坏」。缺的不是数据而是承诺：先看 slo show 的 Target、Policy、Windows 三个字段。"
-  - tier: 2
-    text: "错误预算 = 1 - target。target 定 1.0 预算归零、定 0.99 预算永远烧不完，两个极端都让政策失效。大促关键链路取 0.999，政策要能强制冻结变更，窗口要覆盖长短两个尺度。"
-  - tier: 3
-    text: "执行 slo set --target 0.999 --policy freeze --windows 1h,6h，然后回到 slo show 确认三要素写入。此时烧录率 = 0.0004 / 0.001 = 0.4，预算余量充足，freeze 门禁与双窗口告警都有了判据。"
-
+- tier: 1
+  text: 监控能测到错误率 0.0004，但没人能回答「多少算坏」。缺的不是数据而是承诺：先看 slo show 的 Target、Policy、Windows 三个字段。
+- tier: 2
+  text: 错误预算 = 1 - target。target 定 1.0 预算归零、定 0.99 预算永远烧不完，两个极端都让政策失效。大促关键链路取 0.999，政策要能强制冻结变更，窗口要覆盖长短两个尺度。
+- tier: 3
+  text: 执行 slo set --target 0.999 --policy freeze --windows 1h,6h，然后回到 slo show 确认三要素写入。此时烧录率 = 0.0004
+    / 0.001 = 0.4，预算余量充足，freeze 门禁与双窗口告警都有了判据。
 solution:
-  fix_command: "slo set --target 0.999 --policy freeze --windows 1h,6h"
-  explanation: |
-    根因是 checkout-service 从未定义 SLO：Target 为 0、Policy 为空、
+  fix_command: slo set --target 0.999 --policy freeze --windows 1h,6h
+  explanation: '根因是 checkout-service 从未定义 SLO：Target 为 0、Policy 为空、
+
     Windows 为空。错误率数据一直在被采集（实测 0.0004），但没有目标
+
     就没有错误预算，没有预算就没有烧录率的参照系——target 为 0 时
+
     1 - target 等于 1，烧录率被算成约等于 0，监控数字营造出虚假的
+
     太平。上次大促 0.5% 错误率引发 40 分钟回滚争论，正是这笔账
+
     缺失的直接后果。
 
+
     决策如何切断因果链：slo set 一次性写入三要素。target 0.999 确立
+
     错误预算 0.001，按峰值 12000 QPS 口径每秒允许 12 次失败，既承认
+
     依赖抖动的现实又对事故保持敏感；policy freeze 让预算烧穿时发布
+
     门禁自动落闸，只放行止血类变更，稳定性约束从此可执行；windows
+
     1h,6h 提供长短两个观察尺度，为后续 burn-rate 多窗口告警奠基。
+
     定义完成后烧录率 = 0.0004 / 0.001 = 0.4，30 天预算按当前错误率
+
     只消耗 40%，余量状态一目了然。
 
+
     为什么不选替代方案：target 1.0 让预算归零，任何一次 5xx 都违约，
+
     freeze 常年触发等于没有政策；target 0.99 让预算永远烧不完，
+
     政策永不触发也等于没有政策；沿用 CPU 告警回答不了用户体验问题，
+
     下游超时导致的错误率飙升在 CPU 告警下完全失明；policy ticket
+
     没有强制力，工单排到第二天时预算早已烧穿，下一个发布照常上线。
 
+
     验证判据是 slo show 三要素自洽：Target 0.999、Policy freeze、
+
     Windows 含 1h 与 6h。需要写进备战记录的是：SLO 是告警分级、
+
     容量决策、变更门禁的共同判据，预防轴的后续所有动作都挂在这笔
+
     错误预算账上，定义必须在流量高峰到来之前完成而不是事故之中。
-  lesson: "先有账再有告警：SLI 是测量，SLO 是承诺，错误预算是 1 减目标，政策是预算烧完时的强制动作。target 缺失时烧录率失去分母，监控再全也是失明；极端目标让政策失效，大促关键链路用 freeze 把稳定性约束变成可执行的门禁。"
+
+    '
+  lesson: 先有账再有告警：SLI 是测量，SLO 是承诺，错误预算是 1 减目标，政策是预算烧完时的强制动作。target 缺失时烧录率失去分母，监控再全也是失明；极端目标让政策失效，大促关键链路用
+    freeze 把稳定性约束变成可执行的门禁。

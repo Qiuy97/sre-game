@@ -1441,24 +1441,38 @@ function starsOf(entry) {
   if (!entry) return 0;
   return entry.stars || 0;
 }
+const TIERS = [
+  { max: 1, name: '第一阶 · 入门观察' },
+  { max: 3, name: '第二阶 · 基础排查' },
+  { max: 4, name: '第三阶 · 进阶诊断' },
+  { max: 9, name: '第四阶 · 高级判断' },
+];
+function ladder() {
+  return state.levels.slice().sort((a, b) =>
+    (a.difficulty - b.difficulty) || (Number(a.act) - Number(b.act)) || (a.id < b.id ? -1 : 1));
+}
+function tierOf(l) {
+  for (let i = 0; i < TIERS.length; i++) if (l.difficulty <= TIERS[i].max) return i;
+  return TIERS.length - 1;
+}
 function levelUnlocked(l) {
-  if (!actUnlocked(Number(l.act))) return false;
-  const inAct = state.levels.filter((x) => Number(x.act) === Number(l.act));
-  const idx = inAct.findIndex((x) => x.id === l.id);
+  const seq = ladder();
+  const idx = seq.findIndex((x) => x.id === l.id);
   if (idx <= 0) return true;
-  return !!state.career.levels[inAct[idx - 1].id];
+  return !!state.career.levels[seq[idx - 1].id];
 }
 function renderMap() {
   const box = $('campMap');
   if (!box) return;
   box.innerHTML = '';
-  for (const act of state.acts) {
-    const inAct = state.levels.filter((l) => Number(l.act) === Number(act.no));
+  const seq = ladder();
+  for (let t = 0; t < TIERS.length; t++) {
+    const inAct = seq.filter((l) => tierOf(l) === t);
     if (!inAct.length) continue;
     const ch = el('div', 'camp-chapter');
     const head = el('div', 'camp-head');
-    head.appendChild(el('span', 'no', 'ACT ' + pad2(Number(act.no))));
-    head.appendChild(el('span', 'nm', act.title));
+    head.appendChild(el('span', 'no', 'TIER ' + (t + 1)));
+    head.appendChild(el('span', 'nm', TIERS[t].name));
     const done = inAct.filter((l) => state.career.levels[l.id]).length;
     head.appendChild(el('span', 'pg', done + ' / ' + inAct.length));
     ch.appendChild(head);
@@ -1466,12 +1480,13 @@ function renderMap() {
     inAct.forEach((l, i) => {
       const entry = state.career.levels[l.id];
       const unlocked = levelUnlocked(l);
+      const prevDone = i === 0 || !!state.career.levels[inAct[i - 1].id];
       const node = el('button', 'camp-node' + (entry ? ' done' : '') + (unlocked ? '' : ' lock') +
         (i === inAct.length - 1 ? ' boss' : '') +
-        (!entry && unlocked && !state.career.levels[inAct[Math.max(0, i - 1)].id] ? ' now' : ''));
+        (!entry && unlocked && prevDone ? ' now' : ''));
       node.appendChild(el('div', 'n', l.id.replace(/^[A-Z]+/, '')));
       node.appendChild(el('div', 'st', entry ? '★'.repeat(starsOf(entry)) + '☆'.repeat(3 - starsOf(entry)) : (unlocked ? '待挑战' : '锁定')));
-      node.appendChild(el('div', 'lb', l.title.slice(0, 8)));
+      node.appendChild(el('div', 'lb', (l.stack || 'k8s') + ' · ' + l.title.slice(0, 6)));
       node.title = l.title;
       node.addEventListener('click', () => {
         if (!unlocked) { toast('先通过上一关解锁本关。'); return; }
@@ -1490,7 +1505,7 @@ function openLevel(levelId) {
   state.failShown = false;
   state.noStar = false;
   const act = state.acts.find((a) => Number(a.no) === Number(l.act));
-  $('ovKicker').textContent = '第 ' + l.id + ' 关 · ' + (act ? act.title : '');
+  $('ovKicker').textContent = '第 ' + l.id + ' 关 · ' + TIERS[tierOf(l)].name + (act ? ' · ' + act.title : '');
   $('ovTitle').textContent = l.title;
   $('ovGoal').textContent = impactExcerpt(l) + '。目标：让服务恢复，判定看集群状态不看命令。';
   $('ovRules').textContent = '限制：SLA ' + (l.sla_minutes || 30) + ' 分钟（超时=挑战失败）· ' + l.steps + ' 步排查 · 可自由敲命令';
@@ -1514,10 +1529,9 @@ function showWin(score, s) {
   renderMap();
 }
 function nextLevelId(cur) {
-  const inAct = state.levels.filter((x) => Number(x.act) === Number((state.levels.find((y) => y.id === cur) || {}).act));
-  const idx = inAct.findIndex((x) => x.id === cur);
-  for (let i = idx + 1; i < inAct.length; i++) if (levelUnlocked(inAct[i])) return inAct[i].id;
-  for (const l of state.levels) if (levelUnlocked(l) && !state.career.levels[l.id]) return l.id;
+  const seq = ladder();
+  const idx = seq.findIndex((x) => x.id === cur);
+  for (let i = idx + 1; i < seq.length; i++) if (levelUnlocked(seq[i])) return seq[i].id;
   return null;
 }
 

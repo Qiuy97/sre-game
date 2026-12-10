@@ -1,7 +1,7 @@
 id: C02
 title: 采购判据：实例族、计费方式、磁盘性能、带宽计费四个决策一次做对
 act: 11
-difficulty: 2
+difficulty: 4
 stack: cloud
 concept: 云资源采购是四个独立决策：实例族决定性能形态，计费方式决定成本曲线，磁盘 PL 决定 IO 上限，带宽计费决定流量成本的形状
 concepts:

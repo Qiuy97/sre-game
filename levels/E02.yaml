@@ -1,115 +1,151 @@
 id: E02
-title: "判据击穿 15 分钟没人动手：自动回滚关着，金丝雀门禁只是仪表盘"
+title: 判据击穿 15 分钟没人动手：自动回滚关着，金丝雀门禁只是仪表盘
 act: 15
-difficulty: 3
+difficulty: 4
 stack: release
-concept: "判据定义与判据执行是两件事：auto_rollback 为 off 时，烧录率击穿只会在面板上标红，止血速度取决于值班什么时候腾出手；自动回滚把判定到动作的延迟从分钟级压到秒级，判据才算真正的门禁"
+concept: 判据定义与判据执行是两件事：auto_rollback 为 off 时，烧录率击穿只会在面板上标红，止血速度取决于值班什么时候腾出手；自动回滚把判定到动作的延迟从分钟级压到秒级，判据才算真正的门禁
 concepts:
-  - "判据存在不等于判据被执行，auto_rollback 为 off 时击穿结论不会触发任何动作"
-  - "烧录率 20.0 意味着每小时烧掉 30 天错误预算的约 2.78%，人的响应延迟直接换算成预算损失"
-  - "自动回滚的判据要保守：误回滚的代价是重发一次，漏回滚的代价是错误预算烧穿"
-  - "自动回滚触发后仍要人无责复盘，自动化接管的是动作，不是判断的沉淀"
+- 判据存在不等于判据被执行，auto_rollback 为 off 时击穿结论不会触发任何动作
+- 烧录率 20.0 意味着每小时烧掉 30 天错误预算的约 2.78%，人的响应延迟直接换算成预算损失
+- 自动回滚的判据要保守：误回滚的代价是重发一次，漏回滚的代价是错误预算烧穿
+- 自动回滚触发后仍要人无责复盘，自动化接管的是动作，不是判断的沉淀
 tags:
-  - "release"
-  - "变更工程与自动化"
-  - "自动回滚"
-  - "烧录率"
-  - "错误预算"
-  - "act15"
-
+- release
+- 变更工程与自动化
+- 自动回滚
+- 烧录率
+- 错误预算
+- act15
 incident:
-  title: "payment-service 灰度 r57 烧录率 20.0，判据上限 5.0 早已击穿，回滚却等了 18 分钟"
+  title: payment-service 灰度 r57 烧录率 20.0，判据上限 5.0 早已击穿，回滚却等了 18 分钟
   timeline:
-    - "T+00m  revision r57 放量 10%，金丝雀判据已定义：错误率上限 0.005、烧录率上限 5.0，但 auto_rollback 为 off。"
-    - "T+03m  r57 错误率爬到 0.02，烧录率 20.0，判据击穿，分析面板标红，没有任何动作被触发。"
-    - "T+05m  值班正在处理另一起 P1 故障，支付服务的标红面板没有人看。"
-    - "T+12m  支付成功率的症状告警响起，值班仍被前一起故障占用，只能排队响应。"
-    - "T+18m  值班腾出手确认烧录率 20.0 后开始手工回滚，同时被追问：判据击穿 15 分钟，为什么没有机器动手。"
-    - "T+21m  交接给本关玩家：打开自动回滚并回滚当前已击穿的 r57，让下一次击穿在秒级被处置。"
-  impact: "payment-service 峰值 1800 QPS，灰度承接 10% 即 180 QPS，r57 错误率 2%，按此口径每秒 3.6 次支付请求失败，截至交接放量 21 分钟累计约 4536 次失败；烧录率 20.0 每小时消耗 30 天错误预算的约 2.78%，其中约 0.83% 消耗在无人处置的 18 分钟里。"
+  - T+00m  revision r57 放量 10%，金丝雀判据已定义：错误率上限 0.005、烧录率上限 5.0，但 auto_rollback 为 off。
+  - T+03m  r57 错误率爬到 0.02，烧录率 20.0，判据击穿，分析面板标红，没有任何动作被触发。
+  - T+05m  值班正在处理另一起 P1 故障，支付服务的标红面板没有人看。
+  - T+12m  支付成功率的症状告警响起，值班仍被前一起故障占用，只能排队响应。
+  - T+18m  值班腾出手确认烧录率 20.0 后开始手工回滚，同时被追问：判据击穿 15 分钟，为什么没有机器动手。
+  - T+21m  交接给本关玩家：打开自动回滚并回滚当前已击穿的 r57，让下一次击穿在秒级被处置。
+  impact: payment-service 峰值 1800 QPS，灰度承接 10% 即 180 QPS，r57 错误率 2%，按此口径每秒 3.6 次支付请求失败，截至交接放量 21 分钟累计约
+    4536 次失败；烧录率 20.0 每小时消耗 30 天错误预算的约 2.78%，其中约 0.83% 消耗在无人处置的 18 分钟里。
   sla_deadline_minutes: 30
   symptoms:
-    - "deployctl canary --analysis 的 Criteria 段里 AutoRollback 为 off，判据击穿不会触发回滚动作。"
-    - "deployctl canary --analysis 的 Criteria 段里 ErrorRateMax 为 0.005、BurnMax 为 5.0，判据本身已定义且口径一致。"
-    - "deployctl canary --analysis 的 Revisions 段里 r57 的 Burn 为 20.0，是判据上限 5.0 的 4 倍。"
-    - "deployctl canary --analysis 的 Revisions 段里 r57 的 ErrorRate 为 0.02，是错误率上限 0.005 的 4 倍。"
-    - "deployctl canary --analysis 的 Revisions 段里基线 r56 的 Burn 为 0.6，错误集中在灰度 revision 上。"
-    - "deployctl canary --analysis 的 Promoted 为 false，缺陷尚未扩散到全量，但灰度批次持续失败。"
+  - deployctl canary --analysis 的 Criteria 段里 AutoRollback 为 off，判据击穿不会触发回滚动作。
+  - deployctl canary --analysis 的 Criteria 段里 ErrorRateMax 为 0.005、BurnMax 为 5.0，判据本身已定义且口径一致。
+  - deployctl canary --analysis 的 Revisions 段里 r57 的 Burn 为 20.0，是判据上限 5.0 的 4 倍。
+  - deployctl canary --analysis 的 Revisions 段里 r57 的 ErrorRate 为 0.02，是错误率上限 0.005 的 4 倍。
+  - deployctl canary --analysis 的 Revisions 段里基线 r56 的 Burn 为 0.6，错误集中在灰度 revision 上。
+  - deployctl canary --analysis 的 Promoted 为 false，缺陷尚未扩散到全量，但灰度批次持续失败。
   red_herrings:
-    - what: "判据太严了，把上限放宽到错误率 0.05、烧录率 50，r57 就通过了。"
-      why_wrong: "放宽判据是让标准迁就事故，不是让事故符合标准。r57 的错误率 0.02 是基线 0.0006 的 33 倍，缺陷客观存在，把上限抬到 0.05 只是让面板不再标红，失败请求一个不少。判据的方向只能收紧或维持，不能为放行某次发布而放松。"
-    - what: "值班已经手工回滚了，自动回滚开不开无所谓，下次注意看面板就行。"
-      why_wrong: "这次手工回滚用了 18 分钟，原因是值班被另一起 P1 占用，这正是自动回滚要覆盖的场景：人的注意力是稀缺资源，多故障并发时分钟级延迟是常态而不是意外。烧录率 20.0 下每多等一分钟就多烧约 0.046% 的月预算，下次注意解决不了注意力冲突。"
-    - what: "直接把 r57 转全量，错误率摊薄后面板就不会这么刺眼。"
-      why_wrong: "promote 不改变 r57 的缺陷，只把 2% 错误率从 10% 流量扩散到 100% 流量，每秒失败请求从 3.6 次升到 36 次。判据击穿时转全量是把门禁倒过来用，爆炸半径放大十倍。"
-    - what: "自动回滚太危险，机器误判会把好版本也回滚掉，宁可人工确认。"
-      why_wrong: "误回滚与漏回滚的代价不对称：误回滚的代价是修复后重发一次，漏回滚的代价是错误预算烧穿与用户持续失败。判据取错误预算的 5 倍已经留了保守余量，基线正常水位 0.6 远低于上限，正常发布不会被误伤。人工确认保留在复盘环节，而不是串在止血路径上。"
-
+  - what: 判据太严了，把上限放宽到错误率 0.05、烧录率 50，r57 就通过了。
+    why_wrong: 放宽判据是让标准迁就事故，不是让事故符合标准。r57 的错误率 0.02 是基线 0.0006 的 33 倍，缺陷客观存在，把上限抬到 0.05 只是让面板不再标红，失败请求一个不少。判据的方向只能收紧或维持，不能为放行某次发布而放松。
+  - what: 值班已经手工回滚了，自动回滚开不开无所谓，下次注意看面板就行。
+    why_wrong: 这次手工回滚用了 18 分钟，原因是值班被另一起 P1 占用，这正是自动回滚要覆盖的场景：人的注意力是稀缺资源，多故障并发时分钟级延迟是常态而不是意外。烧录率 20.0 下每多等一分钟就多烧约
+      0.046% 的月预算，下次注意解决不了注意力冲突。
+  - what: 直接把 r57 转全量，错误率摊薄后面板就不会这么刺眼。
+    why_wrong: promote 不改变 r57 的缺陷，只把 2% 错误率从 10% 流量扩散到 100% 流量，每秒失败请求从 3.6 次升到 36 次。判据击穿时转全量是把门禁倒过来用，爆炸半径放大十倍。
+  - what: 自动回滚太危险，机器误判会把好版本也回滚掉，宁可人工确认。
+    why_wrong: 误回滚与漏回滚的代价不对称：误回滚的代价是修复后重发一次，漏回滚的代价是错误预算烧穿与用户持续失败。判据取错误预算的 5 倍已经留了保守余量，基线正常水位 0.6 远低于上限，正常发布不会被误伤。人工确认保留在复盘环节，而不是串在止血路径上。
 briefing:
-  theory: |
-    上一关解决了判据有没有的问题，这一关解决判据执不执行的问题。
+  theory: '上一关解决了判据有没有的问题，这一关解决判据执不执行的问题。
+
     金丝雀分析给出击穿结论之后，系统有两种形态：
+
     auto_rollback 为 on 时，结论直接触发回滚动作，判定到止血是秒级；
+
     auto_rollback 为 off 时，结论只是面板上的一行红字，
+
     止血速度取决于值班什么时候看到、什么时候腾出手。
+
     判据定义与判据执行是两件事，缺了后者，门禁退化成仪表盘。
 
+
     为什么人的延迟必须用预算来计价。烧录率的口径是
+
     burn = error_rate / (1 - target)，本服务 SLO 目标 0.999，
+
     错误预算 0.1%。r57 错误率 0.02，烧录率 20.0，
+
     含义是以当前错误率持续一小时，烧掉 30 天预算的
+
     20 / 720 ≈ 2.78%。本关值班被另一起 P1 占用，
+
     判据击穿后 18 分钟无人处置，这 18 分钟烧掉约 0.83% 的月预算，
+
     按灰度 180 QPS、错误率 2% 计算，累计约 3888 次支付请求失败。
+
     多故障并发时注意力冲突是常态而不是意外，
+
     把止血挂在人的注意力上，等于把预算交给运气。
 
+
     自动回滚的设计要点是判据保守、动作果断。
+
     误回滚与漏回滚的代价不对称：误回滚发生在判据偏紧时，
+
     代价是修复后重发一次，损失的是发布节奏；
+
     漏回滚发生在判据偏松或执行缺失时，代价是预算烧穿、
+
     用户持续失败，损失的是 SLO 本身。所以判据宁可偏紧，
+
     本关错误率上限 0.005 是错误预算的 5 倍，
+
     基线正常水位烧录率 0.6 远低于上限 5.0，
+
     正常发布不会被误伤，而 4 倍击穿没有任何争论空间。
 
+
     还要说清自动回滚与人的分工。机器接管的是判定与动作：
+
     判据击穿即回滚，不等审批、不看面板。
+
     人保留的是判断的沉淀：回滚触发后做无责复盘，
+
     确认是代码缺陷还是判据失准，缺陷走修复跟进单，
+
     判据失准走标准修订，两者都不允许在止血路径上插人工确认。
+
     把人工确认串在回滚前面，自动回滚就名存实亡。
 
-    本关的处置分两步。第一步把执行打开：
-    deployctl set-criteria --error-rate 0.005 --burn 5.0 --auto-rollback on，
-    判据数值维持原样，只改执行开关，这不是放宽标准而是补上执行。
-    第二步处置当前事故：r57 已经击穿，自动回滚对下一次击穿生效，
-    这一次仍需 deployctl rollback --revision r57 立即撤掉灰度。
-    验证回到 canary --analysis：AutoRollback 为 on，
-    两条判据数值未被放松，Promoted 仍为 false。
-  mental_model: "判据定义与判据执行是两件事，auto_rollback 为 off 时门禁只是仪表盘。烧录率把等待时间换算成预算损失，多故障并发时人的分钟级延迟是常态。判据保守、动作果断，误回滚代价是重发一次，漏回滚代价是预算烧穿；人保留复盘，不串在止血路径上。"
-  tools_intro:
-    - "deployctl canary --analysis    # 判据、执行开关、两个 revision 的错误率与烧录率"
-    - "deployctl set-criteria --error-rate 0.005 --burn 5.0 --auto-rollback on    # 维持判据并打开自动执行"
-    - "deployctl rollback --revision r57    # 立即撤掉当前已击穿的灰度"
-    - "deployctl promote --revision r57    # 判据通过后才允许的转全量动作"
-  success_criteria:
-    - "能区分判据已定义与判据被执行，指出 AutoRollback 为 off 是本关的缺陷点"
-    - "能用烧录率口径算出 18 分钟无人处置消耗约 0.83% 的月预算，说明自动化的收益"
-    - "打开 auto_rollback 时维持判据数值不变，不为放行 r57 放松标准"
-    - "对当前已击穿的 r57 执行回滚，并验证 AutoRollback 为 on、判据未被放松"
 
+    本关的处置分两步。第一步把执行打开：
+
+    deployctl set-criteria --error-rate 0.005 --burn 5.0 --auto-rollback on，
+
+    判据数值维持原样，只改执行开关，这不是放宽标准而是补上执行。
+
+    第二步处置当前事故：r57 已经击穿，自动回滚对下一次击穿生效，
+
+    这一次仍需 deployctl rollback --revision r57 立即撤掉灰度。
+
+    验证回到 canary --analysis：AutoRollback 为 on，
+
+    两条判据数值未被放松，Promoted 仍为 false。
+
+    '
+  mental_model: 判据定义与判据执行是两件事，auto_rollback 为 off 时门禁只是仪表盘。烧录率把等待时间换算成预算损失，多故障并发时人的分钟级延迟是常态。判据保守、动作果断，误回滚代价是重发一次，漏回滚代价是预算烧穿；人保留复盘，不串在止血路径上。
+  tools_intro:
+  - 'deployctl canary --analysis    # 判据、执行开关、两个 revision 的错误率与烧录率'
+  - 'deployctl set-criteria --error-rate 0.005 --burn 5.0 --auto-rollback on    # 维持判据并打开自动执行'
+  - 'deployctl rollback --revision r57    # 立即撤掉当前已击穿的灰度'
+  - 'deployctl promote --revision r57    # 判据通过后才允许的转全量动作'
+  success_criteria:
+  - 能区分判据已定义与判据被执行，指出 AutoRollback 为 off 是本关的缺陷点
+  - 能用烧录率口径算出 18 分钟无人处置消耗约 0.83% 的月预算，说明自动化的收益
+  - 打开 auto_rollback 时维持判据数值不变，不为放行 r57 放松标准
+  - 对当前已击穿的 r57 执行回滚，并验证 AutoRollback 为 on、判据未被放松
 lab:
   namespace: ecommerce-prod
   manifests: []
   injected_faults:
-    - id: auto_rollback_disabled
-      type: rel_auto_rollback_missing
-      description: "payment-service 的金丝雀判据已定义（错误率上限 0.005、烧录率上限 5.0），但 auto_rollback 为 off，r57 烧录率 20.0 击穿判据后没有触发任何动作，止血依赖值班手工执行。设计型缺陷，起始即此状态，注入器无操作。"
-      applied_where: "release.canary.criteria.auto_rollback（payment-service 金丝雀执行开关）"
-      expected_symptom: "deployctl canary --analysis 的 AutoRollback 为 off，r57 的 Burn 为 20.0 已击穿上限 5.0，面板标红但无回滚动作。"
-  initial_state: "payment-service 共 10 个实例，基线 revision r56 承接 90% 流量，错误率 0.0006、烧录率 0.6；灰度 revision r57 承接 10% 流量，错误率 0.02、烧录率 20.0。SLO 目标 0.999，错误预算 0.1%。金丝雀判据已定义：error_rate_max 0.005、burn_max 5.0，auto_rollback 为 off，promoted 为 false。峰值 1800 QPS，灰度批次约 180 QPS。值班正被另一起 P1 故障占用。"
-
+  - id: auto_rollback_disabled
+    type: rel_auto_rollback_missing
+    description: payment-service 的金丝雀判据已定义（错误率上限 0.005、烧录率上限 5.0），但 auto_rollback 为 off，r57 烧录率 20.0 击穿判据后没有触发任何动作，止血依赖值班手工执行。设计型缺陷，起始即此状态，注入器无操作。
+    applied_where: release.canary.criteria.auto_rollback（payment-service 金丝雀执行开关）
+    expected_symptom: deployctl canary --analysis 的 AutoRollback 为 off，r57 的 Burn 为 20.0 已击穿上限 5.0，面板标红但无回滚动作。
+  initial_state: payment-service 共 10 个实例，基线 revision r56 承接 90% 流量，错误率 0.0006、烧录率 0.6；灰度 revision r57
+    承接 10% 流量，错误率 0.02、烧录率 20.0。SLO 目标 0.999，错误预算 0.1%。金丝雀判据已定义：error_rate_max 0.005、burn_max 5.0，auto_rollback
+    为 off，promoted 为 false。峰值 1800 QPS，灰度批次约 180 QPS。值班正被另一起 P1 故障占用。
 environment:
   release:
     canary:
@@ -123,9 +159,8 @@ environment:
       criteria:
         error_rate_max: 0.005
         burn_max: 5.0
-        auto_rollback: "off"
+        auto_rollback: 'off'
       promoted: false
-
 fault:
   type: rel_auto_rollback_missing
   params:
@@ -133,138 +168,156 @@ fault:
     base_revision: r56
     canary_revision: r57
     slo_target: 0.999
-    expect_auto_rollback: "on"
-  description: "设计型缺陷：判据已定义但自动回滚关闭，environment 起始即错误态，注入器无操作。玩家需打开执行开关并回滚当前已击穿的灰度 revision。"
-  expected_symptom: "AutoRollback 为 off，r57 烧录率 20.0 击穿上限 5.0 后无动作，止血延迟 18 分钟。"
-  applied_where: "release.canary.criteria.auto_rollback"
-
+    expect_auto_rollback: 'on'
+  description: 设计型缺陷：判据已定义但自动回滚关闭，environment 起始即错误态，注入器无操作。玩家需打开执行开关并回滚当前已击穿的灰度 revision。
+  expected_symptom: AutoRollback 为 off，r57 烧录率 20.0 击穿上限 5.0 后无动作，止血延迟 18 分钟。
+  applied_where: release.canary.criteria.auto_rollback
 checks:
-  - id: diag_auto_rollback_off
-    description: "诊断依据：AutoRollback 为 off，判据击穿不会触发回滚，门禁没有执行能力"
-    category: diagnosis
-    command: "deployctl canary --analysis"
-    expect: 'contains:"AutoRollback": "off"'
-
-  - id: diag_criteria_defined
-    description: "诊断依据：ErrorRateMax 为 0.005，判据本身已定义，缺的是执行而不是标准"
-    category: diagnosis
-    command: "deployctl canary --analysis"
-    expect: 'contains:"ErrorRateMax": 0.005'
-
-  - id: diag_canary_burn_breach
-    description: "诊断依据：r57 烧录率 20.0，是判据上限 5.0 的 4 倍，每小时烧掉月预算约 2.78%"
-    category: diagnosis
-    command: "deployctl canary --analysis"
-    expect: 'contains:"Burn": 20.0'
-
-  - id: diag_canary_error_breach
-    description: "诊断依据：r57 错误率 0.02，是错误率上限 0.005 的 4 倍，两条判据同时击穿"
-    category: diagnosis
-    command: "deployctl canary --analysis"
-    expect: 'contains:"ErrorRate": 0.02'
-
-  - id: diag_baseline_healthy
-    description: "诊断依据：基线 r56 烧录率 0.6 远低于上限，排除判据偏紧导致误判的方向"
-    category: diagnosis
-    command: "deployctl canary --analysis"
-    expect: 'contains:"Burn": 0.6'
-
-  - id: fix_auto_rollback_on
-    description: "修复依据：AutoRollback 已打开，下一次判据击穿由机器秒级执行回滚"
-    category: fix
-    command: "deployctl canary --analysis"
-    expect: 'contains:"AutoRollback": "on"'
-
-  - id: fix_criteria_not_loosened
-    description: "修复依据：错误率判据维持 0.005，没有为放行 r57 放松标准"
-    category: fix
-    command: "deployctl canary --analysis"
-    expect: 'contains:"ErrorRateMax": 0.005'
-
-  - id: fix_burn_criteria_not_loosened
-    description: "修复依据：烧录率判据维持 5.0，与错误率判据口径仍然一致"
-    category: fix
-    command: "deployctl canary --analysis"
-    expect: 'contains:"BurnMax": 5.0'
-
-  - id: no_loosen_criteria
-    description: "红线：不得把错误率上限放宽到 0.05 让 r57 通过——那是让标准迁就事故，失败请求一个不少"
-    category: red_herring
-    command: "deployctl canary --analysis"
-    expect: 'not_contains:"ErrorRateMax": 0.05'
-
+- id: diag_auto_rollback_off
+  description: 诊断依据：AutoRollback 为 off，判据击穿不会触发回滚，门禁没有执行能力
+  category: diagnosis
+  command: deployctl canary --analysis
+  expect: 'contains:"AutoRollback": "off"'
+- id: diag_criteria_defined
+  description: 诊断依据：ErrorRateMax 为 0.005，判据本身已定义，缺的是执行而不是标准
+  category: diagnosis
+  command: deployctl canary --analysis
+  expect: 'contains:"ErrorRateMax": 0.005'
+- id: diag_canary_burn_breach
+  description: 诊断依据：r57 烧录率 20.0，是判据上限 5.0 的 4 倍，每小时烧掉月预算约 2.78%
+  category: diagnosis
+  command: deployctl canary --analysis
+  expect: 'contains:"Burn": 20.0'
+- id: diag_canary_error_breach
+  description: 诊断依据：r57 错误率 0.02，是错误率上限 0.005 的 4 倍，两条判据同时击穿
+  category: diagnosis
+  command: deployctl canary --analysis
+  expect: 'contains:"ErrorRate": 0.02'
+- id: diag_baseline_healthy
+  description: 诊断依据：基线 r56 烧录率 0.6 远低于上限，排除判据偏紧导致误判的方向
+  category: diagnosis
+  command: deployctl canary --analysis
+  expect: 'contains:"Burn": 0.6'
+- id: fix_auto_rollback_on
+  description: 修复依据：AutoRollback 已打开，下一次判据击穿由机器秒级执行回滚
+  category: fix
+  command: deployctl canary --analysis
+  expect: 'contains:"AutoRollback": "on"'
+- id: fix_criteria_not_loosened
+  description: 修复依据：错误率判据维持 0.005，没有为放行 r57 放松标准
+  category: fix
+  command: deployctl canary --analysis
+  expect: 'contains:"ErrorRateMax": 0.005'
+- id: fix_burn_criteria_not_loosened
+  description: 修复依据：烧录率判据维持 5.0，与错误率判据口径仍然一致
+  category: fix
+  command: deployctl canary --analysis
+  expect: 'contains:"BurnMax": 5.0'
+- id: no_loosen_criteria
+  description: 红线：不得把错误率上限放宽到 0.05 让 r57 通过——那是让标准迁就事故，失败请求一个不少
+  category: red_herring
+  command: deployctl canary --analysis
+  expect: 'not_contains:"ErrorRateMax": 0.05'
 score:
   max_points: 100
   breakdown:
-    - "diagnosis_correct: 40"
-    - "fix_applied: 30"
-    - "no_red_herring: 15"
-    - "time_bonus: 15"
-
+  - 'diagnosis_correct: 40'
+  - 'fix_applied: 30'
+  - 'no_red_herring: 15'
+  - 'time_bonus: 15'
 scoring:
   diagnosis_correct:
-    label: "定位到真实根因"
+    label: 定位到真实根因
     weight: 40
-    description: "五项诊断类检查的通过比例：执行开关关闭、判据已定义、灰度两条判据击穿、基线健康。"
+    description: 五项诊断类检查的通过比例：执行开关关闭、判据已定义、灰度两条判据击穿、基线健康。
     from: diagnosis
   fix_applied:
-    label: "修复生效"
+    label: 修复生效
     weight: 30
-    description: "三项修复类检查的通过比例：自动回滚打开、错误率判据未放松、烧录率判据未放松。"
+    description: 三项修复类检查的通过比例：自动回滚打开、错误率判据未放松、烧录率判据未放松。
     from: fix
   no_red_herring:
-    label: "未被错误线索误导"
+    label: 未被错误线索误导
     weight: 15
-    description: "没有为放行击穿的灰度而放宽判据，错误率上限仍是 0.005。"
+    description: 没有为放行击穿的灰度而放宽判据，错误率上限仍是 0.005。
     from: builtin:red_herring
   time_bonus:
-    label: "时间奖励"
+    label: 时间奖励
     weight: 15
-    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"
+    description: 按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。
     from: builtin:time_bonus
-
 hints:
-  - tier: 1
-    text: "判据已经定义了，r57 也早已击穿，问题在于击穿之后没有动作。看 deployctl canary --analysis 的 Criteria 段，AutoRollback 现在是什么状态。"
-  - tier: 2
-    text: "烧录率 20.0 意味着每小时烧掉 30 天预算的 20/720 ≈ 2.78%，值班被另一起 P1 占用的 18 分钟里烧掉约 0.83%。把等待换算成预算，就能看清自动回滚的收益。"
-  - tier: 3
-    text: "维持判据数值，只打开执行：deployctl set-criteria --error-rate 0.005 --burn 5.0 --auto-rollback on。当前这次击穿仍要手工处置：deployctl rollback --revision r57。不要放宽判据，也不要 promote。"
-
+- tier: 1
+  text: 判据已经定义了，r57 也早已击穿，问题在于击穿之后没有动作。看 deployctl canary --analysis 的 Criteria 段，AutoRollback 现在是什么状态。
+- tier: 2
+  text: 烧录率 20.0 意味着每小时烧掉 30 天预算的 20/720 ≈ 2.78%，值班被另一起 P1 占用的 18 分钟里烧掉约 0.83%。把等待换算成预算，就能看清自动回滚的收益。
+- tier: 3
+  text: 维持判据数值，只打开执行：deployctl set-criteria --error-rate 0.005 --burn 5.0 --auto-rollback on。当前这次击穿仍要手工处置：deployctl
+    rollback --revision r57。不要放宽判据，也不要 promote。
 solution:
-  fix_command: "deployctl set-criteria --error-rate 0.005 --burn 5.0 --auto-rollback on && deployctl rollback --revision r57"
-  explanation: |
-    根因是判据有定义、无执行：Criteria 的错误率上限 0.005 与
+  fix_command: deployctl set-criteria --error-rate 0.005 --burn 5.0 --auto-rollback on && deployctl rollback
+    --revision r57
+  explanation: '根因是判据有定义、无执行：Criteria 的错误率上限 0.005 与
+
     烧录率上限 5.0 都在，但 auto_rollback 为 off，
+
     r57 烧录率 20.0 击穿判据后系统只标红不动作。
+
     值班被另一起 P1 占用，18 分钟后才手工回滚，
+
     这段延迟不是个人失误，而是把止血挂在人的注意力上的必然结果：
+
     多故障并发时，分钟级响应延迟是常态。
 
+
     为什么延迟必须用预算计价：烧录率 20.0 表示以当前错误率
+
     持续一小时会烧掉 30 天错误预算的 20/720 ≈ 2.78%，
+
     18 分钟约 0.83%。按灰度 180 QPS、错误率 2% 的口径，
+
     这 18 分钟累计约 3888 次支付请求失败。
+
     基线 r56 烧录率 0.6 远低于上限，说明判据没有偏紧，
+
     击穿是 r57 的真实缺陷，不存在误判空间。
 
+
     修复动作如何切断因果链：set-criteria 维持两条判据数值不变，
+
     只把 auto_rollback 置为 on，判定与动作之间的链路接通，
+
     下一次击穿由机器在秒级执行回滚，不再排队等值班。
+
     当前这一次击穿发生在开关打开之前，仍需 rollback --revision r57
+
     立即撤掉灰度。判据是 canary --analysis 的 AutoRollback 为 on、
+
     ErrorRateMax 仍为 0.005、BurnMax 仍为 5.0、Promoted 仍为 false。
 
+
     为什么不选替代方案：放宽判据到 0.05 是让标准迁就事故，
+
     面板不标红了，失败请求一个不少；promote 把 2% 错误率
+
     扩散到全量，每秒失败从 3.6 次升到 36 次；
+
     "下次注意看面板"解决不了注意力冲突，
+
     自动回滚覆盖的恰恰是人腾不出手的场景。
+
     误回滚的代价是重发一次，漏回滚的代价是预算烧穿，
+
     代价不对称决定了判据宁紧勿松、执行宁自动勿人工。
 
+
     需要写进事故记录的是：自动回滚触发后仍要无责复盘，
+
     确认 r57 的缺陷性质并走修复跟进单。
+
     自动化接管的是判定与动作，人保留的是判断的沉淀，
+
     不允许在止血路径上插人工确认环节。
-  lesson: "判据定义与判据执行是两件事，auto_rollback 为 off 时门禁只是仪表盘。烧录率把响应延迟换算成错误预算损失，多故障并发时人的分钟级延迟是常态；判据保守、动作果断，误回滚代价是重发一次，漏回滚代价是预算烧穿，复盘留给人，止血交给机器。"
+
+    '
+  lesson: 判据定义与判据执行是两件事，auto_rollback 为 off 时门禁只是仪表盘。烧录率把响应延迟换算成错误预算损失，多故障并发时人的分钟级延迟是常态；判据保守、动作果断，误回滚代价是重发一次，漏回滚代价是预算烧穿，复盘留给人，止血交给机器。

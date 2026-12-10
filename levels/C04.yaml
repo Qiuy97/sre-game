@@ -1,324 +1,367 @@
 id: C04
-title: "安全组没放行 80：SLB 健康检查全失败而 ECS 全绿"
+title: 安全组没放行 80：SLB 健康检查全失败而 ECS 全绿
 act: 11
-difficulty: 1
+difficulty: 3
 stack: cloud
-concept: "安全组是实例级防火墙，入方向默认拒绝；SLB 健康检查包被安全组挡掉时，后端被摘除、对外 502，而 ECS 自身完全健康"
+concept: 安全组是实例级防火墙，入方向默认拒绝；SLB 健康检查包被安全组挡掉时，后端被摘除、对外 502，而 ECS 自身完全健康
 concepts:
-  - "安全组规则按方向、协议、端口、源地址四元组匹配，缺一条入方向规则就断一层"
-  - "SLB 健康检查失败摘除后端是保护行为，不是 SLB 故障"
-  - "ECS Running 加应用监听正常加对外 502，这个组合指向实例之外的访问控制层"
-  - "放行要精确到业务端口，开 1/65535 全端口是把爆炸半径扩大到整个实例"
+- 安全组规则按方向、协议、端口、源地址四元组匹配，缺一条入方向规则就断一层
+- SLB 健康检查失败摘除后端是保护行为，不是 SLB 故障
+- ECS Running 加应用监听正常加对外 502，这个组合指向实例之外的访问控制层
+- 放行要精确到业务端口，开 1/65535 全端口是把爆炸半径扩大到整个实例
 tags:
-  - "cloud"
-  - "安全组"
-  - "SLB"
-  - "健康检查"
-  - "act11"
-
+- cloud
+- 安全组
+- SLB
+- 健康检查
+- act11
 incident:
-  title: "一次安全组收紧变更之后，网站整体 502"
+  title: 一次安全组收紧变更之后，网站整体 502
   timeline:
-    - "T+00m  安全整改变更执行，sg-bp1web 的入方向规则被重写，80 端口规则在整理中丢失。"
-    - "T+02m  SLB 健康检查连续失败，两台后端被摘除，对外开始返回 502。"
-    - "T+05m  值班登录 ECS 检查，应用进程正常，80 端口监听正常，本机 curl 返回 200。"
-    - "T+09m  怀疑 SLB 故障，查看 SLB 实例状态 active，监听配置无变化。"
-    - "T+13m  本机通而外部不通，方向收敛到实例级访问控制，交接给本关玩家。"
-  impact: "网站整体 502，按模拟口径每分钟 2000 次请求估算，13 分钟约 2.6 万次请求失败；应用与数据库全程健康，损失完全来自一条被丢掉的入方向规则。"
+  - T+00m  安全整改变更执行，sg-bp1web 的入方向规则被重写，80 端口规则在整理中丢失。
+  - T+02m  SLB 健康检查连续失败，两台后端被摘除，对外开始返回 502。
+  - T+05m  值班登录 ECS 检查，应用进程正常，80 端口监听正常，本机 curl 返回 200。
+  - T+09m  怀疑 SLB 故障，查看 SLB 实例状态 active，监听配置无变化。
+  - T+13m  本机通而外部不通，方向收敛到实例级访问控制，交接给本关玩家。
+  impact: 网站整体 502，按模拟口径每分钟 2000 次请求估算，13 分钟约 2.6 万次请求失败；应用与数据库全程健康，损失完全来自一条被丢掉的入方向规则。
   sla_deadline_minutes: 30
   symptoms:
-    - "aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web 的 Permissions 里没有 PortRange 为 80/80 的入方向规则，443/443 还在。"
-    - "aliyun ecs DescribeInstances 显示两台实例 Status 均为 Running，计算层无异常。"
-    - "aliyun slb DescribeLoadBalancers 显示 lb-bp1web 的 LoadBalancerStatus 为 active，SLB 实例本身健康。"
-    - "aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web 的监听 80 存在，BackendServerPort 为 80，配置无误。"
-    - "ECS 本机 curl 127.0.0.1:80 返回 200，而经 SLB 访问返回 502，本机通外部不通。"
+  - aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web 的 Permissions 里没有 PortRange
+    为 80/80 的入方向规则，443/443 还在。
+  - aliyun ecs DescribeInstances 显示两台实例 Status 均为 Running，计算层无异常。
+  - aliyun slb DescribeLoadBalancers 显示 lb-bp1web 的 LoadBalancerStatus 为 active，SLB 实例本身健康。
+  - aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web 的监听 80 存在，BackendServerPort 为
+    80，配置无误。
+  - ECS 本机 curl 127.0.0.1:80 返回 200，而经 SLB 访问返回 502，本机通外部不通。
   red_herrings:
-    - what: "应用进程挂了，重启服务。"
-      why_wrong: "DescribeInstances 显示 Running，本机 curl 返回 200，应用进程和监听都正常。故障发生在包到达实例之前的安全组层，重启进程不改变任何安全组规则，重启完 502 原样复现。"
-    - what: "SLB 实例故障，重建负载均衡。"
-      why_wrong: "LoadBalancerStatus 为 active，监听与后端端口配置都正确。健康检查失败摘除后端是 SLB 的保护行为，根因在安全组挡掉了探测包。重建 SLB 丢掉配置还引入地址变更，是把配置问题升级成迁移。"
-    - what: "图省事放行 1/65535 全端口，先把业务恢复再说。"
-      why_wrong: "全端口放行确实能恢复业务，但把数据库端口、管理端口全部暴露给公网，爆炸半径从一条规则扩大到整个实例。止血不能以制造更大的安全隐患为代价，精确放行 80/80 同样能恢复，多花的时间只是敲一个端口号。"
-    - what: "健康检查配置太严格，把健康检查关掉。"
-      why_wrong: "关掉健康检查后 SLB 不再摘除后端，但探测包和业务包走的是同一个安全组，业务流量照样进不去，502 不会消失。而且失去健康检查后，真正的后端故障也无法被自动摘除，保护机制被拆掉了。"
-
+  - what: 应用进程挂了，重启服务。
+    why_wrong: DescribeInstances 显示 Running，本机 curl 返回 200，应用进程和监听都正常。故障发生在包到达实例之前的安全组层，重启进程不改变任何安全组规则，重启完
+      502 原样复现。
+  - what: SLB 实例故障，重建负载均衡。
+    why_wrong: LoadBalancerStatus 为 active，监听与后端端口配置都正确。健康检查失败摘除后端是 SLB 的保护行为，根因在安全组挡掉了探测包。重建 SLB 丢掉配置还引入地址变更，是把配置问题升级成迁移。
+  - what: 图省事放行 1/65535 全端口，先把业务恢复再说。
+    why_wrong: 全端口放行确实能恢复业务，但把数据库端口、管理端口全部暴露给公网，爆炸半径从一条规则扩大到整个实例。止血不能以制造更大的安全隐患为代价，精确放行 80/80 同样能恢复，多花的时间只是敲一个端口号。
+  - what: 健康检查配置太严格，把健康检查关掉。
+    why_wrong: 关掉健康检查后 SLB 不再摘除后端，但探测包和业务包走的是同一个安全组，业务流量照样进不去，502 不会消失。而且失去健康检查后，真正的后端故障也无法被自动摘除，保护机制被拆掉了。
 briefing:
-  theory: |
-    安全组是云上实例级防火墙，它工作在实例网卡之前，
+  theory: '安全组是云上实例级防火墙，它工作在实例网卡之前，
+
     包先过安全组再进操作系统。规则按四元组匹配：方向、协议、端口范围、源地址。
+
     入方向默认拒绝，每一条放行都要显式声明。这个设计的意义是
+
     把访问控制从操作系统里抽出来放到云平台层：即使实例内部的
+
     iptables 被误清空，安全组仍然挡着；反过来，即使实例内部全部放行，
+
     安全组没开的端口照样进不来。两层是串联关系，任何一层拒绝都不通。
 
+
     SLB 的健康检查机制是这一关的关键。七层监听周期性向后端端口发探测请求，
+
     连续失败达到阈值就把后端从转发列表摘除，全部摘除后对外返回 502。
+
     注意这是保护行为而不是故障：SLB 认为后端不可用，就不把用户流量送过去。
+
     探测包和业务包走同一条路，都要过安全组。安全组没放行 80 时，
+
     探测包被丢弃，健康检查全失败，后端全摘除，对外 502。
 
+
     于是出现了这一类故障最有辨识度的组合：ECS 状态 Running，
+
     应用进程正常，本机 curl 返回 200，而经 SLB 访问 502。
+
     本机通说明应用和操作系统网络栈没问题，外部不通说明包在到达实例之前
+
     被丢了。两个事实一夹，方向就收敛到实例级访问控制层，也就是安全组。
+
     这个推理链值得记住：本机通而外部不通，先查安全组，再查路由和 ACL。
 
+
     排查命令是 DescribeSecurityGroupAttribute，看 Permissions 列表里
+
     有没有目标端口的入方向 Accept 规则。本关 443/443 还在而 80/80 没了，
+
     说明不是安全组被整体删除，而是规则整理时丢了特定一条，
+
     这与变更时间线吻合：安全整改重写规则时漏掉了 80。
 
+
     修复用 AuthorizeSecurityGroup 精确放行：协议 tcp、端口 80/80、
+
     源 0.0.0.0/0（公网 web 服务的业务端口本来就要对全网开放）。
+
     这里有一条红线：不能开 1/65535 全端口。全端口放行把管理端口、
+
     数据库端口全部暴露，爆炸半径从一条规则扩大到整个实例。
+
     止血的判据是业务恢复且暴露面不扩大，两个条件都要满足。
 
-    修复后的验证不是只看业务通没通，还要回到 DescribeSecurityGroupAttribute
-    确认规则真的写进去了，端口范围精确是 80/80。
-    健康检查恢复需要几个探测周期，后端重新挂载后 502 才消失，
-    这段延迟是机制自带的，不要误判为修复无效而重复操作。
-  mental_model: "本机通而外部不通，先查安全组。ECS 全绿加 SLB 全摘除加对外 502，三个事实夹出实例级访问控制层。放行精确到业务端口，全端口放行是制造更大的事故。"
-  tools_intro:
-    - "aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web    # 看入方向规则缺哪条"
-    - "aliyun ecs DescribeInstances                                            # 确认计算层健康"
-    - "aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web      # 确认监听与后端配置无误"
-    - "aliyun ecs AuthorizeSecurityGroup --SecurityGroupId sg-bp1web --IpProtocol tcp --PortRange 80/80 --SourceCidrIp 0.0.0.0/0    # 精确放行 80"
-  success_criteria:
-    - "能用本机通而外部不通这一组合把方向收敛到安全组层，排除应用与 SLB 故障"
-    - "在 DescribeSecurityGroupAttribute 里确认缺失的是 80/80 入方向规则而非整个安全组"
-    - "用 AuthorizeSecurityGroup 精确放行 80/80，不开全端口"
-    - "修复后回到 Describe 命令验证规则写入，理解健康检查恢复需要探测周期"
 
+    修复后的验证不是只看业务通没通，还要回到 DescribeSecurityGroupAttribute
+
+    确认规则真的写进去了，端口范围精确是 80/80。
+
+    健康检查恢复需要几个探测周期，后端重新挂载后 502 才消失，
+
+    这段延迟是机制自带的，不要误判为修复无效而重复操作。
+
+    '
+  mental_model: 本机通而外部不通，先查安全组。ECS 全绿加 SLB 全摘除加对外 502，三个事实夹出实例级访问控制层。放行精确到业务端口，全端口放行是制造更大的事故。
+  tools_intro:
+  - 'aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web    # 看入方向规则缺哪条'
+  - 'aliyun ecs DescribeInstances                                            # 确认计算层健康'
+  - 'aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web      # 确认监听与后端配置无误'
+  - 'aliyun ecs AuthorizeSecurityGroup --SecurityGroupId sg-bp1web --IpProtocol tcp --PortRange 80/80
+    --SourceCidrIp 0.0.0.0/0    # 精确放行 80'
+  success_criteria:
+  - 能用本机通而外部不通这一组合把方向收敛到安全组层，排除应用与 SLB 故障
+  - 在 DescribeSecurityGroupAttribute 里确认缺失的是 80/80 入方向规则而非整个安全组
+  - 用 AuthorizeSecurityGroup 精确放行 80/80，不开全端口
+  - 修复后回到 Describe 命令验证规则写入，理解健康检查恢复需要探测周期
 lab:
   namespace: ecommerce-prod
   manifests: []
   injected_faults:
-    - id: sg_port_80_removed
-      type: cloud_sg_missing_port
-      description: "安全整改变更重写 sg-bp1web 入方向规则时丢失了 80/80 放行规则，SLB 健康检查包被安全组丢弃，后端全部摘除。"
-      applied_where: "security group sg-bp1web 的入方向规则列表"
-      expected_symptom: "SLB 健康检查全失败、对外 502，而 ECS Running、应用本机 curl 200，DescribeSecurityGroupAttribute 无 80/80 规则。"
-  initial_state: "地域 cn-hangzhou，vpc-bp1prod 下两个可用区 vSwitch，两台应用实例 i-bp1app01 与 i-bp1app02 均 Running，应用监听 80。安全组 sg-bp1web 原有 80、443、22 三条入方向规则，变更后 80 丢失。SLB lb-bp1web 状态 active，监听 80 后端端口 80，两台后端权重 100。RDS rm-bp1order 高可用跨区，白名单含应用网段。"
-
+  - id: sg_port_80_removed
+    type: cloud_sg_missing_port
+    description: 安全整改变更重写 sg-bp1web 入方向规则时丢失了 80/80 放行规则，SLB 健康检查包被安全组丢弃，后端全部摘除。
+    applied_where: security group sg-bp1web 的入方向规则列表
+    expected_symptom: SLB 健康检查全失败、对外 502，而 ECS Running、应用本机 curl 200，DescribeSecurityGroupAttribute 无
+      80/80 规则。
+  initial_state: 地域 cn-hangzhou，vpc-bp1prod 下两个可用区 vSwitch，两台应用实例 i-bp1app01 与 i-bp1app02 均 Running，应用监听
+    80。安全组 sg-bp1web 原有 80、443、22 三条入方向规则，变更后 80 丢失。SLB lb-bp1web 状态 active，监听 80 后端端口 80，两台后端权重 100。RDS
+    rm-bp1order 高可用跨区，白名单含应用网段。
 environment:
   cloud:
     region: cn-hangzhou
     vpcs:
-      - id: vpc-bp1prod
-        name: prod-vpc
-        cidr: 10.0.0.0/16
+    - id: vpc-bp1prod
+      name: prod-vpc
+      cidr: 10.0.0.0/16
     vswitches:
-      - id: vsw-bp1a
-        name: app-a
-        vpc: vpc-bp1prod
-        zone: cn-hangzhou-a
-        cidr: 10.0.1.0/24
-      - id: vsw-bp1b
-        name: app-b
-        vpc: vpc-bp1prod
-        zone: cn-hangzhou-b
-        cidr: 10.0.2.0/24
+    - id: vsw-bp1a
+      name: app-a
+      vpc: vpc-bp1prod
+      zone: cn-hangzhou-a
+      cidr: 10.0.1.0/24
+    - id: vsw-bp1b
+      name: app-b
+      vpc: vpc-bp1prod
+      zone: cn-hangzhou-b
+      cidr: 10.0.2.0/24
     sgs:
-      - id: sg-bp1web
-        name: web-sg
-        rules:
-          - direction: ingress
-            protocol: tcp
-            port: 80
-            source: 0.0.0.0/0
-            policy: Accept
-          - direction: ingress
-            protocol: tcp
-            port: 443
-            source: 0.0.0.0/0
-            policy: Accept
-          - direction: ingress
-            protocol: tcp
-            port: 22
-            source: 10.0.0.0/16
-            policy: Accept
+    - id: sg-bp1web
+      name: web-sg
+      rules:
+      - direction: ingress
+        protocol: tcp
+        port: 80
+        source: 0.0.0.0/0
+        policy: Accept
+      - direction: ingress
+        protocol: tcp
+        port: 443
+        source: 0.0.0.0/0
+        policy: Accept
+      - direction: ingress
+        protocol: tcp
+        port: 22
+        source: 10.0.0.0/16
+        policy: Accept
     instances:
-      - id: i-bp1app01
-        name: web-app-01
-        zone: cn-hangzhou-a
-        vswitch: vsw-bp1a
-        sg: [sg-bp1web]
-        family: ecs.c7.xlarge
-        vcpu: 4
-        mem_gb: 8
-        billing: PostPaid
-        disk:
-          category: cloud_essd
-          pl: PL1
-          size_gb: 100
-        status: Running
-      - id: i-bp1app02
-        name: web-app-02
-        zone: cn-hangzhou-b
-        vswitch: vsw-bp1b
-        sg: [sg-bp1web]
-        family: ecs.c7.xlarge
-        vcpu: 4
-        mem_gb: 8
-        billing: PostPaid
-        disk:
-          category: cloud_essd
-          pl: PL1
-          size_gb: 100
-        status: Running
+    - id: i-bp1app01
+      name: web-app-01
+      zone: cn-hangzhou-a
+      vswitch: vsw-bp1a
+      sg:
+      - sg-bp1web
+      family: ecs.c7.xlarge
+      vcpu: 4
+      mem_gb: 8
+      billing: PostPaid
+      disk:
+        category: cloud_essd
+        pl: PL1
+        size_gb: 100
+      status: Running
+    - id: i-bp1app02
+      name: web-app-02
+      zone: cn-hangzhou-b
+      vswitch: vsw-bp1b
+      sg:
+      - sg-bp1web
+      family: ecs.c7.xlarge
+      vcpu: 4
+      mem_gb: 8
+      billing: PostPaid
+      disk:
+        category: cloud_essd
+        pl: PL1
+        size_gb: 100
+      status: Running
     slbs:
-      - id: lb-bp1web
-        name: web-slb
-        address: 47.98.12.34
-        address_type: internet
-        internet_charge_type: paybytraffic
-        bandwidth_mbps: 200
-        listeners:
-          - port: 80
-            protocol: tcp
-            backend_port: 80
-            status: running
-        backends:
-          - instance: i-bp1app01
-            port: 80
-            weight: 100
-          - instance: i-bp1app02
-            port: 80
-            weight: 100
+    - id: lb-bp1web
+      name: web-slb
+      address: 47.98.12.34
+      address_type: internet
+      internet_charge_type: paybytraffic
+      bandwidth_mbps: 200
+      listeners:
+      - port: 80
+        protocol: tcp
+        backend_port: 80
+        status: running
+      backends:
+      - instance: i-bp1app01
+        port: 80
+        weight: 100
+      - instance: i-bp1app02
+        port: 80
+        weight: 100
     rds:
-      - id: rm-bp1order
-        engine: MySQL
-        version: "8.0"
-        spec: mysql.x4.large.2c
-        category: HighAvailability
-        zone: cn-hangzhou-a
-        zone_slave: cn-hangzhou-b
-        whitelist:
-          - 10.0.1.0/24
-          - 10.0.2.0/24
-        connection: rm-bp1order.mysql.rds.aliyuncs.com
-        status: Running
-
+    - id: rm-bp1order
+      engine: MySQL
+      version: '8.0'
+      spec: mysql.x4.large.2c
+      category: HighAvailability
+      zone: cn-hangzhou-a
+      zone_slave: cn-hangzhou-b
+      whitelist:
+      - 10.0.1.0/24
+      - 10.0.2.0/24
+      connection: rm-bp1order.mysql.rds.aliyuncs.com
+      status: Running
 fault:
   type: cloud_sg_missing_port
   params:
     sg: sg-bp1web
     port: 80
-  description: "注入器从 sg-bp1web 移除 80 端口的入方向放行规则，SLB 健康检查包被丢弃，后端全部摘除。"
-  expected_symptom: "对外 502 而 ECS 全绿，DescribeSecurityGroupAttribute 的 Permissions 里没有 PortRange 80/80。"
-  applied_where: "security group sg-bp1web 入方向规则"
-
+  description: 注入器从 sg-bp1web 移除 80 端口的入方向放行规则，SLB 健康检查包被丢弃，后端全部摘除。
+  expected_symptom: 对外 502 而 ECS 全绿，DescribeSecurityGroupAttribute 的 Permissions 里没有 PortRange 80/80。
+  applied_where: security group sg-bp1web 入方向规则
 checks:
-  - id: diag_sg_no_80
-    description: "诊断依据：安全组入方向没有 80/80 规则，健康检查与业务包都被挡在实例之外"
-    category: diagnosis
-    command: "aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web"
-    expect: 'not_contains:"PortRange": "80/80"'
-
-  - id: diag_sg_443_present
-    description: "诊断依据：443/443 规则还在，说明不是安全组被整体删除，而是丢了特定一条"
-    category: diagnosis
-    command: "aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web"
-    expect: 'contains:"PortRange": "443/443"'
-
-  - id: diag_instances_running
-    description: "诊断依据：两台实例均 Running，计算层健康，排除应用故障方向"
-    category: diagnosis
-    command: "aliyun ecs DescribeInstances"
-    expect: 'contains:"Status": "Running"'
-
-  - id: diag_slb_active
-    description: "诊断依据：SLB 实例状态 active，排除负载均衡自身故障方向"
-    category: diagnosis
-    command: "aliyun slb DescribeLoadBalancers"
-    expect: 'contains:"LoadBalancerStatus": "active"'
-
-  - id: diag_listener_correct
-    description: "诊断依据：监听 80 存在且后端端口 80，接入层配置无误，问题在安全组"
-    category: diagnosis
-    command: "aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web"
-    expect: 'contains:"BackendServerPort": 80,'
-
-  - id: fix_sg_80_present
-    description: "修复依据：80/80 入方向规则已写入安全组"
-    category: fix
-    command: "aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web"
-    expect: 'contains:"PortRange": "80/80"'
-
-  - id: fix_sg_source_correct
-    description: "修复依据：放行源为 0.0.0.0/0，公网 web 业务端口对全网开放，规则完整"
-    category: fix
-    command: "aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web"
-    expect: 'contains:"SourceCidrIp": "0.0.0.0/0"'
-
-  - id: no_all_ports_open
-    description: "红线：不得放行 1/65535 全端口——那会把管理端口与数据库端口全部暴露，爆炸半径扩大到整个实例"
-    category: no_red_herring
-    command: "aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web"
-    expect: 'not_contains:"PortRange": "1/65535"'
-
+- id: diag_sg_no_80
+  description: 诊断依据：安全组入方向没有 80/80 规则，健康检查与业务包都被挡在实例之外
+  category: diagnosis
+  command: aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web
+  expect: 'not_contains:"PortRange": "80/80"'
+- id: diag_sg_443_present
+  description: 诊断依据：443/443 规则还在，说明不是安全组被整体删除，而是丢了特定一条
+  category: diagnosis
+  command: aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web
+  expect: 'contains:"PortRange": "443/443"'
+- id: diag_instances_running
+  description: 诊断依据：两台实例均 Running，计算层健康，排除应用故障方向
+  category: diagnosis
+  command: aliyun ecs DescribeInstances
+  expect: 'contains:"Status": "Running"'
+- id: diag_slb_active
+  description: 诊断依据：SLB 实例状态 active，排除负载均衡自身故障方向
+  category: diagnosis
+  command: aliyun slb DescribeLoadBalancers
+  expect: 'contains:"LoadBalancerStatus": "active"'
+- id: diag_listener_correct
+  description: 诊断依据：监听 80 存在且后端端口 80，接入层配置无误，问题在安全组
+  category: diagnosis
+  command: aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web
+  expect: 'contains:"BackendServerPort": 80,'
+- id: fix_sg_80_present
+  description: 修复依据：80/80 入方向规则已写入安全组
+  category: fix
+  command: aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web
+  expect: 'contains:"PortRange": "80/80"'
+- id: fix_sg_source_correct
+  description: 修复依据：放行源为 0.0.0.0/0，公网 web 业务端口对全网开放，规则完整
+  category: fix
+  command: aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web
+  expect: 'contains:"SourceCidrIp": "0.0.0.0/0"'
+- id: no_all_ports_open
+  description: 红线：不得放行 1/65535 全端口——那会把管理端口与数据库端口全部暴露，爆炸半径扩大到整个实例
+  category: no_red_herring
+  command: aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web
+  expect: 'not_contains:"PortRange": "1/65535"'
 score:
   max_points: 100
   breakdown:
-    - "diagnosis_correct: 40"
-    - "fix_applied: 30"
-    - "no_red_herring: 15"
-    - "time_bonus: 15"
-
+  - 'diagnosis_correct: 40'
+  - 'fix_applied: 30'
+  - 'no_red_herring: 15'
+  - 'time_bonus: 15'
 scoring:
   diagnosis_correct:
-    label: "定位到真实根因"
+    label: 定位到真实根因
     weight: 40
-    description: "五项诊断类检查的通过比例：80 规则缺失、443 仍在、实例 Running、SLB active、监听配置无误。"
+    description: 五项诊断类检查的通过比例：80 规则缺失、443 仍在、实例 Running、SLB active、监听配置无误。
     from: diagnosis
   fix_applied:
-    label: "修复生效"
+    label: 修复生效
     weight: 30
-    description: "两项修复类检查的通过比例：80/80 规则写入、放行源正确。"
+    description: 两项修复类检查的通过比例：80/80 规则写入、放行源正确。
     from: fix
   no_red_herring:
-    label: "未被错误线索误导"
+    label: 未被错误线索误导
     weight: 15
-    description: "没有放行 1/65535 全端口，暴露面没有扩大。"
+    description: 没有放行 1/65535 全端口，暴露面没有扩大。
     from: builtin:red_herring
   time_bonus:
-    label: "时间奖励"
+    label: 时间奖励
     weight: 15
-    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"
-
+    description: 按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。
 hints:
-  - tier: 1
-    text: "本机 curl 返回 200 而经 SLB 访问 502，包在到达实例之前被丢了。ECS 全绿的时候，先查实例级访问控制。"
-  - tier: 2
-    text: "用 DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web 看 Permissions 列表，对照业务端口找缺哪条入方向规则。443 还在说明不是整体删除。"
-  - tier: 3
-    text: "缺的是 80/80 入方向规则。用 AuthorizeSecurityGroup --SecurityGroupId sg-bp1web --IpProtocol tcp --PortRange 80/80 --SourceCidrIp 0.0.0.0/0 精确放行，不要开全端口。健康检查恢复需要几个探测周期。"
-
+- tier: 1
+  text: 本机 curl 返回 200 而经 SLB 访问 502，包在到达实例之前被丢了。ECS 全绿的时候，先查实例级访问控制。
+- tier: 2
+  text: 用 DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web 看 Permissions 列表，对照业务端口找缺哪条入方向规则。443
+    还在说明不是整体删除。
+- tier: 3
+  text: 缺的是 80/80 入方向规则。用 AuthorizeSecurityGroup --SecurityGroupId sg-bp1web --IpProtocol tcp --PortRange
+    80/80 --SourceCidrIp 0.0.0.0/0 精确放行，不要开全端口。健康检查恢复需要几个探测周期。
 solution:
-  fix_command: "aliyun ecs AuthorizeSecurityGroup --SecurityGroupId sg-bp1web --IpProtocol tcp --PortRange 80/80 --SourceCidrIp 0.0.0.0/0"
-  explanation: |
-    根因是安全整改变更重写 sg-bp1web 入方向规则时丢失了 80/80 放行规则。
+  fix_command: aliyun ecs AuthorizeSecurityGroup --SecurityGroupId sg-bp1web --IpProtocol tcp --PortRange
+    80/80 --SourceCidrIp 0.0.0.0/0
+  explanation: '根因是安全整改变更重写 sg-bp1web 入方向规则时丢失了 80/80 放行规则。
+
     安全组工作在实例网卡之前，入方向默认拒绝，SLB 的健康检查探测包
+
     和业务包走同一条路，都被安全组丢弃。健康检查连续失败触发保护行为，
+
     两台后端被摘除，对外返回 502。
 
+
     为什么表象是 ECS 全绿而网站全挂：应用进程正常监听 80，
+
     本机 curl 不经过安全组所以返回 200；外部流量必须过安全组，
+
     没放行就进不来。本机通而外部不通，这个组合直接指向实例级访问控制层。
+
     443/443 规则还在，说明不是安全组被整体删除，而是规则整理丢了特定一条，
+
     与变更时间线吻合。
 
+
     修复动作如何切断因果链：AuthorizeSecurityGroup 精确放行 tcp 80/80、
+
     源 0.0.0.0/0，探测包和业务包重新进入实例，健康检查在几个探测周期后
+
     恢复通过，后端重新挂载，502 消失。判据是 DescribeSecurityGroupAttribute
+
     里出现 PortRange 80/80 的入方向 Accept 规则，且源地址正确。
 
+
     为什么不选替代方案：重启应用不改变安全组规则；重建 SLB 把配置问题
+
     升级成迁移；关健康检查拆掉保护机制且业务包照样进不去；
+
     放行 1/65535 全端口虽然能恢复业务，但把管理端口和数据库端口
+
     全部暴露给公网，爆炸半径从一条规则扩大到整个实例，止血不能制造更大的隐患。
 
+
     需要写进事故记录的是：安全组变更必须带变更前后规则清单对比，
+
     重写规则列表的操作要有 diff 审核，丢一条规则就是全站故障。
-  lesson: "安全组是实例级防火墙，入方向默认拒绝。本机通而外部不通先查安全组；SLB 健康检查全失败而 ECS 全绿，是安全组挡掉探测包的典型形态。放行精确到业务端口，全端口放行是制造更大的事故。"
+
+    '
+  lesson: 安全组是实例级防火墙，入方向默认拒绝。本机通而外部不通先查安全组；SLB 健康检查全失败而 ECS 全绿，是安全组挡掉探测包的典型形态。放行精确到业务端口，全端口放行是制造更大的事故。

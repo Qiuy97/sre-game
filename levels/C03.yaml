@@ -1,7 +1,7 @@
 id: C03
 title: 部署顺序：网络先行、计算随后、接入对齐、数据放行、边缘回源
 act: 11
-difficulty: 3
+difficulty: 4
 stack: cloud
 concept: 云上部署是一条依赖链：安全组决定包能不能进，后端端口决定流量落到哪，白名单决定应用连不连得上库，回源地址决定边缘找不找得到源站
 concepts:

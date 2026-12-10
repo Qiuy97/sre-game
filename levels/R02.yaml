@@ -1,155 +1,194 @@
 id: R02
-title: "通道持续失败却没有降级：熔断与 fallback 的取舍"
+title: 通道持续失败却没有降级：熔断与 fallback 的取舍
 act: 14
-difficulty: 2
+difficulty: 4
 stack: res
-concept: "超时预算正确不代表能扛住持续失败；熔断器在错误率越过阈值时切断对故障下游的调用，fallback 把流量导向降级路径，两者都要付出业务代价"
+concept: 超时预算正确不代表能扛住持续失败；熔断器在错误率越过阈值时切断对故障下游的调用，fallback 把流量导向降级路径，两者都要付出业务代价
 concepts:
-  - "熔断器三态：closed 正常放行、open 快速失败、half-open 放探测请求试探恢复"
-  - "阈值是噪声地板与线程耗尽点之间的权衡：太低误熔断丢好流量，太高线程先堆满"
-  - "fallback 不是免费开关：备用通道费率更高、成功率更低，降级是业务决策"
-  - "边缘层熔断只保护边缘，中间层调用故障下游时同样需要自己的熔断与降级"
+- 熔断器三态：closed 正常放行、open 快速失败、half-open 放探测请求试探恢复
+- 阈值是噪声地板与线程耗尽点之间的权衡：太低误熔断丢好流量，太高线程先堆满
+- fallback 不是免费开关：备用通道费率更高、成功率更低，降级是业务决策
+- 边缘层熔断只保护边缘，中间层调用故障下游时同样需要自己的熔断与降级
 tags:
-  - "res"
-  - "韧性"
-  - "熔断"
-  - "降级"
-  - "fallback"
-  - "act14"
-
+- res
+- 韧性
+- 熔断
+- 降级
+- fallback
+- act14
 incident:
-  title: "支付通道错误率 60%，payment 没有熔断也没有降级，线程堆满"
+  title: 支付通道错误率 60%，payment 没有熔断也没有降级，线程堆满
   timeline:
-    - "T+00m  第三方支付通道发布故障公告，错误率从 1% 升到 60%，响应仍在 1000ms 契约内。"
-    - "T+02m  payment 对 gateway 的调用 60% 失败，retry_max=1 让每次失败再试一次，线程占用翻倍。"
-    - "T+05m  payment 没有熔断器，失败调用持续占用线程，线程池使用率从 30% 涨到 95%。"
-    - "T+08m  checkout 熔断器越过 50% 阈值跳闸，降级到 order_pending，订单能下但支付被推迟。"
-    - "T+12m  值班发现 checkout 已降级而 payment 仍在硬扛，支付成功率跌到 35%，即时支付转化几乎归零。"
-    - "T+16m  升级，需要在 SLA 剩余时间内给 payment 补上熔断与降级路径。"
-  impact: "支付成功率从 99% 跌到 35%，即时支付转化几乎归零；按模拟口径每分钟 1200 次支付请求估算，16 分钟约 1.92 万次请求，其中约 1.25 万次失败或被推迟。checkout 边缘熔断保住了下单，但 payment 缺降级路径，用户无法即时完成支付，损失集中在支付转化而非订单量。"
+  - T+00m  第三方支付通道发布故障公告，错误率从 1% 升到 60%，响应仍在 1000ms 契约内。
+  - T+02m  payment 对 gateway 的调用 60% 失败，retry_max=1 让每次失败再试一次，线程占用翻倍。
+  - T+05m  payment 没有熔断器，失败调用持续占用线程，线程池使用率从 30% 涨到 95%。
+  - T+08m  checkout 熔断器越过 50% 阈值跳闸，降级到 order_pending，订单能下但支付被推迟。
+  - T+12m  值班发现 checkout 已降级而 payment 仍在硬扛，支付成功率跌到 35%，即时支付转化几乎归零。
+  - T+16m  升级，需要在 SLA 剩余时间内给 payment 补上熔断与降级路径。
+  impact: 支付成功率从 99% 跌到 35%，即时支付转化几乎归零；按模拟口径每分钟 1200 次支付请求估算，16 分钟约 1.92 万次请求，其中约 1.25 万次失败或被推迟。checkout
+    边缘熔断保住了下单，但 payment 缺降级路径，用户无法即时完成支付，损失集中在支付转化而非订单量。
   sla_deadline_minutes: 30
   symptoms:
-    - "res show --service payment 显示 CircuitBreaker 为 off、Fallback 为空，对故障下游没有任何保护。"
-    - "res show --service gateway 显示 Fallback 为空，通道失败时没有备用路径。"
-    - "res show --service checkout 显示 CircuitBreaker 为 on、Fallback 为 order_pending，边缘层已降级。"
-    - "res show --service payment 显示 TimeoutMs 为 900、RetryMax 为 1，超时预算正确，问题不在预算。"
-    - "通道侧错误率 60% 且持续，不是瞬时抖动，重试无法穿透持续性故障。"
+  - res show --service payment 显示 CircuitBreaker 为 off、Fallback 为空，对故障下游没有任何保护。
+  - res show --service gateway 显示 Fallback 为空，通道失败时没有备用路径。
+  - res show --service checkout 显示 CircuitBreaker 为 on、Fallback 为 order_pending，边缘层已降级。
+  - res show --service payment 显示 TimeoutMs 为 900、RetryMax 为 1，超时预算正确，问题不在预算。
+  - 通道侧错误率 60% 且持续，不是瞬时抖动，重试无法穿透持续性故障。
   red_herrings:
-    - what: "把 payment 超时加到 3000ms，给通道更多恢复时间。"
-      why_wrong: "通道返回的是错误响应而不是慢响应，60% 的请求在 1000ms 内就明确失败。加超时不会让失败变成功，只是让线程多占 2100ms，加速线程池耗尽。R01 已经确立超时预算，这一关的缺口是熔断与降级，不是超时。"
-    - what: "把 retry_max 提到 5，多重试几次穿透故障。"
-      why_wrong: "60% 错误率是持续性的，重试 5 次成功的概率仍然只有 1-0.6^6≈95%，但代价是每次支付最多发 6 次通道调用，把故障通道压得更死，而且扣款重试有重复扣款风险。重试适用于瞬时抖动，不适用于持续故障；持续故障要靠熔断切断调用、靠降级保留业务。"
-    - what: "把熔断阈值设到 10%，越早跳闸越安全。"
-      why_wrong: "正常噪声地板就有 1-3% 的瞬时错误，阈值 10% 会让一次网络抖动就触发熔断，把本来能成功的 97% 流量全部导向降级路径，白白损失即时支付转化。阈值必须设在噪声地板之上、线程耗尽点之下，50% 是这条链的合理中位。"
-    - what: "降级就是拒绝所有支付，先保住系统不挂。"
-      why_wrong: "拒绝所有支付把部分失败升级成业务全停，订单能下但钱收不到，比通道故障本身损失更大。fallback 的目的是保留核心业务能力：备用通道费率高一倍、成功率低 5 个百分点，但用户仍能即时支付。降级是带代价的业务取舍，不是关停。"
-
+  - what: 把 payment 超时加到 3000ms，给通道更多恢复时间。
+    why_wrong: 通道返回的是错误响应而不是慢响应，60% 的请求在 1000ms 内就明确失败。加超时不会让失败变成功，只是让线程多占 2100ms，加速线程池耗尽。R01 已经确立超时预算，这一关的缺口是熔断与降级，不是超时。
+  - what: 把 retry_max 提到 5，多重试几次穿透故障。
+    why_wrong: 60% 错误率是持续性的，重试 5 次成功的概率仍然只有 1-0.6^6≈95%，但代价是每次支付最多发 6 次通道调用，把故障通道压得更死，而且扣款重试有重复扣款风险。重试适用于瞬时抖动，不适用于持续故障；持续故障要靠熔断切断调用、靠降级保留业务。
+  - what: 把熔断阈值设到 10%，越早跳闸越安全。
+    why_wrong: 正常噪声地板就有 1-3% 的瞬时错误，阈值 10% 会让一次网络抖动就触发熔断，把本来能成功的 97% 流量全部导向降级路径，白白损失即时支付转化。阈值必须设在噪声地板之上、线程耗尽点之下，50%
+      是这条链的合理中位。
+  - what: 降级就是拒绝所有支付，先保住系统不挂。
+    why_wrong: 拒绝所有支付把部分失败升级成业务全停，订单能下但钱收不到，比通道故障本身损失更大。fallback 的目的是保留核心业务能力：备用通道费率高一倍、成功率低 5 个百分点，但用户仍能即时支付。降级是带代价的业务取舍，不是关停。
 briefing:
-  theory: |
-    超时预算解决的是慢，熔断与降级解决的是持续失败。R01 把重试与超时
+  theory: '超时预算解决的是慢，熔断与降级解决的是持续失败。R01 把重试与超时
+
     收进预算之后，链不再被放大，但当通道错误率持续停在 60%，
+
     每一次调用仍然要等满 900ms 再失败，线程照样被占住。
+
     预算正确不等于能扛住故障，这是这一关要补的缺口。
 
+
     熔断器是一个三态开关。closed 态正常放行调用，同时统计滚动窗口内的
+
     错误率；错误率越过阈值就跳到 open 态，后续调用不再发往下游，
+
     而是立即失败或走降级路径，线程不再被占用。open 态持续一段冷却时间后
+
     进入 half-open 态，放少量探测请求试探下游是否恢复：探测成功回到 closed，
+
     探测失败退回 open。这个设计的意义是把持续失败的成本从占满线程
+
     变成快速失败，让上游有能力把流量导向别处。
 
+
     阈值是这一关的核心权衡。设得太低，比如 10%，正常噪声地板的
+
     1-3% 瞬时错误叠加一次网络抖动就会触发熔断，把本来能成功的流量
+
     全部推向降级，白白损失转化。设得太高，比如 90%，错误率涨到 90%
+
     之前线程早已堆满，熔断器还没跳闸系统已经雪崩。阈值必须落在
+
     噪声地板之上、线程耗尽点之下。这条链的正常错误率 1%、
+
     线程池在错误率约 70% 时耗尽，50% 是合理中位：既不被抖动误触发，
+
     又在线程堆满之前切断调用。
 
+
     fallback 是熔断打开后流量的去向，它不是免费开关。payment 的
+
     降级路径是 backup_channel 备用通道：费率从 0.35% 涨到 0.7%，
+
     成功率从 97% 降到 92%。用户仍能即时支付，但每笔成本翻倍、
+
     每百笔多 5 笔失败。这是业务决策，需要产品与财务确认，
+
     不是纯技术开关。另一种降级 order_pending 把支付推迟到异步通知，
+
     保住下单但牺牲即时转化，checkout 边缘层用的就是这条。
+
     两条降级路径代价不同，选哪条取决于业务能接受哪种损失。
 
+
     为什么边缘层熔断不够：checkout 的熔断器在错误率越过 50% 时跳闸，
+
     降级到 order_pending，保住了下单。但 payment 自己没有熔断也没有降级，
+
     它的线程仍在硬扛故障通道，支付成功率跌到 35%。
+
     边缘保护只让边缘不挂，中间层调用故障下游时同样需要自己的熔断与降级，
+
     否则故障被挡在边缘之外、却在中间层内部耗尽资源。
+
     每一层调用不可靠依赖时都要有自己的保护，保护不能只放在最外面。
 
-    修复动作是给 payment 打开熔断器、阈值 50、降级到 backup_channel。
-    通道错误率 60% 越过阈值，熔断打开，payment 不再把线程耗在故障通道上，
-    流量走备用通道，即时支付恢复，代价是费率与成功率略降。
-    判据是 res show --service payment 里 CircuitBreaker 为 on、
-    Fallback 非空，而不是支付成功率暂时回升——成功率回升可能是通道自己恢复，
-    只有熔断与降级就位才是结构性的保护。
-  mental_model: "超时治慢，熔断治持续失败。阈值落在噪声地板之上、线程耗尽点之下；fallback 是带业务代价的降级路径，不是免费开关。边缘熔断只保护边缘，每层调用不可靠依赖都要有自己的熔断与降级。"
-  tools_intro:
-    - "res show --service payment     # 看中间层有没有熔断与降级"
-    - "res show --service checkout    # 对比边缘层已有的保护"
-    - "res show --service gateway     # 看通道层有没有备用路径"
-    - "res set --service payment --circuit-breaker on --threshold 50 --fallback backup_channel    # 补上熔断与降级"
-  success_criteria:
-    - "能解释熔断器 closed/open/half-open 三态如何把持续失败的成本从占线程变成快速失败"
-    - "能说明阈值是噪声地板与线程耗尽点之间的权衡，过低误熔断、过高先雪崩"
-    - "能评估 fallback 的业务代价（备用通道费率与成功率），把降级当业务决策而非免费开关"
-    - "能解释为什么 checkout 边缘熔断不足以保护 payment，每层需要自己的保护"
 
+    修复动作是给 payment 打开熔断器、阈值 50、降级到 backup_channel。
+
+    通道错误率 60% 越过阈值，熔断打开，payment 不再把线程耗在故障通道上，
+
+    流量走备用通道，即时支付恢复，代价是费率与成功率略降。
+
+    判据是 res show --service payment 里 CircuitBreaker 为 on、
+
+    Fallback 非空，而不是支付成功率暂时回升——成功率回升可能是通道自己恢复，
+
+    只有熔断与降级就位才是结构性的保护。
+
+    '
+  mental_model: 超时治慢，熔断治持续失败。阈值落在噪声地板之上、线程耗尽点之下；fallback 是带业务代价的降级路径，不是免费开关。边缘熔断只保护边缘，每层调用不可靠依赖都要有自己的熔断与降级。
+  tools_intro:
+  - 'res show --service payment     # 看中间层有没有熔断与降级'
+  - 'res show --service checkout    # 对比边缘层已有的保护'
+  - 'res show --service gateway     # 看通道层有没有备用路径'
+  - 'res set --service payment --circuit-breaker on --threshold 50 --fallback backup_channel    # 补上熔断与降级'
+  success_criteria:
+  - 能解释熔断器 closed/open/half-open 三态如何把持续失败的成本从占线程变成快速失败
+  - 能说明阈值是噪声地板与线程耗尽点之间的权衡，过低误熔断、过高先雪崩
+  - 能评估 fallback 的业务代价（备用通道费率与成功率），把降级当业务决策而非免费开关
+  - 能解释为什么 checkout 边缘熔断不足以保护 payment，每层需要自己的保护
 lab:
   namespace: ecommerce-prod
   manifests: []
   injected_faults:
-    - id: payment_no_breaker_no_fallback
-      type: res_no_fallback
-      description: "payment 调用故障通道却没有熔断器也没有降级路径，通道错误率持续 60% 时线程被失败调用占满，支付成功率跌到 35%；checkout 边缘熔断只保住下单，payment 内部无保护。"
-      applied_where: "environment.res.services.payment 的 circuit_breaker 与 fallback 配置"
-      expected_symptom: "res show --service payment 显示 CircuitBreaker off、Fallback 空；支付成功率 35% 而 checkout 已降级到 order_pending。"
-  initial_state: "checkout/payment/gateway 三层调用链，超时与重试预算已按 R01 收紧（checkout 2000ms/重试1，payment 900ms/重试1，gateway 800ms/重试0）。通道错误率持续 60%。checkout 熔断 on、阈值 50、降级 order_pending；payment 熔断 off、无降级；gateway 熔断 off、无降级。payment 线程池使用率 95%，支付成功率 35%。"
-
+  - id: payment_no_breaker_no_fallback
+    type: res_no_fallback
+    description: payment 调用故障通道却没有熔断器也没有降级路径，通道错误率持续 60% 时线程被失败调用占满，支付成功率跌到 35%；checkout 边缘熔断只保住下单，payment
+      内部无保护。
+    applied_where: environment.res.services.payment 的 circuit_breaker 与 fallback 配置
+    expected_symptom: res show --service payment 显示 CircuitBreaker off、Fallback 空；支付成功率 35% 而 checkout
+      已降级到 order_pending。
+  initial_state: checkout/payment/gateway 三层调用链，超时与重试预算已按 R01 收紧（checkout 2000ms/重试1，payment 900ms/重试1，gateway
+    800ms/重试0）。通道错误率持续 60%。checkout 熔断 on、阈值 50、降级 order_pending；payment 熔断 off、无降级；gateway 熔断 off、无降级。payment
+    线程池使用率 95%，支付成功率 35%。
 environment:
   res:
     services:
       checkout:
-        circuit_breaker: "on"
+        circuit_breaker: 'on'
         threshold: 50
         timeout_ms: 2000
         retry_max: 1
-        fallback: "order_pending"
+        fallback: order_pending
         rate_limit: 0
-        bulkhead: "off"
+        bulkhead: 'off'
       payment:
-        circuit_breaker: "off"
+        circuit_breaker: 'off'
         threshold: 50
         timeout_ms: 900
         retry_max: 1
-        fallback: ""
+        fallback: ''
         rate_limit: 0
-        bulkhead: "off"
+        bulkhead: 'off'
       gateway:
-        circuit_breaker: "off"
+        circuit_breaker: 'off'
         threshold: 50
         timeout_ms: 800
         retry_max: 0
-        fallback: ""
+        fallback: ''
         rate_limit: 0
-        bulkhead: "off"
+        bulkhead: 'off'
     deps:
-      - [checkout, payment]
-      - [payment, gateway]
+    - - checkout
+      - payment
+    - - payment
+      - gateway
     dr:
       rpo_min: 60
       rto_min: 30
       backup_age_min: 15
-      drill_last: "2026-12-01"
+      drill_last: '2026-12-01'
       restored: true
       downtime_min: 22
       restore_downtime: 75
       drill_downtime: 22
-
 fault:
   type: res_no_fallback
   target_service: payment
@@ -157,122 +196,140 @@ fault:
     service: payment
     downstream: gateway
     error_rate_pct: 60
-  description: "payment 对故障通道没有熔断也没有降级，持续 60% 错误率下线程被占满；超时预算正确但缺结构性保护。"
-  expected_symptom: "res show --service payment 显示 CircuitBreaker off、Fallback 空；支付成功率 35%，checkout 已降级而 payment 硬扛。"
-  applied_where: "environment.res.services.payment 的 circuit_breaker 与 fallback"
-
+  description: payment 对故障通道没有熔断也没有降级，持续 60% 错误率下线程被占满；超时预算正确但缺结构性保护。
+  expected_symptom: res show --service payment 显示 CircuitBreaker off、Fallback 空；支付成功率 35%，checkout 已降级而
+    payment 硬扛。
+  applied_where: environment.res.services.payment 的 circuit_breaker 与 fallback
 checks:
-  - id: diag_payment_breaker_off
-    description: "诊断依据：payment 熔断器关闭，对持续失败的通道没有任何切断机制"
-    category: diagnosis
-    command: "res show --service payment"
-    expect: 'contains:"CircuitBreaker": "off"'
-
-  - id: diag_payment_no_fallback
-    description: "诊断依据：payment 降级路径为空，熔断即使打开也没有流量去向"
-    category: diagnosis
-    command: "res show --service payment"
-    expect: 'contains:"Fallback": ""'
-
-  - id: diag_gateway_no_fallback
-    description: "诊断依据：gateway 通道层也没有备用路径，失败只能硬扛"
-    category: diagnosis
-    command: "res show --service gateway"
-    expect: 'contains:"Fallback": ""'
-
-  - id: diag_checkout_breaker_on
-    description: "诊断依据：checkout 边缘熔断已打开并降级，对比出 payment 中间层缺保护"
-    category: diagnosis
-    command: "res show --service checkout"
-    expect: 'contains:"CircuitBreaker": "on"'
-
-  - id: diag_payment_timeout_ok
-    description: "诊断依据：payment 超时 900ms 预算正确，问题不在超时而在缺熔断与降级"
-    category: diagnosis
-    command: "res show --service payment"
-    expect: 'contains:"TimeoutMs": 900'
-
-  - id: fix_payment_fallback
-    description: "修复依据：payment 降级路径指向备用通道，熔断打开后流量有去向"
-    category: fix
-    command: "res show --service payment"
-    expect: 'contains:"Fallback": "backup_channel"'
-
-  - id: fix_payment_breaker_on
-    description: "修复依据：payment 熔断器打开，错误率越过阈值时切断对故障通道的调用"
-    category: fix
-    command: "res show --service payment"
-    expect: 'contains:"CircuitBreaker": "on"'
-
+- id: diag_payment_breaker_off
+  description: 诊断依据：payment 熔断器关闭，对持续失败的通道没有任何切断机制
+  category: diagnosis
+  command: res show --service payment
+  expect: 'contains:"CircuitBreaker": "off"'
+- id: diag_payment_no_fallback
+  description: 诊断依据：payment 降级路径为空，熔断即使打开也没有流量去向
+  category: diagnosis
+  command: res show --service payment
+  expect: 'contains:"Fallback": ""'
+- id: diag_gateway_no_fallback
+  description: 诊断依据：gateway 通道层也没有备用路径，失败只能硬扛
+  category: diagnosis
+  command: res show --service gateway
+  expect: 'contains:"Fallback": ""'
+- id: diag_checkout_breaker_on
+  description: 诊断依据：checkout 边缘熔断已打开并降级，对比出 payment 中间层缺保护
+  category: diagnosis
+  command: res show --service checkout
+  expect: 'contains:"CircuitBreaker": "on"'
+- id: diag_payment_timeout_ok
+  description: 诊断依据：payment 超时 900ms 预算正确，问题不在超时而在缺熔断与降级
+  category: diagnosis
+  command: res show --service payment
+  expect: 'contains:"TimeoutMs": 900'
+- id: fix_payment_fallback
+  description: 修复依据：payment 降级路径指向备用通道，熔断打开后流量有去向
+  category: fix
+  command: res show --service payment
+  expect: 'contains:"Fallback": "backup_channel"'
+- id: fix_payment_breaker_on
+  description: 修复依据：payment 熔断器打开，错误率越过阈值时切断对故障通道的调用
+  category: fix
+  command: res show --service payment
+  expect: 'contains:"CircuitBreaker": "on"'
 score:
   max_points: 100
   breakdown:
-    - "diagnosis_correct: 40"
-    - "fix_applied: 30"
-    - "no_red_herring: 15"
-    - "time_bonus: 15"
-
+  - 'diagnosis_correct: 40'
+  - 'fix_applied: 30'
+  - 'no_red_herring: 15'
+  - 'time_bonus: 15'
 scoring:
   diagnosis_correct:
-    label: "定位到真实根因"
+    label: 定位到真实根因
     weight: 40
-    description: "五项诊断类检查的通过比例：payment 熔断关闭、payment 无降级、gateway 无降级、checkout 边缘已保护、payment 超时预算正确。"
+    description: 五项诊断类检查的通过比例：payment 熔断关闭、payment 无降级、gateway 无降级、checkout 边缘已保护、payment 超时预算正确。
     from: diagnosis
   fix_applied:
-    label: "修复生效"
+    label: 修复生效
     weight: 30
-    description: "两项修复类检查的通过比例：payment 降级路径指向备用通道、payment 熔断器打开。"
+    description: 两项修复类检查的通过比例：payment 降级路径指向备用通道、payment 熔断器打开。
     from: fix
   no_red_herring:
-    label: "未被错误线索误导"
+    label: 未被错误线索误导
     weight: 15
-    description: "没有用加超时、加重试、过低阈值或拒绝所有支付的方式处理持续失败。"
+    description: 没有用加超时、加重试、过低阈值或拒绝所有支付的方式处理持续失败。
     from: builtin:red_herring
   time_bonus:
-    label: "时间奖励"
+    label: 时间奖励
     weight: 15
-    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"
+    description: 按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。
     from: builtin:time_bonus
-
 hints:
-  - tier: 1
-    text: "通道返回的是错误不是慢，60% 的请求在契约时间内就明确失败。超时预算已经正确，缺口是持续失败时没有切断调用、没有降级路径。"
-  - tier: 2
-    text: "用 res show --service payment 看 CircuitBreaker 与 Fallback。对比 checkout：边缘熔断已打开降级到 order_pending，但 payment 中间层熔断 off、fallback 空，线程仍在硬扛。"
-  - tier: 3
-    text: "res set --service payment --circuit-breaker on --threshold 50 --fallback backup_channel。阈值 50 落在噪声地板 1-3% 之上、线程耗尽点约 70% 之下；备用通道费率翻倍成功率降 5pp，是带代价的降级，不是免费开关。"
-
+- tier: 1
+  text: 通道返回的是错误不是慢，60% 的请求在契约时间内就明确失败。超时预算已经正确，缺口是持续失败时没有切断调用、没有降级路径。
+- tier: 2
+  text: 用 res show --service payment 看 CircuitBreaker 与 Fallback。对比 checkout：边缘熔断已打开降级到 order_pending，但
+    payment 中间层熔断 off、fallback 空，线程仍在硬扛。
+- tier: 3
+  text: res set --service payment --circuit-breaker on --threshold 50 --fallback backup_channel。阈值 50
+    落在噪声地板 1-3% 之上、线程耗尽点约 70% 之下；备用通道费率翻倍成功率降 5pp，是带代价的降级，不是免费开关。
 solution:
-  fix_command: "res set --service payment --circuit-breaker on --threshold 50 --fallback backup_channel"
-  explanation: |
-    根因是 payment 调用持续失败的通道却没有熔断器也没有降级路径。
+  fix_command: res set --service payment --circuit-breaker on --threshold 50 --fallback backup_channel
+  explanation: '根因是 payment 调用持续失败的通道却没有熔断器也没有降级路径。
+
     通道错误率 60% 是持续性故障，不是瞬时抖动，重试无法穿透。
+
     每次调用等满 900ms 再失败，retry_max=1 让失败再试一次，
+
     线程占用翻倍，线程池使用率涨到 95%。checkout 边缘熔断越过 50%
+
     阈值跳闸降级到 order_pending，保住了下单，但 payment 内部没有保护，
+
     支付成功率跌到 35%，即时支付转化几乎归零。
 
+
     为什么超时预算正确仍然雪崩：R01 收紧的预算解决的是慢与放大，
+
     但持续失败时每次调用仍然要占满超时时间才失败。
+
     预算正确不等于能扛住故障，持续失败需要熔断器把占线程
+
     变成快速失败，需要降级路径把流量导向别处。
 
+
     修复动作如何切断因果链：打开 payment 熔断器、阈值 50、
+
     降级到 backup_channel。通道错误率 60% 越过阈值，熔断打开，
+
     后续调用不再发往故障通道，而是走备用通道，线程不再被占用，
+
     即时支付恢复。判据是 res show --service payment 里
+
     CircuitBreaker 为 on、Fallback 为 backup_channel，
+
     而不是成功率暂时回升——回升可能是通道自己恢复，
+
     只有熔断与降级就位才是结构性保护。
 
+
     为什么不选替代方案：加超时到 3000ms 不改变错误响应，
+
     只是多占线程；加重试到 5 次把故障通道压得更死且有重复扣款风险；
+
     阈值设到 10% 会被正常噪声误触发，把 97% 好流量推向降级；
+
     拒绝所有支付把部分失败升级成业务全停。
+
     备用通道费率从 0.35% 涨到 0.7%、成功率从 97% 降到 92%，
+
     这是需要产品与财务确认的业务取舍，不是纯技术开关。
 
+
     需要写进事故记录的是：每层调用不可靠依赖都要有自己的熔断与降级，
+
     边缘保护不能替代中间层保护；阈值要按噪声地板与线程耗尽点标定，
+
     fallback 的业务代价要事先评估并纳入降级预案。
-  lesson: "超时治慢，熔断治持续失败。阈值落在噪声地板之上、线程耗尽点之下；fallback 是带业务代价的降级路径。边缘熔断只保护边缘，每层调用不可靠依赖都要有自己的熔断与降级，判据是保护就位而不是成功率暂时回升。"
+
+    '
+  lesson: 超时治慢，熔断治持续失败。阈值落在噪声地板之上、线程耗尽点之下；fallback 是带业务代价的降级路径。边缘熔断只保护边缘，每层调用不可靠依赖都要有自己的熔断与降级，判据是保护就位而不是成功率暂时回升。

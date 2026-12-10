@@ -1,237 +1,281 @@
 id: I02
-title: "三个人在查同一个告警：P0 war-room 没有指挥官"
+title: 三个人在查同一个告警：P0 war-room 没有指挥官
 act: 13
-difficulty: 1
+difficulty: 3
 stack: ic
-concept: "ICS 把事故指挥拆成 commander、comms、ops 三个互斥角色：指挥官决策不动手，ops 执行，comms 是唯一信息出口；角色空缺时责任扩散，所有人都在排查就没有人在指挥"
+concept: ICS 把事故指挥拆成 commander、comms、ops 三个互斥角色：指挥官决策不动手，ops 执行，comms 是唯一信息出口；角色空缺时责任扩散，所有人都在排查就没有人在指挥
 concepts:
-  - "commander 的职责是维护全局态势、做决策、分配任务，而不是亲自排查——指挥官一旦动手就会失去全局视野"
-  - "comms 是唯一对外信息出口，客服、业务、管理层的信息都从这里出，避免多头通报口径冲突"
-  - "ops 是唯一执行入口，所有变更动作经指挥官决策后由 ops 落地，防止多人同时操作互相覆盖"
-  - "角色空缺的典型形态是责任扩散：三个人扑在同一个告警上，没有人定级、没有人通报、没有人记录决策"
+- commander 的职责是维护全局态势、做决策、分配任务，而不是亲自排查——指挥官一旦动手就会失去全局视野
+- comms 是唯一对外信息出口，客服、业务、管理层的信息都从这里出，避免多头通报口径冲突
+- ops 是唯一执行入口，所有变更动作经指挥官决策后由 ops 落地，防止多人同时操作互相覆盖
+- 角色空缺的典型形态是责任扩散：三个人扑在同一个告警上，没有人定级、没有人通报、没有人记录决策
 tags:
-  - "ic"
-  - "指挥"
-  - "ICS"
-  - "角色分工"
-  - "act13"
-
+- ic
+- 指挥
+- ICS
+- 角色分工
+- act13
 incident:
-  title: "双 12 开抢告警风暴，三名值班各自排查，指挥状态里三个角色全部空缺"
+  title: 双 12 开抢告警风暴，三名值班各自排查，指挥状态里三个角色全部空缺
   timeline:
-    - "T+00m  双 12 开抢，checkout-service 与 payment-service 同时告警，值班群里三个人各自贴了一段日志开始排查。"
-    - "T+03m  周正、李娜、王强都在看同一个下单错误率大盘，没有人宣布接管指挥，没有人分配排查方向。"
-    - "T+06m  业务方在群里问影响面，客服问对外口径，两条消息刷过去没有人回应，因为没有人负责通报。"
-    - "T+09m  王强准备手动重启一个实例，周正同时在查发布记录，两个动作没有人统一决策，存在互相覆盖的风险。"
-    - "T+12m  值班经理介入，指出指挥状态里三个角色全部空缺，把角色指派交接给本关玩家。"
-  impact: "按模拟口径开抢后每分钟 12,000 单、下单错误率 4.5% 估算，每分钟约 540 单失败；角色空缺的 12 分钟约 6,500 单受影响，客服因无口径累计积压约 480 通咨询，重复排查与无协调操作另消耗三名值班约 36 人分钟。"
+  - T+00m  双 12 开抢，checkout-service 与 payment-service 同时告警，值班群里三个人各自贴了一段日志开始排查。
+  - T+03m  周正、李娜、王强都在看同一个下单错误率大盘，没有人宣布接管指挥，没有人分配排查方向。
+  - T+06m  业务方在群里问影响面，客服问对外口径，两条消息刷过去没有人回应，因为没有人负责通报。
+  - T+09m  王强准备手动重启一个实例，周正同时在查发布记录，两个动作没有人统一决策，存在互相覆盖的风险。
+  - T+12m  值班经理介入，指出指挥状态里三个角色全部空缺，把角色指派交接给本关玩家。
+  impact: 按模拟口径开抢后每分钟 12,000 单、下单错误率 4.5% 估算，每分钟约 540 单失败；角色空缺的 12 分钟约 6,500 单受影响，客服因无口径累计积压约 480 通咨询，重复排查与无协调操作另消耗三名值班约
+    36 人分钟。
   sla_deadline_minutes: 30
   symptoms:
-    - "ic status 的 Roles 里 commander、comms、ops 三个人选字段全部为空，P0 事故处于无人指挥状态。"
-    - "ic status 的 Sev 已为 P0，但定级之后没有任何角色承接指挥动作，档位与组织脱节。"
-    - "ic status 的 Decisions 为空列表，12 分钟里没有记录任何决策，王强的重启打算与周正的发布排查都没有进入决策流程。"
-    - "值班群里业务方与客服的两次询问无人回应，comms 空缺导致对外信息出口不存在。"
-    - "ic status 的 CadenceMin 为 10，名义节奏存在，但没有 comms 人选执行，节奏是空转的。"
+  - ic status 的 Roles 里 commander、comms、ops 三个人选字段全部为空，P0 事故处于无人指挥状态。
+  - ic status 的 Sev 已为 P0，但定级之后没有任何角色承接指挥动作，档位与组织脱节。
+  - ic status 的 Decisions 为空列表，12 分钟里没有记录任何决策，王强的重启打算与周正的发布排查都没有进入决策流程。
+  - 值班群里业务方与客服的两次询问无人回应，comms 空缺导致对外信息出口不存在。
+  - ic status 的 CadenceMin 为 10，名义节奏存在，但没有 comms 人选执行，节奏是空转的。
   red_herrings:
-    - what: "谁最熟悉系统谁指挥，让王强边查边指挥，他最懂 checkout。"
-      why_wrong: "commander 与 ops 由同一人担任会发生注意力隧道：排查需要盯住日志与指标的细节，指挥需要维护全局态势、盯节奏、接外部询问，两种注意力模式互斥。王强一旦扎进排查，业务方的询问、客服的口径、另一个方向的告警就全部失联。最懂系统的人应该做 ops 或排查支援，指挥官要的是全局视野而不是最深的技术细节。"
-    - what: "大家都是值班，都负责就等于不用分工，谁看到什么就处理什么。"
-      why_wrong: "都负责在组织上等于都不负责，这是责任扩散的标准形态。现场正是如此：三个人扑在同一个告警上，重复排查，而通报、决策记录、任务分配这些没有明确归属的动作全部空缺。ICS 用互斥角色把责任钉死到人，空缺的角色必须显式指派，而不是默认大家分摊。"
-    - what: "等技术总监到了再建指挥体系，现在先各自查着。"
-      why_wrong: "P0 的错误预算按分钟烧录，指挥空缺不能等。标准动作是当班值班长立即接管 commander，先建立三角色再升级；高层到场后做的是指挥权交接而不是从零组建。等待的 12 分钟里每分钟约 540 单失败，而且无协调的并行操作随时可能互相覆盖，把故障扩大。"
-
+  - what: 谁最熟悉系统谁指挥，让王强边查边指挥，他最懂 checkout。
+    why_wrong: commander 与 ops 由同一人担任会发生注意力隧道：排查需要盯住日志与指标的细节，指挥需要维护全局态势、盯节奏、接外部询问，两种注意力模式互斥。王强一旦扎进排查，业务方的询问、客服的口径、另一个方向的告警就全部失联。最懂系统的人应该做
+      ops 或排查支援，指挥官要的是全局视野而不是最深的技术细节。
+  - what: 大家都是值班，都负责就等于不用分工，谁看到什么就处理什么。
+    why_wrong: 都负责在组织上等于都不负责，这是责任扩散的标准形态。现场正是如此：三个人扑在同一个告警上，重复排查，而通报、决策记录、任务分配这些没有明确归属的动作全部空缺。ICS 用互斥角色把责任钉死到人，空缺的角色必须显式指派，而不是默认大家分摊。
+  - what: 等技术总监到了再建指挥体系，现在先各自查着。
+    why_wrong: P0 的错误预算按分钟烧录，指挥空缺不能等。标准动作是当班值班长立即接管 commander，先建立三角色再升级；高层到场后做的是指挥权交接而不是从零组建。等待的 12 分钟里每分钟约
+      540 单失败，而且无协调的并行操作随时可能互相覆盖，把故障扩大。
 briefing:
-  theory: |
-    ICS 是事故指挥体系，它源自消防现场的指挥实践，
+  theory: 'ICS 是事故指挥体系，它源自消防现场的指挥实践，
+
     核心思想只有一条：把「决策、执行、对外沟通」拆成三个互斥角色，
+
     每个角色钉死到一个人，任何时刻每个角色都有且只有一个负责人。
 
+
     commander 是指挥官。他的职责是维护全局态势：当前影响面多大、
+
     错误预算烧到什么程度、有哪些方向在排查、每个动作的爆炸半径是什么。
+
     他做决策、分配任务、决定升级与止血时机，但他不动手排查、不敲变更命令。
+
     这不是官僚主义，而是注意力保护：排查需要隧道式的深度注意力，
+
     指挥需要扫描式的广度注意力，一个人同时做两件事的结果是两件都做不好。
+
     指挥官扎进日志的那一刻，外部询问、节奏、另一个故障方向就全部失联。
 
+
     ops 是执行角色。所有变更动作，重启、回滚、扩容、切流，
+
     经指挥官决策后由 ops 统一落地。单一执行入口的意义是防止多人同时操作：
+
     两个人同时改同一个服务，一个在重启一个在回滚，动作互相覆盖，
+
     故障状态变得不可推理。ops 可以有多名支援人员，但动作出口只有一个。
 
+
     comms 是唯一信息出口。客服要口径、业务要影响面、管理层要趋势与资源请求，
+
     三类受众的信息全部从 comms 发出，按固定节奏更新。
+
     单一出口的意义是口径一致：如果排查的人随手在群里回一句「快好了」，
+
     而指挥官十分钟后通报「影响仍在扩大」，对外信息就自相矛盾，
+
     客服与业务会同时失去对指挥渠道的信任。
 
+
     角色空缺的典型形态是责任扩散：告警风暴里所有人都本能地扑向最响的告警，
+
     因为排查是可见的产出，而指挥与通报是隐形的协调劳动。
+
     结果就是本关的现场：三个人查同一个问题，没有人定级、没有人通报、
+
     没有人记录决策，名义上的通报节奏因为没有负责人而空转。
+
     诊断这种缺陷不看告警本身，看 ic status 的 Roles：
+
     三个人选字段为空，指挥体系就不存在，P0 的定级只是一个没有组织承接的标签。
 
-    修复动作是按角色指派人选：commander 给值班长周正，
-    他有全局视野与决策授权；comms 给李娜，她负责按节奏向三类受众通报；
-    ops 给王强，他最熟悉系统，由他统一执行决策后的动作。
-    指派完成后，排查方向由指挥官分配，变更由 ops 落地，对外信息由 comms 出口，
-    三个动作流各归其位。验证回到 ic status：Roles 三个人选非空，
-    后续 Decisions 开始有记录，节奏有人执行。
-  mental_model: "指挥、执行、通报三个角色互斥且钉死到人。三个人查同一个告警是责任扩散的标准形态；commander 不动手，ops 单出口执行，comms 单出口通报。判据是 ic status 的 Roles 三个人选非空。"
-  tools_intro:
-    - "ic status                                    # 看 Roles 三个人选字段是否为空，Decisions 是否有记录"
-    - "ic assign --role commander --person 周正      # 指派指挥官，决策与全局态势负责人"
-    - "ic assign --role comms --person 李娜          # 指派通报角色，唯一对外信息出口"
-    - "ic assign --role ops --person 王强            # 指派执行角色，变更动作统一落地入口"
-  success_criteria:
-    - "能说出三个角色各自的职责边界，并解释为什么 commander 不能同时做 ops"
-    - "能识别责任扩散的现场形态：多人重复排查而协调动作全部空缺"
-    - "完成三个角色的显式指派，让定级、通报、决策都有组织承接"
-    - "修复后回到 ic status 验证 Roles 三个人选非空，理解节奏与决策记录依赖角色在位"
 
+    修复动作是按角色指派人选：commander 给值班长周正，
+
+    他有全局视野与决策授权；comms 给李娜，她负责按节奏向三类受众通报；
+
+    ops 给王强，他最熟悉系统，由他统一执行决策后的动作。
+
+    指派完成后，排查方向由指挥官分配，变更由 ops 落地，对外信息由 comms 出口，
+
+    三个动作流各归其位。验证回到 ic status：Roles 三个人选非空，
+
+    后续 Decisions 开始有记录，节奏有人执行。
+
+    '
+  mental_model: 指挥、执行、通报三个角色互斥且钉死到人。三个人查同一个告警是责任扩散的标准形态；commander 不动手，ops 单出口执行，comms 单出口通报。判据是 ic status
+    的 Roles 三个人选非空。
+  tools_intro:
+  - 'ic status                                    # 看 Roles 三个人选字段是否为空，Decisions 是否有记录'
+  - 'ic assign --role commander --person 周正      # 指派指挥官，决策与全局态势负责人'
+  - 'ic assign --role comms --person 李娜          # 指派通报角色，唯一对外信息出口'
+  - 'ic assign --role ops --person 王强            # 指派执行角色，变更动作统一落地入口'
+  success_criteria:
+  - 能说出三个角色各自的职责边界，并解释为什么 commander 不能同时做 ops
+  - 能识别责任扩散的现场形态：多人重复排查而协调动作全部空缺
+  - 完成三个角色的显式指派，让定级、通报、决策都有组织承接
+  - 修复后回到 ic status 验证 Roles 三个人选非空，理解节奏与决策记录依赖角色在位
 lab:
   namespace: ecommerce-prod
   manifests: []
   injected_faults:
-    - id: ics_roles_vacant
-      type: ic_no_commander
-      description: "设计型缺陷：P0 事故的指挥状态里 commander、comms、ops 三个人选全部空缺，三名值班各自排查同一个告警，无人决策、无人通报、无人记录。"
-      applied_where: "environment.ic.roles 的三个人选字段"
-      expected_symptom: "ic status 的 Roles 三个人选为空，Decisions 为空列表，名义通报节奏无人执行，业务与客服询问无人回应。"
-  initial_state: "双 12 大促 war-room，渠道 war-room-双12，定级 P0，名义通报节奏 10 分钟。值班长周正、李娜、王强三人在线，但指挥状态里三个角色均未指派。开抢后 checkout-service 与 payment-service 同时告警，下单错误率按模拟口径 4.5%，每分钟约 540 单失败。三人都在排查下单错误率，王强打算手动重启实例，周正在查发布记录，两个动作均未经过决策流程。事故未关闭，无决策记录，无升级记录。"
-
+  - id: ics_roles_vacant
+    type: ic_no_commander
+    description: 设计型缺陷：P0 事故的指挥状态里 commander、comms、ops 三个人选全部空缺，三名值班各自排查同一个告警，无人决策、无人通报、无人记录。
+    applied_where: environment.ic.roles 的三个人选字段
+    expected_symptom: ic status 的 Roles 三个人选为空，Decisions 为空列表，名义通报节奏无人执行，业务与客服询问无人回应。
+  initial_state: 双 12 大促 war-room，渠道 war-room-双12，定级 P0，名义通报节奏 10 分钟。值班长周正、李娜、王强三人在线，但指挥状态里三个角色均未指派。开抢后
+    checkout-service 与 payment-service 同时告警，下单错误率按模拟口径 4.5%，每分钟约 540 单失败。三人都在排查下单错误率，王强打算手动重启实例，周正在查发布记录，两个动作均未经过决策流程。事故未关闭，无决策记录，无升级记录。
 environment:
   ic:
     sev: P0
     roles:
-      commander: ""
-      comms: ""
-      ops: ""
+      commander: ''
+      comms: ''
+      ops: ''
     cadence_min: 10
     channel: war-room-双12
     decisions: []
     escalations: []
     closed: false
-    postmortem: ""
-
+    postmortem: ''
 fault:
   type: ic_no_commander
   params:
     expect_roles:
-      - commander
-      - comms
-      - ops
-  description: "设计型缺陷，注入器无操作：起始指挥状态三个角色人选全部为空，P0 定级没有组织承接。"
-  expected_symptom: "ic status 的 Roles 三个人选为空，Decisions 为空，多人重复排查而无人指挥与通报。"
-  applied_where: "environment.ic.roles"
-
+    - commander
+    - comms
+    - ops
+  description: 设计型缺陷，注入器无操作：起始指挥状态三个角色人选全部为空，P0 定级没有组织承接。
+  expected_symptom: ic status 的 Roles 三个人选为空，Decisions 为空，多人重复排查而无人指挥与通报。
+  applied_where: environment.ic.roles
 checks:
-  - id: diag_commander_vacant
-    description: "诊断依据：指挥状态里没有指挥官人选，值班长周正未被指派，P0 事故无人指挥"
-    category: diagnosis
-    command: "ic status"
-    expect: 'not_contains:"周正"'
-
-  - id: diag_comms_vacant
-    description: "诊断依据：通报角色空缺，李娜未被指派，业务与客服的询问没有信息出口承接"
-    category: diagnosis
-    command: "ic status"
-    expect: 'not_contains:"李娜"'
-
-  - id: diag_ops_vacant
-    description: "诊断依据：执行角色空缺，王强未被指派，重启动作游离在决策流程之外"
-    category: diagnosis
-    command: "ic status"
-    expect: 'not_contains:"王强"'
-
-  - id: diag_sev_p0_no_org
-    description: "诊断依据：Sev 已为 P0 但角色全空，定级只是没有组织承接的标签"
-    category: diagnosis
-    command: "ic status"
-    expect: 'contains:"Sev": "P0"'
-
-  - id: fix_commander_assigned
-    description: "修复依据：commander 已指派周正，全局态势与决策有人负责"
-    category: fix
-    command: "ic status"
-    expect: 'contains:"周正"'
-
-  - id: fix_comms_assigned
-    description: "修复依据：comms 已指派李娜，对外信息出口建立，通报节奏有人执行"
-    category: fix
-    command: "ic status"
-    expect: 'contains:"李娜"'
-
-  - id: fix_ops_assigned
-    description: "修复依据：ops 已指派王强，变更动作统一经决策后由单一入口落地"
-    category: fix
-    command: "ic status"
-    expect: 'contains:"王强"'
-
+- id: diag_commander_vacant
+  description: 诊断依据：指挥状态里没有指挥官人选，值班长周正未被指派，P0 事故无人指挥
+  category: diagnosis
+  command: ic status
+  expect: not_contains:"周正"
+- id: diag_comms_vacant
+  description: 诊断依据：通报角色空缺，李娜未被指派，业务与客服的询问没有信息出口承接
+  category: diagnosis
+  command: ic status
+  expect: not_contains:"李娜"
+- id: diag_ops_vacant
+  description: 诊断依据：执行角色空缺，王强未被指派，重启动作游离在决策流程之外
+  category: diagnosis
+  command: ic status
+  expect: not_contains:"王强"
+- id: diag_sev_p0_no_org
+  description: 诊断依据：Sev 已为 P0 但角色全空，定级只是没有组织承接的标签
+  category: diagnosis
+  command: ic status
+  expect: 'contains:"Sev": "P0"'
+- id: fix_commander_assigned
+  description: 修复依据：commander 已指派周正，全局态势与决策有人负责
+  category: fix
+  command: ic status
+  expect: contains:"周正"
+- id: fix_comms_assigned
+  description: 修复依据：comms 已指派李娜，对外信息出口建立，通报节奏有人执行
+  category: fix
+  command: ic status
+  expect: contains:"李娜"
+- id: fix_ops_assigned
+  description: 修复依据：ops 已指派王强，变更动作统一经决策后由单一入口落地
+  category: fix
+  command: ic status
+  expect: contains:"王强"
 score:
   max_points: 100
   breakdown:
-    - "diagnosis_correct: 40"
-    - "fix_applied: 30"
-    - "no_red_herring: 15"
-    - "time_bonus: 15"
-
+  - 'diagnosis_correct: 40'
+  - 'fix_applied: 30'
+  - 'no_red_herring: 15'
+  - 'time_bonus: 15'
 scoring:
   diagnosis_correct:
-    label: "定位到真实根因"
+    label: 定位到真实根因
     weight: 40
-    description: "四项诊断类检查的通过比例：commander 空缺、comms 空缺、ops 空缺、P0 定级无组织承接。"
+    description: 四项诊断类检查的通过比例：commander 空缺、comms 空缺、ops 空缺、P0 定级无组织承接。
     from: diagnosis
   fix_applied:
-    label: "修复生效"
+    label: 修复生效
     weight: 30
-    description: "三项修复类检查的通过比例：三个角色分别指派到周正、李娜、王强。"
+    description: 三项修复类检查的通过比例：三个角色分别指派到周正、李娜、王强。
     from: fix
   no_red_herring:
-    label: "未被错误线索误导"
+    label: 未被错误线索误导
     weight: 15
-    description: "没有让排查人员兼任指挥，没有以「都负责」代替显式分工，没有等待高层到场才建指挥体系。"
+    description: 没有让排查人员兼任指挥，没有以「都负责」代替显式分工，没有等待高层到场才建指挥体系。
     from: builtin:red_herring
   time_bonus:
-    label: "时间奖励"
+    label: 时间奖励
     weight: 15
-    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"
+    description: 按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。
     from: builtin:time_bonus
-
 hints:
-  - tier: 1
-    text: "三个人都在查同一个告警，说明不是人不够，而是没有人指挥。先看 ic status 的 Roles：三个人选字段是不是空的。"
-  - tier: 2
-    text: "ICS 三角色互斥：commander 决策不动手，ops 统一执行，comms 唯一信息出口。用 ic assign 逐个指派，指挥官给有全局视野的值班长，最懂系统的人做 ops。"
-  - tier: 3
-    text: "动作链是 ic assign --role commander --person 周正，ic assign --role comms --person 李娜，ic assign --role ops --person 王强。完成后 ic status 的 Roles 三个人选非空，决策与通报才有组织承接。"
-
+- tier: 1
+  text: 三个人都在查同一个告警，说明不是人不够，而是没有人指挥。先看 ic status 的 Roles：三个人选字段是不是空的。
+- tier: 2
+  text: ICS 三角色互斥：commander 决策不动手，ops 统一执行，comms 唯一信息出口。用 ic assign 逐个指派，指挥官给有全局视野的值班长，最懂系统的人做 ops。
+- tier: 3
+  text: 动作链是 ic assign --role commander --person 周正，ic assign --role comms --person 李娜，ic assign --role
+    ops --person 王强。完成后 ic status 的 Roles 三个人选非空，决策与通报才有组织承接。
 solution:
-  fix_command: "ic assign --role commander --person 周正 && ic assign --role comms --person 李娜 && ic assign --role ops --person 王强"
-  explanation: |
-    根因是指挥体系缺位而不是排查能力不足：P0 定级已经存在，
+  fix_command: ic assign --role commander --person 周正 && ic assign --role comms --person 李娜 && ic assign
+    --role ops --person 王强
+  explanation: '根因是指挥体系缺位而不是排查能力不足：P0 定级已经存在，
+
     但 commander、comms、ops 三个人选全部为空。
+
     告警风暴里三名值班本能地扑向最响的告警，排查是可见产出，
+
     指挥与通报是隐形协调劳动，没有显式指派时后者必然空缺，
+
     这就是责任扩散：都负责等于都不负责。
+
     后果是 12 分钟里无人分配方向、无人回应业务与客服、
+
     重启与发布排查两个动作游离在决策流程外随时可能互相覆盖。
 
+
     修复动作如何切断因果链：三次 ic assign 把三个互斥角色钉死到人。
+
     周正任 commander，维护全局态势、做决策、分配方向，但不亲自排查；
+
     李娜任 comms，按 10 分钟节奏向客服、业务、管理层统一通报；
+
     王强任 ops，最熟悉系统，所有变更经指挥官决策后由他单一入口执行。
+
     判据是 ic status 的 Roles 三个人选非空，
+
     此后 Decisions 开始有记录，名义节奏有人执行。
 
+
     为什么不选替代方案：让王强边查边指挥会发生注意力隧道，
+
     深度排查与广度指挥两种注意力模式互斥，扎进日志就失去全局；
+
     「都负责不分工」正是事故现场的责任扩散形态，重复排查与协调空缺并存；
+
     等技术总监到场再建体系，是把分钟级烧录的错误预算花在等待上，
+
     标准动作是当班值班长立即接管，高层到场后做指挥权交接。
 
+
     需要写进事故记录的是：P0 定级必须与角色指派联动，
+
     定级动作完成后立刻核对 Roles 三个人选；
+
     值班交接清单里把「三角色是否在位」列为第一项，
+
     角色空缺时任何排查动作都应先暂停并补齐指挥体系。
-  lesson: "ICS 三角色互斥且钉死到人：commander 决策不动手，ops 单入口执行，comms 单出口通报。多人扑同一个告警是责任扩散，角色空缺时先指派再排查；判据是 ic status 的 Roles 三个人选非空。"
+
+    '
+  lesson: ICS 三角色互斥且钉死到人：commander 决策不动手，ops 单入口执行，comms 单出口通报。多人扑同一个告警是责任扩散，角色空缺时先指派再排查；判据是 ic status
+    的 Roles 三个人选非空。

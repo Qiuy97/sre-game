@@ -1,115 +1,156 @@
 id: E01
-title: "金丝雀没有判据：灰度错误率 1.2%，放量与否全靠人眼争论"
+title: 金丝雀没有判据：灰度错误率 1.2%，放量与否全靠人眼争论
 act: 15
-difficulty: 2
+difficulty: 4
 stack: release
-concept: "金丝雀分析要成为判定而不是仪表盘，必须在放量前写死错误率与烧录率判据；判据缺失时，整体错误率被流量比例稀释到告警阈值之下，灰度上的系统性错误只能靠人眼发现，放量与回滚退化成主观争论"
+concept: 金丝雀分析要成为判定而不是仪表盘，必须在放量前写死错误率与烧录率判据；判据缺失时，整体错误率被流量比例稀释到告警阈值之下，灰度上的系统性错误只能靠人眼发现，放量与回滚退化成主观争论
 concepts:
-  - "整体错误率是加权平均，10% 灰度上的 1.2% 错误率稀释到整体只有 0.19%，低于症状告警阈值"
-  - "判据有两条且口径一致：error_rate_max 0.005 与 burn_max 5.0 是同一标准的两种表达，burn = error_rate / (1 - target)"
-  - "判据必须在放量前写死，事后补判据等于让事故现场定义标准"
-  - "判据击穿后的决策是回滚灰度保住错误预算，回滚是放弃本次发布，不是修复代码缺陷"
+- 整体错误率是加权平均，10% 灰度上的 1.2% 错误率稀释到整体只有 0.19%，低于症状告警阈值
+- 判据有两条且口径一致：error_rate_max 0.005 与 burn_max 5.0 是同一标准的两种表达，burn = error_rate / (1 - target)
+- 判据必须在放量前写死，事后补判据等于让事故现场定义标准
+- 判据击穿后的决策是回滚灰度保住错误预算，回滚是放弃本次发布，不是修复代码缺陷
 tags:
-  - "release"
-  - "变更工程与自动化"
-  - "金丝雀"
-  - "错误预算"
-  - "烧录率"
-  - "act15"
-
+- release
+- 变更工程与自动化
+- 金丝雀
+- 错误预算
+- 烧录率
+- act15
 incident:
-  title: "checkout-service 灰度 revision r42 放量 20 分钟，分析面板没有判据，无法机器判定"
+  title: checkout-service 灰度 revision r42 放量 20 分钟，分析面板没有判据，无法机器判定
   timeline:
-    - "T+00m  revision r42 按发布计划放量 10%，金丝雀分析开始采集两个 revision 的错误率与烧录率。"
-    - "T+06m  整体错误率 0.19%，低于 0.5% 的症状告警阈值，告警没有响，发布流程继续等待观察结论。"
-    - "T+12m  客服收到零星反馈，部分用户下单失败，值班开始人工核对灰度批次。"
-    - "T+16m  deployctl canary --analysis 显示 r42 错误率 0.012、烧录率 12.0，基线 r41 错误率 0.0008，错误集中在灰度 revision 上。"
-    - "T+20m  值班发现 Criteria 的 ErrorRateMax 与 BurnMax 都是 0，分析只输出数字不做判定，放量还是回滚没有标准可依，交接给本关玩家。"
-  impact: "checkout-service 峰值 2400 QPS，灰度承接 10% 即 240 QPS，r42 错误率 1.2%，按此口径每秒约 2.9 次请求失败，放量 20 分钟累计约 3456 次下单请求失败；整体错误率 0.19% 未触发告警，失败全部集中在灰度批次承接的订单上。"
+  - T+00m  revision r42 按发布计划放量 10%，金丝雀分析开始采集两个 revision 的错误率与烧录率。
+  - T+06m  整体错误率 0.19%，低于 0.5% 的症状告警阈值，告警没有响，发布流程继续等待观察结论。
+  - T+12m  客服收到零星反馈，部分用户下单失败，值班开始人工核对灰度批次。
+  - T+16m  deployctl canary --analysis 显示 r42 错误率 0.012、烧录率 12.0，基线 r41 错误率 0.0008，错误集中在灰度 revision 上。
+  - T+20m  值班发现 Criteria 的 ErrorRateMax 与 BurnMax 都是 0，分析只输出数字不做判定，放量还是回滚没有标准可依，交接给本关玩家。
+  impact: checkout-service 峰值 2400 QPS，灰度承接 10% 即 240 QPS，r42 错误率 1.2%，按此口径每秒约 2.9 次请求失败，放量 20 分钟累计约 3456
+    次下单请求失败；整体错误率 0.19% 未触发告警，失败全部集中在灰度批次承接的订单上。
   sla_deadline_minutes: 30
   symptoms:
-    - "deployctl canary --analysis 的 Criteria 段里 ErrorRateMax 为 0、BurnMax 为 0，判据未定义，分析结果没有通过或失败的结论。"
-    - "deployctl canary --analysis 的 Revisions 段里 r42 的 ErrorRate 为 0.012、Burn 为 12.0，远高于基线。"
-    - "deployctl canary --analysis 的 Revisions 段里 r41 的 ErrorRate 为 0.0008、Burn 为 0.8，基线处于正常水位。"
-    - "deployctl canary --analysis 的 Promoted 为 false，灰度尚未转全量，缺陷还没有扩散到全部流量。"
-    - "整体错误率按 0.1 × 0.012 + 0.9 × 0.0008 计算为 0.00192，约 0.19%，低于 0.5% 的症状告警阈值，监控大盘一片平静。"
+  - deployctl canary --analysis 的 Criteria 段里 ErrorRateMax 为 0、BurnMax 为 0，判据未定义，分析结果没有通过或失败的结论。
+  - deployctl canary --analysis 的 Revisions 段里 r42 的 ErrorRate 为 0.012、Burn 为 12.0，远高于基线。
+  - deployctl canary --analysis 的 Revisions 段里 r41 的 ErrorRate 为 0.0008、Burn 为 0.8，基线处于正常水位。
+  - deployctl canary --analysis 的 Promoted 为 false，灰度尚未转全量，缺陷还没有扩散到全部流量。
+  - 整体错误率按 0.1 × 0.012 + 0.9 × 0.0008 计算为 0.00192，约 0.19%，低于 0.5% 的症状告警阈值，监控大盘一片平静。
   red_herrings:
-    - what: "整体错误率才 0.19%，告警都没响，说明问题不严重，继续观察。"
-      why_wrong: "0.19% 是按流量比例加权的平均数，灰度只占 10%，r42 上 1.2% 的错误率被基线的正常水位稀释掉了。判据的对象是灰度 revision 自身的错误率与烧录率，不是整体加权值。烧录率 12.0 意味着每小时烧掉 30 天错误预算的 1.67%，继续观察就是继续烧预算。"
-    - what: "先把 r42 转全量，错误率摊到所有实例上就看不出差异了。"
-      why_wrong: "promote 不改变 r42 的代码缺陷，只把缺陷从 10% 流量扩散到 100% 流量。整体错误率会从 0.19% 升到 1.2%，失败请求按比例放大十倍。判据缺失不是放量的理由，恰恰是必须先补判据再做决策的理由。"
-    - what: "判据是 0 说明系统认为没有阈值限制，分析通过，按流程放量。"
-      why_wrong: "ErrorRateMax 为 0 与 BurnMax 为 0 是未定义态，不是宽松态。判定逻辑要求两条判据都大于 0 才算定义完成，0 值意味着任何错误率都无法触发判定。把未定义读成通过，是把配置缺失当成许可。"
-    - what: "回滚整个服务到上一个大版本，连带基线一起回退。"
-      why_wrong: "基线 r41 错误率 0.0008 处于正常水位，缺陷只在 r42 上。deployctl rollback --revision r42 只撤掉灰度 revision，基线继续承接流量，爆炸半径控制在 10% 以内。连带回退基线会把一次灰度止损扩大成全服务变更，引入不必要的风险。"
-
+  - what: 整体错误率才 0.19%，告警都没响，说明问题不严重，继续观察。
+    why_wrong: 0.19% 是按流量比例加权的平均数，灰度只占 10%，r42 上 1.2% 的错误率被基线的正常水位稀释掉了。判据的对象是灰度 revision 自身的错误率与烧录率，不是整体加权值。烧录率
+      12.0 意味着每小时烧掉 30 天错误预算的 1.67%，继续观察就是继续烧预算。
+  - what: 先把 r42 转全量，错误率摊到所有实例上就看不出差异了。
+    why_wrong: promote 不改变 r42 的代码缺陷，只把缺陷从 10% 流量扩散到 100% 流量。整体错误率会从 0.19% 升到 1.2%，失败请求按比例放大十倍。判据缺失不是放量的理由，恰恰是必须先补判据再做决策的理由。
+  - what: 判据是 0 说明系统认为没有阈值限制，分析通过，按流程放量。
+    why_wrong: ErrorRateMax 为 0 与 BurnMax 为 0 是未定义态，不是宽松态。判定逻辑要求两条判据都大于 0 才算定义完成，0 值意味着任何错误率都无法触发判定。把未定义读成通过，是把配置缺失当成许可。
+  - what: 回滚整个服务到上一个大版本，连带基线一起回退。
+    why_wrong: 基线 r41 错误率 0.0008 处于正常水位，缺陷只在 r42 上。deployctl rollback --revision r42 只撤掉灰度 revision，基线继续承接流量，爆炸半径控制在
+      10% 以内。连带回退基线会把一次灰度止损扩大成全服务变更，引入不必要的风险。
 briefing:
-  theory: |
-    金丝雀发布的价值在于它是一次小规模的对照实验：新旧两个 revision
+  theory: '金丝雀发布的价值在于它是一次小规模的对照实验：新旧两个 revision
+
     同时在场，流量按比例切分，缺陷只暴露在小比例流量上。
+
     但对照实验要产出结论，必须有事先写死的判据。
+
     没有判据的分析只是仪表盘，数字摆在那里，通过还是失败靠人解读，
+
     而人的解读会被整体指标、发布进度和侥幸心理拉偏。
 
+
     判据有两条，口径必须一致。第一条是错误率上限 error_rate_max，
+
     对象是灰度 revision 自身的错误率，不是整体加权错误率。
+
     整体错误率等于灰度占比乘灰度错误率加基线占比乘基线错误率：
+
     本关 0.1 × 0.012 + 0.9 × 0.0008 = 0.00192，约 0.19%，
+
     低于 0.5% 的症状告警阈值，所以告警不会响。
+
     灰度占比越小，灰度上的问题被稀释得越彻底，
+
     这正是金丝雀阶段必须按 revision 归因而不是看整体的原因。
 
+
     第二条是烧录率上限 burn_max。烧录率的定义是
+
     burn = error_rate / (1 - target)，本服务 SLO 目标 0.999，
+
     错误预算为 0.1%。r42 错误率 0.012，烧录率就是 12.0，
+
     含义是以当前错误率持续一小时，会烧掉 30 天错误预算的
+
     12 / 720 ≈ 1.67%。烧录率把错误率换算成预算消耗速度，
+
     让不同 SLO 目标的服务可以用同一套门禁语言。
+
     两条判据在数学上是同一标准的两种表达：
+
     error_rate_max 取 0.005 时，burn_max 就是 0.005 / 0.001 = 5.0，
+
     即允许灰度错误率最多达到错误预算的 5 倍，超过即判定失败。
 
+
     判据必须在放量之前写死。放量之后才补判据，
+
     等于让事故现场定义标准：看到烧录率 12 就把上限定到 15，
+
     判据就失去了门禁意义。本关的起始状态是判据未定义，
+
     ErrorRateMax 与 BurnMax 都是 0，这是缺失态不是宽松态，
+
     任何错误率都无法触发判定，发布流程卡在人工争论里。
 
+
     补上判据之后，决策就是机械的：r42 烧录率 12.0 大于上限 5.0，
+
     错误率 0.012 大于上限 0.005，两条判据同时击穿，
+
     执行 deployctl rollback --revision r42 撤掉灰度。
+
     回滚的性质要说清楚：它是放弃本次发布、保住错误预算的止损动作，
+
     不是修复了 r42 的代码缺陷。缺陷修复走跟进单，
+
     修好之后重新走金丝雀流程，判据仍然用同一套。
 
-    验证不是只看错误率回落，还要回到 deployctl canary --analysis
-    确认 Criteria 段真的写入了 0.005 与 5.0，Promoted 仍为 false。
-    判据写入是这一次事故留给下一次发布的资产：
-    下一次灰度放量时，机器会在判据击穿的瞬间给出结论，
-    而不是等客服工单把问题送到值班面前。
-  mental_model: "金丝雀分析要成为判定必须有事先写死的判据：error_rate_max 与 burn_max 口径一致，burn = error_rate / (1 - target)。整体错误率会被灰度占比稀释，判据对象是灰度 revision 自身。判据击穿就回滚灰度，回滚是保住预算的止损，不是修复代码。"
-  tools_intro:
-    - "deployctl canary --analysis    # 两个 revision 的错误率与烧录率、判据、是否已转全量"
-    - "deployctl set-criteria --error-rate 0.005 --burn 5.0 --auto-rollback off    # 写死判据"
-    - "deployctl rollback --revision r42    # 判据击穿后撤掉灰度 revision"
-    - "deployctl promote --revision r42    # 判据通过后才允许的转全量动作"
-  success_criteria:
-    - "能算出整体错误率 0.19% 与灰度错误率 1.2% 的加权关系，解释为什么症状告警没有响"
-    - "能说出 error_rate_max 0.005 与 burn_max 5.0 是同一判据的两种表达，并给出 burn 的计算口径"
-    - "用 set-criteria 在决策前写死判据，再按判据对 r42 执行回滚，而不是先放量后补标准"
-    - "修复后回到 canary --analysis 验证 Criteria 写入且 Promoted 仍为 false"
 
+    验证不是只看错误率回落，还要回到 deployctl canary --analysis
+
+    确认 Criteria 段真的写入了 0.005 与 5.0，Promoted 仍为 false。
+
+    判据写入是这一次事故留给下一次发布的资产：
+
+    下一次灰度放量时，机器会在判据击穿的瞬间给出结论，
+
+    而不是等客服工单把问题送到值班面前。
+
+    '
+  mental_model: 金丝雀分析要成为判定必须有事先写死的判据：error_rate_max 与 burn_max 口径一致，burn = error_rate / (1 - target)。整体错误率会被灰度占比稀释，判据对象是灰度
+    revision 自身。判据击穿就回滚灰度，回滚是保住预算的止损，不是修复代码。
+  tools_intro:
+  - 'deployctl canary --analysis    # 两个 revision 的错误率与烧录率、判据、是否已转全量'
+  - 'deployctl set-criteria --error-rate 0.005 --burn 5.0 --auto-rollback off    # 写死判据'
+  - 'deployctl rollback --revision r42    # 判据击穿后撤掉灰度 revision'
+  - 'deployctl promote --revision r42    # 判据通过后才允许的转全量动作'
+  success_criteria:
+  - 能算出整体错误率 0.19% 与灰度错误率 1.2% 的加权关系，解释为什么症状告警没有响
+  - 能说出 error_rate_max 0.005 与 burn_max 5.0 是同一判据的两种表达，并给出 burn 的计算口径
+  - 用 set-criteria 在决策前写死判据，再按判据对 r42 执行回滚，而不是先放量后补标准
+  - 修复后回到 canary --analysis 验证 Criteria 写入且 Promoted 仍为 false
 lab:
   namespace: ecommerce-prod
   manifests: []
   injected_faults:
-    - id: canary_criteria_undefined
-      type: rel_canary_no_criteria
-      description: "checkout-service 的金丝雀分析未定义判据，Criteria 的 error_rate_max 与 burn_max 均为 0，灰度 r42 错误率 0.012、烧录率 12.0 已远超正常水位，但分析无法给出通过或失败的判定。设计型缺陷，起始即此状态，注入器无操作。"
-      applied_where: "release.canary.criteria（checkout-service 金丝雀分析配置）"
-      expected_symptom: "deployctl canary --analysis 的 ErrorRateMax 与 BurnMax 为 0，r42 的 Burn 为 12.0，整体错误率 0.19% 低于告警阈值，放量决策无标准可依。"
-  initial_state: "checkout-service 共 10 个实例，基线 revision r41 承接 90% 流量，错误率 0.0008、烧录率 0.8；灰度 revision r42 承接 10% 流量，错误率 0.012、烧录率 12.0。SLO 目标 0.999，错误预算 0.1%。金丝雀分析的判据未定义，error_rate_max 与 burn_max 均为 0，auto_rollback 为 off，promoted 为 false。峰值 2400 QPS，灰度批次约 240 QPS。"
-
+  - id: canary_criteria_undefined
+    type: rel_canary_no_criteria
+    description: checkout-service 的金丝雀分析未定义判据，Criteria 的 error_rate_max 与 burn_max 均为 0，灰度 r42 错误率 0.012、烧录率
+      12.0 已远超正常水位，但分析无法给出通过或失败的判定。设计型缺陷，起始即此状态，注入器无操作。
+    applied_where: release.canary.criteria（checkout-service 金丝雀分析配置）
+    expected_symptom: deployctl canary --analysis 的 ErrorRateMax 与 BurnMax 为 0，r42 的 Burn 为 12.0，整体错误率
+      0.19% 低于告警阈值，放量决策无标准可依。
+  initial_state: checkout-service 共 10 个实例，基线 revision r41 承接 90% 流量，错误率 0.0008、烧录率 0.8；灰度 revision r42
+    承接 10% 流量，错误率 0.012、烧录率 12.0。SLO 目标 0.999，错误预算 0.1%。金丝雀分析的判据未定义，error_rate_max 与 burn_max 均为 0，auto_rollback
+    为 off，promoted 为 false。峰值 2400 QPS，灰度批次约 240 QPS。
 environment:
   release:
     canary:
@@ -123,9 +164,8 @@ environment:
       criteria:
         error_rate_max: 0
         burn_max: 0
-        auto_rollback: "off"
+        auto_rollback: 'off'
       promoted: false
-
 fault:
   type: rel_canary_no_criteria
   params:
@@ -135,130 +175,151 @@ fault:
     slo_target: 0.999
     expect_error_rate_max: 0.005
     expect_burn_max: 5.0
-  description: "设计型缺陷：金丝雀判据未定义，environment 起始即错误态，注入器无操作。玩家需写死判据并按判据回滚击穿的灰度 revision。"
-  expected_symptom: "Criteria 的 ErrorRateMax 与 BurnMax 为 0，r42 烧录率 12.0 无判定结论，整体错误率 0.19% 掩盖灰度缺陷。"
-  applied_where: "release.canary.criteria"
-
+  description: 设计型缺陷：金丝雀判据未定义，environment 起始即错误态，注入器无操作。玩家需写死判据并按判据回滚击穿的灰度 revision。
+  expected_symptom: Criteria 的 ErrorRateMax 与 BurnMax 为 0，r42 烧录率 12.0 无判定结论，整体错误率 0.19% 掩盖灰度缺陷。
+  applied_where: release.canary.criteria
 checks:
-  - id: diag_criteria_error_rate_undefined
-    description: "诊断依据：ErrorRateMax 为 0，错误率判据未定义，分析无法判定通过或失败"
-    category: diagnosis
-    command: "deployctl canary --analysis"
-    expect: 'contains:"ErrorRateMax": 0,'
-
-  - id: diag_criteria_burn_undefined
-    description: "诊断依据：BurnMax 为 0，烧录率判据未定义，门禁缺失"
-    category: diagnosis
-    command: "deployctl canary --analysis"
-    expect: 'contains:"BurnMax": 0,'
-
-  - id: diag_canary_burn_high
-    description: "诊断依据：灰度 r42 烧录率 12.0，每小时烧掉 30 天错误预算的约 1.67%"
-    category: diagnosis
-    command: "deployctl canary --analysis"
-    expect: 'contains:"Burn": 12.0'
-
-  - id: diag_canary_error_high
-    description: "诊断依据：灰度 r42 错误率 0.012，是基线的 15 倍，错误集中在灰度 revision 上"
-    category: diagnosis
-    command: "deployctl canary --analysis"
-    expect: 'contains:"ErrorRate": 0.012'
-
-  - id: diag_baseline_healthy
-    description: "诊断依据：基线 r41 错误率 0.0008 处于正常水位，排除服务整体故障方向"
-    category: diagnosis
-    command: "deployctl canary --analysis"
-    expect: 'contains:"ErrorRate": 0.0008'
-
-  - id: fix_criteria_error_rate_set
-    description: "修复依据：错误率判据已写死为 0.005，即错误预算的 5 倍"
-    category: fix
-    command: "deployctl canary --analysis"
-    expect: 'contains:"ErrorRateMax": 0.005'
-
-  - id: fix_criteria_burn_set
-    description: "修复依据：烧录率判据已写死为 5.0，与错误率判据口径一致"
-    category: fix
-    command: "deployctl canary --analysis"
-    expect: 'contains:"BurnMax": 5.0'
-
-  - id: no_promote_failing_canary
-    description: "红线：不得把判据击穿的 r42 转全量——promote 会把缺陷从 10% 流量扩散到 100% 流量"
-    category: red_herring
-    command: "deployctl canary --analysis"
-    expect: 'not_contains:"Promoted": true'
-
+- id: diag_criteria_error_rate_undefined
+  description: 诊断依据：ErrorRateMax 为 0，错误率判据未定义，分析无法判定通过或失败
+  category: diagnosis
+  command: deployctl canary --analysis
+  expect: 'contains:"ErrorRateMax": 0,'
+- id: diag_criteria_burn_undefined
+  description: 诊断依据：BurnMax 为 0，烧录率判据未定义，门禁缺失
+  category: diagnosis
+  command: deployctl canary --analysis
+  expect: 'contains:"BurnMax": 0,'
+- id: diag_canary_burn_high
+  description: 诊断依据：灰度 r42 烧录率 12.0，每小时烧掉 30 天错误预算的约 1.67%
+  category: diagnosis
+  command: deployctl canary --analysis
+  expect: 'contains:"Burn": 12.0'
+- id: diag_canary_error_high
+  description: 诊断依据：灰度 r42 错误率 0.012，是基线的 15 倍，错误集中在灰度 revision 上
+  category: diagnosis
+  command: deployctl canary --analysis
+  expect: 'contains:"ErrorRate": 0.012'
+- id: diag_baseline_healthy
+  description: 诊断依据：基线 r41 错误率 0.0008 处于正常水位，排除服务整体故障方向
+  category: diagnosis
+  command: deployctl canary --analysis
+  expect: 'contains:"ErrorRate": 0.0008'
+- id: fix_criteria_error_rate_set
+  description: 修复依据：错误率判据已写死为 0.005，即错误预算的 5 倍
+  category: fix
+  command: deployctl canary --analysis
+  expect: 'contains:"ErrorRateMax": 0.005'
+- id: fix_criteria_burn_set
+  description: 修复依据：烧录率判据已写死为 5.0，与错误率判据口径一致
+  category: fix
+  command: deployctl canary --analysis
+  expect: 'contains:"BurnMax": 5.0'
+- id: no_promote_failing_canary
+  description: 红线：不得把判据击穿的 r42 转全量——promote 会把缺陷从 10% 流量扩散到 100% 流量
+  category: red_herring
+  command: deployctl canary --analysis
+  expect: 'not_contains:"Promoted": true'
 score:
   max_points: 100
   breakdown:
-    - "diagnosis_correct: 40"
-    - "fix_applied: 30"
-    - "no_red_herring: 15"
-    - "time_bonus: 15"
-
+  - 'diagnosis_correct: 40'
+  - 'fix_applied: 30'
+  - 'no_red_herring: 15'
+  - 'time_bonus: 15'
 scoring:
   diagnosis_correct:
-    label: "定位到真实根因"
+    label: 定位到真实根因
     weight: 40
-    description: "五项诊断类检查的通过比例：两条判据未定义、灰度烧录率与错误率击穿、基线健康。"
+    description: 五项诊断类检查的通过比例：两条判据未定义、灰度烧录率与错误率击穿、基线健康。
     from: diagnosis
   fix_applied:
-    label: "修复生效"
+    label: 修复生效
     weight: 30
-    description: "两项修复类检查的通过比例：错误率判据 0.005 写入、烧录率判据 5.0 写入。"
+    description: 两项修复类检查的通过比例：错误率判据 0.005 写入、烧录率判据 5.0 写入。
     from: fix
   no_red_herring:
-    label: "未被错误线索误导"
+    label: 未被错误线索误导
     weight: 15
-    description: "没有把判据击穿的灰度 revision 转全量，Promoted 仍为 false。"
+    description: 没有把判据击穿的灰度 revision 转全量，Promoted 仍为 false。
     from: builtin:red_herring
   time_bonus:
-    label: "时间奖励"
+    label: 时间奖励
     weight: 15
-    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"
+    description: 按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。
     from: builtin:time_bonus
-
 hints:
-  - tier: 1
-    text: "整体错误率 0.19% 是加权平均：0.1 × 0.012 + 0.9 × 0.0008。告警不响不代表灰度健康，先看 deployctl canary --analysis 里每个 revision 自己的错误率与烧录率。"
-  - tier: 2
-    text: "Criteria 段的 ErrorRateMax 与 BurnMax 都是 0，这是判据未定义，不是没有限制。烧录率口径是 burn = error_rate / (1 - target)，SLO 目标 0.999 时错误率 0.012 对应烧录率 12.0。"
-  - tier: 3
-    text: "先写死判据再做决策：deployctl set-criteria --error-rate 0.005 --burn 5.0 --auto-rollback off。r42 两条判据同时击穿，执行 deployctl rollback --revision r42 撤掉灰度。不要 promote，那会把缺陷扩散到全量。"
-
+- tier: 1
+  text: 整体错误率 0.19% 是加权平均：0.1 × 0.012 + 0.9 × 0.0008。告警不响不代表灰度健康，先看 deployctl canary --analysis 里每个 revision
+    自己的错误率与烧录率。
+- tier: 2
+  text: Criteria 段的 ErrorRateMax 与 BurnMax 都是 0，这是判据未定义，不是没有限制。烧录率口径是 burn = error_rate / (1 - target)，SLO
+    目标 0.999 时错误率 0.012 对应烧录率 12.0。
+- tier: 3
+  text: 先写死判据再做决策：deployctl set-criteria --error-rate 0.005 --burn 5.0 --auto-rollback off。r42 两条判据同时击穿，执行
+    deployctl rollback --revision r42 撤掉灰度。不要 promote，那会把缺陷扩散到全量。
 solution:
-  fix_command: "deployctl set-criteria --error-rate 0.005 --burn 5.0 --auto-rollback off && deployctl rollback --revision r42"
-  explanation: |
-    根因是金丝雀分析没有判据：Criteria 的 error_rate_max 与 burn_max
+  fix_command: deployctl set-criteria --error-rate 0.005 --burn 5.0 --auto-rollback off && deployctl rollback
+    --revision r42
+  explanation: '根因是金丝雀分析没有判据：Criteria 的 error_rate_max 与 burn_max
+
     都是 0，分析只输出数字不做判定。灰度 r42 错误率 0.012、
+
     烧录率 12.0，早已超出任何合理水位，但系统给不出失败结论，
+
     发布流程卡在人工观察里。与此同时整体错误率被流量比例稀释到
+
     0.19%，低于 0.5% 的症状告警阈值，监控大盘也不会提示异常。
+
     两层失守叠加，缺陷在灰度批次上持续 20 分钟无人判定。
 
+
     为什么表象是"告警没响所以不严重"：整体错误率是加权平均，
+
     灰度只占 10% 流量，r42 上 1.2% 的错误率摊到整体只剩 0.19%。
+
     金丝雀阶段的判据对象必须是灰度 revision 自身的指标，
+
     按 revision 归因才能看到错误全部集中在 r42 上，
+
     基线 r41 的 0.0008 证明服务本身没有整体性故障。
 
+
     修复动作如何切断因果链：set-criteria 把错误率上限写死为 0.005、
+
     烧录率上限写死为 5.0，两者口径一致，0.005 / 0.001 = 5.0，
+
     即允许灰度错误率最多达到错误预算的 5 倍。判据写入后，
+
     r42 的错误率 0.012 与烧录率 12.0 同时击穿上限，
+
     决策不再依赖争论：rollback --revision r42 撤掉灰度，
+
     基线继续承接全部流量，错误预算停止被超额消耗。
+
     判据是 canary --analysis 的 Criteria 段出现 0.005 与 5.0，
+
     且 Promoted 仍为 false。
 
+
     为什么不选替代方案：继续观察等于继续以 12 倍速烧预算；
+
     promote 把缺陷从 10% 流量扩散到 100%，失败请求放大十倍；
+
     把 0 值判据读成"无限制即通过"是把配置缺失当成许可；
+
     连带回退基线会把灰度止损扩大成全服务变更，
+
     而基线本身完全健康。
 
+
     需要写进事故记录的是：判据必须在放量前写死，
+
     发布流程要把"判据已定义"作为放量的前置检查，
+
     而不是灰度中的一次事故。r42 的代码缺陷走修复跟进单，
+
     修好后重新走金丝雀流程，判据沿用同一套标准。
-  lesson: "金丝雀分析要成为判定必须有事先写死的判据，error_rate_max 与 burn_max 口径一致。整体错误率会被灰度占比稀释，判据对象是灰度 revision 自身；判据击穿就回滚灰度保住错误预算，回滚是止损不是修复，promote 击穿的灰度等于把缺陷扩散到全量。"
+
+    '
+  lesson: 金丝雀分析要成为判定必须有事先写死的判据，error_rate_max 与 burn_max 口径一致。整体错误率会被灰度占比稀释，判据对象是灰度 revision 自身；判据击穿就回滚灰度保住错误预算，回滚是止损不是修复，promote
+    击穿的灰度等于把缺陷扩散到全量。

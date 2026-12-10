@@ -1,163 +1,202 @@
 id: R03
-title: "非核心推荐拖垮核心支付：舱壁隔离与限流的容量数学"
+title: 非核心推荐拖垮核心支付：舱壁隔离与限流的容量数学
 act: 14
-difficulty: 3
+difficulty: 4
 stack: res
-concept: "共享线程池让非核心依赖的慢调用占满核心调用的线程；舱壁按依赖隔离线程池限制爆炸半径，限流把准入流量压在容量之下，两者都不是免费容量"
+concept: 共享线程池让非核心依赖的慢调用占满核心调用的线程；舱壁按依赖隔离线程池限制爆炸半径，限流把准入流量压在容量之下，两者都不是免费容量
 concepts:
-  - "舱壁把共享线程池按依赖拆成独立池，非核心池耗尽不波及核心池"
-  - "限流阈值要落在容量之下而不是需求之下：超过容量的准入只会让所有人排队"
-  - "非核心依赖要快速失败加缓存降级，不能让它占住核心链路的线程"
-  - "不隔离就扩容只是让更多线程一起卡在同一个慢依赖上，还把下游负载翻倍"
+- 舱壁把共享线程池按依赖拆成独立池，非核心池耗尽不波及核心池
+- 限流阈值要落在容量之下而不是需求之下：超过容量的准入只会让所有人排队
+- 非核心依赖要快速失败加缓存降级，不能让它占住核心链路的线程
+- 不隔离就扩容只是让更多线程一起卡在同一个慢依赖上，还把下游负载翻倍
 tags:
-  - "res"
-  - "韧性"
-  - "舱壁"
-  - "限流"
-  - "爆炸半径"
-  - "act14"
-
+- res
+- 韧性
+- 舱壁
+- 限流
+- 爆炸半径
+- act14
 incident:
-  title: "大促推荐缓存击穿，共享线程池被占满，核心支付被非核心拖垮"
+  title: 大促推荐缓存击穿，共享线程池被占满，核心支付被非核心拖垮
   timeline:
-    - "T+00m  大促开抢，checkout 入口 QPS 从 800 冲到 3000，超出 4 实例 1600 QPS 的容量。"
-    - "T+02m  recommend 服务缓存击穿，P99 从 80ms 涨到 3000ms，retry_max=2 让每次慢调用再试两次。"
-    - "T+05m  checkout 共享线程池 200 线程被 recommend 慢调用占满，payment 调用拿不到线程开始排队。"
-    - "T+08m  payment 与 gateway 本身健康，但 checkout 侧支付 P99 从 400ms 涨到 8s，支付成功率跌到 60%。"
-    - "T+12m  值班怀疑支付链路故障，查 payment/gateway 指标全部正常，方向收敛到 checkout 线程池。"
-    - "T+16m  升级，需要在 SLA 剩余时间内隔离非核心依赖并把准入流量压回容量之内。"
-  impact: "支付成功率从 99% 跌到 60%，checkout P99 从 400ms 涨到 8s；按模拟口径大促每分钟 3000 次请求估算，16 分钟约 4.8 万次请求，其中约 1.9 万次支付失败或超时。payment 与 gateway 全程健康，损失完全来自 checkout 共享线程池被非核心推荐占满，以及准入流量超出容量。"
+  - T+00m  大促开抢，checkout 入口 QPS 从 800 冲到 3000，超出 4 实例 1600 QPS 的容量。
+  - T+02m  recommend 服务缓存击穿，P99 从 80ms 涨到 3000ms，retry_max=2 让每次慢调用再试两次。
+  - T+05m  checkout 共享线程池 200 线程被 recommend 慢调用占满，payment 调用拿不到线程开始排队。
+  - T+08m  payment 与 gateway 本身健康，但 checkout 侧支付 P99 从 400ms 涨到 8s，支付成功率跌到 60%。
+  - T+12m  值班怀疑支付链路故障，查 payment/gateway 指标全部正常，方向收敛到 checkout 线程池。
+  - T+16m  升级，需要在 SLA 剩余时间内隔离非核心依赖并把准入流量压回容量之内。
+  impact: 支付成功率从 99% 跌到 60%，checkout P99 从 400ms 涨到 8s；按模拟口径大促每分钟 3000 次请求估算，16 分钟约 4.8 万次请求，其中约 1.9 万次支付失败或超时。payment
+    与 gateway 全程健康，损失完全来自 checkout 共享线程池被非核心推荐占满，以及准入流量超出容量。
   sla_deadline_minutes: 30
   symptoms:
-    - "res show --service checkout 显示 Bulkhead 为 off，所有依赖共用一个线程池，没有隔离。"
-    - "res show --service checkout 显示 RateLimit 为 0，准入不设上限，3000 QPS 全部放进 1600 容量的服务。"
-    - "res show --service recommend 显示 TimeoutMs 为 3000、RetryMax 为 2，非核心依赖慢调用还重试。"
-    - "res show --service payment 显示 TimeoutMs 为 900、CircuitBreaker 为 on，支付链路预算与保护都正常。"
-    - "payment 与 gateway 监控健康，checkout 侧支付却排队，说明瓶颈在 checkout 线程分配而非下游。"
+  - res show --service checkout 显示 Bulkhead 为 off，所有依赖共用一个线程池，没有隔离。
+  - res show --service checkout 显示 RateLimit 为 0，准入不设上限，3000 QPS 全部放进 1600 容量的服务。
+  - res show --service recommend 显示 TimeoutMs 为 3000、RetryMax 为 2，非核心依赖慢调用还重试。
+  - res show --service payment 显示 TimeoutMs 为 900、CircuitBreaker 为 on，支付链路预算与保护都正常。
+  - payment 与 gateway 监控健康，checkout 侧支付却排队，说明瓶颈在 checkout 线程分配而非下游。
   red_herrings:
-    - what: "把 checkout 从 4 实例扩到 12 实例吸收大促流量。"
-      why_wrong: "recommend 仍然慢，共享线程池的设计缺陷还在，扩到 12 实例只是让更多线程一起卡在 recommend 上，而且对 payment/gateway 的调用量翻 3 倍，把非核心故障推向核心下游。不先隔离就扩容，是把爆炸半径扩大而不是缩小。"
-    - what: "把 recommend 调用整个关掉，去掉推荐功能保支付。"
-      why_wrong: "关推荐是产品决策，直接影响大促转化与客单价。舱壁加熔断加缓存降级能在保留推荐功能（降级形态）的同时不让它拖垮支付，是外科手术；整个关掉是核选项，在有隔离手段时不该先用。"
-    - what: "把 RateLimit 设到 10000，让所有流量都进来别拒绝用户。"
-      why_wrong: "checkout 容量只有 1600 QPS，限流 10000 远超容量，等于不限流。超出容量的请求全部排队，延迟对所有人飙升，包括核心支付。限流阈值必须落在容量之下，拒绝超出部分让 admitted 流量能正常服务，而不是让所有人一起卡死。"
-    - what: "把 recommend 超时加到 10000ms，等缓存重建完成。"
-      why_wrong: "recommend 是非核心依赖，让它占住线程 10 秒只会加速共享池耗尽。非核心依赖应该快速失败（500ms）然后走缓存降级，把线程留给核心支付。加超时是方向反了：核心链路要保，非核心要快失败。"
-
+  - what: 把 checkout 从 4 实例扩到 12 实例吸收大促流量。
+    why_wrong: recommend 仍然慢，共享线程池的设计缺陷还在，扩到 12 实例只是让更多线程一起卡在 recommend 上，而且对 payment/gateway 的调用量翻 3
+      倍，把非核心故障推向核心下游。不先隔离就扩容，是把爆炸半径扩大而不是缩小。
+  - what: 把 recommend 调用整个关掉，去掉推荐功能保支付。
+    why_wrong: 关推荐是产品决策，直接影响大促转化与客单价。舱壁加熔断加缓存降级能在保留推荐功能（降级形态）的同时不让它拖垮支付，是外科手术；整个关掉是核选项，在有隔离手段时不该先用。
+  - what: 把 RateLimit 设到 10000，让所有流量都进来别拒绝用户。
+    why_wrong: checkout 容量只有 1600 QPS，限流 10000 远超容量，等于不限流。超出容量的请求全部排队，延迟对所有人飙升，包括核心支付。限流阈值必须落在容量之下，拒绝超出部分让
+      admitted 流量能正常服务，而不是让所有人一起卡死。
+  - what: 把 recommend 超时加到 10000ms，等缓存重建完成。
+    why_wrong: recommend 是非核心依赖，让它占住线程 10 秒只会加速共享池耗尽。非核心依赖应该快速失败（500ms）然后走缓存降级，把线程留给核心支付。加超时是方向反了：核心链路要保，非核心要快失败。
 briefing:
-  theory: |
-    这一关的故障不在下游，在 checkout 自己的线程分配。payment 与 gateway
+  theory: '这一关的故障不在下游，在 checkout 自己的线程分配。payment 与 gateway
+
     全程健康，支付却排队，因为 checkout 的 200 个线程被非核心 recommend
+
     的慢调用占满，核心 payment 调用拿不到线程。共享线程池意味着
+
     任何一个依赖变慢都能吃掉所有线程，非核心故障因此拖垮核心业务。
+
     舱壁隔离就是针对这个设计缺陷。
 
+
     舱壁（bulkhead）源自船舱隔板：一个舱进水不会沉整条船。
+
     落到服务上，是把共享线程池按依赖拆成独立池：payment 池 120 线程、
+
     recommend 池 40 线程、其它 40 线程。recommend 再慢也只能耗尽自己的
+
     40 线程，payment 的 120 线程不受影响，核心支付照常。
+
     爆炸半径从整个服务缩小到一个非核心依赖。
 
+
     但舱壁不是免费容量。总线程数固定，隔离意味着每个池更小：
+
     payment 池从共享时的最多 200 降到固定 120，如果核心流量本身需要
+
     150 线程，隔离后反而会排队。所以舱壁是爆炸半径控制，不是扩容，
+
     池大小要按各依赖的正常并发需求标定，核心池留足、非核心池压紧。
+
     隔离解决的是不被别人拖垮，不解决自己容量不够。
 
+
     限流解决的是准入超过容量。checkout 4 实例每实例 400 QPS，
+
     总容量 1600 QPS，大促冲到 3000 QPS。RateLimit 为 0 等于不设上限，
+
     3000 QPS 全部放进 1600 容量的服务，多出的 1400 QPS 排队，
+
     延迟对所有人飙升。限流阈值要落在容量之下：设 1200 QPS，
+
     是容量的 75%，留 25% 余量给 GC 与突发，admitted 的 1200 能正常服务，
+
     超出的 1800 快速拒绝（用户看到排队页），而不是让所有人一起卡死。
+
     阈值太低（500）拒绝了好流量，太高（10000）超过容量等于不限流。
+
     判据是阈值小于容量且大于正常峰值，1200 落在 800 正常峰与 1600 容量之间。
 
+
     非核心依赖还要快速失败加降级。recommend 超时 3000ms、重试 2 次，
+
     缓存击穿时每次调用占线程最多 9 秒。把它收到超时 500ms、重试 0、
+
     熔断打开、降级到 cached_list 缓存推荐：缓存击穿时快速失败，
+
     返回上一版缓存推荐而不是空，功能降级但线程立即释放。
+
     非核心依赖的原则是宁可降级也不占核心线程。
 
-    修复后 checkout 舱壁打开、限流 1200，recommend 熔断打开、
-    超时 500、重试 0、降级 cached_list。recommend 慢调用被限制在
-    自己的 40 线程池里且快速失败，payment 的 120 线程不受影响，
-    准入流量压在容量之下，核心支付恢复。判据是 res show 里
-    Bulkhead 为 on、RateLimit 为 1200，而不是支付暂时回升。
-    扩容不隔离只是把爆炸半径扩大，这一关的止血是隔离与限流，不是加机器。
-  mental_model: "下游健康而核心排队，先查自己的线程分配。舱壁按依赖隔离线程池限制爆炸半径，但不是免费容量；限流阈值落在容量之下而非需求之下；非核心依赖快速失败加缓存降级，宁可降级也不占核心线程。"
-  tools_intro:
-    - "res show --service checkout     # 看舱壁与限流是否就位"
-    - "res show --service recommend    # 看非核心依赖的超时重试与降级"
-    - "res show --service payment      # 确认核心链路本身健康"
-    - "res set --service checkout --bulkhead on --rate-limit 1200    # 隔离线程池并压准入"
-    - "res set --service recommend --circuit-breaker on --timeout-ms 500 --retry-max 0 --fallback cached_list    # 非核心快速失败加降级"
-  success_criteria:
-    - "能从下游健康而核心排队这一组合把方向收敛到 checkout 共享线程池，而不是下游故障"
-    - "能解释舱壁如何按依赖隔离线程池限制爆炸半径，并说明它是爆炸半径控制不是免费容量"
-    - "能用容量数学标定限流阈值：1200 落在正常峰 800 与容量 1600 之间，留 25% 余量"
-    - "能把非核心依赖收到快速失败加缓存降级，理解宁可降级也不占核心线程"
 
+    修复后 checkout 舱壁打开、限流 1200，recommend 熔断打开、
+
+    超时 500、重试 0、降级 cached_list。recommend 慢调用被限制在
+
+    自己的 40 线程池里且快速失败，payment 的 120 线程不受影响，
+
+    准入流量压在容量之下，核心支付恢复。判据是 res show 里
+
+    Bulkhead 为 on、RateLimit 为 1200，而不是支付暂时回升。
+
+    扩容不隔离只是把爆炸半径扩大，这一关的止血是隔离与限流，不是加机器。
+
+    '
+  mental_model: 下游健康而核心排队，先查自己的线程分配。舱壁按依赖隔离线程池限制爆炸半径，但不是免费容量；限流阈值落在容量之下而非需求之下；非核心依赖快速失败加缓存降级，宁可降级也不占核心线程。
+  tools_intro:
+  - 'res show --service checkout     # 看舱壁与限流是否就位'
+  - 'res show --service recommend    # 看非核心依赖的超时重试与降级'
+  - 'res show --service payment      # 确认核心链路本身健康'
+  - 'res set --service checkout --bulkhead on --rate-limit 1200    # 隔离线程池并压准入'
+  - 'res set --service recommend --circuit-breaker on --timeout-ms 500 --retry-max 0 --fallback cached_list    #
+    非核心快速失败加降级'
+  success_criteria:
+  - 能从下游健康而核心排队这一组合把方向收敛到 checkout 共享线程池，而不是下游故障
+  - 能解释舱壁如何按依赖隔离线程池限制爆炸半径，并说明它是爆炸半径控制不是免费容量
+  - 能用容量数学标定限流阈值：1200 落在正常峰 800 与容量 1600 之间，留 25% 余量
+  - 能把非核心依赖收到快速失败加缓存降级，理解宁可降级也不占核心线程
 lab:
   namespace: ecommerce-prod
   manifests: []
   injected_faults:
-    - id: checkout_shared_pool_no_bulkhead
-      type: res_no_bulkhead
-      description: "checkout 所有依赖共用一个线程池且准入不限流，大促 recommend 缓存击穿时慢调用占满 200 线程，核心 payment 拿不到线程；payment/gateway 本身健康。"
-      applied_where: "environment.res.services.checkout 的 bulkhead 与 rate_limit 配置，recommend 的超时重试"
-      expected_symptom: "res show --service checkout 显示 Bulkhead off、RateLimit 0；recommend 超时 3000ms 重试 2；支付排队而下游健康。"
-  initial_state: "大促开抢，checkout 入口 QPS 3000，容量 4 实例×400=1600 QPS。checkout 共享线程池 200 线程，Bulkhead off、RateLimit 0。recommend 缓存击穿 P99 3000ms、超时 3000ms、重试 2、无熔断无降级。payment 超时 900ms 重试 1 熔断 on 降级 backup_channel，gateway 超时 800ms 重试 0，两者健康。checkout 侧支付 P99 8s、成功率 60%。"
-
+  - id: checkout_shared_pool_no_bulkhead
+    type: res_no_bulkhead
+    description: checkout 所有依赖共用一个线程池且准入不限流，大促 recommend 缓存击穿时慢调用占满 200 线程，核心 payment 拿不到线程；payment/gateway
+      本身健康。
+    applied_where: environment.res.services.checkout 的 bulkhead 与 rate_limit 配置，recommend 的超时重试
+    expected_symptom: res show --service checkout 显示 Bulkhead off、RateLimit 0；recommend 超时 3000ms 重试 2；支付排队而下游健康。
+  initial_state: 大促开抢，checkout 入口 QPS 3000，容量 4 实例×400=1600 QPS。checkout 共享线程池 200 线程，Bulkhead off、RateLimit
+    0。recommend 缓存击穿 P99 3000ms、超时 3000ms、重试 2、无熔断无降级。payment 超时 900ms 重试 1 熔断 on 降级 backup_channel，gateway
+    超时 800ms 重试 0，两者健康。checkout 侧支付 P99 8s、成功率 60%。
 environment:
   res:
     services:
       checkout:
-        circuit_breaker: "on"
+        circuit_breaker: 'on'
         threshold: 50
         timeout_ms: 2000
         retry_max: 1
-        fallback: "order_pending"
+        fallback: order_pending
         rate_limit: 0
-        bulkhead: "off"
+        bulkhead: 'off'
       payment:
-        circuit_breaker: "on"
+        circuit_breaker: 'on'
         threshold: 50
         timeout_ms: 900
         retry_max: 1
-        fallback: "backup_channel"
+        fallback: backup_channel
         rate_limit: 0
-        bulkhead: "on"
+        bulkhead: 'on'
       gateway:
-        circuit_breaker: "off"
+        circuit_breaker: 'off'
         threshold: 50
         timeout_ms: 800
         retry_max: 0
-        fallback: ""
+        fallback: ''
         rate_limit: 0
-        bulkhead: "off"
+        bulkhead: 'off'
       recommend:
-        circuit_breaker: "off"
+        circuit_breaker: 'off'
         threshold: 50
         timeout_ms: 3000
         retry_max: 2
-        fallback: ""
+        fallback: ''
         rate_limit: 0
-        bulkhead: "off"
+        bulkhead: 'off'
     deps:
-      - [checkout, payment]
-      - [payment, gateway]
-      - [checkout, recommend]
+    - - checkout
+      - payment
+    - - payment
+      - gateway
+    - - checkout
+      - recommend
     dr:
       rpo_min: 60
       rto_min: 30
       backup_age_min: 15
-      drill_last: "2026-12-01"
+      drill_last: '2026-12-01'
       restored: true
       downtime_min: 22
       restore_downtime: 75
       drill_downtime: 22
-
 fault:
   type: res_no_bulkhead
   target_service: checkout
@@ -165,125 +204,139 @@ fault:
     service: checkout
     capacity_qps: 1600
     peak_qps: 3000
-  description: "checkout 共享线程池无舱壁隔离、准入不限流，非核心 recommend 慢调用占满线程拖垮核心支付；容量 1600 QPS 而大促峰值 3000 QPS。"
-  expected_symptom: "res show --service checkout 显示 Bulkhead off、RateLimit 0；下游 payment/gateway 健康而核心支付排队。"
-  applied_where: "environment.res.services.checkout 的 bulkhead 与 rate_limit"
-
+  description: checkout 共享线程池无舱壁隔离、准入不限流，非核心 recommend 慢调用占满线程拖垮核心支付；容量 1600 QPS 而大促峰值 3000 QPS。
+  expected_symptom: res show --service checkout 显示 Bulkhead off、RateLimit 0；下游 payment/gateway 健康而核心支付排队。
+  applied_where: environment.res.services.checkout 的 bulkhead 与 rate_limit
 checks:
-  - id: diag_checkout_bulkhead_off
-    description: "诊断依据：checkout 舱壁关闭，所有依赖共用线程池，非核心慢调用可占满核心线程"
-    category: diagnosis
-    command: "res show --service checkout"
-    expect: 'contains:"Bulkhead": "off"'
-
-  - id: diag_checkout_no_ratelimit
-    description: "诊断依据：checkout 限流为 0，3000 QPS 全部放进 1600 容量的服务，超出部分排队"
-    category: diagnosis
-    command: "res show --service checkout"
-    expect: 'contains:"RateLimit": 0'
-
-  - id: diag_recommend_timeout
-    description: "诊断依据：非核心 recommend 超时 3000ms，缓存击穿时长时间占住共享线程"
-    category: diagnosis
-    command: "res show --service recommend"
-    expect: 'contains:"TimeoutMs": 3000'
-
-  - id: diag_recommend_retry
-    description: "诊断依据：recommend 重试 2 次，慢调用还要再试，进一步放大线程占用"
-    category: diagnosis
-    command: "res show --service recommend"
-    expect: 'contains:"RetryMax": 2'
-
-  - id: diag_payment_budget_ok
-    description: "诊断依据：payment 超时 900ms 预算正确且下游健康，瓶颈在 checkout 线程分配而非支付链路"
-    category: diagnosis
-    command: "res show --service payment"
-    expect: 'contains:"TimeoutMs": 900'
-
-  - id: fix_checkout_bulkhead_on
-    description: "修复依据：checkout 舱壁打开，线程池按依赖隔离，recommend 耗尽不波及 payment"
-    category: fix
-    command: "res show --service checkout"
-    expect: 'contains:"Bulkhead": "on"'
-
-  - id: fix_checkout_ratelimit
-    description: "修复依据：checkout 限流 1200 QPS，落在容量 1600 之下、正常峰 800 之上，留 25% 余量"
-    category: fix
-    command: "res show --service checkout"
-    expect: 'contains:"RateLimit": 1200'
-
-  - id: fix_recommend_breaker
-    description: "修复依据：recommend 熔断打开，缓存击穿时快速失败走缓存降级，不再占核心线程"
-    category: fix
-    command: "res show --service recommend"
-    expect: 'contains:"CircuitBreaker": "on"'
-
+- id: diag_checkout_bulkhead_off
+  description: 诊断依据：checkout 舱壁关闭，所有依赖共用线程池，非核心慢调用可占满核心线程
+  category: diagnosis
+  command: res show --service checkout
+  expect: 'contains:"Bulkhead": "off"'
+- id: diag_checkout_no_ratelimit
+  description: 诊断依据：checkout 限流为 0，3000 QPS 全部放进 1600 容量的服务，超出部分排队
+  category: diagnosis
+  command: res show --service checkout
+  expect: 'contains:"RateLimit": 0'
+- id: diag_recommend_timeout
+  description: 诊断依据：非核心 recommend 超时 3000ms，缓存击穿时长时间占住共享线程
+  category: diagnosis
+  command: res show --service recommend
+  expect: 'contains:"TimeoutMs": 3000'
+- id: diag_recommend_retry
+  description: 诊断依据：recommend 重试 2 次，慢调用还要再试，进一步放大线程占用
+  category: diagnosis
+  command: res show --service recommend
+  expect: 'contains:"RetryMax": 2'
+- id: diag_payment_budget_ok
+  description: 诊断依据：payment 超时 900ms 预算正确且下游健康，瓶颈在 checkout 线程分配而非支付链路
+  category: diagnosis
+  command: res show --service payment
+  expect: 'contains:"TimeoutMs": 900'
+- id: fix_checkout_bulkhead_on
+  description: 修复依据：checkout 舱壁打开，线程池按依赖隔离，recommend 耗尽不波及 payment
+  category: fix
+  command: res show --service checkout
+  expect: 'contains:"Bulkhead": "on"'
+- id: fix_checkout_ratelimit
+  description: 修复依据：checkout 限流 1200 QPS，落在容量 1600 之下、正常峰 800 之上，留 25% 余量
+  category: fix
+  command: res show --service checkout
+  expect: 'contains:"RateLimit": 1200'
+- id: fix_recommend_breaker
+  description: 修复依据：recommend 熔断打开，缓存击穿时快速失败走缓存降级，不再占核心线程
+  category: fix
+  command: res show --service recommend
+  expect: 'contains:"CircuitBreaker": "on"'
 score:
   max_points: 100
   breakdown:
-    - "diagnosis_correct: 40"
-    - "fix_applied: 30"
-    - "no_red_herring: 15"
-    - "time_bonus: 15"
-
+  - 'diagnosis_correct: 40'
+  - 'fix_applied: 30'
+  - 'no_red_herring: 15'
+  - 'time_bonus: 15'
 scoring:
   diagnosis_correct:
-    label: "定位到真实根因"
+    label: 定位到真实根因
     weight: 40
-    description: "五项诊断类检查的通过比例：checkout 舱壁关闭、checkout 不限流、recommend 超时过大、recommend 重试过大、payment 预算正确下游健康。"
+    description: 五项诊断类检查的通过比例：checkout 舱壁关闭、checkout 不限流、recommend 超时过大、recommend 重试过大、payment 预算正确下游健康。
     from: diagnosis
   fix_applied:
-    label: "修复生效"
+    label: 修复生效
     weight: 30
-    description: "三项修复类检查的通过比例：checkout 舱壁打开、checkout 限流 1200、recommend 熔断打开。"
+    description: 三项修复类检查的通过比例：checkout 舱壁打开、checkout 限流 1200、recommend 熔断打开。
     from: fix
   no_red_herring:
-    label: "未被错误线索误导"
+    label: 未被错误线索误导
     weight: 15
-    description: "没有用不隔离就扩容、关掉推荐功能、限流超容量或加非核心超时的方式处理。"
+    description: 没有用不隔离就扩容、关掉推荐功能、限流超容量或加非核心超时的方式处理。
     from: builtin:red_herring
   time_bonus:
-    label: "时间奖励"
+    label: 时间奖励
     weight: 15
-    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"
+    description: 按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。
     from: builtin:time_bonus
-
 hints:
-  - tier: 1
-    text: "payment 与 gateway 监控全部健康，支付却在 checkout 侧排队。瓶颈不在下游，在 checkout 自己的线程被谁占住了。"
-  - tier: 2
-    text: "res show --service checkout 看 Bulkhead 与 RateLimit：舱壁 off 意味着 recommend 慢调用能吃掉所有 200 线程，限流 0 意味着 3000 QPS 全放进 1600 容量。再看 recommend 超时 3000 重试 2。"
-  - tier: 3
-    text: "res set --service checkout --bulkhead on --rate-limit 1200 隔离线程池并把准入压到容量的 75%；res set --service recommend --circuit-breaker on --timeout-ms 500 --retry-max 0 --fallback cached_list 让非核心快速失败走缓存降级。"
-
+- tier: 1
+  text: payment 与 gateway 监控全部健康，支付却在 checkout 侧排队。瓶颈不在下游，在 checkout 自己的线程被谁占住了。
+- tier: 2
+  text: res show --service checkout 看 Bulkhead 与 RateLimit：舱壁 off 意味着 recommend 慢调用能吃掉所有 200 线程，限流 0 意味着
+    3000 QPS 全放进 1600 容量。再看 recommend 超时 3000 重试 2。
+- tier: 3
+  text: res set --service checkout --bulkhead on --rate-limit 1200 隔离线程池并把准入压到容量的 75%；res set --service
+    recommend --circuit-breaker on --timeout-ms 500 --retry-max 0 --fallback cached_list 让非核心快速失败走缓存降级。
 solution:
-  fix_command: "res set --service checkout --bulkhead on --rate-limit 1200 && res set --service recommend --circuit-breaker on --timeout-ms 500 --retry-max 0 --fallback cached_list"
-  explanation: |
-    根因是 checkout 共享线程池没有舱壁隔离、准入不限流。
+  fix_command: res set --service checkout --bulkhead on --rate-limit 1200 && res set --service recommend
+    --circuit-breaker on --timeout-ms 500 --retry-max 0 --fallback cached_list
+  explanation: '根因是 checkout 共享线程池没有舱壁隔离、准入不限流。
+
     大促 recommend 缓存击穿 P99 涨到 3000ms，超时 3000ms 重试 2 次
+
     让每次慢调用占线程最多 9 秒，200 个共享线程被 recommend 占满，
+
     核心 payment 调用拿不到线程开始排队。payment 与 gateway 本身健康，
+
     故障完全在 checkout 的线程分配。同时入口 3000 QPS 超出 1600 容量，
+
     限流为 0 让超出部分全部排队，延迟对所有人飙升。
 
+
     为什么表象是下游健康而核心支付挂：共享线程池意味着任何依赖变慢
+
     都能吃掉所有线程，非核心 recommend 的慢调用因此拖垮核心 payment。
+
     这不是支付链路故障，是线程分配的设计缺陷，查下游指标永远查不到。
 
+
     修复动作如何切断因果链：checkout 舱壁打开，线程池按依赖隔离，
+
     recommend 只能耗尽自己的 40 线程，payment 的 120 线程不受影响；
+
     限流 1200 QPS 把准入压在容量 1600 之下，留 25% 余量，
+
     超出的 1800 快速拒绝而不是让所有人排队。recommend 熔断打开、
+
     超时收到 500ms、重试 0、降级 cached_list，缓存击穿时快速失败
+
     返回缓存推荐，线程立即释放。判据是 res show 里 Bulkhead on、
+
     RateLimit 1200、recommend CircuitBreaker on。
 
+
     为什么不选替代方案：不隔离就扩到 12 实例只是让更多线程一起卡在
+
     recommend 上，还把下游负载翻 3 倍，扩大爆炸半径；关掉推荐是核选项，
+
     在有隔离手段时不该先用，且直接影响转化；限流设 10000 超过容量
+
     等于不限流；recommend 超时加到 10000ms 让非核心占线程更久，方向反了。
 
+
     需要写进事故记录的是：核心与非核心依赖必须舱壁隔离，
+
     限流阈值按容量标定而不是按需求，非核心依赖快速失败加缓存降级；
+
     舱壁是爆炸半径控制不是扩容，池大小要按各依赖正常并发标定。
-  lesson: "下游健康而核心排队，先查自己的线程分配。舱壁按依赖隔离限制爆炸半径但不是免费容量；限流阈值落在容量之下而非需求之下；非核心依赖快速失败加缓存降级。不隔离就扩容只是扩大爆炸半径。"
+
+    '
+  lesson: 下游健康而核心排队，先查自己的线程分配。舱壁按依赖隔离限制爆炸半径但不是免费容量；限流阈值落在容量之下而非需求之下；非核心依赖快速失败加缓存降级。不隔离就扩容只是扩大爆炸半径。

@@ -1,7 +1,7 @@
 id: S04
 title: 峰值 12000 QPS 只有 10 副本：容量数学没过关
 act: 12
-difficulty: 2
+difficulty: 4
 stack: obs
 concept: 容量判据是 RequiredReplicas = ceil(峰值 QPS × (1 + 余量%) / 单实例实测容量)：峰值不是当前值，余量不是可选项，单实例容量是压测实测不是目录标称；当前监控全绿不构成容量充足的证据
 concepts:

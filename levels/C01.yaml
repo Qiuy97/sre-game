@@ -1,7 +1,7 @@
 id: C01
 title: 把单可用区改成多可用区：机房级故障不再一锅端
 act: 11
-difficulty: 2
+difficulty: 3
 stack: cloud
 concept: 可用区是云上的故障域边界，多可用区不是买两台机器，而是网络、计算、接入、数据四层都要跨过去
 concepts:

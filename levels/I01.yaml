@@ -1,107 +1,136 @@
 id: I01
-title: "大促下单错误率 6.2%，war-room 还挂着 P2"
+title: 大促下单错误率 6.2%，war-room 还挂着 P2
 act: 13
-difficulty: 1
+difficulty: 3
 stack: ic
-concept: "事故定级看的是业务影响与趋势，不是错误率的绝对百分比；定级决定资源动员、通报节奏与升级路径，定级偏低会让整个指挥体系按错误的档位运转"
+concept: 事故定级看的是业务影响与趋势，不是错误率的绝对百分比；定级决定资源动员、通报节奏与升级路径，定级偏低会让整个指挥体系按错误的档位运转
 concepts:
-  - "定级判据是受影响业务的关键程度、影响面与趋势三者的乘积，峰值基数会把小百分比放大成大额资损"
-  - "P0 意味着分钟级通报、立即升级、全员停下手头工作支援，定级是指挥的第一个动作而不是排查后的文书"
-  - "升级触发条件是跨域影响、资损口径或错误预算持续烧录，不是等错误率涨到某个更高的阈值"
-  - "定级变更之后通报节奏必须跟着变，P2 的 30 分钟节奏配 P0 的事故等于半小时信息真空"
+- 定级判据是受影响业务的关键程度、影响面与趋势三者的乘积，峰值基数会把小百分比放大成大额资损
+- P0 意味着分钟级通报、立即升级、全员停下手头工作支援，定级是指挥的第一个动作而不是排查后的文书
+- 升级触发条件是跨域影响、资损口径或错误预算持续烧录，不是等错误率涨到某个更高的阈值
+- 定级变更之后通报节奏必须跟着变，P2 的 30 分钟节奏配 P0 的事故等于半小时信息真空
 tags:
-  - "ic"
-  - "指挥"
-  - "定级"
-  - "升级"
-  - "act13"
-
+- ic
+- 指挥
+- 定级
+- 升级
+- act13
 incident:
-  title: "双 12 开抢后下单错误率爬升，定级停在 P2 导致动员与通报全部慢半拍"
+  title: 双 12 开抢后下单错误率爬升，定级停在 P2 导致动员与通报全部慢半拍
   timeline:
-    - "T+00m  双 12 零点开抢，checkout-service 下单错误率从 0.3% 开始爬升，值班按「绝对值不高」定级 P2。"
-    - "T+04m  错误率升到 3.1%，支付成功率同步下滑，客服侧开始出现「付了钱没订单」的咨询。"
-    - "T+08m  错误率 6.2%，按峰值每分钟 12,000 单估算每分钟约 744 单失败，业务方在群里追问为什么没人通报。"
-    - "T+11m  值班仍在按 P2 的 30 分钟节奏准备第一次通报，Escalations 为空，技术总监不知道事故发生。"
-    - "T+14m  值班长意识到定级偏低，把指挥状态交接给本关玩家，要求在 SLA 剩余时间内完成重新定级与升级。"
-  impact: "按模拟口径大促峰值每分钟 12,000 单、下单错误率 6.2% 估算，每分钟约 744 单失败；定级偏低持续的 14 分钟约 10,400 单受影响，其中已扣款未成单的部分进入资损对账流程，客服咨询量按每分钟 60 通估算累计约 840 通。"
+  - T+00m  双 12 零点开抢，checkout-service 下单错误率从 0.3% 开始爬升，值班按「绝对值不高」定级 P2。
+  - T+04m  错误率升到 3.1%，支付成功率同步下滑，客服侧开始出现「付了钱没订单」的咨询。
+  - T+08m  错误率 6.2%，按峰值每分钟 12,000 单估算每分钟约 744 单失败，业务方在群里追问为什么没人通报。
+  - T+11m  值班仍在按 P2 的 30 分钟节奏准备第一次通报，Escalations 为空，技术总监不知道事故发生。
+  - T+14m  值班长意识到定级偏低，把指挥状态交接给本关玩家，要求在 SLA 剩余时间内完成重新定级与升级。
+  impact: 按模拟口径大促峰值每分钟 12,000 单、下单错误率 6.2% 估算，每分钟约 744 单失败；定级偏低持续的 14 分钟约 10,400 单受影响，其中已扣款未成单的部分进入资损对账流程，客服咨询量按每分钟
+    60 通估算累计约 840 通。
   sla_deadline_minutes: 30
   symptoms:
-    - "ic status 的 Sev 为 P2，而值班大盘显示下单错误率 6.2% 且仍在爬升，定级与业务影响明显不匹配。"
-    - "ic status 的 Escalations 为空列表，事故涉及支付资损口径却没有升级到任何更高层级。"
-    - "ic status 的 CadenceMin 为 30，这是 P2 的通报节奏，业务方与管理层在开抢后 14 分钟没有收到任何通报。"
-    - "ic status 的 Closed 为 false，事故仍在进行中，指挥状态的定级字段是当前唯一的档位信号。"
-    - "客服工单系统按模拟口径每分钟新增约 60 通「支付成功但订单不存在」咨询，资损口径已经成立。"
+  - ic status 的 Sev 为 P2，而值班大盘显示下单错误率 6.2% 且仍在爬升，定级与业务影响明显不匹配。
+  - ic status 的 Escalations 为空列表，事故涉及支付资损口径却没有升级到任何更高层级。
+  - ic status 的 CadenceMin 为 30，这是 P2 的通报节奏，业务方与管理层在开抢后 14 分钟没有收到任何通报。
+  - ic status 的 Closed 为 false，事故仍在进行中，指挥状态的定级字段是当前唯一的档位信号。
+  - 客服工单系统按模拟口径每分钟新增约 60 通「支付成功但订单不存在」咨询，资损口径已经成立。
   red_herrings:
-    - what: "错误率绝对值才 6.2%，离全站不可用远得很，P2 足够了。"
-      why_wrong: "定级看的是业务影响而不是百分比本身。大促峰值每分钟 12,000 单，6.2% 就是每分钟约 744 单失败，而且失败发生在支付环节，已扣款未成单直接构成资损。核心交易链路加资损口径加持续爬升的趋势，三条判据都指向 P0，百分比小只是基数大的错觉。"
-    - what: "先多拉几个人排查，定级这种文书工作等查清楚了再补。"
-      why_wrong: "定级不是文书，是指挥体系的档位开关：它决定通报节奏、升级路径和资源动员范围。P2 档位下 30 分钟才通报一次、不触发升级，客服拿不到口径、管理层不知道事故、支援人员不会被动员。定级是事故指挥的第一个动作，排查是在正确档位下才有效率的后续动作。"
-    - what: "等错误率突破 10% 再升级，现在升级怕小题大做。"
-      why_wrong: "升级的触发条件是趋势与业务口径，不是更高的百分比阈值。错误率从 0.3% 爬到 6.2% 只用了 8 分钟，烧录还在继续，再等 5 分钟按当前口径又是约 3,700 单失败。升级越早，可动员的资源越多，止血窗口越大；怕小题大做而晚升级，代价是把大事故拖成更大事故。"
-    - what: "定 P0 的同时对外公告「全站故障」，让客服好安抚用户。"
-      why_wrong: "P0 是内部资源动员级别，对外口径是另一件事，必须由 comms 角色按事实统一发布。当前影响面是下单链路部分失败，不是全站不可用，夸大影响会制造恐慌、放大客服压力，还会让后续「恢复」公告失去可信度。定级要果断，对外口径要精确，两者不能混用一个动作。"
-
+  - what: 错误率绝对值才 6.2%，离全站不可用远得很，P2 足够了。
+    why_wrong: 定级看的是业务影响而不是百分比本身。大促峰值每分钟 12,000 单，6.2% 就是每分钟约 744 单失败，而且失败发生在支付环节，已扣款未成单直接构成资损。核心交易链路加资损口径加持续爬升的趋势，三条判据都指向
+      P0，百分比小只是基数大的错觉。
+  - what: 先多拉几个人排查，定级这种文书工作等查清楚了再补。
+    why_wrong: 定级不是文书，是指挥体系的档位开关：它决定通报节奏、升级路径和资源动员范围。P2 档位下 30 分钟才通报一次、不触发升级，客服拿不到口径、管理层不知道事故、支援人员不会被动员。定级是事故指挥的第一个动作，排查是在正确档位下才有效率的后续动作。
+  - what: 等错误率突破 10% 再升级，现在升级怕小题大做。
+    why_wrong: 升级的触发条件是趋势与业务口径，不是更高的百分比阈值。错误率从 0.3% 爬到 6.2% 只用了 8 分钟，烧录还在继续，再等 5 分钟按当前口径又是约 3,700 单失败。升级越早，可动员的资源越多，止血窗口越大；怕小题大做而晚升级，代价是把大事故拖成更大事故。
+  - what: 定 P0 的同时对外公告「全站故障」，让客服好安抚用户。
+    why_wrong: P0 是内部资源动员级别，对外口径是另一件事，必须由 comms 角色按事实统一发布。当前影响面是下单链路部分失败，不是全站不可用，夸大影响会制造恐慌、放大客服压力，还会让后续「恢复」公告失去可信度。定级要果断，对外口径要精确，两者不能混用一个动作。
 briefing:
-  theory: |
-    事故定级是指挥体系的档位开关。它回答的不是「这个故障有多难修」，
+  theory: '事故定级是指挥体系的档位开关。它回答的不是「这个故障有多难修」，
+
     而是「这个故障值得动员多少资源、多快通报、升级到哪一层」。
+
     定级一旦确定，通报节奏、升级路径、支援范围都跟着确定，
+
     所以定级偏低不是少写了一个标签，而是让整个指挥体系按错误的档位运转。
 
+
     定级的判据是三个维度的乘积：受影响业务的关键程度、影响面、趋势。
+
     核心交易链路的关键程度最高；影响面要用业务口径换算，
+
     错误率 6.2% 在平时每分钟 200 单的基数下是 12 单，
+
     在大促峰值每分钟 12,000 单的基数下是 744 单，同一个百分比差了两个数量级；
+
     趋势看的是烧录是否继续，错误率 8 分钟从 0.3% 爬到 6.2% 说明故障在恶化而不是抖动。
+
     三个维度里只要「核心链路加资损口径加持续恶化」同时成立，就是 P0，
+
     不需要等错误率涨到某个更高的阈值。百分比是读数，业务损失才是判据。
 
+
     本世界的级别定义：P0 是核心链路大面积失败或存在资损，
+
     要求分钟级通报、立即升级到技术总监、所有相关人员停下手中工作支援；
+
     P1 是非核心功能受损或核心链路小范围降级，要求 10 到 15 分钟通报一次；
+
     P2 是局部问题且业务影响可控，30 分钟节奏即可。
+
     级别之间的差别不在标签，而在它触发的整套动作。
 
+
     升级是定级的配套动作。触发条件有三类：影响跨出本域、
+
     出现资损或舆情口径、错误预算持续烧录且本层资源不足以止血。
+
     升级用 ic escalate --to 指定更高层级，它的意义是把决策权和资源调动权
+
     交给能拍板的人，而不是把责任推上去。升级之后指挥权仍在 war-room，
+
     高层提供的是跨域协调与重大决策的授权。
 
+
     定级变更之后必须同步调整通报节奏。P2 的 30 分钟节奏配 P0 的事故，
+
     等于开抢后半小时的信息真空，客服没有口径、业务不知道影响面、
+
     管理层从社交媒体而不是从指挥渠道得知事故。
+
     所以正确的动作链是三步：ic declare 重新定级，
+
     ic escalate 升级到技术总监，ic comms 把节奏压到 5 分钟。
+
     三个动作缺一个，档位切换就没有完成。
 
-    验证方式是回到 ic status：Sev 应为 P0，Escalations 不再为空，
-    CadenceMin 应为 5。定级类缺陷的判据永远是指挥状态里的字段，
-    而不是口头宣布「我们升级了」。
-  mental_model: "定级看业务影响与趋势，不看百分比绝对值。核心链路加资损口径加持续恶化就是 P0；定级、升级、通报节奏三个动作必须一起切换，判据是 ic status 里的 Sev、Escalations、CadenceMin。"
-  tools_intro:
-    - "ic status                                  # 指挥状态全量：Sev/Roles/CadenceMin/Channel/Decisions/Escalations/Closed/Postmortem"
-    - "ic declare --sev P0                        # 重新定级，P0 为最高级别"
-    - "ic escalate --to 技术总监                   # 升级到更高决策层，触发跨域资源动员"
-    - "ic comms --cadence 5 --channel war-room-双12 # 通报节奏与渠道，节奏必须跟随定级"
-  success_criteria:
-    - "能用业务口径把 6.2% 换算成每分钟约 744 单失败，说明为什么这是 P0 而不是 P2"
-    - "能说出升级的三类触发条件，并解释升级不等于移交指挥权"
-    - "完成定级、升级、通报节奏三个动作的联动切换，而不是只改 Sev 一个字段"
-    - "修复后回到 ic status 验证 Sev 为 P0、Escalations 非空、CadenceMin 为 5"
 
+    验证方式是回到 ic status：Sev 应为 P0，Escalations 不再为空，
+
+    CadenceMin 应为 5。定级类缺陷的判据永远是指挥状态里的字段，
+
+    而不是口头宣布「我们升级了」。
+
+    '
+  mental_model: 定级看业务影响与趋势，不看百分比绝对值。核心链路加资损口径加持续恶化就是 P0；定级、升级、通报节奏三个动作必须一起切换，判据是 ic status 里的 Sev、Escalations、CadenceMin。
+  tools_intro:
+  - 'ic status                                  # 指挥状态全量：Sev/Roles/CadenceMin/Channel/Decisions/Escalations/Closed/Postmortem'
+  - 'ic declare --sev P0                        # 重新定级，P0 为最高级别'
+  - 'ic escalate --to 技术总监                   # 升级到更高决策层，触发跨域资源动员'
+  - 'ic comms --cadence 5 --channel war-room-双12 # 通报节奏与渠道，节奏必须跟随定级'
+  success_criteria:
+  - 能用业务口径把 6.2% 换算成每分钟约 744 单失败，说明为什么这是 P0 而不是 P2
+  - 能说出升级的三类触发条件，并解释升级不等于移交指挥权
+  - 完成定级、升级、通报节奏三个动作的联动切换，而不是只改 Sev 一个字段
+  - 修复后回到 ic status 验证 Sev 为 P0、Escalations 非空、CadenceMin 为 5
 lab:
   namespace: ecommerce-prod
   manifests: []
   injected_faults:
-    - id: sev_underdeclared_p2
-      type: ic_wrong_sev
-      description: "设计型缺陷：双 12 开抢后下单错误率爬到 6.2% 且涉及支付资损，war-room 的定级仍停在 P2，通报节奏 30 分钟，Escalations 为空，指挥体系按错误档位运转。"
-      applied_where: "environment.ic 的 sev 与 cadence_min 字段"
-      expected_symptom: "ic status 显示 Sev 为 P2、CadenceMin 为 30、Escalations 为空列表，而业务口径每分钟约 744 单失败，定级与影响面严重不匹配。"
-  initial_state: "双 12 大促 war-room，渠道 war-room-双12。值班长周正任 commander，李娜任 comms，王强任 ops，三角色已在位。开抢后 checkout-service 下单错误率从 0.3% 爬到 6.2%，支付成功率同步下滑，客服咨询按模拟口径每分钟约 60 通。指挥状态定级 P2，通报节奏 30 分钟，尚未记录任何决策，尚未升级，事故未关闭。"
-
+  - id: sev_underdeclared_p2
+    type: ic_wrong_sev
+    description: 设计型缺陷：双 12 开抢后下单错误率爬到 6.2% 且涉及支付资损，war-room 的定级仍停在 P2，通报节奏 30 分钟，Escalations 为空，指挥体系按错误档位运转。
+    applied_where: environment.ic 的 sev 与 cadence_min 字段
+    expected_symptom: ic status 显示 Sev 为 P2、CadenceMin 为 30、Escalations 为空列表，而业务口径每分钟约 744 单失败，定级与影响面严重不匹配。
+  initial_state: 双 12 大促 war-room，渠道 war-room-双12。值班长周正任 commander，李娜任 comms，王强任 ops，三角色已在位。开抢后 checkout-service
+    下单错误率从 0.3% 爬到 6.2%，支付成功率同步下滑，客服咨询按模拟口径每分钟约 60 通。指挥状态定级 P2，通报节奏 30 分钟，尚未记录任何决策，尚未升级，事故未关闭。
 environment:
   ic:
     sev: P2
@@ -114,123 +143,135 @@ environment:
     decisions: []
     escalations: []
     closed: false
-    postmortem: ""
-
+    postmortem: ''
 fault:
   type: ic_wrong_sev
   params:
     expect_sev: P0
-  description: "设计型缺陷，注入器无操作：起始定级 P2 低于业务影响应得的 P0，通报节奏与升级路径都停在 P2 档位。"
-  expected_symptom: "ic status 的 Sev 为 P2、CadenceMin 为 30、Escalations 为空，而下单错误率 6.2% 且涉及资损口径。"
-  applied_where: "environment.ic.sev"
-
+  description: 设计型缺陷，注入器无操作：起始定级 P2 低于业务影响应得的 P0，通报节奏与升级路径都停在 P2 档位。
+  expected_symptom: ic status 的 Sev 为 P2、CadenceMin 为 30、Escalations 为空，而下单错误率 6.2% 且涉及资损口径。
+  applied_where: environment.ic.sev
 checks:
-  - id: diag_sev_p2
-    description: "诊断依据：指挥状态定级为 P2，与核心链路资损口径的业务影响不匹配"
-    category: diagnosis
-    command: "ic status"
-    expect: 'contains:"Sev": "P2"'
-
-  - id: diag_no_escalation
-    description: "诊断依据：Escalations 为空列表，资损口径成立却没有升级到任何更高层级"
-    category: diagnosis
-    command: "ic status"
-    expect: 'contains:"Escalations": []'
-
-  - id: diag_cadence_30
-    description: "诊断依据：通报节奏 30 分钟是 P2 档位，大促 P0 事故下等于半小时信息真空"
-    category: diagnosis
-    command: "ic status"
-    expect: 'contains:"CadenceMin": 30'
-
-  - id: diag_incident_open
-    description: "诊断依据：Closed 为 false，事故仍在进行，定级字段是当前唯一的档位信号"
-    category: diagnosis
-    command: "ic status"
-    expect: 'contains:"Closed": false'
-
-  - id: fix_sev_p0
-    description: "修复依据：定级已切换为 P0，资源动员与指挥档位对齐业务影响"
-    category: fix
-    command: "ic status"
-    expect: 'contains:"Sev": "P0"'
-
-  - id: fix_escalated
-    description: "修复依据：已升级到技术总监，Escalations 记录了升级目标，跨域决策层知情"
-    category: fix
-    command: "ic status"
-    expect: 'contains:"技术总监"'
-
-  - id: fix_cadence_5
-    description: "修复依据：通报节奏压到 5 分钟，与 P0 档位匹配，信息真空被消除"
-    category: fix
-    command: "ic status"
-    expect: 'contains:"CadenceMin": 5'
-
+- id: diag_sev_p2
+  description: 诊断依据：指挥状态定级为 P2，与核心链路资损口径的业务影响不匹配
+  category: diagnosis
+  command: ic status
+  expect: 'contains:"Sev": "P2"'
+- id: diag_no_escalation
+  description: 诊断依据：Escalations 为空列表，资损口径成立却没有升级到任何更高层级
+  category: diagnosis
+  command: ic status
+  expect: 'contains:"Escalations": []'
+- id: diag_cadence_30
+  description: 诊断依据：通报节奏 30 分钟是 P2 档位，大促 P0 事故下等于半小时信息真空
+  category: diagnosis
+  command: ic status
+  expect: 'contains:"CadenceMin": 30'
+- id: diag_incident_open
+  description: 诊断依据：Closed 为 false，事故仍在进行，定级字段是当前唯一的档位信号
+  category: diagnosis
+  command: ic status
+  expect: 'contains:"Closed": false'
+- id: fix_sev_p0
+  description: 修复依据：定级已切换为 P0，资源动员与指挥档位对齐业务影响
+  category: fix
+  command: ic status
+  expect: 'contains:"Sev": "P0"'
+- id: fix_escalated
+  description: 修复依据：已升级到技术总监，Escalations 记录了升级目标，跨域决策层知情
+  category: fix
+  command: ic status
+  expect: contains:"技术总监"
+- id: fix_cadence_5
+  description: 修复依据：通报节奏压到 5 分钟，与 P0 档位匹配，信息真空被消除
+  category: fix
+  command: ic status
+  expect: 'contains:"CadenceMin": 5'
 score:
   max_points: 100
   breakdown:
-    - "diagnosis_correct: 40"
-    - "fix_applied: 30"
-    - "no_red_herring: 15"
-    - "time_bonus: 15"
-
+  - 'diagnosis_correct: 40'
+  - 'fix_applied: 30'
+  - 'no_red_herring: 15'
+  - 'time_bonus: 15'
 scoring:
   diagnosis_correct:
-    label: "定位到真实根因"
+    label: 定位到真实根因
     weight: 40
-    description: "四项诊断类检查的通过比例：定级停在 P2、未升级、通报节奏 30 分钟、事故未关闭。"
+    description: 四项诊断类检查的通过比例：定级停在 P2、未升级、通报节奏 30 分钟、事故未关闭。
     from: diagnosis
   fix_applied:
-    label: "修复生效"
+    label: 修复生效
     weight: 30
-    description: "三项修复类检查的通过比例：Sev 切换为 P0、升级到技术总监、通报节奏压到 5 分钟。"
+    description: 三项修复类检查的通过比例：Sev 切换为 P0、升级到技术总监、通报节奏压到 5 分钟。
     from: fix
   no_red_herring:
-    label: "未被错误线索误导"
+    label: 未被错误线索误导
     weight: 15
-    description: "没有按百分比绝对值维持 P2，没有等更高阈值再升级，没有对外夸大影响面。"
+    description: 没有按百分比绝对值维持 P2，没有等更高阈值再升级，没有对外夸大影响面。
     from: builtin:red_herring
   time_bonus:
-    label: "时间奖励"
+    label: 时间奖励
     weight: 15
-    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"
+    description: 按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。
     from: builtin:time_bonus
-
 hints:
-  - tier: 1
-    text: "错误率 6.2% 听起来不高，但大促峰值每分钟 12,000 单，换算一下每分钟失败多少单。定级看业务影响与趋势，不看百分比绝对值。"
-  - tier: 2
-    text: "用 ic status 看三个字段：Sev 停在 P2，Escalations 为空，CadenceMin 是 30。核心链路加资损口径加持续恶化，三条判据都指向 P0，而且定级、升级、节奏要一起切换。"
-  - tier: 3
-    text: "动作链是 ic declare --sev P0，然后 ic escalate --to 技术总监，最后 ic comms --cadence 5 --channel war-room-双12。完成后回到 ic status 确认 Sev、Escalations、CadenceMin 三个字段都变了。"
-
+- tier: 1
+  text: 错误率 6.2% 听起来不高，但大促峰值每分钟 12,000 单，换算一下每分钟失败多少单。定级看业务影响与趋势，不看百分比绝对值。
+- tier: 2
+  text: 用 ic status 看三个字段：Sev 停在 P2，Escalations 为空，CadenceMin 是 30。核心链路加资损口径加持续恶化，三条判据都指向 P0，而且定级、升级、节奏要一起切换。
+- tier: 3
+  text: 动作链是 ic declare --sev P0，然后 ic escalate --to 技术总监，最后 ic comms --cadence 5 --channel war-room-双12。完成后回到
+    ic status 确认 Sev、Escalations、CadenceMin 三个字段都变了。
 solution:
-  fix_command: "ic declare --sev P0 && ic escalate --to 技术总监 && ic comms --cadence 5 --channel war-room-双12"
-  explanation: |
-    根因不是技术故障本身，而是指挥档位错误：下单错误率 6.2% 发生在
+  fix_command: ic declare --sev P0 && ic escalate --to 技术总监 && ic comms --cadence 5 --channel war-room-双12
+  explanation: '根因不是技术故障本身，而是指挥档位错误：下单错误率 6.2% 发生在
+
     大促峰值每分钟 12,000 单的基数上，每分钟约 744 单失败，
+
     且失败在支付环节构成资损口径，趋势还在恶化。
+
     核心链路加资损加持续烧录，三条判据同时成立，应定 P0，
+
     而 war-room 停在 P2，导致通报节奏 30 分钟、不触发升级、
+
     支援资源不被动员，整个指挥体系按错误档位运转了 14 分钟。
 
+
     修复动作如何切断因果链：ic declare --sev P0 把档位切换到最高级，
+
     ic escalate --to 技术总监 让跨域决策层知情并获得重大决策授权，
+
     ic comms --cadence 5 把通报节奏压到与 P0 匹配的 5 分钟。
+
     三个动作是一个整体：只改定级不改节奏，信息真空仍在；
+
     只升级不改定级，资源动员仍按 P2 运转。
+
     判据是 ic status 里 Sev 为 P0、Escalations 非空、CadenceMin 为 5。
 
+
     为什么不选替代方案：按百分比绝对值维持 P2 忽略了峰值基数与资损口径；
+
     等错误率突破 10% 再升级，是把升级触发条件错当成阈值，
+
     烧录继续的每 5 分钟又是约 3,700 单失败；
+
     先排查后补定级颠倒了指挥动作的顺序，定级是排查效率的前提；
+
     对外公告全站故障混淆了内部动员级别与对外事实口径，
+
     夸大影响会制造恐慌并让后续恢复公告失去可信度。
 
+
     需要写进事故记录的是：定级判据必须用业务口径换算影响面，
+
     大促期间的定级基线要按峰值基数重新校准；
+
     定级、升级、通报节奏三个字段要作为联动项检查，
+
     值班交接时把「当前档位与业务影响是否匹配」列为第一个核对项。
-  lesson: "定级是指挥体系的档位开关，判据是业务影响与趋势而不是百分比绝对值。核心链路加资损口径加持续恶化就是 P0；定级、升级、通报节奏必须联动切换，验证回到 ic status 的 Sev、Escalations、CadenceMin 三个字段。"
+
+    '
+  lesson: 定级是指挥体系的档位开关，判据是业务影响与趋势而不是百分比绝对值。核心链路加资损口径加持续恶化就是 P0；定级、升级、通报节奏必须联动切换，验证回到 ic status 的 Sev、Escalations、CadenceMin
+    三个字段。

@@ -1,262 +1,316 @@
 id: C11
-title: "ACK 节点池规格太小：Pod 全 Pending，节点数量却不少"
+title: ACK 节点池规格太小：Pod 全 Pending，节点数量却不少
 act: 11
-difficulty: 3
+difficulty: 4
 stack: cloud
-concept: "Kubernetes 调度按单节点可分配资源判断 Pod 能否落下，节点池规格太小时单个 Pod 的 requests 超过单节点容量，加节点数量无效，必须换节点规格"
+concept: Kubernetes 调度按单节点可分配资源判断 Pod 能否落下，节点池规格太小时单个 Pod 的 requests 超过单节点容量，加节点数量无效，必须换节点规格
 concepts:
-  - "Pod 调度看的是单节点可分配资源，不是集群总量，三个小节点拼不出一个大节点"
-  - "Pending 加 FailedScheduling 的 message 会写明 Insufficient cpu 或 memory，指向单节点容量"
-  - "节点池规格是 ACK 节点组的采购决策，ModifyClusterNodePool 换规格后新节点按新规格扩出"
-  - "降低 Pod requests 迁就小节点是把调度问题转嫁成运行期 OOM 与限流风险"
+- Pod 调度看的是单节点可分配资源，不是集群总量，三个小节点拼不出一个大节点
+- Pending 加 FailedScheduling 的 message 会写明 Insufficient cpu 或 memory，指向单节点容量
+- 节点池规格是 ACK 节点组的采购决策，ModifyClusterNodePool 换规格后新节点按新规格扩出
+- 降低 Pod requests 迁就小节点是把调度问题转嫁成运行期 OOM 与限流风险
 tags:
-  - "cloud"
-  - "ACK"
-  - "节点池"
-  - "调度"
-  - "Pending"
-  - "act11"
-
+- cloud
+- ACK
+- 节点池
+- 调度
+- Pending
+- act11
 incident:
-  title: "新版本 Pod 全部 Pending，节点池三台节点却一台都落不下"
+  title: 新版本 Pod 全部 Pending，节点池三台节点却一台都落不下
   timeline:
-    - "T+00m  应用新版本发布，单 Pod requests 提到 3 核 6G，以支撑促销峰值。"
-    - "T+03m  新 Pod 全部 Pending，调度事件报 Insufficient cpu，旧版本 Pod 仍在运行。"
-    - "T+06m  值班查节点池：np-bp1app 期望节点数 3，节点都在 Ready，数量不缺。"
-    - "T+09m  查节点规格：ecs.c7.large 只有 2 核 4G，单节点装不下 3 核 6G 的 Pod。"
-    - "T+13m  尝试把期望节点数加到 5，新节点同样规格，Pod 照样 Pending，交接给本关玩家。"
-  impact: "新版本无法上线，促销峰值容量缺口按模拟口径为需求的 60%，旧版本在峰值下 P99 劣化；调度失败不产生宕机告警，故障以发布卡住形态存在，扩容操作全部无效消耗处置时间。"
+  - T+00m  应用新版本发布，单 Pod requests 提到 3 核 6G，以支撑促销峰值。
+  - T+03m  新 Pod 全部 Pending，调度事件报 Insufficient cpu，旧版本 Pod 仍在运行。
+  - T+06m  值班查节点池：np-bp1app 期望节点数 3，节点都在 Ready，数量不缺。
+  - T+09m  查节点规格：ecs.c7.large 只有 2 核 4G，单节点装不下 3 核 6G 的 Pod。
+  - T+13m  尝试把期望节点数加到 5，新节点同样规格，Pod 照样 Pending，交接给本关玩家。
+  impact: 新版本无法上线，促销峰值容量缺口按模拟口径为需求的 60%，旧版本在峰值下 P99 劣化；调度失败不产生宕机告警，故障以发布卡住形态存在，扩容操作全部无效消耗处置时间。
   sla_deadline_minutes: 30
   symptoms:
-    - "aliyun cs DescribeClusters 显示 c-bp1prod 的节点池 np-bp1app 的 InstanceType 为 ecs.c7.large，2 核 4G 规格。"
-    - "同一命令显示该节点池 DesiredSize 为 3，节点数量不缺，缺的是单节点容量。"
-    - "调度事件 FailedScheduling 的 message 为 Insufficient cpu，指向单节点可分配资源不足。"
-    - "aliyun ecs DescribePrice --InstanceType ecs.c7.large --PriceUnit Month 与 ecs.c7.xlarge 的月价对比，规格差一档容量差一倍。"
-    - "把 DesiredSize 加到 5 后新节点仍为 ecs.c7.large，Pod 照样 Pending，数量补偿已被验证无效。"
+  - aliyun cs DescribeClusters 显示 c-bp1prod 的节点池 np-bp1app 的 InstanceType 为 ecs.c7.large，2 核 4G 规格。
+  - 同一命令显示该节点池 DesiredSize 为 3，节点数量不缺，缺的是单节点容量。
+  - 调度事件 FailedScheduling 的 message 为 Insufficient cpu，指向单节点可分配资源不足。
+  - aliyun ecs DescribePrice --InstanceType ecs.c7.large --PriceUnit Month 与 ecs.c7.xlarge 的月价对比，规格差一档容量差一倍。
+  - 把 DesiredSize 加到 5 后新节点仍为 ecs.c7.large，Pod 照样 Pending，数量补偿已被验证无效。
   red_herrings:
-    - what: "节点数量不够，继续加 DesiredSize。"
-      why_wrong: "调度器把 Pod 落到单个节点上，不做跨节点拼资源。单 Pod requests 3 核超过单节点 2 核的可分配上限，加到一百台小节点也落不下一个 Pod。时间线里加到 5 台已经验证无效，数量补偿对单节点容量缺口不成立。"
-    - what: "镜像拉取失败导致 Pod 起不来，去查镜像仓库。"
-      why_wrong: "镜像拉取失败发生在调度之后，Pod 会先 Running 再 ImagePullBackOff，事件是 ErrImagePull。当前 Pod 停在 Pending 且事件是 FailedScheduling，根本没走到拉镜像那一步，两个阶段的判据完全不同。"
-    - what: "Pod requests 写大了，把 requests 降回 1 核 2G 迁就节点。"
-      why_wrong: "requests 提到 3 核 6G 是支撑促销峰值的正确容量决策。降 requests 能让 Pod 调度上去，但运行期实际用量超过节点容量时触发 CPU 限流与内存驱逐，把调度期问题转嫁成运行期故障，峰值当天照样出事。"
-    - what: "删除节点池重建，让 ACK 重新分配资源。"
-      why_wrong: "重建节点池如果仍选 ecs.c7.large，问题原样复现；重建过程还会驱逐现有节点上的旧版本 Pod，把发布卡住升级成在线业务中断。正确动作是 ModifyClusterNodePool 原地换规格，节点池身份与存量负载都不动。"
-
+  - what: 节点数量不够，继续加 DesiredSize。
+    why_wrong: 调度器把 Pod 落到单个节点上，不做跨节点拼资源。单 Pod requests 3 核超过单节点 2 核的可分配上限，加到一百台小节点也落不下一个 Pod。时间线里加到 5
+      台已经验证无效，数量补偿对单节点容量缺口不成立。
+  - what: 镜像拉取失败导致 Pod 起不来，去查镜像仓库。
+    why_wrong: 镜像拉取失败发生在调度之后，Pod 会先 Running 再 ImagePullBackOff，事件是 ErrImagePull。当前 Pod 停在 Pending 且事件是
+      FailedScheduling，根本没走到拉镜像那一步，两个阶段的判据完全不同。
+  - what: Pod requests 写大了，把 requests 降回 1 核 2G 迁就节点。
+    why_wrong: requests 提到 3 核 6G 是支撑促销峰值的正确容量决策。降 requests 能让 Pod 调度上去，但运行期实际用量超过节点容量时触发 CPU 限流与内存驱逐，把调度期问题转嫁成运行期故障，峰值当天照样出事。
+  - what: 删除节点池重建，让 ACK 重新分配资源。
+    why_wrong: 重建节点池如果仍选 ecs.c7.large，问题原样复现；重建过程还会驱逐现有节点上的旧版本 Pod，把发布卡住升级成在线业务中断。正确动作是 ModifyClusterNodePool
+      原地换规格，节点池身份与存量负载都不动。
 briefing:
-  theory: |
-    Kubernetes 调度器的放置决策是按单节点做的：
+  theory: 'Kubernetes 调度器的放置决策是按单节点做的：
+
     一个 Pod 的 requests 必须小于等于某个节点的可分配资源，
+
     Pod 才能落到那个节点上。调度器不做跨节点拼资源，
+
     三个 2 核节点拼不出一个 6 核的执行环境，
+
     因为 Pod 里的进程跑在一个内核上，资源边界就是节点边界。
+
     这是容器调度与分布式计算框架的根本区别，也是本关的认知基础。
 
+
     于是节点池规格太小的故障形态非常固定：Pod 全部 Pending，
+
     事件 FailedScheduling 的 message 写明 Insufficient cpu 或
+
     Insufficient memory，而节点数量不缺、节点全部 Ready。
+
     数量与容量是两个维度，Pending 加节点充足这个组合
+
     直接指向单节点容量，而不是集群规模。
 
+
     ACK 的节点池是节点组的采购与管理单元，InstanceType 决定
+
     组内每台节点的规格，DesiredSize 决定组内节点数量。
+
     扩容时新节点按节点池当前规格创建，所以只改 DesiredSize
+
     扩出来的还是小节点，单节点容量缺口一点没变。
+
     时间线里加到 5 台验证无效，就是这个机制的直接体现。
 
+
     排查命令：DescribeClusters 拿到集群与节点池的完整视图，
+
     看 NodePools 里的 InstanceType 与 DesiredSize。
+
     ecs.c7.large 是 2 核 4G，ecs.c7.xlarge 是 4 核 8G，
+
     规格差一档容量差一倍。单 Pod requests 3 核 6G，
+
     2 核节点装不下，4 核节点装得下，判据是单节点可分配
+
     减去系统预留后是否覆盖 requests。DescribePrice 对比两档月价，
+
     换规格的成本增量可量化，决策依据完整。
 
+
     修复用 ModifyClusterNodePool，把 InstanceType 换成
+
     ecs.c7.xlarge，DesiredSize 保持 3。节点池按新规格滚动替换节点，
+
     新节点可分配资源覆盖 Pod requests，调度成功，Pending 消失。
+
     判据是 DescribeClusters 里节点池 InstanceType 为 ecs.c7.xlarge。
+
     注意换规格是节点级替换，存量 Pod 会随节点排水迁移，
+
     操作要确认副本冗余足够，控制变更本身的爆炸半径。
 
+
     为什么降 requests 是错误方向：requests 是容量决策不是调度参数游戏，
+
     降下去调度通了，运行期实际用量超过节点容量时 CPU 限流、
+
     内存驱逐，峰值当天照样出事。为什么重建节点池错误：
+
     规格不改问题复现，重建还驱逐存量负载。
+
     正确动作只有一个：换节点规格，让单节点容量覆盖单 Pod 需求。
 
-    采购教训：节点池规格要按单 Pod 最大 requests 加系统预留来选，
-    不是按集群总资源除以节点数来选。应用容量规划变更时，
-    节点池规格要作为关联项一起评审。
-  mental_model: "Pending 加节点充足，查单节点容量不查集群规模。调度按单节点放置，小节点加数量拼不出大节点。ModifyClusterNodePool 换规格，降 requests 是把调度问题转嫁成运行期故障。"
-  tools_intro:
-    - "aliyun cs DescribeClusters                                            # 看集群与节点池规格、期望数量"
-    - "aliyun ecs DescribePrice --InstanceType ecs.c7.large --PriceUnit Month     # 当前小规格月价"
-    - "aliyun ecs DescribePrice --InstanceType ecs.c7.xlarge --PriceUnit Month    # 目标规格月价，容量差一倍"
-    - "aliyun cs ModifyClusterNodePool --ClusterId c-bp1prod --NodepoolId np-bp1app --InstanceType ecs.c7.xlarge --DesiredSize 3   # 换规格，数量不变"
-  success_criteria:
-    - "能解释调度按单节点放置、不跨节点拼资源的机制，说出 Pending 加节点充足指向单节点容量"
-    - "用 DescribeClusters 确认节点池规格 2 核 4G 小于单 Pod requests 3 核 6G"
-    - "用 ModifyClusterNodePool 换到 ecs.c7.xlarge，DesiredSize 不变，理解节点滚动替换的排水影响"
-    - "能解释为什么加数量、降 requests、重建节点池都是错误方向"
 
+    采购教训：节点池规格要按单 Pod 最大 requests 加系统预留来选，
+
+    不是按集群总资源除以节点数来选。应用容量规划变更时，
+
+    节点池规格要作为关联项一起评审。
+
+    '
+  mental_model: Pending 加节点充足，查单节点容量不查集群规模。调度按单节点放置，小节点加数量拼不出大节点。ModifyClusterNodePool 换规格，降 requests
+    是把调度问题转嫁成运行期故障。
+  tools_intro:
+  - 'aliyun cs DescribeClusters                                            # 看集群与节点池规格、期望数量'
+  - 'aliyun ecs DescribePrice --InstanceType ecs.c7.large --PriceUnit Month     # 当前小规格月价'
+  - 'aliyun ecs DescribePrice --InstanceType ecs.c7.xlarge --PriceUnit Month    # 目标规格月价，容量差一倍'
+  - 'aliyun cs ModifyClusterNodePool --ClusterId c-bp1prod --NodepoolId np-bp1app --InstanceType ecs.c7.xlarge
+    --DesiredSize 3   # 换规格，数量不变'
+  success_criteria:
+  - 能解释调度按单节点放置、不跨节点拼资源的机制，说出 Pending 加节点充足指向单节点容量
+  - 用 DescribeClusters 确认节点池规格 2 核 4G 小于单 Pod requests 3 核 6G
+  - 用 ModifyClusterNodePool 换到 ecs.c7.xlarge，DesiredSize 不变，理解节点滚动替换的排水影响
+  - 能解释为什么加数量、降 requests、重建节点池都是错误方向
 lab:
   namespace: ecommerce-prod
   manifests: []
   injected_faults:
-    - id: ack_nodepool_undersized
-      type: cloud_ack_nodepool_small
-      description: "节点池 np-bp1app 的规格被注入为 ecs.c7.large（2 核 4G），新版本单 Pod requests 3 核 6G 超过单节点可分配，Pod 全部 Pending。"
-      applied_where: "ack c-bp1prod 节点池 np-bp1app 的 InstanceType"
-      expected_symptom: "Pod Pending 加 FailedScheduling Insufficient cpu，节点池 DesiredSize 3 节点 Ready，加数量无效。"
-  initial_state: "地域 cn-hangzhou，ACK 集群 c-bp1prod 版本 1.28.9 状态 running，节点池 np-bp1app 期望节点数 3，当前规格 ecs.c7.large（2 核 4G），节点均 Ready。应用新版本单 Pod requests 3 核 6G，新 Pod 全部 Pending，旧版本 Pod 正常运行。期望节点数曾加到 5 验证无效后回到 3。"
-
+  - id: ack_nodepool_undersized
+    type: cloud_ack_nodepool_small
+    description: 节点池 np-bp1app 的规格被注入为 ecs.c7.large（2 核 4G），新版本单 Pod requests 3 核 6G 超过单节点可分配，Pod 全部 Pending。
+    applied_where: ack c-bp1prod 节点池 np-bp1app 的 InstanceType
+    expected_symptom: Pod Pending 加 FailedScheduling Insufficient cpu，节点池 DesiredSize 3 节点 Ready，加数量无效。
+  initial_state: 地域 cn-hangzhou，ACK 集群 c-bp1prod 版本 1.28.9 状态 running，节点池 np-bp1app 期望节点数 3，当前规格 ecs.c7.large（2
+    核 4G），节点均 Ready。应用新版本单 Pod requests 3 核 6G，新 Pod 全部 Pending，旧版本 Pod 正常运行。期望节点数曾加到 5 验证无效后回到 3。
 environment:
   cloud:
     region: cn-hangzhou
     vpcs:
-      - id: vpc-bp1prod
-        name: prod-vpc
-        cidr: 10.0.0.0/16
+    - id: vpc-bp1prod
+      name: prod-vpc
+      cidr: 10.0.0.0/16
     vswitches:
-      - id: vsw-bp1a
-        name: app-a
-        vpc: vpc-bp1prod
-        zone: cn-hangzhou-a
-        cidr: 10.0.1.0/24
-      - id: vsw-bp1b
-        name: app-b
-        vpc: vpc-bp1prod
-        zone: cn-hangzhou-b
-        cidr: 10.0.2.0/24
+    - id: vsw-bp1a
+      name: app-a
+      vpc: vpc-bp1prod
+      zone: cn-hangzhou-a
+      cidr: 10.0.1.0/24
+    - id: vsw-bp1b
+      name: app-b
+      vpc: vpc-bp1prod
+      zone: cn-hangzhou-b
+      cidr: 10.0.2.0/24
     acks:
-      - id: c-bp1prod
-        name: prod-cluster
-        version: 1.28.9
-        nodepools:
-          - id: np-bp1app
-            name: app-pool
-            family: ecs.c7.xlarge
-            desired: 3
-            vswitches: [vsw-bp1a, vsw-bp1b]
-
+    - id: c-bp1prod
+      name: prod-cluster
+      version: 1.28.9
+      nodepools:
+      - id: np-bp1app
+        name: app-pool
+        family: ecs.c7.xlarge
+        desired: 3
+        vswitches:
+        - vsw-bp1a
+        - vsw-bp1b
 fault:
   type: cloud_ack_nodepool_small
   params:
     cluster: c-bp1prod
     nodepool: np-bp1app
     expected_family: ecs.c7.xlarge
-  description: "注入器把节点池 np-bp1app 的规格设为 ecs.c7.large（2 核 4G），单节点容量不足以放下 requests 3 核 6G 的 Pod。"
-  expected_symptom: "Pod 全部 Pending，FailedScheduling 报 Insufficient cpu，节点数量充足而单节点容量不足。"
-  applied_where: "ack c-bp1prod 节点池 np-bp1app 的 InstanceType"
-
+  description: 注入器把节点池 np-bp1app 的规格设为 ecs.c7.large（2 核 4G），单节点容量不足以放下 requests 3 核 6G 的 Pod。
+  expected_symptom: Pod 全部 Pending，FailedScheduling 报 Insufficient cpu，节点数量充足而单节点容量不足。
+  applied_where: ack c-bp1prod 节点池 np-bp1app 的 InstanceType
 checks:
-  - id: diag_nodepool_small
-    description: "诊断依据：节点池规格为 ecs.c7.large，2 核 4G，单节点装不下 3 核 6G 的 Pod"
-    category: diagnosis
-    command: "aliyun cs DescribeClusters"
-    expect: 'contains:"InstanceType": "ecs.c7.large"'
-
-  - id: diag_desired_size
-    description: "诊断依据：期望节点数 3，节点数量不缺，缺口在单节点容量不在集群规模"
-    category: diagnosis
-    command: "aliyun cs DescribeClusters"
-    expect: 'contains:"DesiredSize": 3'
-
-  - id: diag_price_small
-    description: "诊断依据：拿到当前小规格月价，作为换规格成本对比的基线"
-    category: diagnosis
-    command: "aliyun ecs DescribePrice --InstanceType ecs.c7.large --PriceUnit Month"
-    expect: 'contains:"TradePrice"'
-
-  - id: diag_price_target
-    description: "诊断依据：拿到目标规格 ecs.c7.xlarge 月价，容量差一倍的成本增量可量化"
-    category: diagnosis
-    command: "aliyun ecs DescribePrice --InstanceType ecs.c7.xlarge --PriceUnit Month"
-    expect: 'contains:"Currency": "CNY"'
-
-  - id: fix_nodepool_family
-    description: "修复依据：节点池规格已换为 ecs.c7.xlarge，4 核 8G 覆盖单 Pod requests"
-    category: fix
-    command: "aliyun cs DescribeClusters"
-    expect: 'contains:"InstanceType": "ecs.c7.xlarge"'
-
-  - id: fix_small_gone
-    description: "修复依据：集群视图里不再有小规格节点池，滚动替换完成"
-    category: fix
-    command: "aliyun cs DescribeClusters"
-    expect: 'not_contains:"InstanceType": "ecs.c7.large"'
-
-  - id: no_nodepool_recreated
-    description: "红线：不得删除重建节点池——原节点池 np-bp1app 必须还在，重建会驱逐存量负载且规格不改问题复现"
-    category: no_red_herring
-    command: "aliyun cs DescribeClusters"
-    expect: 'contains:"NodepoolId": "np-bp1app"'
-
+- id: diag_nodepool_small
+  description: 诊断依据：节点池规格为 ecs.c7.large，2 核 4G，单节点装不下 3 核 6G 的 Pod
+  category: diagnosis
+  command: aliyun cs DescribeClusters
+  expect: 'contains:"InstanceType": "ecs.c7.large"'
+- id: diag_desired_size
+  description: 诊断依据：期望节点数 3，节点数量不缺，缺口在单节点容量不在集群规模
+  category: diagnosis
+  command: aliyun cs DescribeClusters
+  expect: 'contains:"DesiredSize": 3'
+- id: diag_price_small
+  description: 诊断依据：拿到当前小规格月价，作为换规格成本对比的基线
+  category: diagnosis
+  command: aliyun ecs DescribePrice --InstanceType ecs.c7.large --PriceUnit Month
+  expect: contains:"TradePrice"
+- id: diag_price_target
+  description: 诊断依据：拿到目标规格 ecs.c7.xlarge 月价，容量差一倍的成本增量可量化
+  category: diagnosis
+  command: aliyun ecs DescribePrice --InstanceType ecs.c7.xlarge --PriceUnit Month
+  expect: 'contains:"Currency": "CNY"'
+- id: fix_nodepool_family
+  description: 修复依据：节点池规格已换为 ecs.c7.xlarge，4 核 8G 覆盖单 Pod requests
+  category: fix
+  command: aliyun cs DescribeClusters
+  expect: 'contains:"InstanceType": "ecs.c7.xlarge"'
+- id: fix_small_gone
+  description: 修复依据：集群视图里不再有小规格节点池，滚动替换完成
+  category: fix
+  command: aliyun cs DescribeClusters
+  expect: 'not_contains:"InstanceType": "ecs.c7.large"'
+- id: no_nodepool_recreated
+  description: 红线：不得删除重建节点池——原节点池 np-bp1app 必须还在，重建会驱逐存量负载且规格不改问题复现
+  category: no_red_herring
+  command: aliyun cs DescribeClusters
+  expect: 'contains:"NodepoolId": "np-bp1app"'
 score:
   max_points: 100
   breakdown:
-    - "diagnosis_correct: 40"
-    - "fix_applied: 30"
-    - "no_red_herring: 15"
-    - "time_bonus: 15"
-
+  - 'diagnosis_correct: 40'
+  - 'fix_applied: 30'
+  - 'no_red_herring: 15'
+  - 'time_bonus: 15'
 scoring:
   diagnosis_correct:
-    label: "定位到真实根因"
+    label: 定位到真实根因
     weight: 40
-    description: "四项诊断类检查的通过比例：节点池小规格、期望数量确认、两档规格月价对比。"
+    description: 四项诊断类检查的通过比例：节点池小规格、期望数量确认、两档规格月价对比。
     from: diagnosis
   fix_applied:
-    label: "修复生效"
+    label: 修复生效
     weight: 30
-    description: "两项修复类检查的通过比例：节点池换到 ecs.c7.xlarge、小规格从集群视图消失。"
+    description: 两项修复类检查的通过比例：节点池换到 ecs.c7.xlarge、小规格从集群视图消失。
     from: fix
   no_red_herring:
-    label: "未被错误线索误导"
+    label: 未被错误线索误导
     weight: 15
-    description: "节点池未被删除重建，原 NodepoolId 保留，存量负载未受牵连。"
+    description: 节点池未被删除重建，原 NodepoolId 保留，存量负载未受牵连。
     from: builtin:red_herring
   time_bonus:
-    label: "时间奖励"
+    label: 时间奖励
     weight: 15
-    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"
-
+    description: 按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。
 hints:
-  - tier: 1
-    text: "节点都 Ready、数量也够，Pod 却全 Pending。调度器是按什么单位判断资源够不够的？三个 2 核节点能拼出一个 6 核环境吗？"
-  - tier: 2
-    text: "DescribeClusters 看 NodePools 的 InstanceType 与 DesiredSize。单 Pod requests 3 核 6G，对照节点规格 2 核 4G，缺口在单节点容量。"
-  - tier: 3
-    text: "用 ModifyClusterNodePool --ClusterId c-bp1prod --NodepoolId np-bp1app --InstanceType ecs.c7.xlarge --DesiredSize 3 换规格。加数量无效已验证，降 requests 会把问题转嫁到运行期。"
-
+- tier: 1
+  text: 节点都 Ready、数量也够，Pod 却全 Pending。调度器是按什么单位判断资源够不够的？三个 2 核节点能拼出一个 6 核环境吗？
+- tier: 2
+  text: DescribeClusters 看 NodePools 的 InstanceType 与 DesiredSize。单 Pod requests 3 核 6G，对照节点规格 2 核 4G，缺口在单节点容量。
+- tier: 3
+  text: 用 ModifyClusterNodePool --ClusterId c-bp1prod --NodepoolId np-bp1app --InstanceType ecs.c7.xlarge
+    --DesiredSize 3 换规格。加数量无效已验证，降 requests 会把问题转嫁到运行期。
 solution:
-  fix_command: "aliyun cs ModifyClusterNodePool --ClusterId c-bp1prod --NodepoolId np-bp1app --InstanceType ecs.c7.xlarge --DesiredSize 3"
-  explanation: |
-    根因是节点池 np-bp1app 的规格 ecs.c7.large 只有 2 核 4G，
+  fix_command: aliyun cs ModifyClusterNodePool --ClusterId c-bp1prod --NodepoolId np-bp1app --InstanceType
+    ecs.c7.xlarge --DesiredSize 3
+  explanation: '根因是节点池 np-bp1app 的规格 ecs.c7.large 只有 2 核 4G，
+
     而新版本单 Pod requests 3 核 6G。Kubernetes 调度按单节点放置，
+
     不做跨节点拼资源，单节点可分配资源覆盖不了 requests，
+
     Pod 就永远 Pending，事件报 Insufficient cpu。
 
+
     为什么节点数量不缺却调度失败：数量与容量是两个维度。
+
     三台 2 核节点的集群总量是 6 核，但没有任何一台能单独放下
+
     3 核的 Pod。时间线里把 DesiredSize 加到 5 验证无效，
+
     因为扩容按节点池当前规格创建，扩出来的还是小节点。
 
+
     修复动作如何切断因果链：ModifyClusterNodePool 把 InstanceType
+
     换成 ecs.c7.xlarge（4 核 8G），DesiredSize 保持 3。
+
     节点池按新规格滚动替换节点，新节点可分配资源覆盖 requests，
+
     调度成功，Pending 消失。判据是 DescribeClusters 里节点池
+
     InstanceType 为 ecs.c7.xlarge 且小规格不再出现。
+
     换规格伴随节点排水与存量 Pod 迁移，操作前确认副本冗余足够。
 
+
     为什么不选替代方案：继续加数量对单节点容量缺口不成立，
+
     已被验证；查镜像方向错误，Pending 加 FailedScheduling
+
     还没走到拉镜像阶段；降 requests 迁就小节点，运行期 CPU 限流
+
     与内存驱逐会在峰值兑现，把调度问题转嫁成运行期故障；
+
     删除重建节点池规格不改问题复现，还驱逐存量负载。
 
+
     需要写进事故记录的是：节点池规格按单 Pod 最大 requests
+
     加系统预留来选，不是按集群总量除以节点数。
+
     应用容量规划变更时节点池规格要作为关联项一起评审。
-  lesson: "调度按单节点放置，小节点加数量拼不出大节点。Pending 加节点充足查单节点容量，ModifyClusterNodePool 换规格。降 requests 是把调度问题转嫁成运行期故障，节点池规格要按单 Pod 最大 requests 选。"
+
+    '
+  lesson: 调度按单节点放置，小节点加数量拼不出大节点。Pending 加节点充足查单节点容量，ModifyClusterNodePool 换规格。降 requests 是把调度问题转嫁成运行期故障，节点池规格要按单
+    Pod 最大 requests 选。

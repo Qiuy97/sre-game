@@ -1,296 +1,343 @@
 id: C10
-title: "CDN 回源指向旧 IP：边缘健康、源站健康，502 出在指向关系上"
+title: CDN 回源指向旧 IP：边缘健康、源站健康，502 出在指向关系上
 act: 11
-difficulty: 2
+difficulty: 3
 stack: cloud
-concept: "CDN 节点按回源配置找源站，回源地址写错时边缘与源站各自健康而链路中断；源站迁移后回源配置必须同步，这是跨资源变更的同步项"
+concept: CDN 节点按回源配置找源站，回源地址写错时边缘与源站各自健康而链路中断；源站迁移后回源配置必须同步，这是跨资源变更的同步项
 concepts:
-  - "CDN 回源是边缘节点主动向源站发起请求，回源地址是配置出来的指向关系"
-  - "边缘 502 而源站直连正常，故障在边缘到源站之间，先查回源配置"
-  - "回源 Content 与 Port 都要核对，指向旧 IP 或错误端口都会 502"
-  - "停用域名不是止血，是把局部故障扩大成全站静态资源不可用"
+- CDN 回源是边缘节点主动向源站发起请求，回源地址是配置出来的指向关系
+- 边缘 502 而源站直连正常，故障在边缘到源站之间，先查回源配置
+- 回源 Content 与 Port 都要核对，指向旧 IP 或错误端口都会 502
+- 停用域名不是止血，是把局部故障扩大成全站静态资源不可用
 tags:
-  - "cloud"
-  - "CDN"
-  - "回源"
-  - "502"
-  - "act11"
-
+- cloud
+- CDN
+- 回源
+- '502'
+- act11
 incident:
-  title: "源站 SLB 更换公网 IP 后，CDN 回源仍指向旧地址"
+  title: 源站 SLB 更换公网 IP 后，CDN 回源仍指向旧地址
   timeline:
-    - "T+00m  源站接入层迁移，SLB 公网地址从旧 IP 更换为 47.98.12.34，DNS 与直连链路已切换。"
-    - "T+03m  静态资源经 CDN 访问全部 502，而直连源站新地址访问正常。"
-    - "T+06m  值班查源站：ECS Running，SLB active，后端健康检查全部通过。"
-    - "T+09m  查 CDN 域名状态 online，边缘节点无异常，加速服务本身健康。"
-    - "T+12m  两端都健康而链路中断，方向收敛到回源配置，交接给本关玩家。"
-  impact: "静态资源经 CDN 全部 502，按模拟口径静态请求占总请求七成、每分钟 5000 次估算，12 分钟约 4.2 万次静态请求失败，页面样式与脚本加载失败导致动态接口即使正常也无法完成下单流程。"
+  - T+00m  源站接入层迁移，SLB 公网地址从旧 IP 更换为 47.98.12.34，DNS 与直连链路已切换。
+  - T+03m  静态资源经 CDN 访问全部 502，而直连源站新地址访问正常。
+  - T+06m  值班查源站：ECS Running，SLB active，后端健康检查全部通过。
+  - T+09m  查 CDN 域名状态 online，边缘节点无异常，加速服务本身健康。
+  - T+12m  两端都健康而链路中断，方向收敛到回源配置，交接给本关玩家。
+  impact: 静态资源经 CDN 全部 502，按模拟口径静态请求占总请求七成、每分钟 5000 次估算，12 分钟约 4.2 万次静态请求失败，页面样式与脚本加载失败导致动态接口即使正常也无法完成下单流程。
   sla_deadline_minutes: 30
   symptoms:
-    - "aliyun cdn DescribeUserDomains 显示 static.example.com 的 Sources 里 Content 为 10.0.9.99，不是源站当前地址。"
-    - "同一命令显示 DomainStatus 为 online，域名与边缘节点本身健康。"
-    - "aliyun slb DescribeLoadBalancers 显示 lb-bp1web 的 Address 为 47.98.12.34，这是源站当前真实公网地址。"
-    - "aliyun ecs DescribeInstances 显示源站后端实例 Status 均为 Running，源站计算层健康。"
-    - "直连 47.98.12.34 访问静态资源返回 200，经 CDN 访问返回 502，两条路径结果分裂。"
+  - aliyun cdn DescribeUserDomains 显示 static.example.com 的 Sources 里 Content 为 10.0.9.99，不是源站当前地址。
+  - 同一命令显示 DomainStatus 为 online，域名与边缘节点本身健康。
+  - aliyun slb DescribeLoadBalancers 显示 lb-bp1web 的 Address 为 47.98.12.34，这是源站当前真实公网地址。
+  - aliyun ecs DescribeInstances 显示源站后端实例 Status 均为 Running，源站计算层健康。
+  - 直连 47.98.12.34 访问静态资源返回 200，经 CDN 访问返回 502，两条路径结果分裂。
   red_herrings:
-    - what: "源站故障，重启源站应用或重建 SLB。"
-      why_wrong: "直连源站新地址返回 200，ECS Running，SLB active，后端健康检查全过，源站完全健康。502 是 CDN 节点向错误地址回源失败后返回的，重启源站不改变 CDN 的回源配置，故障原样存在。"
-    - what: "HTTPS 证书过期导致 502，去续证书。"
-      why_wrong: "证书问题的表象是 TLS 握手失败或浏览器证书告警，不是 502。且直连源站 HTTPS 正常，证书有效。502 的语义是边缘作为网关从上游拿到无效响应或连不上上游，指向回源链路而不是证书。"
-    - what: "CDN 服务故障，停用域名切回源站直连止血。"
-      why_wrong: "DomainStatus online，边缘节点健康，故障在回源配置这一个参数上。停用域名把全部静态流量压到源站直连，源站带宽与连接数瞬间承压，可能引发二次故障，而且域名配置恢复还要时间。改一个回源地址就能修复，不需要动域名状态。"
-    - what: "DNS 解析没生效，等 TTL 过期。"
-      why_wrong: "用户侧 DNS 解析到的是 CDN 边缘节点，这部分正常，否则不会返回 CDN 的 502 页面。出问题的是 CDN 节点到源站的回源指向，它由 Sources 配置决定，与用户侧 DNS 的 TTL 无关，等待不会让回源地址自己变对。"
-
+  - what: 源站故障，重启源站应用或重建 SLB。
+    why_wrong: 直连源站新地址返回 200，ECS Running，SLB active，后端健康检查全过，源站完全健康。502 是 CDN 节点向错误地址回源失败后返回的，重启源站不改变
+      CDN 的回源配置，故障原样存在。
+  - what: HTTPS 证书过期导致 502，去续证书。
+    why_wrong: 证书问题的表象是 TLS 握手失败或浏览器证书告警，不是 502。且直连源站 HTTPS 正常，证书有效。502 的语义是边缘作为网关从上游拿到无效响应或连不上上游，指向回源链路而不是证书。
+  - what: CDN 服务故障，停用域名切回源站直连止血。
+    why_wrong: DomainStatus online，边缘节点健康，故障在回源配置这一个参数上。停用域名把全部静态流量压到源站直连，源站带宽与连接数瞬间承压，可能引发二次故障，而且域名配置恢复还要时间。改一个回源地址就能修复，不需要动域名状态。
+  - what: DNS 解析没生效，等 TTL 过期。
+    why_wrong: 用户侧 DNS 解析到的是 CDN 边缘节点，这部分正常，否则不会返回 CDN 的 502 页面。出问题的是 CDN 节点到源站的回源指向，它由 Sources 配置决定，与用户侧
+      DNS 的 TTL 无关，等待不会让回源地址自己变对。
 briefing:
-  theory: |
-    CDN 的工作模型是两段链路：用户到边缘节点是一段，
+  theory: 'CDN 的工作模型是两段链路：用户到边缘节点是一段，
+
     边缘节点到源站是另一段，叫回源。边缘节点收到请求后，
+
     缓存命中直接返回，未命中则按回源配置向源站发起请求。
+
     回源地址是配置出来的指向关系，写在域名的 Sources 里，
+
     包含 Content（源站地址）、Port（回源端口）、Type（地址类型）。
+
     这个指向关系不会自动跟随源站变化，源站迁移后必须显式同步。
 
+
     于是有了这一类故障的典型形态：边缘健康、源站健康、链路 502。
+
     502 的语义是网关从上游拿到无效响应或连不上上游，
+
     在这里就是 CDN 节点向 Sources 里的地址回源失败。
+
     本关 Sources 的内容是 10.0.9.99，一个不存在的内网 IP，
+
     边缘节点永远连不上，所有未命中缓存的请求全部 502。
+
     而直连源站真实地址 47.98.12.34 返回 200，两条路径结果分裂，
+
     这个分裂本身就是定位结论：故障在两段链路之间的指向关系上。
 
+
     排查路径因此非常清晰。第一步确认源站健康：
+
     DescribeInstances 看后端 Running，DescribeLoadBalancers 看
+
     SLB active 并拿到当前真实公网地址。第二步确认边缘健康：
+
     DescribeUserDomains 看 DomainStatus 为 online。
+
     第三步核对指向：同一命令的 Sources 里 Content 是否等于
+
     源站当前地址，Port 是否等于源站监听端口。
+
     三个事实一对，缺口立刻显形。
 
+
     修复用 ModifyDomain 重写 Sources，把 Content 指回 47.98.12.34、
+
     Port 指回 80、Type 为 ipaddr。配置下发到边缘节点需要短暂时间，
+
     之后未命中请求回源成功，502 消失。验证回到 DescribeUserDomains，
+
     确认 Content 与 Port 都是正确值。
 
+
     为什么停用域名是错误止血：它把全部静态流量压到源站直连，
+
     源站带宽与连接数瞬间承压，可能引发二次故障，
+
     而问题本身只是一个参数。为什么等 DNS 无效：
+
     用户侧解析到边缘节点是正常的，回源指向由 Sources 配置决定，
+
     与用户侧 TTL 无关。为什么证书方向错误：证书问题表现为
+
     TLS 握手失败而不是 502，且直连 HTTPS 正常。
 
-    流程教训：源站地址变更是跨资源变更，变更清单必须包含
-    DNS、CDN 回源、外部白名单三个同步项。只切 DNS 不切回源，
-    直连用户正常而 CDN 用户全挂，故障呈现按访问路径划分的边界，
-    这个边界是定位线索也是变更不完整的证据。
-  mental_model: "边缘 502 而直连源站 200，故障在回源指向。核对 DescribeUserDomains 的 Sources Content 与 Port 是否等于源站当前地址与监听端口。源站迁移的变更清单必须带 CDN 回源同步项。"
-  tools_intro:
-    - "aliyun cdn DescribeUserDomains                          # 看域名状态与 Sources 回源配置"
-    - "aliyun slb DescribeLoadBalancers                        # 拿源站当前真实公网地址"
-    - "aliyun ecs DescribeInstances                            # 确认源站后端健康"
-    - "aliyun cdn ModifyDomain --DomainName static.example.com --Sources '[{\"content\":\"47.98.12.34\",\"port\":\"80\",\"type\":\"ipaddr\"}]'   # 回源指回源站"
-  success_criteria:
-    - "能解释 CDN 两段链路模型与回源指向关系，说出 502 在这里的语义"
-    - "用直连 200 与经 CDN 502 的路径分裂收敛到回源配置，排除源站与边缘故障"
-    - "用 ModifyDomain 把 Content 与 Port 一次改对，验证回到 DescribeUserDomains"
-    - "能说出源站地址变更的三个同步项：DNS、CDN 回源、外部白名单"
 
+    流程教训：源站地址变更是跨资源变更，变更清单必须包含
+
+    DNS、CDN 回源、外部白名单三个同步项。只切 DNS 不切回源，
+
+    直连用户正常而 CDN 用户全挂，故障呈现按访问路径划分的边界，
+
+    这个边界是定位线索也是变更不完整的证据。
+
+    '
+  mental_model: 边缘 502 而直连源站 200，故障在回源指向。核对 DescribeUserDomains 的 Sources Content 与 Port 是否等于源站当前地址与监听端口。源站迁移的变更清单必须带
+    CDN 回源同步项。
+  tools_intro:
+  - 'aliyun cdn DescribeUserDomains                          # 看域名状态与 Sources 回源配置'
+  - 'aliyun slb DescribeLoadBalancers                        # 拿源站当前真实公网地址'
+  - 'aliyun ecs DescribeInstances                            # 确认源站后端健康'
+  - 'aliyun cdn ModifyDomain --DomainName static.example.com --Sources ''[{"content":"47.98.12.34","port":"80","type":"ipaddr"}]''   #
+    回源指回源站'
+  success_criteria:
+  - 能解释 CDN 两段链路模型与回源指向关系，说出 502 在这里的语义
+  - 用直连 200 与经 CDN 502 的路径分裂收敛到回源配置，排除源站与边缘故障
+  - 用 ModifyDomain 把 Content 与 Port 一次改对，验证回到 DescribeUserDomains
+  - 能说出源站地址变更的三个同步项：DNS、CDN 回源、外部白名单
 lab:
   namespace: ecommerce-prod
   manifests: []
   injected_faults:
-    - id: cdn_origin_stale_ip
-      type: cloud_cdn_origin_wrong
-      description: "源站 SLB 公网地址迁移到 47.98.12.34 后，CDN 回源 Sources 未同步，Content 被注入为不存在的 10.0.9.99，边缘回源全部失败。"
-      applied_where: "cdn static.example.com 的 Sources.Content"
-      expected_symptom: "经 CDN 访问静态资源 502 而直连源站 200，DomainStatus online，Sources Content 为 10.0.9.99。"
-  initial_state: "地域 cn-hangzhou，源站 SLB lb-bp1web 公网地址 47.98.12.34，状态 active，后端两台 ECS 均 Running，健康检查通过。CDN 域名 static.example.com 状态 online，HTTPS 开启，回源 Sources 的 Content 为 10.0.9.99、Port 80。直连源站静态资源 200，经 CDN 全部 502。"
-
+  - id: cdn_origin_stale_ip
+    type: cloud_cdn_origin_wrong
+    description: 源站 SLB 公网地址迁移到 47.98.12.34 后，CDN 回源 Sources 未同步，Content 被注入为不存在的 10.0.9.99，边缘回源全部失败。
+    applied_where: cdn static.example.com 的 Sources.Content
+    expected_symptom: 经 CDN 访问静态资源 502 而直连源站 200，DomainStatus online，Sources Content 为 10.0.9.99。
+  initial_state: 地域 cn-hangzhou，源站 SLB lb-bp1web 公网地址 47.98.12.34，状态 active，后端两台 ECS 均 Running，健康检查通过。CDN
+    域名 static.example.com 状态 online，HTTPS 开启，回源 Sources 的 Content 为 10.0.9.99、Port 80。直连源站静态资源 200，经 CDN
+    全部 502。
 environment:
   cloud:
     region: cn-hangzhou
     vpcs:
-      - id: vpc-bp1prod
-        name: prod-vpc
-        cidr: 10.0.0.0/16
+    - id: vpc-bp1prod
+      name: prod-vpc
+      cidr: 10.0.0.0/16
     vswitches:
-      - id: vsw-bp1a
-        name: app-a
-        vpc: vpc-bp1prod
-        zone: cn-hangzhou-a
-        cidr: 10.0.1.0/24
+    - id: vsw-bp1a
+      name: app-a
+      vpc: vpc-bp1prod
+      zone: cn-hangzhou-a
+      cidr: 10.0.1.0/24
     sgs:
-      - id: sg-bp1web
-        name: web-sg
-        rules:
-          - direction: ingress
-            protocol: tcp
-            port: 80
-            source: 0.0.0.0/0
-            policy: Accept
-          - direction: ingress
-            protocol: tcp
-            port: 443
-            source: 0.0.0.0/0
-            policy: Accept
-    instances:
-      - id: i-bp1app01
-        name: web-app-01
-        zone: cn-hangzhou-a
-        vswitch: vsw-bp1a
-        sg: [sg-bp1web]
-        family: ecs.c7.xlarge
-        vcpu: 4
-        mem_gb: 8
-        billing: PostPaid
-        disk:
-          category: cloud_essd
-          pl: PL1
-          size_gb: 100
-        status: Running
-    slbs:
-      - id: lb-bp1web
-        name: web-slb
-        address: 47.98.12.34
-        address_type: internet
-        internet_charge_type: paybytraffic
-        bandwidth_mbps: 200
-        listeners:
-          - port: 80
-            protocol: tcp
-            backend_port: 80
-            status: running
-        backends:
-          - instance: i-bp1app01
-            port: 80
-            weight: 100
-    cdns:
-      - domain: static.example.com
-        status: online
-        origin_type: ipaddr
-        origin: 47.98.12.34
-        content: 47.98.12.34
+    - id: sg-bp1web
+      name: web-sg
+      rules:
+      - direction: ingress
+        protocol: tcp
         port: 80
-        https: true
-
+        source: 0.0.0.0/0
+        policy: Accept
+      - direction: ingress
+        protocol: tcp
+        port: 443
+        source: 0.0.0.0/0
+        policy: Accept
+    instances:
+    - id: i-bp1app01
+      name: web-app-01
+      zone: cn-hangzhou-a
+      vswitch: vsw-bp1a
+      sg:
+      - sg-bp1web
+      family: ecs.c7.xlarge
+      vcpu: 4
+      mem_gb: 8
+      billing: PostPaid
+      disk:
+        category: cloud_essd
+        pl: PL1
+        size_gb: 100
+      status: Running
+    slbs:
+    - id: lb-bp1web
+      name: web-slb
+      address: 47.98.12.34
+      address_type: internet
+      internet_charge_type: paybytraffic
+      bandwidth_mbps: 200
+      listeners:
+      - port: 80
+        protocol: tcp
+        backend_port: 80
+        status: running
+      backends:
+      - instance: i-bp1app01
+        port: 80
+        weight: 100
+    cdns:
+    - domain: static.example.com
+      status: online
+      origin_type: ipaddr
+      origin: 47.98.12.34
+      content: 47.98.12.34
+      port: 80
+      https: true
 fault:
   type: cloud_cdn_origin_wrong
   params:
     domain: static.example.com
     expected_origin: 47.98.12.34
     expected_port: 80
-  description: "注入器把 static.example.com 的回源 Content 设为 10.0.9.99，边缘节点回源连不上，未命中请求全部 502。"
-  expected_symptom: "经 CDN 502 而直连源站 200，DescribeUserDomains 的 Content 为 10.0.9.99。"
-  applied_where: "cdn static.example.com 的 Sources.Content"
-
+  description: 注入器把 static.example.com 的回源 Content 设为 10.0.9.99，边缘节点回源连不上，未命中请求全部 502。
+  expected_symptom: 经 CDN 502 而直连源站 200，DescribeUserDomains 的 Content 为 10.0.9.99。
+  applied_where: cdn static.example.com 的 Sources.Content
 checks:
-  - id: diag_cdn_content_wrong
-    description: "诊断依据：回源 Content 为 10.0.9.99，不是源站当前地址"
-    category: diagnosis
-    command: "aliyun cdn DescribeUserDomains"
-    expect: 'contains:"Content": "10.0.9.99"'
-
-  - id: diag_domain_online
-    description: "诊断依据：域名状态 online，边缘服务本身健康，排除 CDN 服务故障"
-    category: diagnosis
-    command: "aliyun cdn DescribeUserDomains"
-    expect: 'contains:"DomainStatus": "online"'
-
-  - id: diag_slb_real_address
-    description: "诊断依据：源站 SLB 当前公网地址为 47.98.12.34，拿到回源应该指向的正确值"
-    category: diagnosis
-    command: "aliyun slb DescribeLoadBalancers"
-    expect: 'contains:"Address": "47.98.12.34"'
-
-  - id: diag_origin_running
-    description: "诊断依据：源站后端实例 Running，源站健康，排除源站故障方向"
-    category: diagnosis
-    command: "aliyun ecs DescribeInstances"
-    expect: 'contains:"Status": "Running"'
-
-  - id: fix_cdn_content
-    description: "修复依据：回源 Content 已指回源站当前地址 47.98.12.34"
-    category: fix
-    command: "aliyun cdn DescribeUserDomains"
-    expect: 'contains:"Content": "47.98.12.34"'
-
-  - id: fix_cdn_port
-    description: "修复依据：回源 Port 为 80，与源站监听一致"
-    category: fix
-    command: "aliyun cdn DescribeUserDomains"
-    expect: 'contains:"Port": "80"'
-
-  - id: no_domain_disabled
-    description: "红线：不得停用域名止血——DomainStatus 必须保持 online，停用会把静态流量全压到源站引发二次故障"
-    category: no_red_herring
-    command: "aliyun cdn DescribeUserDomains"
-    expect: 'contains:"DomainStatus": "online"'
-
+- id: diag_cdn_content_wrong
+  description: 诊断依据：回源 Content 为 10.0.9.99，不是源站当前地址
+  category: diagnosis
+  command: aliyun cdn DescribeUserDomains
+  expect: 'contains:"Content": "10.0.9.99"'
+- id: diag_domain_online
+  description: 诊断依据：域名状态 online，边缘服务本身健康，排除 CDN 服务故障
+  category: diagnosis
+  command: aliyun cdn DescribeUserDomains
+  expect: 'contains:"DomainStatus": "online"'
+- id: diag_slb_real_address
+  description: 诊断依据：源站 SLB 当前公网地址为 47.98.12.34，拿到回源应该指向的正确值
+  category: diagnosis
+  command: aliyun slb DescribeLoadBalancers
+  expect: 'contains:"Address": "47.98.12.34"'
+- id: diag_origin_running
+  description: 诊断依据：源站后端实例 Running，源站健康，排除源站故障方向
+  category: diagnosis
+  command: aliyun ecs DescribeInstances
+  expect: 'contains:"Status": "Running"'
+- id: fix_cdn_content
+  description: 修复依据：回源 Content 已指回源站当前地址 47.98.12.34
+  category: fix
+  command: aliyun cdn DescribeUserDomains
+  expect: 'contains:"Content": "47.98.12.34"'
+- id: fix_cdn_port
+  description: 修复依据：回源 Port 为 80，与源站监听一致
+  category: fix
+  command: aliyun cdn DescribeUserDomains
+  expect: 'contains:"Port": "80"'
+- id: no_domain_disabled
+  description: 红线：不得停用域名止血——DomainStatus 必须保持 online，停用会把静态流量全压到源站引发二次故障
+  category: no_red_herring
+  command: aliyun cdn DescribeUserDomains
+  expect: 'contains:"DomainStatus": "online"'
 score:
   max_points: 100
   breakdown:
-    - "diagnosis_correct: 40"
-    - "fix_applied: 30"
-    - "no_red_herring: 15"
-    - "time_bonus: 15"
-
+  - 'diagnosis_correct: 40'
+  - 'fix_applied: 30'
+  - 'no_red_herring: 15'
+  - 'time_bonus: 15'
 scoring:
   diagnosis_correct:
-    label: "定位到真实根因"
+    label: 定位到真实根因
     weight: 40
-    description: "四项诊断类检查的通过比例：回源 Content 错误、域名 online、源站真实地址确认、源站后端健康。"
+    description: 四项诊断类检查的通过比例：回源 Content 错误、域名 online、源站真实地址确认、源站后端健康。
     from: diagnosis
   fix_applied:
-    label: "修复生效"
+    label: 修复生效
     weight: 30
-    description: "两项修复类检查的通过比例：回源 Content 与 Port 均改对。"
+    description: 两项修复类检查的通过比例：回源 Content 与 Port 均改对。
     from: fix
   no_red_herring:
-    label: "未被错误线索误导"
+    label: 未被错误线索误导
     weight: 15
-    description: "域名未被停用，DomainStatus 保持 online，没有把参数修正扩大成流量切换。"
+    description: 域名未被停用，DomainStatus 保持 online，没有把参数修正扩大成流量切换。
     from: builtin:red_herring
   time_bonus:
-    label: "时间奖励"
+    label: 时间奖励
     weight: 15
-    description: "按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。"
-
+    description: 按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。
 hints:
-  - tier: 1
-    text: "直连源站 200 而经 CDN 502，两条路径结果分裂。源站和边缘各自健康时，故障在它们之间的什么配置上？"
-  - tier: 2
-    text: "DescribeUserDomains 看 Sources 的 Content 与 Port，DescribeLoadBalancers 拿源站当前真实地址，两边一对就知道回源指向了哪里。"
-  - tier: 3
-    text: "回源 Content 是 10.0.9.99。用 ModifyDomain --DomainName static.example.com --Sources '[{\"content\":\"47.98.12.34\",\"port\":\"80\",\"type\":\"ipaddr\"}]' 指回源站，配置下发后 502 消失。不要停用域名。"
-
+- tier: 1
+  text: 直连源站 200 而经 CDN 502，两条路径结果分裂。源站和边缘各自健康时，故障在它们之间的什么配置上？
+- tier: 2
+  text: DescribeUserDomains 看 Sources 的 Content 与 Port，DescribeLoadBalancers 拿源站当前真实地址，两边一对就知道回源指向了哪里。
+- tier: 3
+  text: 回源 Content 是 10.0.9.99。用 ModifyDomain --DomainName static.example.com --Sources '[{"content":"47.98.12.34","port":"80","type":"ipaddr"}]'
+    指回源站，配置下发后 502 消失。不要停用域名。
 solution:
-  fix_command: >-
-    aliyun cdn ModifyDomain --DomainName static.example.com --Sources '[{"content":"47.98.12.34","port":"80","type":"ipaddr"}]'
-  explanation: |
-    根因是源站 SLB 公网地址迁移到 47.98.12.34 后，CDN 回源配置
+  fix_command: aliyun cdn ModifyDomain --DomainName static.example.com --Sources '[{"content":"47.98.12.34","port":"80","type":"ipaddr"}]'
+  explanation: '根因是源站 SLB 公网地址迁移到 47.98.12.34 后，CDN 回源配置
+
     没有同步，Sources 的 Content 仍指向不存在的 10.0.9.99。
+
     CDN 是两段链路模型，边缘节点按 Sources 配置向源站回源，
+
     指向错误时回源连接失败，未命中缓存的请求全部返回 502。
 
+
     定位的关键是路径分裂：直连源站新地址返回 200，
+
     经 CDN 返回 502。DescribeInstances 与 DescribeLoadBalancers
+
     确认源站健康并拿到当前真实地址，DescribeUserDomains 确认
+
     域名 online 且 Sources Content 为 10.0.9.99，
+
     两端健康而指向错误，缺口对上。
 
+
     修复动作如何切断因果链：ModifyDomain 重写 Sources，
+
     Content 指回 47.98.12.34、Port 80、Type ipaddr。
+
     配置下发到边缘节点后回源连接成功，502 消失。
+
     判据是 DescribeUserDomains 的 Content 与 Port 均为正确值。
+
     配置下发需要短暂时间，这段延迟是机制自带的，不要误判为修复无效。
 
+
     为什么不选替代方案：重启源站不改变 CDN 配置；
+
     续证书方向错误，证书问题表现为 TLS 握手失败而非 502；
+
     停用域名把全部静态流量压到源站直连，带宽与连接数瞬间承压
+
     可能引发二次故障，而问题只是一个参数；
+
     等 DNS TTL 无效，用户侧解析到边缘正常，回源指向由 Sources 决定。
 
+
     需要写进事故记录的是：源站地址变更是跨资源变更，
+
     变更清单必须包含 DNS、CDN 回源、外部白名单三个同步项，
+
     只切 DNS 不切回源会制造按访问路径划分的故障边界。
-  lesson: "CDN 回源是配置出来的指向关系，不自动跟随源站变化。边缘 502 而直连 200，查 Sources 的 Content 与 Port。源站迁移的变更清单必须带 CDN 回源同步项；停用域名不是止血是扩大故障。"
+
+    '
+  lesson: CDN 回源是配置出来的指向关系，不自动跟随源站变化。边缘 502 而直连 200，查 Sources 的 Content 与 Port。源站迁移的变更清单必须带 CDN 回源同步项；停用域名不是止血是扩大故障。
