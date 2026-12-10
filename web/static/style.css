@@ -59,7 +59,7 @@ button { font-family: inherit; font-size: inherit; }
   align-items: center;
   gap: 18px;
   padding: 0 20px;
-  height: 52px;
+  height: 44px;
   background: var(--panel);
   border-bottom: 1px solid var(--line);
   position: sticky;
@@ -126,6 +126,7 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--p1-fill); o
 button:disabled { opacity: .5; cursor: not-allowed; }
 
 /* ---------------- 事故队列 ---------------- */
+.queue-duty { display: flex; align-items: center; gap: 14px; padding: 0 2px 10px; font-size: 13px; color: var(--dim); }
 .queue-frame { border: 1px solid var(--line); background: var(--bg); }
 .filters { display: flex; border-bottom: 1px solid var(--line); background: var(--panel); }
 .filters button { background: transparent; border: 0; border-bottom: 2px solid transparent; color: var(--dim); padding: 10px 18px; font-size: 14px; cursor: pointer; }
@@ -267,7 +268,7 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .tension .loss .cal { font-size: 10px; color: var(--faint); }
 .tension.stopped { background: var(--ok-wash); }
 .tension.stopped .loss .v { color: var(--ok); }
-.play-grid { display: grid; grid-template-columns: minmax(0,1fr) minmax(440px, 40%); }
+.play-grid { display: grid; grid-template-columns: minmax(0,1fr) minmax(380px, 38%); }
 .play-main { padding: 16px; border-right: 1px solid var(--line); background: var(--panel); }
 .task-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
 .step-badge { background: var(--p1-fill); color: var(--text); font-size: 11px; font-weight: 700; padding: 2px 8px; }
@@ -386,6 +387,10 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .toast { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); background: var(--text); color: var(--panel); font-size: 13px; padding: 8px 18px; border-radius: 2px; z-index: 99; box-shadow: 0 2px 0 rgba(28,26,23,.3); }
 
 /* ---------------- 响应式 ---------------- */
+@media (max-width: 1500px) {
+  .qrow { grid-template-columns: 40px 110px minmax(0,1fr) 150px 120px; gap: 10px; }
+  .play-grid { grid-template-columns: minmax(0,1fr) minmax(360px, 36%); }
+}
 @media (max-width: 980px) {
   .brief-wrap { grid-template-columns: 1fr; }
   .play-grid { grid-template-columns: 1fr; }

@@ -279,19 +279,7 @@ function renderDuty() {
 }
 
 function startDutyClock() {
-  const tick = () => {
-    const d = new Date();
-    $('dutyClock').innerHTML = pad2(d.getHours()) + '<span class="colon">:</span>' +
-      pad2(d.getMinutes()) + '<span class="colon">:</span>' + pad2(d.getSeconds());
-    // 交易流速：有集群快照时按健康副本比例推导，否则给基线；一律标模拟口径。
-    let base = 1842;
-    const sum = state.cluster && state.cluster.summary;
-    if (sum && sum.total) base = Math.round(1842 * (sum.healthy || 0) / sum.total);
-    const wig = Math.round(Math.sin(Date.now() / 4000) * 6);
-    $('dutyTicker').textContent = Math.max(0, base + wig).toLocaleString('en-US');
-  };
-  tick();
-  setInterval(tick, 1000);
+  // 顶栏装饰（时钟/流速 ticker）已按用户要求移除；生涯信息在队列页细线里。
 }
 
 

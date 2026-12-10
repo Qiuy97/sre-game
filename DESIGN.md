@@ -118,6 +118,7 @@ components:
 **Product context:** 《值班》ON CALL，中文 SRE 故障排查实战训练游戏（工程标识 k8s-quest），78 关十二幕（含第零幕观察关与云平台幕）；玩家是中国电商公司的值班 SRE；同类参照是真实 NOC 大促值班现场与 SOC 应急控制台，不是西方 sci-fi 黑客终端。
 **Mode per surface:** 队列首页 Experience / 处置 Operate / 原理与知识库 Read / 复盘公文 Read。
 **Reference sites:** 无外部竞品调研；参照系为用户真实工作中的 NOC 大促值班现场、Grafana 水位大盘与 SOC 应急控制台。
+**顶栏纪律:** 顶栏只留 wordmark、导航与功能按钮（释义/音效/分数/重来）；时钟与交易流速 ticker 按用户要求移除；生涯信息（代号/职级/连值/通报入口）放在队列页顶部一条细线，不占顶栏。
 **Key characteristics:**
 - 开场没有 hero、没有欢迎语、没有卡片网格
 - 单一浅色表面：暖灰白底 + 纸白面板 + 深墨字（用户定稿：暗色累眼）
@@ -148,6 +149,7 @@ components:
 - 原理/知识库：阅读模式单列 860px 行宽。
 - 复盘：desk 表面上居中 960px 公文，padding 44px 60px。
 - 流式全宽（max-width: none，左右 28px 留白），充分利用宽屏；间距基数 4px；处置模式密集（panel 16px），阅读模式放宽。
+- 中屏自适应：<1500px 队列固定列收窄（40/110/1fr/150/120）、处置右栏 minmax(360px,36%)，避免固定列之和挤占标题列。
 - 字号尺度：界面正文 16px、队列标题 16px、终端 13px、集群表 13px、状态条 13px、资损数字 24px；阅读列 860px 行宽、15px/1.85（长文行宽舒适区不随屏宽拉伸）。
 
 ## Elevation & Depth

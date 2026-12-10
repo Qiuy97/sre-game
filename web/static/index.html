@@ -12,14 +12,6 @@
 <header class="topbar">
   <span class="wordmark">值班<span class="wm-en">ON CALL</span></span>
   <span class="topbar-sub">SRE 故障排查实战训练</span>
-  <span class="clock" id="dutyClock">--<span class="colon">:</span>--<span class="colon">:</span>--</span>
-  <div class="ticker"><span class="v" id="dutyTicker">--</span><span class="u">笔/分 · 交易流速 · 模拟口径</span></div>
-  <div class="duty-id">
-    <span id="dutyCallsign">值班人-07</span>
-    <span class="rank-wrap"><span class="rank-badge" id="dutyRank">见习值班</span><span class="rank-bar"><i id="dutyRankBar" style="width:0%"></i></span></span>
-    <span class="streak" id="dutyStreak"></span>
-    <button class="inbox-btn" id="btnInbox">通报<span class="inbox-dot" id="inboxDot" hidden></span></button>
-  </div>
   <nav class="steps-nav" id="stepsNav">
     <span class="nav-step" data-nav="knowledge">知识库</span>
     <span class="nav-arrow">›</span>
@@ -43,6 +35,12 @@
 
   <!-- ==================== 事故队列 ==================== -->
   <section class="screen" id="screen-list">
+    <div class="queue-duty">
+      <span id="dutyCallsign">值班人-07</span>
+      <span class="rank-wrap"><span class="rank-badge" id="dutyRank">见习值班</span><span class="rank-bar"><i id="dutyRankBar" style="width:0%"></i></span></span>
+      <span class="streak" id="dutyStreak"></span>
+      <button class="inbox-btn" id="btnInbox">通报<span class="inbox-dot" id="inboxDot" hidden></span></button>
+    </div>
     <div class="queue-frame">
       <div class="inbox-panel" id="inboxPanel" hidden></div>
       <div class="filters" id="queueFilters"></div>

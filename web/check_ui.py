@@ -121,7 +121,7 @@ def main() -> int:
           "%d 个班次分组" % n_acts,
           "实际 %d" % len(re.findall(r'class="shift"', html)))
     check(visible(html, "list"), "队列页可见")
-    check("值班" in html and 'id="dutyClock"' in html, "值班条与 wordmark 已渲染")
+    check("值班" in html and 'id="dutyCallsign"' in html, "wordmark 与队列生涯线已渲染")
     check('id="btnDaily"' in html, "今日值班单入口已渲染")
 
     # ---- 原理页 ----
