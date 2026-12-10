@@ -318,3 +318,108 @@ kubectl rollout undo deployment/<dep> -n <ns>
 | 关闭功能开关或降级 | 快 | 牺牲功能可用性换主链路可用 | 有降级路径时 |
 
 **共同点**：这些手段多数是止血而非根因修复。使用了止血手段后，必须回到根因并补上永久修复，否则同类故障会再次发生。
+
+---
+
+# 第二部分：全栈分诊清单
+
+上面那部分是 Kubernetes 的。资深 SRE 接到的告警不全是 k8s 的——
+下面按技术栈给出同样的分诊骨架：**先排除、再定位**。
+
+## 通用第 0 步：范围与取证（任何技术栈都先做）
+
+1. 影响面：多少用户、哪个接口、错误率与 RT 分别是多少
+2. 起点：什么时候开始的？**这个时间点前后有什么变更**
+3. 范围：一个实例 / 部分实例 / 全部实例；一个机房 / 全部
+4. 取证：先看监控（分位数不是平均值）、再看日志、**把现场状态留住**
+
+> 「一部分请求错、一部分请求对，比例稳定」→ 往**实例之间**查（配置漂移、灰度、负载不均）。
+> 「所有请求都错」→ 往**依赖链**查。
+> 「随时间变化」→ 往**容量与流量**查。
+
+## 主机与系统（第 5 幕）
+
+| 现象 | 先看什么 | 判据 |
+|---|---|---|
+| load 高 | `vmstat 1 3` 的 `r` 与 `wa` | `r` 大 `wa` 小 = CPU 瓶颈；`r` 小 `wa` 大 = IO 瓶颈 |
+| load 高、CPU 空闲 | `iostat -x 1 2` | `%util` 近 100 且 `await` 很大 = 磁盘饱和 |
+| 内存涨 | `free -m` 的 available、`vmstat` 的 si/so | si/so 非零 = 已在换页；`dmesg` 有 OOM killer 记录 = 已被杀过 |
+| 写文件失败 | `df -h` **和** `df -i` | block 满与 inode 满是两回事，只看 df 会误判 |
+| Too many open files | `cat /proc/sys/fs/file-nr`、`ls /proc/<pid>/fd \| wc -l` | 第一个数贴第三个数 = 系统级；远小于 = 进程级 ulimit 到了 |
+| 新进程起不来 | `cat /sys/fs/cgroup/pids.max` vs `pids.current` | 撞了进程数限制，与 CPU/内存无关 |
+
+**误判排除**：CPU 不够（id 高吗）、内存不够（available 还有多少）、磁盘满（df -i 看了吗）、
+网络问题（ping 通不代表应用通）。
+
+## 网络与接入（第 6 幕）
+
+| 现象 | 先看什么 | 判据 |
+|---|---|---|
+| 502 / 504 | `curl -v` 的**错误原文** | refused = 上游回了错（查进程）；timed out = 上游没回（查耗时） |
+| 连不上 | `nc -zv` | refused 与 timeout 指向完全不同的方向 |
+| 解析慢 | `dig` 的 Query time 与 SERVER | 递归器慢还是本地没缓存 |
+| 解析失败 | `dig` 的 status、`dig @权威` | SERVFAIL 与 NXDOMAIN 不同；改好记录后可能还有负缓存 |
+| 证书报错 | `openssl s_client` 的 notAfter 与链 | 本机 `date` 与 notAfter 对比，排除时钟漂移 |
+| 丢包 | `ss -ti` 的 retrans、`mtr` | 哪一跳开始丢才是信息 |
+
+**误判排除**：加机器（CPU 空闲时无用）、重启网关（上游问题）、`--insecure`（把问题藏起来）。
+
+## 数据库与缓存（第 7 幕）
+
+| 现象 | 先看什么 | 判据 |
+|---|---|---|
+| 慢 + CPU 空闲 | `SHOW FULL PROCESSLIST` 的 Time/State | Time 极大且 State 是 Sending data = 长事务 |
+| 等锁 | `SHOW ENGINE INNODB STATUS` | TRANSACTION 段谁持锁、LOCKS 段谁等锁 |
+| 慢查询 | `EXPLAIN` 的 type / possible_keys / key / rows | type=ALL 且 possible_keys 为 NULL = 没索引 |
+| 连接数打满 | `SHOW GLOBAL STATUS` 的 Threads_connected vs Threads_running | connected 高而 running 低 = 连接泄漏 |
+| 主从延迟 | `SHOW REPLICA STATUS` 的 Seconds_Behind_Source | 主库上有大事务 = 回放堵住了 |
+| Redis 卡 | `SLOWLOG GET 10`、`--bigkeys`、`MEMORY USAGE` | 大 key 阻塞事件循环 |
+| Redis 内存打满 | `INFO memory` 与 `INFO stats` 的 evicted_keys | 淘汰会把命中率问题转嫁给数据库 |
+
+**误判排除**：慢查询 vs 锁等待（慢查询日志为空 + CPU 空闲 = 锁等待）、
+`KILL` vs `KILL QUERY`（后者不释放锁）、调大 max_connections（可能只是让泄漏跑更久）。
+
+## 消息与中间件（第 8 幕）
+
+| 现象 | 先看什么 | 判据 |
+|---|---|---|
+| LAG 大 | 两次采样的 CURRENT-OFFSET 增量 | 还在涨 = 消费者慢；停住 = 消费者卡死 |
+| LAG 不降但进程活着 | 消费者日志的 rebalance 频率 | 心跳超时 < 单条消息处理耗时 = 重平衡风暴 |
+| 一个分区 LAG 巨大 | 逐分区看 LAG | 分区倾斜，加消费者无用 |
+| 下游出现重复数据 | offset 与业务数据条数对比 | 至少一次语义 → 业务侧做幂等 |
+| 队列积压拖垮数据库 | LAG 增长起点 vs 数据库压力上升时间 | 积压在前、压力在后 = 反压链 |
+
+**误判排除**：删消费组（丢 offset）、扩分区（破坏已有 key 的顺序）、加数据库（被反压打垮的是它）。
+
+## 运行时与性能（第 9 幕）
+
+| 现象 | 先看什么 | 判据 |
+|---|---|---|
+| GC 频繁 | `jstat -gcutil <pid> 1000 3` **采三次** | 看 FGC 的增量，单次累计值说明不了频率 |
+| 进程内存涨、堆很空 | `jcmd GC.heap_info` 与进程 RSS 的差 | 差值就是堆外：Metaspace、DirectByteBuffer、线程栈 |
+| RT 涨、CPU 降 | `jstack` 里 WAITING 的线程栈顶 | 大量线程等同一个队列 = 线程池打满 |
+| 不返回、CPU 为 0 | `jstack` 末尾的 deadlock 段 | 有环 = 死锁；没有 = 慢操作 |
+| 连接池超时、数据库连接数不高 | 应用池指标 vs 数据库 Threads_connected | 数据库侧低 = 池耗尽，不是数据库满 |
+| CPU 100% | `top -H` 定位线程，再多次 `jstack` 统计栈顶 | 单次快照无意义，采样统计才有热点 |
+
+**误判排除**：加线程（线程已被慢操作占住）、加堆内存（漏在堆外）、加机器（算法问题）。
+
+## 发布与变更（第 10 幕）
+
+| 现象 | 先看什么 | 判据 |
+|---|---|---|
+| 部分请求错、比例稳定 | `deployctl status` 的 **config_hash** | revision 相同不代表配置相同 |
+| 依赖升级后报解码错 | `mvn dependency:tree` | 同一个 artifact 出现两个版本 = 冲突 |
+| 灰度期间错误率涨 | `deployctl canary` | 错误只在灰度那批 = 新旧不兼容 |
+| 回滚后错误更严重 | `deployctl history` 的回滚记录 | 代码回滚了、数据没回滚 = 次生故障 |
+| 发布瞬间下游连接打满 | 下游连接数曲线的时间点 | 实例数 × 池大小 撞 max_connections = 放大效应 |
+
+**误判排除**：重启（泄漏还在）、调大上限（掩盖）、删消费组（丢数据）、
+只回滚应用（数据层的变更不在回滚范围内）。
+
+## 跨技术栈的三条通用判据
+
+1. **指标正常不等于没问题**。平均值会掩盖离群点，要看 P99、看分实例、看分项。
+2. **症状消失不等于原因消除**。判据要写成「成因是否消除」，不是「现象是否消失」。
+3. **处置分止血与修复**。止血（重启、回滚、调大上限）必须写进事故记录，
+   修复跟进单要指向真正的成因。

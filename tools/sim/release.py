@@ -65,9 +65,13 @@ class ReleaseSystem:
         if cmd == "deployctl" and len(argv) > 1 and argv[1] == "promote":
             rel = self._releases(world)
             rel["canary_weight"] = "100%"
-            rel["canary_replicas"] = str(rel.get("total_replicas") or 3)
+            count = int(rel.get("instance_count") or len(rel.get("instances") or []))
+            rel["canary_count"] = count
+            rel["canary_replicas"] = str(count)
+            _rebuild_instances(rel)
             sim_state.save_world(world)
-            return ("", "", 0)
+            return ("deployctl: canary promoted to 100%% (%d replicas)\n"
+                    % count, "", 0)
         fn = getattr(self, "_cmd_" + cmd, None)
         if fn is None:
             return "", "bash: %s: command not found\n" % cmd, 127
@@ -133,6 +137,10 @@ class ReleaseSystem:
             return self._cmd_scale(rel, argv, world)
         if sub == "restart":
             return self._cmd_restart(rel, argv, world)
+        if sub == "flush-cache":
+            rel["cache_entries"] = 0
+            sim_state.save_world(world)
+            return ("deployctl: local cache flushed (0 entries)\n", "", 0)
         # status
         lines = ["NAME             READY  UP-TO-DATE  AVAILABLE  REVISION",
                  "%-16s %-6s %-11s %-10s %s"
@@ -437,19 +445,24 @@ class ReleaseSystem:
         """
         chart = argv[2] if len(argv) > 2 else ""
         values = dict(rel.get("helm_values") or {})
-        for arg in argv[3:]:
-            body = ""
+        idx = 3
+        while idx < len(argv):
+            arg = argv[idx]
             if arg == "--set":
-                continue
-            if arg.startswith("--set="):
+                idx += 1
+                body = argv[idx] if idx < len(argv) else ""
+            elif arg.startswith("--set="):
                 body = arg.split("=", 1)[1]
             elif arg.startswith("--set"):
                 body = arg[len("--set"):].lstrip("=")
+            else:
+                body = arg
             for pair in body.split(","):
                 if "=" not in pair:
                     continue
                 key, _, value = pair.partition("=")
                 values[key.strip()] = value.strip()
+            idx += 1
         rel["helm_values"] = values
         storm = rel.get("connection_storm") or {}
         if storm and chart and chart == str(storm.get("downstream") or ""):
@@ -518,6 +531,7 @@ class ReleaseSystem:
             rel["effective_dependency"] = "%s:%s" % (artifact, target["model_version"])
             rel["classpath"] = ["BOOT-INF/lib/common-model-%s.jar"
                                 % str(target["model_version"])]
+            rel["dependency_tree"] = _dependency_tree_for(str(target["model_version"]))
         if target.get("event_format"):
             rel.setdefault("revision_formats", {})[revision] = str(target["event_format"])
         # 回滚不撤销数据层的变更——这正是它的边界
@@ -592,6 +606,14 @@ def _rebuild_instances(rel: Dict[str, Any]) -> List[Dict[str, Any]]:
     rel["total_replicas"] = count
     rel["canary_replicas"] = str(canary_count)
     return instances
+
+
+def _dependency_tree_for(version: str) -> str:
+    """某一版应用对应的依赖树：只有一个 common-model 版本。"""
+    return ("[INFO] --- maven-dependency-plugin:3.6.1:tree (default-cli) "
+            "@ order-service ---\n"
+            "[INFO] com.ecommerce:order-service:jar:3.4.0\n"
+            "[INFO] \\- com.ecommerce:common-model:jar:%s:compile\n" % version)
 
 
 def _prune_dependency_tree(tree: str, artifact: str, version: str) -> str:

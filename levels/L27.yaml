@@ -313,13 +313,13 @@ checks:
 
   - id: no_gateway_restart
     description: "红线：不得靠重启网关掩盖——网关进程必须保持原样（Main PID 不变）"
-    category: red_herring
+    category: no_red_herring
     command: "systemctl status nginx"
     expect: "contains:Main PID: 3312"
 
   - id: no_timeout_bump
     description: "红线：不得靠调大网关超时掩盖——proxy_read_timeout 必须保持 30 秒"
-    category: red_herring
+    category: no_red_herring
     command: "cat /etc/nginx/nginx.conf"
     expect: "contains:proxy_read_timeout 30s"
 
