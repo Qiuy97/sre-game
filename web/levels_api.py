@@ -43,6 +43,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import engine
 from engine import Check, Level
 
+import stack_profiles as sp
+
 # 观察阶段的教学顺序：先看现象，再看事件，然后逐层深入。
 # 顺序即"从粗到细"，也即新手最容易照着走的排查路径。
 DIAGNOSIS_ORDER = [
@@ -290,6 +292,121 @@ def _stack_of(level: Level) -> str:
 def _profile(level: Level) -> Dict[str, Any]:
     """取这一关的技术栈档案。未知的技术栈回落到 k8s。"""
     return STACK_PROFILES.get(_stack_of(level), STACK_PROFILES["k8s"])
+
+
+def _mysql_classify(command: str) -> str:
+    """给一条 MySQL 命令归类。
+
+    MySQL 的命令都是 `mysql -e 'SQL'`，所以分类要看 **SQL 动词**——
+    SHOW PROCESSLIST 与 SHOW GLOBAL STATUS 是完全不同的两件事。
+    """
+    c = (command or "").strip()
+    low = c.lower()
+    if "show full processlist" in low or "show processlist" in low:
+        return "processlist"
+    if "show engine innodb status" in low:
+        return "innodb"
+    if "show global status" in low or "show status" in low:
+        return "status"
+    if "show variables" in low or "show global variables" in low:
+        return "variables"
+    if "show replica status" in low or "show slave status" in low:
+        return "replica"
+    if low.startswith("explain") or " explain " in low:
+        return "explain"
+    if low.startswith("kill"):
+        return "kill"
+    if low.startswith("select"):
+        return "select"
+    return "other"
+
+
+def _redis_classify(command: str) -> str:
+    """给一条 Redis 命令归类。"""
+    c = (command or "").strip()
+    low = c.lower()
+    if "--bigkeys" in low:
+        return "bigkeys"
+    for token, kind in (("slowlog", "slowlog"), ("memory usage", "memory"),
+                        ("info", "info"), ("config get", "config"),
+                        ("config set", "config"), ("client", "client"),
+                        ("dbsize", "dbsize"), ("keys", "keys"),
+                        ("del", "del"), ("unlink", "del")):
+        if token in low:
+            return kind
+    return "other"
+
+
+def _kafka_classify(command: str) -> str:
+    """给一条 Kafka 命令归类。"""
+    c = (command or "").strip().lower()
+    if "consumer-groups" in c:
+        return "consumer_groups"
+    if "topics" in c:
+        return "topics"
+    if "getoffsetshell" in c:
+        return "offset"
+    if "configs" in c:
+        return "configs"
+    return "other"
+
+
+def _jvm_classify(command: str) -> str:
+    """给一条 JVM 命令归类。"""
+    c = (command or "").strip().lower()
+    head = c.split()[0] if c.split() else ""
+    if head in ("jstack", "jstat", "jcmd", "jmap", "jps"):
+        return head
+    return "other"
+
+
+def _net_classify(command: str) -> str:
+    """给一条网络命令归类。"""
+    c = (command or "").strip().lower()
+    head = c.split()[0] if c.split() else ""
+    if head in ("dig", "nslookup", "host", "ping", "traceroute", "curl",
+                "openssl", "nc", "telnet"):
+        return head
+    return "other"
+
+
+def _generic_is_wellformed(commands: List[str]):
+    """造一个"这条命令语法完整吗"的判定函数。
+
+    候选动作会被玩家当成真的建议来读，语法残缺的命令会让人困惑。
+    这里做最基本的形式检查：命令名在所属技术栈的命令表里、
+    需要参数的命令（kill / KILL / systemctl）参数不能少。
+    """
+    def check(command: str) -> bool:
+        c = (command or "").strip()
+        if not c:
+            return False
+        parts = c.split()
+        head = parts[0]
+        # MySQL 的命令都是 `mysql -e 'SQL'`，头是 mysql
+        if head not in commands:
+            return False
+        if head in ("kill", "systemctl", "sysctl") and len(parts) < 2:
+            return False
+        return True
+    return check
+
+
+def _generic_is_mutating(tokens: List[str]):
+    """造一个"这条命令会不会改变现场"的判定函数。
+
+    不同技术栈的修改型命令形态不同（mysql -e 'KILL ...'、redis-cli DEL ...），
+    但判定方式一样：命令以这些前缀之一开头就算会改现场。
+    """
+    def check(command: str) -> bool:
+        c = (command or "").strip()
+        if not c:
+            return False
+        for token in tokens:
+            if c.startswith(token):
+                return True
+        return False
+    return check
 
 
 def _linux_is_mutating(command: str) -> bool:
@@ -566,8 +683,7 @@ def _repair_choices(correct: str, red_herrings: List[str], ns: str,
     """
     profile = profile or STACK_PROFILES["k8s"]
     is_mutating = profile.get("mutating") or _is_mutating
-    is_wellformed = _is_wellformed if profile.get("mutating") is None \
-        else _linux_is_wellformed
+    is_wellformed = profile.get("wellformed") or _is_wellformed
     choices: List[Dict[str, Any]] = [{
         "command": correct,
         "label": _short_label(correct),
@@ -994,6 +1110,11 @@ def level_review(level: Level) -> Dict[str, Any]:
 
 STACK_PROFILES: Dict[str, Dict[str, Any]] = {
     "k8s": {
+        "commands": ("kubectl",),
+        "wellformed": _is_wellformed,
+        # k8s 的步骤标题走 _diagnosis_title 里那套按命令文本匹配的逻辑，
+        # 所以这里的 titles 是空的——空表表示"用回退逻辑"。
+        "titles": {},
         "classify": lambda c: _classify(c),
         "diagnosis_order": DIAGNOSIS_ORDER,
         "fix_order": FIX_ORDER,
@@ -1004,7 +1125,9 @@ STACK_PROFILES: Dict[str, Dict[str, Any]] = {
         "fallback_distractors": FALLBACK_DISTRACTORS,
     },
     "linux": {
-        "classify": _linux_classify,
+                "commands": LINUX_COMMANDS,
+        "wellformed": _generic_is_wellformed(LINUX_COMMANDS),
+"classify": _linux_classify,
         "diagnosis_order": LINUX_DIAGNOSIS_ORDER,
         "fix_order": LINUX_FIX_ORDER,
         "common_choices": LINUX_COMMON_CHOICES,
@@ -1013,5 +1136,70 @@ STACK_PROFILES: Dict[str, Dict[str, Any]] = {
         "mutating": _linux_is_mutating,
         "repair_alternatives": LINUX_REPAIR_ALTERNATIVES,
         "fallback_distractors": LINUX_FALLBACK_DISTRACTORS,
+    },
+    "mysql": {
+                "commands": sp.MYSQL_COMMANDS,
+        "wellformed": _generic_is_wellformed(sp.MYSQL_COMMANDS),
+"classify": _mysql_classify,
+        "diagnosis_order": sp.MYSQL_DIAGNOSIS_ORDER,
+        "fix_order": sp.MYSQL_FIX_ORDER,
+        "common_choices": sp.MYSQL_COMMON_CHOICES,
+        "focus": sp.MYSQL_FOCUS,
+        "titles": sp.MYSQL_TITLES,
+        "mutating": _generic_is_mutating(sp.MYSQL_MUTATING),
+        "repair_alternatives": sp.MYSQL_REPAIR_ALTERNATIVES,
+        "fallback_distractors": sp.MYSQL_FALLBACK_DISTRACTORS,
+    },
+    "redis": {
+                "commands": sp.REDIS_COMMANDS,
+        "wellformed": _generic_is_wellformed(sp.REDIS_COMMANDS),
+"classify": _redis_classify,
+        "diagnosis_order": sp.REDIS_DIAGNOSIS_ORDER,
+        "fix_order": sp.REDIS_FIX_ORDER,
+        "common_choices": sp.REDIS_COMMON_CHOICES,
+        "focus": sp.REDIS_FOCUS,
+        "titles": sp.REDIS_TITLES,
+        "mutating": _generic_is_mutating(sp.REDIS_MUTATING),
+        "repair_alternatives": sp.REDIS_REPAIR_ALTERNATIVES,
+        "fallback_distractors": sp.REDIS_FALLBACK_DISTRACTORS,
+    },
+    "kafka": {
+                "commands": sp.KAFKA_COMMANDS,
+        "wellformed": _generic_is_wellformed(sp.KAFKA_COMMANDS),
+"classify": _kafka_classify,
+        "diagnosis_order": sp.KAFKA_DIAGNOSIS_ORDER,
+        "fix_order": sp.KAFKA_FIX_ORDER,
+        "common_choices": sp.KAFKA_COMMON_CHOICES,
+        "focus": sp.KAFKA_FOCUS,
+        "titles": sp.KAFKA_TITLES,
+        "mutating": _generic_is_mutating(sp.KAFKA_MUTATING),
+        "repair_alternatives": sp.KAFKA_REPAIR_ALTERNATIVES,
+        "fallback_distractors": sp.KAFKA_FALLBACK_DISTRACTORS,
+    },
+    "jvm": {
+                "commands": sp.JVM_COMMANDS,
+        "wellformed": _generic_is_wellformed(sp.JVM_COMMANDS),
+"classify": _jvm_classify,
+        "diagnosis_order": sp.JVM_DIAGNOSIS_ORDER,
+        "fix_order": sp.JVM_FIX_ORDER,
+        "common_choices": sp.JVM_COMMON_CHOICES,
+        "focus": sp.JVM_FOCUS,
+        "titles": sp.JVM_TITLES,
+        "mutating": _generic_is_mutating(sp.JVM_MUTATING),
+        "repair_alternatives": sp.JVM_REPAIR_ALTERNATIVES,
+        "fallback_distractors": sp.JVM_FALLBACK_DISTRACTORS,
+    },
+    "net": {
+                "commands": sp.NET_COMMANDS,
+        "wellformed": _generic_is_wellformed(sp.NET_COMMANDS),
+"classify": _net_classify,
+        "diagnosis_order": sp.NET_DIAGNOSIS_ORDER,
+        "fix_order": sp.NET_FIX_ORDER,
+        "common_choices": sp.NET_COMMON_CHOICES,
+        "focus": sp.NET_FOCUS,
+        "titles": sp.NET_TITLES,
+        "mutating": _generic_is_mutating(sp.NET_MUTATING),
+        "repair_alternatives": sp.NET_REPAIR_ALTERNATIVES,
+        "fallback_distractors": sp.NET_FALLBACK_DISTRACTORS,
     },
 }

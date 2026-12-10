@@ -107,14 +107,13 @@ def main() -> int:
     import urllib.request as _u
     try:
         with _u.urlopen(BASE + "api/levels", timeout=20) as _r:
-            n_levels = len(_json.loads(_r.read().decode())["levels"])
+            levels = _json.loads(_r.read().decode())["levels"]
+        n_levels = len(levels)
+        # 页面上只渲染**有��卡的幕**，所以要对的是"有��卡的幕数"，
+        # 不是服务端定义的总幕数（后面几幕还没写关卡）。
+        n_acts = len(set(int(lv.get("act") or 0) for lv in levels))
     except Exception:
         n_levels = 13
-    # 幕的数量由服务端给，不写死——扩展到十幕之后写死就会误报。
-    try:
-        with _u.urlopen(BASE + "api/acts", timeout=20) as _r:
-            n_acts = len(_json.loads(_r.read().decode())["acts"])
-    except Exception:
         n_acts = 4
     n_cards = len(re.findall(r'class="level-card"', html))
     check(n_cards == n_levels,

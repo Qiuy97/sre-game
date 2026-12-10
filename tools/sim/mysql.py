@@ -265,7 +265,7 @@ class MySQLSystem:
                 "| Exec_Master_Log_Pos       | 102938441  |\n"
                 "| Relay_Log_Pos             | 102938441  |\n"
                 "+---------------------------+------------+\n"
-                % (metrics.get("server_id", "2"), lag), "", 0
+                % (metrics.get("server_id", "2"), lag)), "", 0
 
     def _explain(self, inst: Dict[str, Any], sql: str) -> Tuple[str, str, int]:
         detail = inst.get("detail") or {}
@@ -278,7 +278,7 @@ class MySQLSystem:
                 "+----+-------------+-------+-------------+-------+-------------+---------+-------+\n"
                 "|  1 | SIMPLE      | orders | NULL       | ALL  | NULL          | NULL    | 842913 |\n"
                 "+----+-------------+-------+-------------+-------+-------------+---------+-------+\n"
-                "EXPLAIN\n", "", 0
+                "EXPLAIN\n"), "", 0
 
     def _select(self, inst: Dict[str, Any], sql: str) -> Tuple[str, str, int]:
         detail = inst.get("detail") or {}
@@ -289,7 +289,7 @@ class MySQLSystem:
                 "| id |\n"
                 "+----+\n"
                 "|  1 |\n"
-                "+----+\n", "", 0
+                "+----+\n"), "", 0
 
     def _kill(self, inst: Dict[str, Any], world: Dict[str, Any], sql: str) -> str:
         """KILL 一个连接。
