@@ -33,14 +33,16 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOPICS_PATH = os.path.join(ROOT, "knowledge", "topics.yaml")
 
 _CACHE: Optional[List[Dict[str, Any]]] = None
+_META: Optional[Dict[str, Any]] = None
 
 
 def load_topics() -> List[Dict[str, Any]]:
     """读出全部知识点。缓存一次，因为它是静态的。"""
-    global _CACHE
+    global _CACHE, _META
     if _CACHE is not None:
         return _CACHE
     items: List[Dict[str, Any]] = []
+    meta: Dict[str, Any] = {}
     try:
         with open(TOPICS_PATH, "r", encoding="utf-8") as fh:
             data = yaml.safe_load(fh)
@@ -48,22 +50,35 @@ def load_topics() -> List[Dict[str, Any]]:
         data = None
     if isinstance(data, dict):
         items = data.get("topics") or []
+        meta = data.get("meta") or {}
     elif isinstance(data, list):
         items = data
+    _META = meta if isinstance(meta, dict) else {}
     _CACHE = [t for t in items if isinstance(t, dict)]
     return _CACHE
 
 
+def group_order() -> List[str]:
+    """分类的展示顺序：技术栈学习 progression，单一数据源在 topics.yaml meta。"""
+    load_topics()
+    order = (_META or {}).get("group_order") or []
+    return [str(g) for g in order]
+
+
 def groups() -> List[Dict[str, Any]]:
-    """按分类分组，返回 [{group, count, topics:[id...]}]。"""
+    """按分类分组，返回 [{group, count, topics:[id...]}]，顺序按 meta.group_order。"""
     buckets: Dict[str, List[str]] = {}
     titles: Dict[str, str] = {}
     for t in load_topics():
         g = str(t.get("group", "其他"))
         buckets.setdefault(g, []).append(str(t.get("id", "")))
         titles[str(t.get("id", ""))] = str(t.get("title", ""))
+    order = group_order()
+    rank = {g: i for i, g in enumerate(order)}
+    ordered = sorted(buckets.keys(), key=lambda g: (rank.get(g, len(order)), g))
     out = []
-    for g, ids in buckets.items():
+    for g in ordered:
+        ids = buckets[g]
         out.append({
             "group": g,
             "count": len(ids),

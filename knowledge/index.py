@@ -37,6 +37,15 @@ def load_topics() -> list:
     return topics
 
 
+def load_group_order() -> list:
+    """分类展示顺序：与网页版共用 topics.yaml meta.group_order 这一份数据。"""
+    if not TOPICS_FILE.exists():
+        return []
+    data = yaml.safe_load(TOPICS_FILE.read_text(encoding="utf-8")) or {}
+    meta = data.get("meta") or {}
+    return [str(g) for g in (meta.get("group_order") or [])]
+
+
 def load_level_ids() -> list:
     ids = []
     if not LEVELS_DIR.exists():
@@ -61,7 +70,10 @@ def cmd_list(_args) -> int:
     by_group: dict = {}
     for topic in topics:
         by_group.setdefault(topic.get("group", "未分组"), []).append(topic)
-    for group, items in by_group.items():
+    order = load_group_order()
+    rank = {g: i for i, g in enumerate(order)}
+    for group in sorted(by_group, key=lambda g: (rank.get(g, len(order)), g)):
+        items = by_group[group]
         print()
         print(f"【{group}】")
         for topic in items:
