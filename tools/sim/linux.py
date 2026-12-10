@@ -890,6 +890,7 @@ class LinuxSystem:
         removed = _remove_files(host, paths)
         if removed:
             _save(world)
+            _refresh_disk_health(host, world)
         return ("\n".join("rm: removed '%s'" % path for path in removed) + "\n",
                 "", 0)
 
@@ -924,6 +925,7 @@ class LinuxSystem:
             return ("", "truncate: cannot open '%s' for truncation: No such file or directory\n"
                     % path, 1)
         _save(world)
+        _refresh_disk_health(host, world)
         return ("", "", 0)
 
     # -- 会改变世界的命令（修复动作） --------------------------------
@@ -1260,6 +1262,28 @@ def _mark_host_services(world: Dict[str, Any], host: Dict[str, Any],
         if str(svc.get("host") or "") == str(host.get("name") or ""):
             svc["healthy"] = healthy
             svc["state"] = "running" if healthy else "degraded"
+
+
+def _refresh_disk_health(host: Dict[str, Any], world: Dict[str, Any]) -> bool:
+    """磁盘腾出空间之后，写得下去了没有？
+
+    判据是**每一个挂载点都不再是满的**：
+    只腾出一个分区、另一个还满着，机器照样写不进去。
+    """
+    for mnt in _mounts(host):
+        total = max(float(mnt.get("total_gb") or 1), 1.0)
+        if float(mnt.get("used_gb") or 0) > total * 0.95:
+            _mark_host_services(world, host, False)
+            return False
+    _mark_host_services(world, host, True)
+    logs = host.get("logs")
+    if isinstance(logs, list):
+        kept = [line for line in logs if "No space left on device" not in line]
+        if len(kept) != len(logs):
+            kept.append("Dec  8 02:31:44 data-node-02 order-service[3207]: "
+                        "INFO  archive segment written, write path recovered")
+            host["logs"] = kept
+    return True
 
 
 def _apply_process_death(host: Dict[str, Any], world: Dict[str, Any],
