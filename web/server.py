@@ -423,6 +423,8 @@ class Handler(BaseHTTPRequestHandler):
             ctype = "text/css; charset=utf-8"
         elif path.endswith(".svg"):
             ctype = "image/svg+xml"
+        elif path.endswith(".woff2"):
+            ctype = "font/woff2"
         try:
             body, gz, etag = cache.file_entry(path)
         except OSError:
@@ -444,7 +446,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("ETag", etag)
         # no-cache 的意思是"每次都要回来问一次，但可以用 304 换 0 字节响应体"。
         # 这样作者改了 CSS/JS 刷新就能看到，同时重复访问不再传一遍 38KB。
-        self.send_header("Cache-Control", "no-cache")
+        # 字体例外：CSS 里的 url 带内容指纹 query（?v=hash），名字不变内容也不会变，
+        # 所以给 immutable 长缓存，二次访问连问都不问（DESIGN.md 字体策略）。
+        if os.path.basename(os.path.dirname(path)) == "fonts":
+            self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+        else:
+            self.send_header("Cache-Control", "no-cache")
         self.end_headers()
         if body_only:
             self.wfile.write(payload)

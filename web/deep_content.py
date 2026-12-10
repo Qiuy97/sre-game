@@ -423,6 +423,7 @@ def deep_briefing(level: Any) -> Dict[str, Any]:
     inc = doc.get("incident", {}) or level.raw.get("incident", {}) or {}
     return {
         "id": level.id,
+        "difficulty": level.raw.get("difficulty", 3),
         "title": level.title,
         "concept": doc.get("concept", ""),
         "concepts": concept_list(level),

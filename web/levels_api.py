@@ -1093,6 +1093,7 @@ def level_summary(level: Level) -> Dict[str, Any]:
         "concept": level.raw.get("concept", ""),
         "tags": level.raw.get("tags", []) or [],
         "incident_title": level.raw.get("incident", {}).get("title", ""),
+        "impact": level.raw.get("incident", {}).get("impact", ""),
         "sla_minutes": level.raw.get("incident", {}).get("sla_deadline_minutes", 30),
         "steps": len(steps),
         "diagnosis_checks": diag_n,
@@ -1185,16 +1186,21 @@ def _criteria_from_briefing(br: Any, level: Level) -> List[str]:
 
 
 def level_review(level: Level) -> Dict[str, Any]:
-    """复盘页要的数据。"""
+    """复盘页要的数据。
+
+    注意：level.raw 是引擎归一化后的文档，solution 可能被压成字符串，
+    fix_command 会被提升到顶层 norm["fix_command"]。两处都要读，
+    否则复盘公文的「处置动作」会是空的（实测踩过的坑）。
+    """
     sol = level.raw.get("solution", {}) or {}
     if not isinstance(sol, dict):
         sol = {"explanation": str(sol)}
     return {
         "id": level.id,
         "title": level.title,
-        "fix_command": sol.get("fix_command", ""),
+        "fix_command": sol.get("fix_command", "") or level.raw.get("fix_command", ""),
         "explanation": sol.get("explanation", ""),
-        "lesson": level.raw.get("lesson", ""),
+        "lesson": level.raw.get("lesson", "") or sol.get("lesson", ""),
         "red_herrings": level.raw.get("incident", {}).get("red_herrings", []) or [],
     }
 

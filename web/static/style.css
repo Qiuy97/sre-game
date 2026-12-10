@@ -6,12 +6,12 @@
  * 长文阅读模式 17px / 1.95 / 720px 行宽。
  */
 
-@font-face { font-family: "Barlow Condensed"; font-weight: 600; src: url("/static/fonts/barlow-600.woff2") format("woff2"); font-display: swap; }
-@font-face { font-family: "Barlow Condensed"; font-weight: 700; src: url("/static/fonts/barlow-700.woff2") format("woff2"); font-display: swap; }
-@font-face { font-family: "JetBrains Mono"; font-weight: 400; src: url("/static/fonts/jbm-400.woff2") format("woff2"); font-display: swap; }
-@font-face { font-family: "JetBrains Mono"; font-weight: 600; src: url("/static/fonts/jbm-600.woff2") format("woff2"); font-display: swap; }
-@font-face { font-family: "Noto Sans SC"; font-weight: 100 900; src: url("/static/fonts/NotoSansSC-subset.woff2") format("woff2"); font-display: swap; }
-@font-face { font-family: "Noto Serif SC"; font-weight: 200 900; src: url("/static/fonts/NotoSerifSC-subset.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Barlow Condensed"; font-weight: 600; src: url("/static/fonts/barlow-600.woff2?v=5bc49d41") format("woff2"); font-display: swap; }
+@font-face { font-family: "Barlow Condensed"; font-weight: 700; src: url("/static/fonts/barlow-700.woff2?v=e3e520cb") format("woff2"); font-display: swap; }
+@font-face { font-family: "JetBrains Mono"; font-weight: 400; src: url("/static/fonts/jbm-400.woff2?v=2c32b9b3") format("woff2"); font-display: swap; }
+@font-face { font-family: "JetBrains Mono"; font-weight: 600; src: url("/static/fonts/jbm-600.woff2?v=2c32b9b3") format("woff2"); font-display: swap; }
+@font-face { font-family: "Noto Sans SC"; font-weight: 100 900; src: url("/static/fonts/NotoSansSC-subset.woff2?v=c738950f") format("woff2"); font-display: swap; }
+@font-face { font-family: "Noto Serif SC"; font-weight: 200 900; src: url("/static/fonts/NotoSerifSC-subset.woff2?v=2acb51c0") format("woff2"); font-display: swap; }
 
 :root {
   --bg: #E9E6DE;
@@ -160,6 +160,7 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .qrow.done { background: var(--bg); cursor: pointer; }
 .qrow.done .qtitle { color: var(--dim); }
 .qrow.locked { background: var(--bg); cursor: not-allowed; }
+.qrow.locked .sev { opacity: .45; }
 .qrow.locked .qtitle, .qrow.locked .qimpact { color: var(--faint); }
 .sev { width: 20px; height: 20px; display: inline-flex; align-items: center; justify-content: center; font-family: var(--mono); font-weight: 600; font-size: 10px; }
 .sev.p0 { background: var(--p0); color: var(--panel); }

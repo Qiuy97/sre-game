@@ -3,25 +3,31 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>k8s-quest · Kubernetes 排障闯关</title>
+<title>值班 ON CALL · SRE 故障排查实战训练</title>
 <link rel="stylesheet" href="/static/style.css">
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⌘</text></svg>">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect x='10' y='10' width='80' height='80' fill='none' stroke='%23C8321E' stroke-width='8'/><rect x='26' y='26' width='48' height='48' fill='none' stroke='%23C8321E' stroke-width='4'/></svg>">
 </head>
 <body>
 
 <header class="topbar">
-  <div class="brand">
-    <span class="logo">k8s-quest</span>
-    <span class="tagline">电商 SRE 排障闯关</span>
+  <span class="wordmark">值班<span class="wm-en">ON CALL</span></span>
+  <span class="topbar-sub">SRE 故障排查实战训练</span>
+  <span class="clock" id="dutyClock">--<span class="colon">:</span>--<span class="colon">:</span>--</span>
+  <div class="ticker"><span class="v" id="dutyTicker">--</span><span class="u">笔/分 · 交易流速 · 模拟口径</span></div>
+  <div class="duty-id">
+    <span id="dutyCallsign">值班人-07</span>
+    <span class="rank-wrap"><span class="rank-badge" id="dutyRank">见习值班</span><span class="rank-bar"><i id="dutyRankBar" style="width:0%"></i></span></span>
+    <span class="streak" id="dutyStreak"></span>
+    <button class="inbox-btn" id="btnInbox">通报<span class="inbox-dot" id="inboxDot" hidden></span></button>
   </div>
   <nav class="steps-nav" id="stepsNav">
     <span class="nav-step" data-nav="knowledge">知识库</span>
     <span class="nav-arrow">›</span>
-    <span class="nav-step" data-nav="list">选关</span>
+    <span class="nav-step" data-nav="list">队列</span>
     <span class="nav-arrow">›</span>
-    <span class="nav-step" data-nav="brief">原理</span>
+    <span class="nav-step" data-nav="brief">简报</span>
     <span class="nav-arrow">›</span>
-    <span class="nav-step" data-nav="play">排查</span>
+    <span class="nav-step" data-nav="play">处置</span>
     <span class="nav-arrow">›</span>
     <span class="nav-step" data-nav="review">复盘</span>
   </nav>
@@ -33,38 +39,21 @@
 
 <main id="app">
 
-  <!-- ==================== 关卡列表 ==================== -->
+  <!-- ==================== 事故队列 ==================== -->
   <section class="screen" id="screen-list">
-    <div class="hero">
-      <div class="hero-top">
-        <div>
-          <h1>你刚接到一个电商公司的告警。</h1>
-          <p class="hero-sub">
-            接下来的每一关都是一次真实形态的生产故障。你要扮演值班 SRE，
-            从原理出发，一步一步观察现场、定位根因、动手修复，最后复盘出可迁移的经验。
-          </p>
-        </div>
-        <div class="hero-cta">
-          <button class="primary-btn big" id="btnContinue">继续上一关</button>
-          <span class="hero-cta-note" id="continueNote"></span>
-        </div>
-      </div>
-      <div class="hero-stats" id="heroStats"></div>
-      <div class="hero-paths">
-        <button class="path-card" data-path="knowledge">
-          <span class="path-name">知识库</span>
-          <span class="path-desc" id="knowPathDesc">每个知识点四层：是什么 / 为什么这样设计 / 故障表现 / 排查判据</span>
-        </button>
-        <button class="path-card" data-path="levels">
-          <span class="path-name">全部关卡</span>
-          <span class="path-desc" id="levelsPathDesc">按幕推进，从基础观察到全技术栈的可靠性与恢复</span>
-        </button>
+    <div class="queue-frame">
+      <div class="inbox-panel" id="inboxPanel" hidden></div>
+      <div class="filters" id="queueFilters"></div>
+      <div id="queueList"></div>
+      <div class="qfoot">
+        <button class="primary-btn" id="btnDaily" style="padding:6px 12px;font-size:12px">今日值班单 · 经验 ×1.5</button>
+        <button class="ghost-btn" id="btnContinue" style="padding:6px 12px;font-size:12px" hidden>继续上一关</button>
+        <span class="hint" id="dailyNote"></span>
       </div>
     </div>
-    <div class="act-block" id="actList"></div>
   </section>
 
-  <!-- ==================== 原理页 ==================== -->
+  <!-- ==================== 简报 ==================== -->
   <section class="screen" id="screen-brief" hidden>
     <div class="brief-wrap">
       <div class="brief-main">
@@ -87,16 +76,22 @@
         <div class="panel side-panel" id="criteriaPanel"></div>
         <div class="panel side-panel" id="symptomPanel"></div>
         <button class="primary-btn big" id="btnStart">开始排查</button>
-        <button class="ghost-btn block" id="btnBackToList">返回关卡列表</button>
+        <button class="ghost-btn block" id="btnBackToList">返回队列</button>
       </aside>
     </div>
   </section>
 
-  <!-- ==================== 排查页 ==================== -->
+  <!-- ==================== 处置 ==================== -->
   <section class="screen" id="screen-play" hidden>
     <div class="play-wrap">
-      <div class="play-main">
-        <div class="panel task-panel">
+      <div class="vignette" id="vignette"></div>
+      <div class="tension" id="tensionBar">
+        <span class="sla" id="slaBox">SLA -- 分 · 已用 <b id="slaElapsed">00:00</b></span>
+        <span class="sla" id="nsBox">命名空间 ecommerce-prod</span>
+        <span class="loss"><span class="lbl">资损累计</span><span class="v" id="lossValue">--</span><span class="cal" id="lossCal"></span></span>
+      </div>
+      <div class="play-grid">
+        <div class="play-main">
           <div class="task-head">
             <span class="step-badge" id="stepBadge"></span>
             <span class="task-title" id="taskTitle"></span>
@@ -108,32 +103,32 @@
             <button class="ghost-btn" id="btnHint">看提示</button>
             <span class="hint-box" id="hintBox" hidden></span>
           </div>
+          <div class="review-entry" id="reviewEntry" hidden>
+            <button class="primary-btn big" id="btnReview">查看复盘报告</button>
+          </div>
         </div>
-      </div>
-      <aside class="play-side">
-        <div class="panel cluster-panel">
+        <aside class="play-side">
           <div class="term-head">
-            <span class="term-title">环境总览</span>
+            <span>集群总览</span>
             <span class="term-meta" id="clusterMeta"></span>
           </div>
           <div class="cluster-table-wrap">
             <table class="cluster-table" id="clusterTable"></table>
           </div>
           <div class="impact-box" id="impactBox" hidden></div>
-        </div>
-        <div class="panel terminal-panel">
           <div class="term-head">
-            <span class="term-title">现场输出</span>
+            <span>集群现场</span>
             <span class="term-meta" id="termMeta"></span>
           </div>
           <div class="term-context" id="termContext"></div>
           <pre class="term-out" id="termOut"></pre>
-        </div>
-        <div class="panel side-panel">
-          <h3 class="side-title">排查进度</h3>
-          <ol class="progress-list" id="progressList"></ol>
-        </div>
-      </aside>
+          <div class="notice-line" id="noticeLine"></div>
+          <div class="panel side-panel" style="margin:0;border:0;border-top:1px solid var(--line)">
+            <h3 class="side-title">排查进度</h3>
+            <ol class="progress-list" id="progressList"></ol>
+          </div>
+        </aside>
+      </div>
     </div>
   </section>
 
@@ -155,27 +150,33 @@
     </div>
   </section>
 
-  <!-- ==================== 复盘页 ==================== -->
+  <!-- ==================== 复盘公文 ==================== -->
   <section class="screen" id="screen-review" hidden>
-    <div class="review-wrap">
-      <div class="score-hero" id="scoreHero"></div>
-      <div class="panel">
-        <h2 class="panel-title">这次修了什么</h2>
+    <div class="desk">
+      <div class="paper" id="paperWrap">
+        <div class="redhead">
+          <h2>故障复盘报告</h2>
+          <span class="docmeta" id="docMeta"></span>
+        </div>
+        <table class="fields" id="reviewFields"></table>
+        <h3>处置时间线</h3>
+        <ul class="tl" id="reviewTimeline"></ul>
+        <h3>处置动作</h3>
         <div class="fix-cmd" id="fixCmd"></div>
-        <div class="rich" id="reviewText"></div>
+        <h3>扣分项</h3>
+        <div id="reviewDeduct"></div>
+        <h3>改进项</h3>
+        <p id="lessonBox"></p>
+        <h3>已排除方向</h3>
+        <div id="redHerringList"></div>
+        <div class="signrow" id="signRow"></div>
+        <div class="sealbox" id="sealGrade">S</div>
+        <div class="sealnote" id="sealNote"></div>
       </div>
-      <div class="panel">
-        <h2 class="panel-title">可以带走的经验</h2>
-        <div class="lesson-box" id="lessonBox"></div>
-      </div>
-      <div class="panel">
-        <h2 class="panel-title">如果走错了方向</h2>
-        <div id="redHerringList" class="rh-list"></div>
-      </div>
-      <div class="review-actions">
-        <button class="primary-btn" id="btnNextLevel">下一关</button>
-        <button class="ghost-btn" id="btnReplay">再玩一次</button>
-        <button class="ghost-btn" id="btnToList">回到关卡列表</button>
+      <div class="desk-actions">
+        <button class="primary-btn" id="btnNextLevel">归档并接下一单</button>
+        <button class="ghost-btn" id="btnReplay">再做一次</button>
+        <button class="ghost-btn" id="btnToList">回到队列</button>
       </div>
     </div>
   </section>

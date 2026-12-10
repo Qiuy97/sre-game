@@ -57,15 +57,14 @@ def visible(html: str, screen: str) -> bool:
 def text_of(html: str, tag_id: str) -> str:
     """取某个 id 容器里的纯文本。
 
-    不能简单截到第一个 </div>：原理正文里嵌套了很多 div，
-    截早了只拿到开头一小段。
+    边界用**下一个任意 id= 标记**：同 id 只出现一次时旧写法会截到文件尾，
+    把后面所有面板的文字都算进来，造成假 PASS（fixCmd 空内容曾因此漏报）。
     """
     m = re.search(r'id="%s"[^>]*>' % tag_id, html)
     if not m:
         return ""
     start = m.end()
-    # 找同 id 的下一个出现位置作为边界
-    nxt = re.search(r'id="%s"' % re.escape(tag_id), html[start:])
+    nxt = re.search(r'id="', html[start:])
     end = start + nxt.start() if nxt else len(html)
     return re.sub(r"<[^>]+>", " ", html[start:end]).strip()
 
@@ -115,13 +114,15 @@ def main() -> int:
     except Exception:
         n_levels = 13
         n_acts = 4
-    n_cards = len(re.findall(r'class="level-card"', html))
+    n_cards = len(re.findall(r'class="qrow', html))
     check(n_cards == n_levels,
-          "%d 张关卡卡片与服务端一致" % n_levels, "实际 %d" % n_cards)
-    check(len(re.findall(r'class="act-title"', html)) == n_acts,
-          "%d 幕分组" % n_acts,
-          "实际 %d" % len(re.findall(r'class="act-title"', html)))
-    check(visible(html, "list"), "列表页可见")
+          "%d 行事故工单与服务端一致" % n_levels, "实际 %d" % n_cards)
+    check(len(re.findall(r'class="shift"', html)) == n_acts,
+          "%d 个班次分组" % n_acts,
+          "实际 %d" % len(re.findall(r'class="shift"', html)))
+    check(visible(html, "list"), "队列页可见")
+    check("值班" in html and 'id="dutyClock"' in html, "值班条与 wordmark 已渲染")
+    check('id="btnDaily"' in html, "今日值班单入口已渲染")
 
     # ---- 原理页 ----
     print("\n[原理页 L01]")
@@ -161,7 +162,7 @@ def main() -> int:
     m = re.search(r'id="clusterTable"[^>]*>(.*?)</table>', html, re.S)
     rows = len(re.findall(r"<tr", m.group(1))) if m else 0
     check(rows >= 10, "集群总览列出多个服务", "实际 %d 行" % rows)
-    check(len(re.findall(r'<tr class="(?:bad|warn)"', m.group(1))) >= 1 if m else False,
+    check(len(re.findall(r'<tr[^>]*class="(?:bad|warn)"', m.group(1))) >= 1 if m else False,
           "集群总览标出了异常服务")
     check("impactBox" in html and "疑似源头" in html, "影响面已渲染")
     term = re.search(r'id="termOut"[^>]*>(.*?)</pre>', html, re.S)
@@ -171,14 +172,20 @@ def main() -> int:
           "排查进度列表已渲染")
     check(len(re.findall(r'class="step-badge"', html)) == 1, "步骤标识已渲染")
     check("第" in text_of(html, "termMeta"), "终端元信息已渲染")
+    check('id="tensionBar"' in html and "资损累计" in html, "常驻状态条已渲染")
+    check('id="slaElapsed"' in html, "SLA 已用时标记已渲染")
 
     # ---- 复盘页 ----
     print("\n[复盘页 L01]")
     html = dump(BASE + "?probe=review&level=L01")
     check(visible(html, "review"), "复盘页可见")
-    m = re.search(r'class="score-big[^"]*"[^>]*>(.*?)</div>', html, re.S)
-    score = re.sub(r"<[^>]+>", "", m.group(1)).strip() if m else ""
-    check(score == "100 / 100", "得分正确", "实际 %r" % score)
+    check("故障复盘报告" in html and 'id="paperWrap"' in html, "复盘公文已渲染")
+    fields = text_of(html, "reviewFields")
+    check("100/100" in fields, "得分正确", "实际 %r" % fields)
+    m = re.search(r'id="sealGrade"[^>]*>(.*?)</div>', html, re.S)
+    grade = re.sub(r"<[^>]+>", "", m.group(1)).strip() if m else ""
+    check(grade == "S", "满分盖 S 章", "实际 %r" % grade)
+    check(len(text_of(html, "reviewTimeline")) > 40, "处置时间线已渲染")
     check(len(text_of(html, "lessonBox")) > 50, "可迁移经验已渲染")
     check(len(re.findall(r'class="rh-item"', html)) >= 3,
           "红鲱鱼复盘已渲染", "实际 %d" % len(re.findall(r'class="rh-item"', html)))

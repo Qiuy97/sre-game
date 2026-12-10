@@ -1,24 +1,38 @@
-/* k8s-quest 网页版前端
+/* 《值班》ON CALL 网页版前端
  *
- * 三个界面：选关 -> 原理 -> 排查 -> 复盘。
- * 排查界面是核心：左侧给任务与候选动作，右侧是集群现场的实时输出。
+ * 依据仓库根目录 DESIGN.md。四个界面：事故队列 -> 简报 -> 处置 -> 复盘公文。
+ * 处置界面是核心：左侧给任务与候选动作，右侧是集群现场的实时输出。
  *
- * 两个设计决定：
+ * 三个设计决定：
  * 1. **选错不隐藏输出**。玩家选了一个错误方向，右边照常显示集群此刻的真实状态。
  *    错误方向自己就不成立了——这是排查训练，不是选择题。
- * 2. **输出区只追加不覆盖**。整场排查的过程能回看，玩家能看到
- *    "我先看了 Pod、然后看了事件、最后才动手改"这条路径本身。
+ * 2. **输出区只追加不覆盖**。整场排查的过程能回看，复盘公文的时间线就来自这条路径。
+ * 3. **时钟只造氛围，永远不进分数**。判定引擎按集群状态计分；
+ *    资损累计与 SLA 已用时只做展示，速率解析自关卡 incident.impact 的真实文本。
+ *
+ * 留存钩子全部在 localStorage（kq-career-v1），不碰服务器与判定引擎。
  */
 
 const state = {
   screen: 'list',
   levels: [],
-  acts: [],         // 幕的分组定义，由 /api/acts 给
-  level: null,       // 当前关卡摘要
-  brief: null,       // 原理页数据
-  session: null,     // 后端会话
-  levelsDone: {},    // 已通关的关卡 id -> 分数
-  topicTotal: 0,     // 知识点总数
+  acts: [],
+  level: null,
+  brief: null,
+  session: null,
+  cluster: null,
+  topicTotal: 0,
+  filter: 'all',
+  career: null,
+  actionLog: [],
+  playAccum: 0,
+  resumeAt: 0,
+  loss: 0,
+  lossRate: null,
+  stopped: false,
+  finalLoss: 0,
+  finalElapsed: 0,
+  lastLevel: '',
 };
 
 const $ = (id) => document.getElementById(id);
@@ -55,9 +69,20 @@ function toast(msg, ms) {
   t._timer = setTimeout(() => { t.hidden = true; }, ms || 2600);
 }
 
-/* 把 YAML 里的多行文本转成 HTML 段落。
- * 关卡里的原理是纯文本（可能有缩进列表），这里做轻量排版：
- * 空行分段、以 "- " 开头的成列表、以 "**" 包裹的加粗。 */
+function pad2(n) { return (n < 10 ? '0' : '') + n; }
+
+function mmss(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  return pad2(Math.floor(s / 60)) + ':' + pad2(s % 60);
+}
+
+function dayKey(d) {
+  return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+}
+
+function fmtMoney(n) { return '¥ ' + Math.floor(n).toLocaleString('en-US'); }
+
+/* 把 YAML 里的多行文本转成 HTML 段落（轻量排版）。 */
 function richText(text) {
   const box = el('div', 'rich');
   if (!text) return box;
@@ -78,8 +103,6 @@ function richText(text) {
       h.appendChild(inline(lines[0].replace(/^#+\s*/, '')));
       box.appendChild(h);
     } else {
-      // inline() 返回 DocumentFragment，不能当 textContent 传，
-      // 否则会被转成字符串 "[object DocumentFragment]"。
       const p = el('p');
       p.appendChild(inline(lines.join('\n')));
       box.appendChild(p);
@@ -88,57 +111,195 @@ function richText(text) {
   return box;
 }
 
-/* 行内标记：``` `code` ``` 与 **粗体** */
 function inline(text) {
   const frag = document.createDocumentFragment();
   const re = /(`[^`]+`|\*\*[^*]+\*\*)/g;
   let last = 0;
   let m;
   while ((m = re.exec(text)) !== null) {
-    if (m.index > last) {
-      frag.appendChild(document.createTextNode(text.slice(last, m.index)));
-    }
+    if (m.index > last) frag.appendChild(document.createTextNode(text.slice(last, m.index)));
     const tok = m[0];
-    if (tok.startsWith('`')) {
-      frag.appendChild(el('code', null, tok.slice(1, -1)));
-    } else {
-      const strong = el('strong', null, tok.slice(2, -2));
-      frag.appendChild(strong);
-    }
+    if (tok.startsWith('`')) frag.appendChild(el('code', null, tok.slice(1, -1)));
+    else frag.appendChild(el('strong', null, tok.slice(2, -2)));
     last = m.index + tok.length;
   }
-  if (last < text.length) {
-    frag.appendChild(document.createTextNode(text.slice(last)));
-  }
+  if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
   return frag;
+}
+
+/* ---------------- 值班生涯（localStorage） ---------------- */
+
+const RANKS = ['见习值班', '值班工程师', '高级值班', '值班长', '大促总指挥'];
+const RANK_XP = [0, 600, 1800, 3600, 6000];
+const CAREER_KEY = 'kq-career-v1';
+
+function gradeOf(total, max) {
+  const r = max > 0 ? total / max : 0;
+  if (r >= 1) return 'S';
+  if (r >= 0.8) return 'A';
+  if (r >= 0.6) return 'B';
+  return 'C';
+}
+
+function defaultCareer() {
+  return {
+    v: 1,
+    callsign: '值班人-07',
+    xp: 0,
+    levels: {},
+    streak: { days: 0, lastDay: '', shields: 0 },
+    daily: { date: '', levelId: '', done: false },
+    inbox: [],
+    stats: { recovered: 0, lossStopped: 0, perfect: 0 },
+    lastLevel: '',
+  };
+}
+
+function loadCareer() {
+  let c = null;
+  try { c = JSON.parse(localStorage.getItem(CAREER_KEY) || 'null'); } catch (e) { c = null; }
+  if (!c || c.v !== 1) {
+    c = defaultCareer();
+    // 一次性迁移旧键：已通关分数与上次停留位置。
+    try {
+      const done = JSON.parse(localStorage.getItem('k8s-quest-done') || '{}');
+      for (const id of Object.keys(done)) {
+        c.levels[id] = {
+          best: done[id], grade: gradeOf(done[id], 100), attempts: 1,
+          firstClearAt: 0, lastAt: 0, loss: 0,
+        };
+        c.xp += done[id];
+      }
+    } catch (e) { /* 旧键损坏则从零开始 */ }
+    try { c.lastLevel = localStorage.getItem('k8s-quest-last') || ''; } catch (e) { c.lastLevel = ''; }
+  }
+  state.career = c;
+  state.lastLevel = c.lastLevel || '';
+  recomputeStats();
+}
+
+function saveCareer() {
+  try { localStorage.setItem(CAREER_KEY, JSON.stringify(state.career)); } catch (e) { /* 隐私模式忽略 */ }
+  // 旧键继续写，保持与旧版本前端/自检脚本的兼容。
+  try {
+    const done = {};
+    for (const id of Object.keys(state.career.levels)) done[id] = state.career.levels[id].best;
+    localStorage.setItem('k8s-quest-done', JSON.stringify(done));
+    if (state.lastLevel) localStorage.setItem('k8s-quest-last', state.lastLevel);
+  } catch (e) { /* 忽略 */ }
+}
+
+function recomputeStats() {
+  const c = state.career;
+  const ids = Object.keys(c.levels);
+  c.stats.recovered = ids.length;
+  c.stats.perfect = ids.filter((id) => c.levels[id].grade === 'S').length;
+  c.stats.lossStopped = ids.reduce((s, id) => s + (c.levels[id].loss || 0), 0);
+}
+
+function rankInfo() {
+  const xp = state.career.xp;
+  let i = 0;
+  while (i < RANK_XP.length - 1 && xp >= RANK_XP[i + 1]) i++;
+  const lo = RANK_XP[i];
+  const hi = i < RANK_XP.length - 1 ? RANK_XP[i + 1] : lo;
+  const pct = hi > lo ? Math.min(100, Math.round((xp - lo) * 100 / (hi - lo))) : 100;
+  return { name: RANKS[i], pct: pct, next: i < RANKS.length - 1 ? RANKS[i + 1] : '' };
+}
+
+function actUnlocked(actNo) {
+  if (actNo <= 1) return true;
+  const prev = state.levels.filter((l) => Number(l.act) === actNo - 1);
+  return prev.some((l) => state.career.levels[l.id]);
+}
+
+function pickDaily() {
+  const c = state.career;
+  const today = dayKey(new Date());
+  if (c.daily.date === today && c.daily.levelId) return;
+  const pool = state.levels.filter((l) => actUnlocked(Number(l.act)));
+  if (!pool.length) { c.daily = { date: today, levelId: '', done: false }; return; }
+  // 偏向最久未玩；同日期内用日期种子打散并列项，保证同一天选同一单。
+  let seed = 0;
+  for (const ch of today) seed = (seed * 31 + ch.charCodeAt(0)) >>> 0;
+  pool.sort((a, b) => {
+    const la = (c.levels[a.id] || {}).lastAt || 0;
+    const lb = (c.levels[b.id] || {}).lastAt || 0;
+    if (la !== lb) return la - lb;
+    return ((seed + a.id.charCodeAt(1)) % 97) - ((seed + b.id.charCodeAt(1)) % 97);
+  });
+  c.daily = { date: today, levelId: pool[0].id, done: false };
+}
+
+function updateStreak() {
+  const c = state.career;
+  const today = dayKey(new Date());
+  if (c.streak.lastDay === today) return;
+  const y = new Date(); y.setDate(y.getDate() - 1);
+  const yesterday = dayKey(y);
+  if (c.streak.lastDay === yesterday) {
+    c.streak.days += 1;
+  } else if (c.streak.lastDay && c.streak.shields > 0) {
+    // 调休卡：漏一天自动消耗一张保住连值。
+    const gap = Math.round((new Date(today) - new Date(c.streak.lastDay)) / 86400000);
+    if (gap === 2) { c.streak.shields -= 1; c.streak.days += 1; }
+    else c.streak.days = 1;
+  } else {
+    c.streak.days = 1;
+  }
+  if (c.streak.days > 0 && c.streak.days % 7 === 0) c.streak.shields += 1;
+  c.streak.lastDay = today;
+}
+
+function dueInbox() {
+  const now = Date.now();
+  return state.career.inbox.filter((m) => !m.read && m.deliverAt <= now);
+}
+
+/* ---------------- 值班条 ---------------- */
+
+function renderDuty() {
+  const c = state.career;
+  $('dutyCallsign').textContent = c.callsign;
+  const r = rankInfo();
+  $('dutyRank').textContent = r.name;
+  $('dutyRank').title = r.next ? ('下一档：' + r.next) : '已是最高职级';
+  $('dutyRankBar').style.width = r.pct + '%';
+  $('dutyStreak').textContent = c.streak.days > 0
+    ? ('连续值班 ' + c.streak.days + ' 天' + (c.streak.shields ? ' · 调休卡 ' + c.streak.shields : ''))
+    : '尚未开始连值';
+  $('inboxDot').hidden = dueInbox().length === 0;
+}
+
+function startDutyClock() {
+  const tick = () => {
+    const d = new Date();
+    $('dutyClock').innerHTML = pad2(d.getHours()) + '<span class="colon">:</span>' +
+      pad2(d.getMinutes()) + '<span class="colon">:</span>' + pad2(d.getSeconds());
+    // 交易流速：有集群快照时按健康副本比例推导，否则给基线；一律标模拟口径。
+    let base = 1842;
+    const sum = state.cluster && state.cluster.summary;
+    if (sum && sum.total) base = Math.round(1842 * (sum.healthy || 0) / sum.total);
+    const wig = Math.round(Math.sin(Date.now() / 4000) * 6);
+    $('dutyTicker').textContent = Math.max(0, base + wig).toLocaleString('en-US');
+  };
+  tick();
+  setInterval(tick, 1000);
 }
 
 /* ---------------- 屏幕切换 ---------------- */
 
-document.querySelectorAll('.path-card').forEach((b) => {
-  b.addEventListener('click', () => {
-    if (b.dataset.path === 'knowledge') {
-      openKnowledge();
-    } else {
-      document.getElementById('actList').scrollIntoView({ behavior: 'smooth' });
-    }
-  });
-});
-
-document.querySelectorAll('.nav-step').forEach((n) => {
-  if (n.dataset.nav === 'knowledge') {
-    n.style.cursor = 'pointer';
-    n.addEventListener('click', () => openKnowledge());
-  }
-});
-
 const SCREENS = ['knowledge', 'list', 'brief', 'play', 'review'];
 
 function showScreen(name) {
-  state.screen = name;
-  for (const s of SCREENS) {
-    $('screen-' + s).hidden = (s !== name);
+  if (state.screen === 'play' && name !== 'play') {
+    state.playAccum += (Date.now() - state.resumeAt) / 1000;
   }
+  if (name === 'play' && state.screen !== 'play') {
+    state.resumeAt = Date.now();
+  }
+  state.screen = name;
+  for (const s of SCREENS) $('screen-' + s).hidden = (s !== name);
   const idx = SCREENS.indexOf(name);
   document.querySelectorAll('.nav-step').forEach((n) => {
     const i = SCREENS.indexOf(n.dataset.nav);
@@ -148,139 +309,177 @@ function showScreen(name) {
   window.scrollTo(0, 0);
 }
 
-/* ---------------- 关卡列表 ---------------- */
+function elapsedSec() {
+  return state.playAccum + (state.screen === 'play' ? (Date.now() - state.resumeAt) / 1000 : 0);
+}
+
+/* ---------------- 事故队列 ---------------- */
 
 async function loadLevels() {
   const data = await api('/api/levels');
   state.levels = data.levels;
-  // 幕的分组定义与知识点总数都从服务端取，不在前端写死。
-  // 写死的话新增技术栈的关卡在页面上就分组错乱，而且不报错。
   const [actsData, knowData] = await Promise.all([
     api('/api/acts').catch(() => ({ acts: [] })),
     api('/api/knowledge').catch(() => ({ total: 0 })),
   ]);
   state.acts = actsData.acts || [];
   state.topicTotal = knowData.total || 0;
-  // 首页两处文案里的数字也从接口取，不写死。
   const knowTotal = $('knowTotal');
   if (knowTotal) knowTotal.textContent = state.topicTotal + ' 个知识点';
-  const levelsDesc = $('levelsPathDesc');
-  if (levelsDesc && state.acts.length) {
-    levelsDesc.textContent = state.levels.length + ' 关按 ' +
-      state.acts.length + ' 幕推进，从基础观察到全技术栈的可靠性与恢复';
-  }
-  const knowDesc = $('knowPathDesc');
-  if (knowDesc) {
-    knowDesc.textContent = state.topicTotal +
-      ' 个知识点，每个四层：是什么 / 为什么这样设计 / 故障表现 / 排查判据';
-  }
-  renderLevels();
+  pickDaily();
+  saveCareer();
+  renderQueue();
+  renderDuty();
   showScreen('list');
 }
 
-function renderLevels() {
-  const done = Object.keys(state.levelsDone).length;
+function sevOf(lv) {
+  const d = Number(lv.difficulty || 3);
+  return d >= 5 ? 'p0' : (d >= 4 ? 'p1' : 'p2');
+}
 
-  // 「继续上一关」：记住上次停在哪，关掉页面再回来能接着玩
-  const last = state.lastLevel;
-  const btn = $('btnContinue');
-  const note = $('continueNote');
-  if (last && state.levels.some((l) => l.id === last)) {
-    btn.hidden = false;
-    const lv = state.levels.find((l) => l.id === last);
-    const solved = state.levelsDone[last] !== undefined;
-    btn.textContent = solved ? ('重看 ' + last) : ('继续 ' + last);
-    note.textContent = solved ? '这一关已通关，可以重看' : (lv ? lv.title.slice(0, 24) : '');
-    btn.onclick = () => openBrief(last);
+function impactExcerpt(lv) {
+  const t = lv.impact || lv.incident_title || '';
+  const first = String(t).split(/[；;]/)[0];
+  return first.length > 46 ? first.slice(0, 45) + '…' : first;
+}
+
+function renderQueue() {
+  const c = state.career;
+  const doneN = Object.keys(c.levels).length;
+  const sN = Object.keys(c.levels).filter((id) => c.levels[id].grade === 'S').length;
+  const openN = state.levels.filter((l) => !c.levels[l.id] && actUnlocked(Number(l.act))).length;
+
+  const filters = $('queueFilters');
+  filters.innerHTML = '';
+  const defs = [
+    ['all', '全部', state.levels.length],
+    ['open', '待认领', openN],
+    ['done', '已复盘', doneN],
+    ['S', 'S 级', sN + '/' + state.levels.length],
+  ];
+  for (const [key, label, cnt] of defs) {
+    const b = el('button', state.filter === key ? 'on' : '');
+    b.appendChild(document.createTextNode(label));
+    b.appendChild(el('span', 'cnt', String(cnt)));
+    b.addEventListener('click', () => { state.filter = key; renderQueue(); });
+    filters.appendChild(b);
+  }
+
+  const wrap = $('queueList');
+  wrap.innerHTML = '';
+  for (const act of state.acts) {
+    const no = Number(act.no);
+    let inAct = state.levels.filter((lv) => Number(lv.act) === no);
+    if (!inAct.length) continue;
+    if (state.filter === 'open') inAct = inAct.filter((lv) => !c.levels[lv.id] && actUnlocked(no));
+    if (state.filter === 'done') inAct = inAct.filter((lv) => c.levels[lv.id]);
+    if (state.filter === 'S') inAct = inAct.filter((lv) => (c.levels[lv.id] || {}).grade === 'S');
+    if (!inAct.length) continue;
+
+    const shift = el('div', 'shift');
+    shift.appendChild(el('span', 'no', 'SHIFT ' + pad2(no)));
+    shift.appendChild(el('span', 'nm', act.title));
+    shift.appendChild(el('span', 'ds', act.desc || ''));
+    wrap.appendChild(shift);
+
+    const unlocked = actUnlocked(no);
+    for (const lv of inAct) {
+      const entry = c.levels[lv.id];
+      const row = el('button', 'qrow' + (entry ? ' done' : (unlocked ? ' open ' + sevOf(lv) : ' locked')));
+      if (!entry && unlocked) row.appendChild(el('span', 'rail'));
+      const sevCell = el('span');
+      sevCell.appendChild(el('span', 'sev ' + sevOf(lv), sevOf(lv).toUpperCase()));
+      row.appendChild(sevCell);
+      const idCell = el('span', 'qid');
+      idCell.appendChild(el('b', null, lv.id));
+      idCell.appendChild(document.createTextNode('难度 ' + lv.difficulty));
+      row.appendChild(idCell);
+      const titleCell = el('span');
+      titleCell.appendChild(el('span', 'qtitle', lv.title));
+      titleCell.appendChild(el('span', 'qimpact', impactExcerpt(lv)));
+      row.appendChild(titleCell);
+      const metaCell = el('span', 'qmeta');
+      metaCell.appendChild(el('b', null, lv.steps + ' 步'));
+      if (c.daily.levelId === lv.id && !c.daily.done) {
+        metaCell.appendChild(document.createTextNode(' · 今日值班单'));
+      }
+      row.appendChild(metaCell);
+      const stCell = el('span', 'qstatus');
+      if (entry) {
+        stCell.className = 'qstatus st-done';
+        stCell.appendChild(el('span', 'stamp', '已复盘'));
+        stCell.appendChild(el('span', 'stamp grade', entry.grade));
+      } else if (unlocked) {
+        stCell.className = 'qstatus st-open';
+        stCell.appendChild(el('span', 'dot'));
+        stCell.appendChild(document.createTextNode('待认领'));
+        row.appendChild(el('span', 'claim', '认领处置 →'));
+      } else {
+        stCell.className = 'qstatus st-lock';
+        stCell.appendChild(document.createTextNode('未触发'));
+      }
+      row.appendChild(stCell);
+      row.addEventListener('click', () => {
+        if (!unlocked && !entry) { toast('先处置上一班次的任意一单，这一班次才会触发。'); return; }
+        openBrief(lv.id);
+      });
+      wrap.appendChild(row);
+    }
+  }
+
+  const daily = $('btnDaily');
+  const note = $('dailyNote');
+  if (c.daily.levelId) {
+    const lv = state.levels.find((l) => l.id === c.daily.levelId);
+    daily.hidden = false;
+    daily.textContent = c.daily.done ? '今日值班单已完成' : '今日值班单 · 经验 ×1.5';
+    daily.disabled = c.daily.done;
+    note.textContent = lv ? ('今日值班单：' + lv.id + ' ' + lv.title.slice(0, 28) + ' · 由日期种子选出，偏向最久未玩') : '';
+    daily.onclick = () => openBrief(c.daily.levelId);
   } else {
-    btn.hidden = true;
+    daily.hidden = true;
     note.textContent = '';
   }
 
-  $('heroStats').innerHTML = '';
-  const stats = [
-    ['关卡', state.levels.length],
-    ['已通关', done],
-    ['知识点', state.topicTotal || 0],
-    ['模式', '离线模拟环境'],
-  ];
-  for (const [k, v] of stats) {
-    const sp = el('span');
-    sp.appendChild(el('b', null, String(v)));
-    sp.appendChild(document.createTextNode(' ' + k));
-    $('heroStats').appendChild(sp);
+  const cont = $('btnContinue');
+  if (state.lastLevel && state.levels.some((l) => l.id === state.lastLevel)) {
+    cont.hidden = false;
+    cont.textContent = (c.levels[state.lastLevel] ? '重看 ' : '继续 ') + state.lastLevel;
+    cont.onclick = () => openBrief(state.lastLevel);
+  } else {
+    cont.hidden = true;
   }
+  renderInboxPanel();
+}
 
-  const wrap = $('actList');
-  wrap.innerHTML = '';
-  // 幕的定义由 /api/acts 给，不写死在这里——
-  // 写死的话新加一幕，页面上就会少一组关卡，而且不报错。
-  for (const act of state.acts) {
-    const no = Number(act.no);
-    const inAct = state.levels.filter((lv) => Number(lv.act) === no);
-    if (!inAct.length) continue;
-    const block = el('div', 'act-block');
-    const head = el('div', 'act-head');
-    head.appendChild(el('span', 'act-title', act.title));
-    head.appendChild(el('span', 'act-desc', act.desc));
-    block.appendChild(head);
-
-    const grid = el('div', 'level-grid');
-    for (const lv of inAct) {
-      const card = el('button', 'level-card');
-      const top = el('div', 'level-card-top');
-      top.appendChild(el('span', 'level-id', lv.id));
-      top.appendChild(el('span', 'level-diff', '难度 ' + lv.difficulty));
-      top.appendChild(el('span', 'level-steps', lv.steps + ' 步排查'));
-      if (state.levelsDone[lv.id] !== undefined) {
-        top.appendChild(el('span', 'level-done', state.levelsDone[lv.id] + ' 分'));
-      }
-      card.appendChild(top);
-
-      card.appendChild(el('h3', null, lv.title));
-
-      const incident = el('div', 'level-incident');
-      incident.appendChild(el('span', 'level-incident-tag', '告警'));
-      incident.appendChild(el('span', 'level-incident-text',
-                              lv.incident_title || lv.concept || ''));
-      card.appendChild(incident);
-
-      if (lv.concept) {
-        card.appendChild(el('p', 'level-concept', lv.concept));
-      }
-
-      if ((lv.tags || []).length) {
-        const tags = el('div', 'level-tags');
-        for (const t of lv.tags.slice(0, 4)) {
-          if (t && t.indexOf('act') !== 0) tags.appendChild(el('span', 'level-tag', t));
-        }
-        if (tags.children.length) card.appendChild(tags);
-      }
-
-      card.addEventListener('click', () => openBrief(lv.id));
-      grid.appendChild(card);
+function renderInboxPanel() {
+  const panel = $('inboxPanel');
+  const due = dueInbox();
+  if (!panel.hidden) {
+    panel.innerHTML = '';
+    if (!due.length) panel.appendChild(el('div', 'inbox-item', '没有未读通报。'));
+    for (const m of due) {
+      const row = el('div', 'inbox-item');
+      row.appendChild(el('span', 't', dayKey(new Date(m.deliverAt))));
+      row.appendChild(el('span', null, m.text));
+      panel.appendChild(row);
     }
-    block.appendChild(grid);
-    wrap.appendChild(block);
   }
 }
 
-/* ---------------- 原理页 ---------------- */
+/* ---------------- 简报 ---------------- */
 
 async function openBrief(levelId) {
   state.brief = await api('/api/level?id=' + encodeURIComponent(levelId));
   const b = state.brief;
   state.lastLevel = levelId;
-  try {
-    localStorage.setItem('k8s-quest-last', levelId);
-  } catch (e) { /* 隐私模式下忽略 */ }
+  state.career.lastLevel = levelId;
+  saveCareer();
 
-  // 架构图要用到集群实时数据，所以这里先建一个会话把集群拉起来。
-  // 玩家随后点"开始排查"时会复用同一个会话，不会重置现场。
   try {
     const sess = await post('/api/session', { level_id: levelId });
     state.session = sess;
-    // 会话对象里字段名是 sid（不是 id）——用错字段名会拼出 sid=undefined。
     state.cluster = await api('/api/cluster?sid=' + encodeURIComponent(sess.sid));
   } catch (e) {
     state.cluster = null;
@@ -293,36 +492,29 @@ async function openBrief(levelId) {
   card.innerHTML = '';
   card.appendChild(el('span', 'incident-tag', '故障通报'));
   card.appendChild(el('h2', null, inc.title || b.title));
-
   const meta = el('div', 'incident-meta');
-  const metaBits = [
+  for (const [k, v] of [
     ['SLA', inc.sla_deadline_minutes + ' 分钟'],
     ['关卡', b.id],
     ['命名空间', 'ecommerce-prod'],
-  ];
-  for (const [k, v] of metaBits) {
+  ]) {
     const s = el('span');
     s.appendChild(document.createTextNode(k + ' '));
     s.appendChild(el('b', null, String(v)));
     meta.appendChild(s);
   }
   card.appendChild(meta);
-
   if (inc.timeline && inc.timeline.length) {
     const ul = el('ul', 'timeline');
     for (const line of inc.timeline) ul.appendChild(el('li', null, line));
     card.appendChild(ul);
   }
-  if (inc.impact) {
-    card.appendChild(el('div', 'impact', inc.impact));
-  }
+  if (inc.impact) card.appendChild(el('div', 'impact', inc.impact));
 
   const cl = $('conceptLine');
   cl.innerHTML = '';
   cl.appendChild(el('span', 'concept-tag', b.concept || ''));
-  for (const c of (b.concepts || [])) {
-    cl.appendChild(el('span', 'concept-tag', c));
-  }
+  for (const c of (b.concepts || [])) cl.appendChild(el('span', 'concept-tag', c));
 
   $('theoryText').innerHTML = '';
   $('theoryText').appendChild(richText(b.theory || ''));
@@ -344,43 +536,89 @@ async function openBrief(levelId) {
   for (const c of (b.success_criteria || [])) cl2.appendChild(el('li', null, c));
   cp.appendChild(cl2);
 
-  // 现场现象已经在告警面板里列过了，侧栏这里换成通关标准，
-  // 避免同一段内容出现两次。
   const sp = $('symptomPanel');
   sp.innerHTML = '';
   sp.appendChild(el('h3', 'side-title', '这一类故障的排查顺序'));
   const ol = el('ol', 'criteria-list');
-  const order = [
+  for (const line of [
     '先看 Pod 状态：READY、STATUS、RESTARTS 三列',
     '再看事件流：reason 是分类，message 才是病因',
     '然后看具体对象：describe pod / describe deployment',
     '最后看周边关系：endpoints、quota、nodes、configmap',
     '确认根因后再动手改，改完要验证现象是否消失',
-  ];
-  for (const line of order) ol.appendChild(el('li', null, line));
+  ]) ol.appendChild(el('li', null, line));
   sp.appendChild(ol);
 
   showScreen('brief');
 }
 
-/* ---------------- 排查页 ---------------- */
+/* ---------------- 处置 ---------------- */
 
-async function startPlay() {
+/* 资损速率解析自关卡 incident.impact 的真实文本，不 invent 数字。
+ * 优先金额口径（"30 分钟内直接损失约 24 万元"），退而求笔数口径（"每分钟约 340 笔"）。 */
+function parseImpactRate(impact) {
+  const t = String(impact || '');
+  const wan = t.match(/([\d.]+)\s*万元/);
+  const mins = t.match(/(\d+)\s*分钟/);
+  if (wan && mins) {
+    const perSec = parseFloat(wan[1]) * 10000 / (parseInt(mins[1], 10) * 60);
+    return { kind: 'money', perSec: perSec, cal: '模拟口径 · impact 文本 ' + wan[1] + ' 万元/' + mins[1] + ' 分钟折算' };
+  }
+  const orders = t.match(/每分钟约?\s*([\d.]+)\s*笔/);
+  if (orders) {
+    return { kind: 'orders', perSec: parseFloat(orders[1]) / 60, cal: '模拟口径 · impact 文本 ' + orders[1] + ' 笔/分' };
+  }
+  return { kind: 'none', perSec: 0, cal: '本关 impact 未给速率' };
+}
+
+function initTension() {
+  const inc = (state.brief && state.brief.incident) || {};
+  state.lossRate = parseImpactRate(inc.impact);
+  state.loss = 0;
+  state.stopped = false;
+  state.finalLoss = 0;
+  state.playAccum = 0;
+  state.resumeAt = Date.now();
+  state.actionLog = [];
+  $('tensionBar').classList.remove('stopped');
+  $('vignette').style.opacity = '1';
+  $('noticeLine').textContent = '';
+  $('reviewEntry').hidden = true;
+  $('reviewEntry').classList.remove('show');
+  $('slaBox').classList.remove('over');
+  $('slaBox').innerHTML = 'SLA ' + (inc.sla_deadline_minutes || 30) + ' 分 · 已用 <b id="slaElapsed">00:00</b>';
+  $('lossCal').textContent = state.lossRate.cal;
+  renderLoss();
+}
+
+function renderLoss() {
+  const v = $('lossValue');
+  if (!state.lossRate || state.lossRate.kind === 'none') { v.textContent = '--'; return; }
+  v.textContent = state.lossRate.kind === 'money' ? fmtMoney(state.loss) : Math.floor(state.loss).toLocaleString('en-US') + ' 笔';
+}
+
+function startPlay() {
   const brief = state.brief;
-  // 原理页已经建过会话了，直接复用——否则会把刚才的现场重置一遍，
-  // 玩家在原理页看过的集群状态和排查页对不上。
   let data = state.session;
   if (!data || data.level_id !== brief.id) {
-    data = await post('/api/session', { level_id: brief.id });
+    return post('/api/session', { level_id: brief.id }).then((d) => {
+      state.session = d;
+      enterPlay();
+    });
   }
-  state.session = data;
-  state.session.brief = brief;
+  enterPlay();
+  return Promise.resolve();
+}
+
+function enterPlay() {
+  state.session.brief = state.brief;
   $('termOut').innerHTML = '';
   $('hintBox').hidden = true;
   $('hintBox').textContent = '';
   $('btnHint').disabled = false;
   $('btnRestart').hidden = false;
   $('scoreChip').hidden = true;
+  initTension();
   showScreen('play');
   renderStep();
   refreshCluster();
@@ -391,15 +629,10 @@ function renderStep() {
   if (!s) return;
   const cur = s.current;
   renderTermContext();
-  if (!cur) {
-    finishPlay();
-    return;
-  }
+  if (!cur) { finishPlay(); return; }
 
   const isFix = cur.kind === 'fix';
-  $('stepBadge').textContent = isFix
-    ? '修复'
-    : ('诊断 ' + (s.step_index + 1) + ' / ' + (s.total_steps - 1));
+  $('stepBadge').textContent = isFix ? '修复' : ('诊断 ' + (s.step_index + 1) + ' / ' + (s.total_steps - 1));
   $('taskTitle').textContent = cur.title;
   $('taskDesc').textContent = cur.description || '';
 
@@ -407,8 +640,7 @@ function renderStep() {
   if (cur.focus) {
     fb.hidden = false;
     fb.innerHTML = '';
-    const tag = el('span', 'focus-tag', '看哪里');
-    fb.appendChild(tag);
+    fb.appendChild(el('span', 'focus-tag', '看哪里'));
     fb.appendChild(el('span', 'focus-text', cur.focus));
   } else {
     fb.hidden = true;
@@ -423,7 +655,6 @@ function renderStep() {
     btn.addEventListener('click', () => doAction(btn, c.command, cur));
     box.appendChild(btn);
   }
-
   $('termMeta').textContent = '第 ' + (s.step_index + 1) + ' / ' + s.total_steps + ' 步';
   renderProgress();
   refreshCluster();
@@ -436,9 +667,7 @@ async function refreshCluster() {
   let snap;
   try {
     snap = await api('/api/cluster?sid=' + encodeURIComponent(state.session.sid));
-  } catch (e) {
-    return;
-  }
+  } catch (e) { return; }
   state.cluster = snap;
 
   const sum = snap.summary || {};
@@ -466,9 +695,9 @@ async function refreshCluster() {
   };
   for (const svc of snap.services || []) {
     const tr = document.createElement('tr');
+    tr.dataset.svc = svc.name;
     if (svc.health === 'degraded' || svc.health === 'failed') tr.className = 'bad';
     else if (svc.health !== 'healthy') tr.className = 'warn';
-
     const name = document.createElement('td');
     name.className = 'svc-name';
     name.title = svc.role || svc.name;
@@ -478,38 +707,29 @@ async function refreshCluster() {
     name.appendChild(dot);
     name.appendChild(document.createTextNode(svc.name));
     tr.appendChild(name);
-
     const ready = document.createElement('td');
     ready.textContent = svc.ready;
     tr.appendChild(ready);
-
     const st = document.createElement('td');
     st.textContent = label;
     tr.appendChild(st);
-
     table.appendChild(tr);
   }
 
-  // 影响面
   const impact = snap.impact || {};
   const box = $('impactBox');
   if (impact.root_cause) {
     box.hidden = false;
     box.innerHTML = '';
-    const tag = document.createElement('span');
-    tag.className = 'impact-tag';
-    tag.textContent = '疑似源头';
-    box.appendChild(tag);
+    box.appendChild(el('span', 'impact-tag', '疑似源头'));
     const b = document.createElement('b');
     b.textContent = impact.root_cause;
     box.appendChild(b);
     if ((impact.direct_impact || []).length) {
-      box.appendChild(document.createTextNode(
-        '　直接依赖它的：' + impact.direct_impact.join('、')));
+      box.appendChild(document.createTextNode('　直接依赖它的：' + impact.direct_impact.join('、')));
     }
     if ((impact.indirect_impact || []).length) {
-      box.appendChild(document.createTextNode(
-        '　间接受影响：' + impact.indirect_impact.join('、')));
+      box.appendChild(document.createTextNode('　间接受影响：' + impact.indirect_impact.join('、')));
     }
   } else {
     box.hidden = true;
@@ -521,19 +741,13 @@ function renderProgress() {
   const s = state.session;
   const list = $('progressList');
   list.innerHTML = '';
-  const brief = state.brief;
   const total = s.total_steps;
   for (let i = 0; i < total; i++) {
     const li = el('li');
-    if (i < s.step_index) {
-      li.className = 'done';
-      li.textContent = i === total - 1 ? '修复动作' : ('诊断 ' + (i + 1));
-    } else if (i === s.step_index) {
-      li.className = 'current';
-      li.textContent = (i === total - 1 ? '修复动作' : ('诊断 ' + (i + 1))) + '（当前）';
-    } else {
-      li.textContent = i === total - 1 ? '修复动作' : ('诊断 ' + (i + 1));
-    }
+    const label = i === total - 1 ? '修复动作' : ('诊断 ' + (i + 1));
+    if (i < s.step_index) { li.className = 'done'; li.textContent = label; }
+    else if (i === s.step_index) { li.className = 'current'; li.textContent = label + '（当前）'; }
+    else li.textContent = label;
     list.appendChild(li);
   }
 }
@@ -553,18 +767,20 @@ async function doAction(btn, command, cur) {
 
   const out = res.output || {};
   appendTerminal(command, out);
-  refreshCluster();
+  state.actionLog.push({ t: elapsedSec(), command: command, correct: !!res.correct });
 
   if (res.correct) {
     btn.classList.add('is-right');
     state.session = res.state;
     if (res.finished) {
-      toast(res.message || '修复完成');
-      setTimeout(() => finishPlay(), 500);
+      state.finalElapsed = elapsedSec();
+      runRecoverySequence();
       return;
     }
+    refreshCluster();
     setTimeout(() => { renderStep(); }, 420);
   } else {
+    refreshCluster();
     btn.classList.add('is-wrong');
     toast(res.message || '这个方向查下去，现场就是这样。');
     setTimeout(() => {
@@ -574,18 +790,73 @@ async function doAction(btn, command, cur) {
   }
 }
 
+/* 作者时刻：修复成功 = 界面安静下来。
+ * 集群按引擎影响面依赖序（叶子先、根后）逐行转绿 → 资损冻结 → 红晕撤场 →
+ * 恢复通报逐字打出 → 复盘入口浮现。不自动跳转，安静本身是奖励。 */
+function runRecoverySequence() {
+  const impact = (state.cluster && state.cluster.impact) || {};
+  const order = (impact.indirect_impact || [])
+    .concat(impact.direct_impact || [])
+    .concat(impact.root_cause ? [impact.root_cause] : []);
+  const table = $('clusterTable');
+  const oldBad = Array.from(table.querySelectorAll('tr.bad, tr.warn')).map((tr) => tr.dataset.svc);
+
+  refreshCluster().then(() => {
+    const rows = Array.from(table.querySelectorAll('tr[data-svc]'));
+    let i = 0;
+    for (const name of order) {
+      if (oldBad.indexOf(name) < 0) continue;
+      const tr = rows.find((r) => r.dataset.svc === name);
+      if (!tr) continue;
+      tr.classList.add('rec', 'bad');
+      tr.lastElementChild.textContent = '降级';
+      const delay = 300 + i * 45;
+      i++;
+      setTimeout(() => {
+        tr.classList.remove('bad', 'warn');
+        tr.lastElementChild.textContent = '正常';
+        const dot = tr.querySelector('.dot');
+        if (dot) dot.className = 'dot ok';
+      }, delay);
+    }
+  });
+
+  setTimeout(() => {
+    state.stopped = true;
+    state.finalLoss = state.loss;
+    $('tensionBar').classList.add('stopped');
+    renderLoss();
+    $('lossValue').textContent += ' · 已止损';
+  }, 800);
+  setTimeout(() => { $('vignette').style.opacity = '0'; }, 1100);
+  setTimeout(() => {
+    const d = new Date();
+    const msg = '【恢复通报】' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds()) +
+      ' ' + (impact.root_cause || state.brief.id) + ' 副本就绪，链路恢复，影响时长 ' +
+      mmss(state.finalElapsed).replace(':', ' 分 ') + ' 秒。';
+    const n = $('noticeLine');
+    let i = 0;
+    const t = setInterval(() => {
+      i++;
+      n.textContent = msg.slice(0, i);
+      if (i >= msg.length) clearInterval(t);
+    }, 18);
+  }, 1400);
+  setTimeout(() => {
+    const entry = $('reviewEntry');
+    entry.hidden = false;
+    entry.classList.add('show');
+  }, 2200);
+}
+
 function appendTerminal(command, out) {
   const pre = $('termOut');
-  if (!pre.firstChild) {
-    pre.appendChild(el('span', 'empty', '还没有执行任何动作。'));
-  }
+  if (!pre.firstChild) pre.appendChild(el('span', 'empty', '还没有执行任何动作。'));
   const empty = pre.querySelector('.empty');
   if (empty) empty.remove();
-
   const cmd = el('div', 'cmd-line');
   cmd.textContent = '$ ' + command;
   pre.appendChild(cmd);
-
   const body = (out.stdout || '') + (out.stderr || '');
   if (!body.trim()) {
     pre.appendChild(el('div', 'empty', '（无输出）'));
@@ -610,45 +881,93 @@ async function askHint() {
   }
 }
 
-/* ---------------- 复盘页 ---------------- */
+/* 处置页常驻 tick：SLA 已用时 + 资损累计。只展示，不进分数。 */
+setInterval(() => {
+  if (state.screen !== 'play' || !state.session) return;
+  const e = elapsedSec();
+  const slaEl = $('slaElapsed');
+  if (slaEl) slaEl.textContent = mmss(e);
+  const inc = (state.brief && state.brief.incident) || {};
+  const limit = (inc.sla_deadline_minutes || 30) * 60;
+  $('slaBox').classList.toggle('over', e > limit);
+  if (!state.stopped && state.lossRate && state.lossRate.perSec > 0) {
+    state.loss += state.lossRate.perSec;
+    renderLoss();
+  }
+}, 1000);
+
+/* ---------------- 复盘公文 ---------------- */
 
 function finishPlay() {
   const s = state.session;
   if (!s) return;
   const score = s.score || { total: 0, max: 100, breakdown: [] };
   const review = s.review || {};
+  const grade = gradeOf(score.total, score.max);
+  const c = state.career;
+  const now = Date.now();
+  const elapsed = state.finalElapsed || s.elapsed || 0;
+  const loss = state.finalLoss || 0;
+  const impact = (state.cluster && state.cluster.impact) || {};
 
-  const hero = $('scoreHero');
-  hero.innerHTML = '';
-  const big = el('div', 'score-big' + (score.total >= score.max ? '' : ' bad'),
-                score.total + ' / ' + score.max);
-  hero.appendChild(big);
-  const meta = el('div', 'score-meta');
-  meta.appendChild(el('h2', null, score.total >= score.max ? '本关达成' : '本关未完全达成'));
-  meta.appendChild(el('p', null,
-    '用时 ' + s.elapsed + ' 秒 · 提示 ' + (s.hints_used || []).length + ' 次 · 走错 ' +
-    (s.wrong_count || 0) + ' 次'));
+  $('docMeta').innerHTML = '';
+  $('docMeta').appendChild(document.createTextNode('编号 KQ-' + new Date().getFullYear() + '-' + s.level_id));
+  $('docMeta').appendChild(document.createElement('br'));
+  $('docMeta').appendChild(document.createTextNode('密级：内部 · 处置人：' + c.callsign));
 
-  const bd = el('div', 'breakdown');
-  for (const item of (score.breakdown || [])) {
-    const row = el('div', 'bd-row');
-    const left = el('div');
-    left.appendChild(el('div', 'bd-name', item.label || item.key));
-    if (item.note) left.appendChild(el('div', 'bd-note', item.note));
-    row.appendChild(left);
-    const full = item.earned >= item.possible;
-    row.appendChild(el('div', 'bd-score ' + (full ? 'full' : 'partial'),
-                      item.earned + ' / ' + item.possible));
-    bd.appendChild(row);
+  const fields = $('reviewFields');
+  fields.innerHTML = '';
+  const sev = sevOf(state.brief || { difficulty: 3 });
+  const rows = [
+    ['故障等级', sev.toUpperCase(), '影响时长', mmss(elapsed)],
+    ['影响面', '直接 ' + (impact.direct_impact || []).length + ' 服务 · 间接 ' + (impact.indirect_impact || []).length + ' 服务',
+      '资损估算', state.lossRate && state.lossRate.kind === 'money' ? fmtMoney(loss) : Math.floor(loss) + ' 笔'],
+    ['根因分类', (state.brief && state.brief.concept) || '—', '处置评级', grade + '（' + score.total + '/' + score.max + '）'],
+  ];
+  for (const [k1, v1, k2, v2] of rows) {
+    const tr = document.createElement('tr');
+    tr.appendChild(el('td', 'k', k1));
+    tr.appendChild(el('td', 'v', v1));
+    tr.appendChild(el('td', 'k', k2));
+    const v2cell = el('td', 'v' + (k2 === '资损估算' ? ' money' : ''), v2);
+    tr.appendChild(v2cell);
+    fields.appendChild(tr);
   }
-  hero.appendChild(bd);
+
+  const tl = $('reviewTimeline');
+  tl.innerHTML = '';
+  const first = el('li');
+  first.appendChild(el('span', 't', '00:00'));
+  first.appendChild(el('span', null, '认领告警，读取事故简报与观察判据表'));
+  tl.appendChild(first);
+  for (const a of state.actionLog) {
+    const li = el('li');
+    li.appendChild(el('span', 't', mmss(a.t)));
+    const body = el('span', null, a.command);
+    if (!a.correct) body.appendChild(el('span', 'excluded', '已排除'));
+    li.appendChild(body);
+    tl.appendChild(li);
+  }
 
   $('fixCmd').textContent = review.fix_command || '';
   $('fixCmd').style.display = review.fix_command ? '' : 'none';
 
-  const rt = $('reviewText');
-  rt.innerHTML = '';
-  rt.appendChild(richText(review.explanation || ''));
+  const deduct = $('reviewDeduct');
+  deduct.innerHTML = '';
+  const partial = (score.breakdown || []).filter((i) => i.earned < i.possible);
+  if (!partial.length) {
+    deduct.appendChild(el('p', null, '无扣分项。'));
+  } else {
+    for (const item of partial) {
+      const row = el('div', 'bd-row');
+      const left = el('div');
+      left.appendChild(el('div', 'bd-name', item.label || item.key));
+      if (item.note) left.appendChild(el('div', 'bd-note', item.note));
+      row.appendChild(left);
+      row.appendChild(el('div', 'bd-score', item.earned + ' / ' + item.possible));
+      deduct.appendChild(row);
+    }
+  }
 
   $('lessonBox').textContent = review.lesson || '';
 
@@ -656,21 +975,57 @@ function finishPlay() {
   rh.innerHTML = '';
   for (const item of (review.red_herrings || [])) {
     const box = el('div', 'rh-item');
-    if (typeof item === 'string') {
-      box.appendChild(el('div', 'rh-what', item));
-    } else {
+    if (typeof item === 'string') box.appendChild(el('div', 'rh-what', item));
+    else {
       box.appendChild(el('div', 'rh-what', item.what || ''));
       if (item.why_wrong) box.appendChild(el('div', 'rh-why', item.why_wrong));
     }
     rh.appendChild(box);
   }
 
-  if (score.total >= score.max) {
-    state.levelsDone[s.level_id] = score.total;
-    try {
-      localStorage.setItem('k8s-quest-done', JSON.stringify(state.levelsDone));
-    } catch (e) { /* 隐私模式下忽略 */ }
+  const sign = $('signRow');
+  sign.innerHTML = '';
+  sign.appendChild(el('span', null, '处置人签字：' + c.callsign));
+  sign.appendChild(el('span', null, '归档日期：' + dayKey(new Date())));
+  if (elapsed > ((state.brief.incident || {}).sla_deadline_minutes || 30) * 60) {
+    sign.appendChild(el('span', null, 'SLA 超时：已用 ' + mmss(elapsed)));
   }
+
+  const seal = $('sealGrade');
+  seal.textContent = grade;
+  seal.style.animation = 'none';
+  void seal.offsetWidth;
+  seal.style.animation = '';
+  const hints = (s.hints_used || []).length;
+  const wrong = s.wrong_count || 0;
+  $('sealNote').textContent = (hints === 0 ? '零提示' : '提示 ' + hints) + ' · ' + (wrong === 0 ? '零误判' : '误判 ' + wrong);
+
+  /* ---- 生涯记账 ---- */
+  const firstClear = !c.levels[s.level_id];
+  const entry = c.levels[s.level_id] || { best: 0, grade: 'C', attempts: 0, firstClearAt: now, lastAt: 0, loss: 0 };
+  entry.attempts += 1;
+  entry.lastAt = now;
+  if (score.total > entry.best) { entry.best = score.total; entry.grade = grade; entry.loss = loss; }
+  c.levels[s.level_id] = entry;
+  let gained = score.total;
+  if (c.daily.levelId === s.level_id && !c.daily.done) {
+    gained += Math.round(score.total * 0.5);
+    c.daily.done = true;
+  }
+  c.xp += gained;
+  updateStreak();
+  if (firstClear) {
+    c.inbox.push({
+      id: s.level_id + '-followup',
+      deliverAt: now + 86400000,
+      read: false,
+      text: '你昨日处置的 ' + s.level_id + ' 故障：改进项已落地，观察期结束，未复发。' +
+        (review.lesson ? '（' + String(review.lesson).slice(0, 40) + '…）' : ''),
+    });
+  }
+  recomputeStats();
+  saveCareer();
+  renderDuty();
 
   const chip = $('scoreChip');
   chip.hidden = false;
@@ -682,86 +1037,76 @@ function finishPlay() {
 
 /* ---------------- 事件绑定 ---------------- */
 
+document.querySelectorAll('.nav-step').forEach((n) => {
+  if (n.dataset.nav === 'knowledge') {
+    n.style.cursor = 'pointer';
+    n.addEventListener('click', () => openKnowledge());
+  } else if (n.dataset.nav === 'list') {
+    n.style.cursor = 'pointer';
+    n.addEventListener('click', () => { showScreen('list'); renderQueue(); });
+  }
+});
+
+$('btnInbox').addEventListener('click', () => {
+  const panel = $('inboxPanel');
+  panel.hidden = !panel.hidden;
+  if (!panel.hidden) {
+    for (const m of dueInbox()) m.read = true;
+    saveCareer();
+    renderDuty();
+    renderInboxPanel();
+  }
+});
+
 $('btnStart').addEventListener('click', () => {
   startPlay().catch((e) => toast('开始失败：' + e.message));
 });
-
 $('btnHint').addEventListener('click', askHint);
+$('btnReview').addEventListener('click', () => finishPlay());
+$('btnBackToList').addEventListener('click', () => { showScreen('list'); renderQueue(); });
+$('btnToList').addEventListener('click', () => { showScreen('list'); renderQueue(); });
 
-$('btnBackToList').addEventListener('click', () => {
-  showScreen('list');
-  renderLevels();
-});
-
-$('btnToList').addEventListener('click', () => {
-  showScreen('list');
-  renderLevels();
-});
-
-$('btnReplay').addEventListener('click', async () => {
+async function resetSession() {
   if (!state.session) return;
-  try {
-    state.session = await post('/api/reset', { sid: state.session.sid });
-    $('termOut').innerHTML = '';
-    $('hintBox').hidden = true;
-    $('btnHint').disabled = false;
-    showScreen('play');
-    renderStep();
-  } catch (e) {
-    toast('重置失败：' + e.message);
-  }
-});
+  state.session = await post('/api/reset', { sid: state.session.sid });
+  $('termOut').innerHTML = '';
+  $('hintBox').hidden = true;
+  $('btnHint').disabled = false;
+  initTension();
+  showScreen('play');
+  renderStep();
+}
 
-$('btnRestart').addEventListener('click', async () => {
-  if (!state.session) return;
-  try {
-    state.session = await post('/api/reset', { sid: state.session.sid });
-    $('termOut').innerHTML = '';
-    $('hintBox').hidden = true;
-    $('btnHint').disabled = false;
-    showScreen('play');
-    renderStep();
-  } catch (e) {
-    toast('重置失败：' + e.message);
-  }
-});
+$('btnReplay').addEventListener('click', () => resetSession().catch((e) => toast('重置失败：' + e.message)));
+$('btnRestart').addEventListener('click', () => resetSession().catch((e) => toast('重置失败：' + e.message)));
 
 $('btnNextLevel').addEventListener('click', () => {
+  const cur = state.session && state.session.level_id;
+  const idx = state.levels.findIndex((l) => l.id === cur);
+  for (let i = idx + 1; i < state.levels.length; i++) {
+    const lv = state.levels[i];
+    if (actUnlocked(Number(lv.act))) { openBrief(lv.id).catch((e) => toast(e.message)); return; }
+  }
   showScreen('list');
-  renderLevels();
+  renderQueue();
 });
 
 /* ---------------- 启动 ---------------- */
 
 (function boot() {
-  try {
-    state.levelsDone = JSON.parse(localStorage.getItem('k8s-quest-done') || '{}');
-  } catch (e) {
-    state.levelsDone = {};
-  }
-  try {
-    state.lastLevel = localStorage.getItem('k8s-quest-last') || '';
-  } catch (e) {
-    state.lastLevel = '';
-  }
-  // 自检模式：probe 自己控制流程，不让 boot 的列表加载去抢屏
+  loadCareer();
+  startDutyClock();
   const q = new URLSearchParams(location.search);
   if (q.get('probe')) return;
   loadLevels().catch((e) => toast('关卡列表加载失败：' + e.message));
 })();
 
-/* ---------------- 自检模式（给无头浏览器核对用） ----------------
- *
- * 用 ?probe=<screen>&level=<id> 可以直接进入指定界面并自动走一遍，
- * 这样无头浏览器 --dump-dom 一次就能拿到渲染后的结果，
- * 不用写 websocket 客户端去驱动真实点击。
- */
+/* ---------------- 自检模式（给无头浏览器核对用） ---------------- */
 (function probeMode() {
   const q = new URLSearchParams(location.search);
   if (!q.get('probe')) return;
   const screen = q.get('probe');
   const levelId = q.get('level') || 'L01';
-
   (async () => {
     try {
       const brief = await api('/api/level?id=' + encodeURIComponent(levelId));
@@ -772,37 +1117,36 @@ $('btnNextLevel').addEventListener('click', () => {
         await openKnowledge();
         await new Promise((r) => setTimeout(r, 700));
       } else if (screen === 'brief') {
-        // openBrief 是异步的（要拉集群数据），必须 await，
-        // 否则渲染发生在数据到达之前，架构图会是空的。
         await openBrief(levelId);
         await new Promise((r) => setTimeout(r, 500));
       } else if (screen === 'play') {
-        // 走完所有**诊断**步骤，停在修复步骤之前，
-        // 这样能看到真实的候选动作列表与终端输出。
         let guard = 0;
         while (state.session && state.session.current && guard++ < 15) {
           const cur = state.session.current;
           if (cur.kind === 'fix') break;
-          const r = await post('/api/action', {
-            sid: state.session.sid, command: cur.choices[0].command,
-          });
+          const r = await post('/api/action', { sid: state.session.sid, command: cur.choices[0].command });
           state.session = r.state;
+          state.actionLog.push({ t: 0, command: cur.choices[0].command, correct: !!r.correct });
           $('termOut').innerHTML = '';
           appendTerminal(cur.choices[0].command, r.output || {});
           if (r.finished) break;
         }
+        initTension();
         renderStep();
         showScreen('play');
       } else if (screen === 'review') {
         let guard = 0;
         while (state.session && state.session.current && guard++ < 15) {
           const cur = state.session.current;
-          const r = await post('/api/action', {
-            sid: state.session.sid, command: cur.choices[0].command,
-          });
+          const r = await post('/api/action', { sid: state.session.sid, command: cur.choices[0].command });
           state.session = r.state;
+          state.actionLog.push({ t: 0, command: cur.choices[0].command, correct: !!r.correct });
           if (r.finished) break;
         }
+        state.finalElapsed = state.session.elapsed || 0;
+        try {
+          state.cluster = await api('/api/cluster?sid=' + encodeURIComponent(state.session.sid));
+        } catch (e) { state.cluster = null; }
         finishPlay();
       }
       document.body.dataset.probeReady = '1';
@@ -812,11 +1156,9 @@ $('btnNextLevel').addEventListener('click', () => {
   })();
 })();
 
-
 /* ---------------- 深度内容渲染 ---------------- */
 
 function renderDeepContent(b) {
-  // 概念清单
   const cp = $('conceptPanel');
   cp.innerHTML = '';
   cp.appendChild(el('h2', 'panel-title', '这一类故障涉及的概念'));
@@ -827,25 +1169,19 @@ function renderDeepContent(b) {
     if (c.note) item.appendChild(el('div', 'concept-note', c.note));
     grid.appendChild(item);
   }
-  if (!(b.concepts || []).length) {
-    grid.appendChild(el('div', 'concept-note', '这一关没有单列概念清单。'));
-  }
+  if (!(b.concepts || []).length) grid.appendChild(el('div', 'concept-note', '这一关没有单列概念清单。'));
   cp.appendChild(grid);
 
-  // 观察判据表
   const ctp = $('criteriaTablePanel');
   ctp.innerHTML = '';
   ctp.appendChild(el('h2', 'panel-title', '观察判据表：看到什么，就该往哪查'));
-  ctp.appendChild(el('p', 'panel-hint',
-    '这张表是本关的核心。左两列是判据，最后一列是判据指向的下一步动作。'));
+  ctp.appendChild(el('p', 'panel-hint', '这张表是本关的核心。左两列是判据，最后一列是判据指向的下一步动作。'));
   const rows = b.criteria_table || [];
   if (rows.length) {
     const table = el('table', 'criteria-table');
     const thead = el('thead');
     const htr = el('tr');
-    for (const label of ['看到什么', '意味着什么', '下一步做什么']) {
-      htr.appendChild(el('th', null, label));
-    }
+    for (const label of ['看到什么', '意味着什么', '下一步做什么']) htr.appendChild(el('th', null, label));
     thead.appendChild(htr);
     table.appendChild(thead);
     const tbody = el('tbody');
@@ -862,7 +1198,6 @@ function renderDeepContent(b) {
     ctp.appendChild(el('div', 'concept-note', '这一关没有额外的判据表。'));
   }
 
-  // 误判排除表
   const ep = $('exclusionPanel');
   ep.innerHTML = '';
   ep.appendChild(el('h2', 'panel-title', '走错方向会怎样：这些判断为什么是错的'));
@@ -878,12 +1213,10 @@ function renderDeepContent(b) {
     ep.appendChild(el('div', 'concept-note', '这一关没有列出误判方向。'));
   }
 
-  // 证据层
   const evp = $('evidencePanel');
   evp.innerHTML = '';
   evp.appendChild(el('h2', 'panel-title', '现场配置：故障就写在这些行里'));
-  evp.appendChild(el('p', 'panel-hint',
-    '下面是这一关集群里实际生效的清单片段。对照上面的现象，根因就在其中某一行。'));
+  evp.appendChild(el('p', 'panel-hint', '下面是这一关集群里实际生效的清单片段。对照上面的现象，根因就在其中某一行。'));
   for (const ev of (b.evidence || [])) {
     const item = el('div', 'evidence-item');
     const head = el('div', 'ev-head');
@@ -895,7 +1228,6 @@ function renderDeepContent(b) {
     evp.appendChild(item);
   }
 
-  // 影响面（侧栏）
   const ip = $('impactPanel');
   ip.innerHTML = '';
   const ig = b.impact_graph || {};
@@ -925,37 +1257,27 @@ function renderDeepContent(b) {
   }
 }
 
-
 /* ---------------- 终端上下文条 ---------------- */
 
 function renderTermContext() {
   const box = $('termContext');
   box.innerHTML = '';
   const snap = state.cluster;
-  const items = [];
-
   const add = (label, value) => {
     const span = el('span', 'ctx-item');
     span.appendChild(el('b', null, label + ' '));
     span.appendChild(document.createTextNode(value));
     box.appendChild(span);
   };
-
   add('ns', 'ecommerce-prod');
   if (snap && snap.summary) {
     add('服务', snap.summary.total + ' 个');
-    add('异常', String((snap.summary.degraded || 0) + (snap.summary.failed || 0) +
-                        (snap.summary.no_endpoints || 0)));
+    add('异常', String((snap.summary.degraded || 0) + (snap.summary.failed || 0) + (snap.summary.no_endpoints || 0)));
   }
   const b = state.brief;
-  if (b && b.incident && b.incident.sla_deadline_minutes) {
-    add('SLA', b.incident.sla_deadline_minutes + ' 分钟');
-  }
-  if (state.session) {
-    add('已用时', state.session.elapsed + ' 秒');
-  }
+  if (b && b.incident && b.incident.sla_deadline_minutes) add('SLA', b.incident.sla_deadline_minutes + ' 分钟');
+  if (state.session) add('已用时', Math.floor(elapsedSec()) + ' 秒');
 }
-
 
 /* ---------------- 告警面板 ---------------- */
 
@@ -963,9 +1285,9 @@ function renderPagerPanel(b, inc) {
   const p = $('pagerPanel');
   p.innerHTML = '';
   p.appendChild(el('h2', 'panel-title', '你收到的告警'));
-
+  const lvSummary = state.levels.find((l) => l.id === b.id) || b;
   const items = [
-    ['告警级别', 'P1（核心链路不可用）'],
+    ['告警级别', ({ p0: 'P0（核心链路不可用）', p1: 'P1（核心链路降级）', p2: 'P2（非核心链路异常）' })[sevOf(lvSummary)]],
     ['值班角色', '电商 SRE 值班'],
     ['通知渠道', '企业微信告警群 + 电话'],
     ['处置要求', (inc.sla_deadline_minutes || 30) + ' 分钟内恢复，否则升级到技术负责人'],
@@ -978,7 +1300,6 @@ function renderPagerPanel(b, inc) {
     grid.appendChild(cell);
   }
   p.appendChild(grid);
-
   if ((inc.symptoms || []).length) {
     p.appendChild(el('h3', 'panel-title', '告警附带的观测结果'));
     const ul = el('ul', 'symptom-list');
@@ -987,14 +1308,11 @@ function renderPagerPanel(b, inc) {
   }
 }
 
-
 /* ---------------- 集群架构图 ---------------- */
 
 function renderArchPanel() {
   const p = $('archPanel');
   if (!state.cluster) {
-    // 集群数据还没到（原理页是异步的）。先占位，
-    // 数据到了之后 renderArchPanel 会再调一次把它填上。
     p.innerHTML = '';
     p.appendChild(el('h2', 'panel-title', '集群架构：你在排查的系统长什么样'));
     p.appendChild(el('div', 'concept-note', '正在读取集群拓扑……'));
@@ -1002,13 +1320,11 @@ function renderArchPanel() {
   }
   const catalog = state.cluster.catalog || [];
   const impact = state.cluster.impact || {};
-
   p.innerHTML = '';
   p.appendChild(el('h2', 'panel-title', '集群架构：你在排查的系统长什么样'));
   p.appendChild(el('p', 'panel-hint',
     '这是 ecommerce-prod 命名空间的全部服务。箭头表示调用依赖方向。' +
     '故障服务是红色，依赖它的是黄色——这些是会被连带影响的。'));
-
   const list = el('div', 'arch-list');
   for (const svc of catalog) {
     const row = el('div', 'arch-row');
@@ -1016,39 +1332,23 @@ function renderArchPanel() {
     const affected = (impact.direct_impact || []).indexOf(svc.name) >= 0;
     if (isRoot) row.className = 'arch-row root';
     else if (affected) row.className = 'arch-row affected';
-
     const name = el('div', 'arch-name');
-    if (isRoot) {
-      const dot = el('span', 'dot bad');
-      name.appendChild(dot);
-    } else if (affected) {
-      const dot = el('span', 'dot warn');
-      name.appendChild(dot);
-    }
+    if (isRoot) name.appendChild(el('span', 'dot bad'));
+    else if (affected) name.appendChild(el('span', 'dot warn'));
     name.appendChild(el('span', null, svc.name));
     row.appendChild(name);
-
-    const role = el('div', 'arch-role', svc.role || '');
-    row.appendChild(role);
-
+    row.appendChild(el('div', 'arch-role', svc.role || ''));
     const dep = el('div', 'arch-dep');
-    if ((svc.depends || []).length) {
-      dep.textContent = '依赖 ' + svc.depends.join('、');
-    } else {
-      dep.textContent = '无上游依赖';
-    }
+    dep.textContent = (svc.depends || []).length ? ('依赖 ' + svc.depends.join('、')) : '无上游依赖';
     row.appendChild(dep);
-
     list.appendChild(row);
   }
   p.appendChild(list);
-
   const legend = el('div', 'arch-legend');
   legend.appendChild(el('span', 'legend-item', '红点 = 本次故障源头'));
   legend.appendChild(el('span', 'legend-item', '黄点 = 会被连带影响'));
   p.appendChild(legend);
 }
-
 
 /* ---------------- 知识库 ---------------- */
 
@@ -1073,14 +1373,12 @@ function renderKnowledgeGroups() {
   body.innerHTML = '';
   const idx = state.knowledge;
   if (!idx) return;
-
   for (const g of idx.groups) {
     const sec = el('div', 'know-group');
     const head = el('div', 'know-group-head');
     head.appendChild(el('span', 'know-group-name', g.group));
     head.appendChild(el('span', 'know-group-count', g.count + ' 条'));
     sec.appendChild(head);
-
     const grid = el('div', 'know-grid');
     for (const t of g.topics) {
       const card = el('button', 'know-card');
@@ -1105,32 +1403,20 @@ async function openTopic(topicId) {
     body.appendChild(el('div', 'know-note', '加载失败：' + e.message));
     return;
   }
-
   body.innerHTML = '';
   const back = el('button', 'ghost-btn', '← 返回知识库');
   back.addEventListener('click', () => renderKnowledgeGroups());
   body.appendChild(back);
-
   const art = el('article', 'topic');
   art.appendChild(el('div', 'topic-group', t.group || ''));
   art.appendChild(el('h1', 'topic-title', t.title));
-
-  const sections = [
-    ['是什么', t.what],
-    ['为什么这样设计', t.why],
-  ];
-  for (const [title, text] of sections) {
+  for (const [title, text] of [['是什么', t.what], ['为什么这样设计', t.why]]) {
     const sec = el('section', 'topic-sec');
     sec.appendChild(el('h2', 'topic-sec-title', title));
     sec.appendChild(el('div', 'topic-text', text || ''));
     art.appendChild(sec);
   }
-
-  const listSecs = [
-    ['常见故障表现', t.failure_signs],
-    ['排查路径与判据', t.diagnostics],
-  ];
-  for (const [title, items] of listSecs) {
+  for (const [title, items] of [['常见故障表现', t.failure_signs], ['排查路径与判据', t.diagnostics]]) {
     if (!items || !items.length) continue;
     const sec = el('section', 'topic-sec');
     sec.appendChild(el('h2', 'topic-sec-title', title));
@@ -1139,7 +1425,6 @@ async function openTopic(topicId) {
     sec.appendChild(ul);
     art.appendChild(sec);
   }
-
   if (t.interview && t.interview.length) {
     const sec = el('section', 'topic-sec');
     sec.appendChild(el('h2', 'topic-sec-title', '面试怎么问'));
@@ -1151,7 +1436,6 @@ async function openTopic(topicId) {
     }
     art.appendChild(sec);
   }
-
   if (t.levels && t.levels.length) {
     const sec = el('section', 'topic-sec');
     sec.appendChild(el('h2', 'topic-sec-title', '相关关卡'));
@@ -1164,24 +1448,17 @@ async function openTopic(topicId) {
     sec.appendChild(links);
     art.appendChild(sec);
   }
-
   body.appendChild(art);
 }
 
-/* 搜索 */
 $('knowSearch').addEventListener('input', async (ev) => {
   const kw = ev.target.value.trim();
   const body = $('knowBody');
-  if (!kw) {
-    renderKnowledgeGroups();
-    return;
-  }
+  if (!kw) { renderKnowledgeGroups(); return; }
   let res;
   try {
     res = await api('/api/knowledge/search?q=' + encodeURIComponent(kw));
-  } catch (e) {
-    return;
-  }
+  } catch (e) { return; }
   body.innerHTML = '';
   const results = res.results || [];
   if (!results.length) {
