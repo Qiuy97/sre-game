@@ -3641,8 +3641,22 @@ class FakeK8s:
                 return 1
             self._out("(模拟输出) 文件 %s 的内容" % path)
             return 0
+        if cmd.split()[0] in ("curl", "wget"):
+            # 主动探测：镜像里的 curl 打健康端点。容器没在跑则 exec 建不起连接。
+            st = pod_status_text(cfg, pod_obj)
+            if int(st.get("readyCount", 0)) <= 0:
+                return self._err(
+                    'error: unable to upgrade connection: container not running ("%s")'
+                    % (pod_obj.get("spec", {}).get("containers", [{}])[0].get("name", "app"))
+                )
+            url = cmd.split()[-1]
+            if "health" in url:
+                self._out('{"status":"UP"}')
+            else:
+                self._out("(模拟) HTTP 200")
+            return 0
         return self._err(
-            "模拟 exec 不支持该命令：%s。可用命令：cat /etc/hosts、cat /etc/resolv.conf、env、hostname、cat <路径>"
+            "模拟 exec 不支持该命令：%s。可用命令：cat /etc/hosts、cat /etc/resolv.conf、env、hostname、cat <路径>、curl -s <url>"
             % cmd
         )
 

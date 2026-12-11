@@ -541,6 +541,11 @@ run_level Z01 \
   "kubectl get pods -n ecommerce-prod -l app=checkout-service" \
   "kubectl get endpoints checkout-service -n ecommerce-prod" \
   "kubectl describe deployment checkout-service -n ecommerce-prod" \
+  "kubectl get nodes" \
+  "kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod" \
+  "kubectl exec checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod -- curl -s localhost:8080/actuator/health/readiness"
+  "kubectl get endpoints checkout-service -n ecommerce-prod" \
+  "kubectl describe deployment checkout-service -n ecommerce-prod" \
   "kubectl get nodes"
 run_level Z02 \
   "kubectl get pods -n ecommerce-prod -l app=checkout-service" \

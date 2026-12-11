@@ -5712,3 +5712,26 @@ topics:
   - question: kubectl get 和 describe 和 logs 各什么时候用？
     answer: get 看一类对象的表格摘要定大类（READY/STATUS/RESTARTS）；describe 看单对象详情定成因（State/Last State/Environment/Events）；logs
       看应用自述定应用侧原话（崩溃时 --previous 看上一个实例）。三者视角不同：集群表格/集群详情/应用自述；调度与拉镜像失败只在 events 有信号，logs 看不到。
+- id: zero-corroboration
+  group: 零基础入门
+  title: 单信号不可信：确认靠多源印证
+  levels:
+  - Z01
+  - Z04
+  - Z05
+  what: 表格(get)是摘要，可能滞后或简化；确认一个判断要拿独立来源互相咬合：describe 的 Conditions/ContainerStatuses 是对象 status 详情；endpoints
+    有地址是控制器侧独立判断；exec curl 健康端点是主动探测；logs 持续请求处理是应用自述；events 无 BackOff/Failed 是组件动作的反证。多源一致才算确认；任一源不一致不是噪声而是线索（READY
+    1/1 但探针太宽松、Running 但业务坏、RESTARTS 0 但刚重建）。
+  why: 每个来源的观察者和刷新时机不同：kubelet 写 status、端点控制器写 endpoints、应用写 logs、组件写 events。单一来源可能被配置欺骗（探针太宽松）、被时序欺骗（刚重建还没死）、被简化欺骗（表格丢字段）。独立来源同时被骗的概率低，所以印证是排障的确认手段；而不一致恰恰暴露了哪一层在说谎。
+  failure_signs:
+  - 只读 get 表格就下结论
+  - READY 1/1 就认为业务正常（探针太宽松）
+  - RESTARTS 0 就认为没崩过（Pod 刚重建）
+  diagnostics:
+  - kubectl describe pod <pod> -n <ns>：Conditions/Last State 印证
+  - kubectl get endpoints <svc> -n <ns>：控制器侧信号
+  - kubectl exec <pod> -n <ns> -- curl -s localhost:8080/actuator/health/readiness：主动探测
+  interview:
+  - question: Pod READY 1/1 但用户报错，你怎么确认问题在哪？
+    answer: READY 只表示 readiness 探针通过，不表示业务正确。先主动探测真实业务接口（exec curl 业务路径）看是否 200/正确响应；再查 endpoints 是否包含该
+      Pod（selector 匹配）；再查依赖与配置；最后看 logs/trace 定业务层。多源不一致的点就是故障层：探针过而业务坏=探针太宽松或业务依赖坏；endpoints 无该 Pod=selector/就绪问题。

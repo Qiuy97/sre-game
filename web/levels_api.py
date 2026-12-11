@@ -119,6 +119,11 @@ COMMON_CHOICES: Dict[str, List[str]] = {
         "kubectl logs -n {ns}",
         "kubectl describe pod -n {ns}",
     ],
+    "exec": [
+        "kubectl logs checkout-service-7c9d4f6b8-m9z7q -n {ns} --tail=20",
+        "kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n {ns}",
+        "kubectl get events -n {ns}",
+    ],
 }
 
 
@@ -471,6 +476,8 @@ def _classify(command: str) -> str:
         return "patch" if "patch" in c else "apply"
     if "scale" in c:
         return "scale"
+    if c.startswith("kubectl exec"):
+        return "exec"
     if "describe pod" in c:
         return "describe_pod"
     if "describe deployment" in c:
