@@ -1147,9 +1147,41 @@ function runRecoverySequence() {
 
 /* 核心判据字段标红：让提示里说的「看哪里」在输出里一眼可见 */
 const HL_RE = /(Replicas:[^\n]*|Exit Code:\s*\d+|Restart Count:\s*\d+|Ready:\s*(?:True|False)|Reason:\s*[A-Za-z]+|State:\s*[A-Za-z]+|Last State:[^\n]*|ERROR[^\n]*|&lt;none&gt;|\b\d+\/\d+\b|\b(?:CrashLoopBackOff|ContainerCreating|ImagePullBackOff|ErrImagePull|NotReady|Running|Pending|Completed|Terminating|Ready|Warning|BackOff|Failed|Unhealthy|FailedScheduling|OOMKilled|NoEndpoints)\b)/g;
-function hlLine(text) {
+/* 焦点驱动标红：当前步「看哪里」点名的字段，连值一起红加粗 */
+const FOCUS_KEYS = [
+  /Exit Code:\s*\d+/g, /Last State:[^\n]*/g, /Restart Count:\s*\d+/g, /RESTARTS/g,
+  /Replicas:[^\n]*/g, /READY/g, /STATUS/g, /Environment:[^\n]*/g, /DATABASE_URL/g,
+  /Reason:\s*[A-Za-z]+/g, /Ready:\s*(?:True|False)/g, /ENDPOINTS/g, /&lt;none&gt;/g,
+  /State:\s*[A-Za-z]+/g, /LAG/g, /used_memory/g, /connected_clients/g, /Threads_connected/g,
+  /IOPS/g, /util/g, /await/g, /FGC/g, / nid=[^\n]*/g, /Allocatable:[^\n]*/g,
+  /Selector:[^\n]*/g, /TargetPort/g, /PortRange/g, /Whitelist/g, /SecurityIPList/g,
+];
+function focusKeysFrom(focus) {
+  if (!focus) return [];
+  const keys = [];
+  const probes = [
+    ['Exit Code', /Exit Code:\s*\d+/g], ['Last State', /Last State:[^\n]*/g],
+    ['Restart', /Restart Count:\s*\d+/g], ['RESTARTS', /RESTARTS/g],
+    ['Replicas', /Replicas:[^\n]*/g], ['READY', /READY/g], ['STATUS', /STATUS/g],
+    ['Environment', /Environment:[^\n]*/g], ['DATABASE_URL', /DATABASE_URL/g],
+    ['Reason', /Reason:\s*[A-Za-z]+/g], ['Ready', /Ready:\s*(?:True|False)/g],
+    ['endpoints', /ENDPOINTS/g], ['none', /&lt;none&gt;/g], ['State', /State:\s*[A-Za-z]+/g],
+    ['LAG', /LAG/g], ['used_memory', /used_memory/g], ['connected_clients', /connected_clients/g],
+    ['Threads_connected', /Threads_connected/g], ['IOPS', /IOPS/g], ['util', /util/g],
+    ['await', /await/g], ['FGC', /FGC/g], ['Allocatable', /Allocatable:[^\n]*/g],
+    ['Selector', /Selector:[^\n]*/g], ['TargetPort', /TargetPort/g], ['PortRange', /PortRange/g],
+    ['白名单', /SecurityIPList/g],
+  ];
+  for (const [word, re] of probes) if (focus.includes(word)) keys.push(re);
+  return keys;
+}
+function hlLine(text, focus) {
   const esc = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  return esc.replace(HL_RE, '<span class="hl">$1</span>');
+  let out = esc.replace(HL_RE, '<span class="hl">$1</span>');
+  for (const re of focusKeysFrom(focus)) {
+    out = out.replace(re, (m) => m.includes('class="hl"') ? m : '<span class="hl-focus">' + m + '</span>');
+  }
+  return out;
 }
 
 function appendTerminal(command, out) {
@@ -1172,7 +1204,7 @@ function appendTerminal(command, out) {
   const lines = body.replace(/\n+$/, '').split('\n');
   const nodes = lines.map((line) => {
     const d = el('div', out.stderr && line === out.stderr.trim() ? 'err-line' : null);
-    d.innerHTML = hlLine(line);
+    d.innerHTML = hlLine(line, (state.session && state.session.current && state.session.current.focus) || '');
     d.style.opacity = '0';
     pre.appendChild(d);
     return d;
