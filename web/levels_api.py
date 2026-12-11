@@ -1113,6 +1113,7 @@ def level_summary(level: Level) -> Dict[str, Any]:
     return {
         "id": level.id,
         "title": level.title,
+        "stack": level.raw.get("stack", "k8s"),
         "act": level.raw.get("act", 1),
         "difficulty": level.raw.get("difficulty", 3),
         "concept": level.raw.get("concept", ""),

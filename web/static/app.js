@@ -1540,9 +1540,13 @@ function renderMap() {
         (i === inAct.length - 1 ? ' boss' : '') +
         (!entry && unlocked && prevDone ? ' now' : ''));
       node.appendChild(el('div', 'n', l.id.replace(/^[A-Z]+/, '')));
+      const STACK_TAG = { k8s: 'K8S', linux: 'HOST', net: 'NET', mysql: 'DB', redis: 'CACHE',
+        kafka: 'MQ', jvm: 'JVM', release: 'CHG', cloud: 'CLOUD', obs: 'SLO', ic: 'IC', res: 'RES' };
+      const tag = el('span', 'stack-tag st-' + (l.stack || 'k8s'), STACK_TAG[l.stack || 'k8s'] || (l.stack || 'k8s').toUpperCase());
+      node.appendChild(tag);
       node.appendChild(el('div', 'st', entry ? '★'.repeat(starsOf(entry)) + '☆'.repeat(3 - starsOf(entry)) : (unlocked ? '待挑战' : '锁定')));
-      node.appendChild(el('div', 'lb', (l.stack || 'k8s') + ' · ' + l.title.slice(0, 6)));
-      node.title = l.title;
+      node.appendChild(el('div', 'lb', l.title));
+      node.title = l.title + '（' + (l.stack || 'k8s') + ' · 难度' + l.difficulty + '）';
       node.addEventListener('click', () => {
         if (!unlocked) { toast('先通过上一关解锁本关。'); return; }
         openLevel(l.id);

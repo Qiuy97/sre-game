@@ -526,10 +526,23 @@ body.blind #choices, body.blind #btnHint, body.blind #btnMech, body.blind #btnSc
 .camp-head .nm { font-family: var(--serif); font-size: 18px; font-weight: 600; }
 .camp-head .pg { margin-left: auto; font-family: var(--mono); font-size: 12px; color: var(--dim); }
 .camp-nodes { display: flex; flex-wrap: wrap; gap: 10px; }
-.camp-node { width: 74px; padding: 10px 6px 8px; text-align: center; background: var(--panel); border: 1px solid var(--line); cursor: pointer; position: relative; }
+.camp-node { width: 128px; padding: 10px 8px 8px; text-align: center; background: var(--panel); border: 1px solid var(--line); cursor: pointer; position: relative; }
 .camp-node .n { font-family: var(--disp); font-size: 18px; font-weight: 700; }
 .camp-node .st { font-size: 10px; letter-spacing: 1px; color: var(--p1); margin-top: 3px; min-height: 12px; }
-.camp-node .lb { font-size: 10px; color: var(--faint); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.camp-node .lb { font-size: 11px; color: var(--dim); margin-top: 3px; line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; min-height: 32px; }
+.stack-tag { position: absolute; top: 4px; right: 4px; font-family: var(--mono); font-size: 9px; font-weight: 600; padding: 0 4px; color: var(--panel); background: var(--slate, #4E5A66); }
+.stack-tag.st-k8s { background: #326CE5; }
+.stack-tag.st-linux { background: #B0562A; }
+.stack-tag.st-net { background: #0F7A8A; }
+.stack-tag.st-mysql { background: #00758F; }
+.stack-tag.st-redis { background: #A41E11; }
+.stack-tag.st-kafka { background: #231F20; }
+.stack-tag.st-jvm { background: #E76F00; }
+.stack-tag.st-release { background: #6B4E9B; }
+.stack-tag.st-cloud { background: #FF6A00; }
+.stack-tag.st-obs { background: #2E7D5B; }
+.stack-tag.st-ic { background: #C8321E; }
+.stack-tag.st-res { background: #4E5A66; }
 .camp-node.lock { opacity: .45; cursor: not-allowed; }
 .camp-node.now { border-color: var(--p0); box-shadow: 0 0 0 2px rgba(200,50,30,.15); }
 .camp-node.boss { border-width: 2px; }
