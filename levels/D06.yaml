@@ -1,0 +1,134 @@
+id: D06
+title: 可观测性设计：每个故障模式要有告警
+act: 16
+difficulty: 3
+concept: 可观测性设计：每个故障模式要有告警
+concepts:
+- 读当前告警覆盖缺口
+- payment 超时告警已补
+- 线程池饱和告警已补
+tags:
+- dep
+- resilience
+- act16
+stack: dep
+incident:
+  title: 可观测性设计：每个故障模式要有告警
+  timeline:
+  - T+00m  依赖图与韧性配置决策关。
+  impact: 配置决策关，无直接损失；决策错误会在依赖挂掉时放大成级联。
+  sla_deadline_minutes: 30
+  symptoms:
+  - 读当前告警覆盖缺口
+  - payment 超时告警已补
+  - 线程池饱和告警已补
+  red_herrings: []
+briefing:
+  theory: 可观测性不是装监控，是「每个故障模式都有对应指标与告警」。payment 超时要有 payment_timeout 告警、线程池占满要有 pool_saturation 告警；缺一个就是「坏了没人知道」。本关补两条告警覆盖缺口。
+  tools_intro:
+  - dep obs --show：读当前告警覆盖缺口
+  - dep obs --show：payment 超时告警已补
+  - dep obs --show：线程池饱和告警已补
+  success_criteria:
+  - 决策落状态并通过判据
+  mental_model: 懂依赖图与配置策略，不是背命令。
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults: []
+environment:
+  dep:
+    services:
+      checkout:
+        depends:
+        - payment
+        - inventory
+        timeout_ms: 5000
+        retry_max: 3
+        circuit: 'off'
+        fallback: ''
+        rate_limit: 0
+        bulkhead: 'off'
+      payment:
+        depends:
+        - gateway
+        timeout_ms: 2000
+        retry_max: 1
+        circuit: 'on'
+        fallback: cached
+        rate_limit: 500
+        bulkhead: 'on'
+      inventory:
+        depends:
+        - mysql
+        timeout_ms: 1500
+        retry_max: 1
+        circuit: 'on'
+        fallback: stale
+        rate_limit: 500
+        bulkhead: 'on'
+      gateway:
+        depends: []
+        timeout_ms: 800
+        retry_max: 0
+        circuit: 'on'
+        fallback: ''
+        rate_limit: 1000
+        bulkhead: 'on'
+      mysql:
+        depends: []
+        timeout_ms: 500
+        retry_max: 0
+        circuit: 'on'
+        fallback: ''
+        rate_limit: 0
+        bulkhead: 'on'
+    observability:
+      metrics:
+      - error_rate
+      - latency_p99
+      alerts:
+      - error_rate_high
+fault:
+  type: dep_obs_gap
+  params:
+    need_alerts:
+    - payment_timeout
+    - pool_saturation
+  description: 可观测性设计：每个故障模式要有告警
+  expected_symptom: 配置缺陷。
+  applied_where: dep services
+checks:
+- id: d06_c0
+  description: 读当前告警覆盖缺口
+  category: diagnosis
+  command: dep obs --show
+  expect: not_contains:payment_timeout
+- id: d06_c1
+  description: payment 超时告警已补
+  category: fix
+  command: dep obs --show
+  expect: contains:payment_timeout
+- id: d06_c2
+  description: 线程池饱和告警已补
+  category: fix
+  command: dep obs --show
+  expect: contains:pool_saturation
+scoring:
+  diagnosis_correct:
+    label: 判据读对
+    weight: 40
+    description: 诊断检查。
+    from: diagnosis
+  fix_applied:
+    label: 决策到位
+    weight: 60
+    description: 修复检查。
+    from: fix
+hints:
+- tier: 1
+  text: 先 dep graph / dep simulate 看依赖与放大，再 dep show 看配置，最后 dep set 决策。
+solution:
+  fix_command: dep obs --add --kind alert --add payment_timeout && dep obs --add --kind alert --add pool_saturation
+  explanation: 可观测性不是装监控，是「每个故障模式都有对应指标与告警」。payment 超时要有 payment_timeout 告警、线程池占满要有 pool_saturation 告警；缺一个就是「坏了没人知道」。本关补两条告警覆盖缺口。
+  lesson: 可观测性=每个故障模式有对应指标+告警；坏了没人知道等于没监控。

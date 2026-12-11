@@ -5906,3 +5906,300 @@ topics:
   - question: Pod READY 1/1 但用户报错，你怎么确认问题在哪？
     answer: READY 只表示 readiness 探针通过，不表示业务正确。先主动探测真实业务接口（exec curl 业务路径）看是否 200/正确响应；再查 endpoints 是否包含该
       Pod（selector 匹配）；再查依赖与配置；最后看 logs/trace 定业务层。多源不一致的点就是故障层：探针过而业务坏=探针太宽松或业务依赖坏；endpoints 无该 Pod=selector/就绪问题。
+- id: dep-graph-blast
+  group: SRE 核心能力
+  title: 依赖图与爆炸半径：哪个依赖挂了会怎样
+  levels:
+  - D01
+  - D07
+  what: 系统是一张依赖图：谁依赖谁、挂掉波及谁（爆炸半径）。读图先找强依赖（同步调用）与弱依赖（异步/可降级）；强依赖挂=上游直接失败，弱依赖挂=可降级。推演用「kill 某节点看上游症状」，并结合重试放大判断级联风险。
+  why: 止血决策的前提是知道波及面：不知道 checkout 依赖 payment，就会在 payment 挂时去查 checkout 自身。爆炸半径决定降级范围与通报口径。
+  failure_signs:
+  - 依赖挂掉去查上游自身代码
+  - 忽略重试放大导致级联
+  - 把弱依赖当强依赖过度降级
+  diagnostics:
+  - dep graph
+  - dep simulate --kill payment
+  - dep show --service checkout
+  interview:
+  - question: payment 挂掉，checkout 会怎样？怎么止血？
+    answer: checkout 同步依赖 payment，payment 挂则 checkout 下单失败；若 checkout 重试 3 次且无熔断，压力放大 4 倍打向坏节点并占满线程池级联。止血：开熔断快速失败+走
+      cached 降级保核心+收敛超时与重试预算；通报口径按爆炸半径（checkout 及上游）给。
+- id: dep-timeout-strategy
+  group: SRE 核心能力
+  title: 超时配置策略：逐层递减且小于下游
+  levels:
+  - D02
+  what: 超时预算逐层递减：上游超时 < 下游超时 + 余量，整条链总超时受入口 SLA 约束。超时倒挂（上游>下游）会让上游线程在下游已失败后仍被占住，叠加重试放大占用。
+  why: 超时不是越大越可靠：大超时=线程长时间被占=池满级联。策略是「快速失败+降级」而非「等到成功」。
+  failure_signs:
+  - 超时倒挂放大级联
+  - 全链统一大超时
+  - 超时设得比下游还大
+  diagnostics:
+  - dep show --service checkout
+  - dep show --service payment
+  - dep simulate --kill payment
+  interview:
+  - question: 超时怎么设？
+    answer: 上游超时 < 下游超时 + 余量，逐层递减，总和不超入口 SLA；配合重试预算与熔断。例如下游 2000ms 则上游设 1000-1500ms 快速失败走降级，而不是 5000ms
+      干等。
+- id: dep-retry-budget
+  group: SRE 核心能力
+  title: 重试预算：重试是放大器不是保险
+  levels:
+  - D03
+  what: 每次重试是对下游的额外压力；下游已坏时重试 N 次 = N+1 倍压力打向坏节点。策略：重试预算<=1、仅幂等读、带退避+jitter、写不重试；配合熔断避免重试风暴。
+  why: 重试提高的是「瞬时抖动」的成功率，不是「依赖已坏」的成功率；后者靠熔断+降级。混淆两者会制造重试风暴。
+  failure_signs:
+  - 下游坏了仍重试 3 次
+  - 写操作重试导致重复扣款
+  - 无退避立即重试
+  diagnostics:
+  - dep show --service checkout
+  - dep simulate --kill payment
+  - dep set --service checkout --retry-max 1
+  interview:
+  - question: 重试多少次合适？
+    answer: 预算<=1 且仅幂等读、带退避+jitter；写不重试。下游已坏时重试无益反而放大压力，应熔断+降级。重试只对付瞬时抖动。
+- id: dep-circuit-fallback
+  group: SRE 核心能力
+  title: 熔断与降级：依赖坏时保核心链路
+  levels:
+  - D04
+  - D07
+  what: 熔断=错误率/慢调用超阈值则打开，快速失败走降级路径（缓存/默认值/排队），不再耗线程在坏依赖上；半开探测恢复。降级=有损但保核心（读缓存/跳过非核心）。两者配合=依赖坏时业务有损但不全灭。
+  why: 没有熔断=依赖坏时线程池被占满级联；没有降级=熔断后直接全失败。两者缺一不可。
+  failure_signs:
+  - 无熔断线程池占满
+  - 熔断后无降级全失败
+  - 阈值过敏感误熔断
+  diagnostics:
+  - dep show --service checkout
+  - dep simulate --kill payment
+  - dep set --service checkout --circuit on --fallback cached
+  interview:
+  - question: 有没有熔断能力怎么判断？
+    answer: 看配置 circuit=on 且有 fallback 路径；再推演依赖挂掉时是否快速失败走降级而非干等。无熔断=线程池级联风险；有熔断无降级=全失败。
+- id: dep-rate-bulkhead
+  group: SRE 核心能力
+  title: 限流与舱壁：隔离爆炸半径
+  levels:
+  - D05
+  what: 舱壁把线程池/连接池按依赖隔离：一个慢依赖只耗自己的池。限流保护下游不被突发压垮（令牌桶/漏桶）。两者把爆炸半径控制在单依赖/单入口。
+  why: 共享池=一个慢依赖拖垮整服务；无 limits=突发压垮下游。隔离+限流是爆炸半径控制的两道闸。
+  failure_signs:
+  - 共享线程池被慢依赖占满
+  - 无限制突发压垮下游
+  - 舱壁粒度太粗
+  diagnostics:
+  - dep show --service checkout
+  - dep set --service checkout --bulkhead on --rate-limit 200
+  - dep simulate --kill payment
+  interview:
+  - question: 限流和舱壁各解决什么？
+    answer: 舱壁隔离资源池（一个慢依赖不拖垮整服务），限流控制入口速率（保护下游不被突发压垮）。前者控爆炸半径横向，后者控压力纵向。
+- id: dep-obs-coverage
+  group: SRE 核心能力
+  title: 可观测性设计：每个故障模式要有告警
+  levels:
+  - D06
+  what: 可观测性=指标+告警覆盖每个故障模式：依赖超时要有 timeout 告警、池满要有 saturation 告警、错误率要有 error_rate 告警。缺一个=「坏了没人知道」。设计时先列故障模式再反推指标与告警。
+  why: 装监控≠可观测：没有对应故障模式的告警等于没监控。告警要基于症状（用户受影响）而非仅原因（CPU 高）。
+  failure_signs:
+  - 故障模式无告警
+  - 只监控原因不监控症状
+  - 告警阈值过宽漏报
+  diagnostics:
+  - dep obs --show
+  - dep obs --add --kind alert --add payment_timeout
+  - dep simulate --kill payment
+  interview:
+  - question: 怎么判断可观测性够不够？
+    answer: 列故障模式清单，逐条核对是否有对应指标+告警；缺口即补。告警基于症状（错误率/延迟/饱和度）而非仅原因。坏了没人知道=覆盖缺口。
+- id: k8s-reconcile-loop
+  group: SRE 核心能力
+  title: 控制器原理：reconcile 循环
+  levels:
+  - K01
+  what: 控制器是持续运行的 reconcile 循环：每轮比对 spec 期望与 status 实际，不一致就修正。删 Pod 触发 ReplicaSet 重建；改 spec 触发收敛。不是「执行一次命令」。
+  why: 理解循环才懂「为什么删了又回来」「为什么改了要等」：都是下一轮 reconcile 的结果。
+  failure_signs:
+  - 以为删 Pod 就停服务
+  - 以为改 spec 立即生效
+  - 忽略收敛时间
+  diagnostics:
+  - kubectl get rs -n ecommerce-prod
+  - kubectl describe pod <pod> -n ecommerce-prod
+  - kubectl delete pod <pod> -n ecommerce-prod
+  interview:
+  - question: 删 Pod 为什么会被重建？
+    answer: ReplicaSet 的 reconcile 循环发现实际副本<期望副本，下一轮重建补足。控制器持续比对期望与实际，删除只是触发新一轮修正。
+- id: k8s-owner-gc
+  group: SRE 核心能力
+  title: 控制器原理：ownerReferences 与级联删除
+  levels:
+  - K02
+  what: 对象间 ownerReferences 构成所有权树：Deployment→ReplicaSet→Pod。删父默认级联回收子（GC）；删子只触发重建（父还在）。理解所有权树才懂删什么波及什么。
+  why: 级联删除是「清理整个应用」的手段；删 Pod 是「重启单个实例」的手段。混淆会误删整个服务或以为重启了服务。
+  failure_signs:
+  - 删 Deployment 以为只删管理者
+  - 删 Pod 以为停服务
+  - 忽略 orphan 策略
+  diagnostics:
+  - kubectl describe deployment checkout-service -n ecommerce-prod
+  - kubectl get rs -n ecommerce-prod
+  - kubectl delete deployment checkout-service -n ecommerce-prod
+  interview:
+  - question: 删 Deployment 和删 Pod 区别？
+    answer: 删 Deployment 级联回收 rs+Pod（整个应用下线）；删 Pod 只触发 ReplicaSet 重建（单实例重启）。所有权树决定波及面。
+- id: k8s-spec-status
+  group: SRE 核心能力
+  title: 控制器原理：spec 与 status 收敛
+  levels:
+  - K03
+  what: spec 期望、status 事实；控制器缩小两者差。读 READY/UP-TO-DATE/AVAILABLE 三数相等=收敛完成；不等=还在收敛或卡住。scale/改镜像都是改 spec
+    触发收敛。
+  why: 「改了没生效」多数是还在收敛或改错了段（template）；三数不等就是收敛未完成或卡住的信号。
+  failure_signs:
+  - 改顶层 image 不生效
+  - 把收敛中当故障
+  - 忽略 UP-TO-DATE
+  diagnostics:
+  - kubectl get deployments -n ecommerce-prod
+  - kubectl scale deployment/checkout-service -n ecommerce-prod --replicas=3
+  - kubectl describe deployment checkout-service -n ecommerce-prod
+  interview:
+  - question: 怎么判断收敛完成？
+    answer: READY/UP-TO-DATE/AVAILABLE 三数相等且等于期望=收敛完成；不等=收敛中或卡住（看 events/新 Pod 状态）。
+- id: k8s-scheduler-internals
+  group: SRE 核心能力
+  title: 调度逻辑：过滤+打分两阶段
+  levels:
+  - L08
+  - L17
+  - C11
+  what: scheduler 两阶段：过滤（requests 余量/污点容忍/亲和/卷拓扑）淘汰不满足节点，再打分选最优。Pending+FailedScheduling 的 message 给每类淘汰计数。requests
+    账本≠实时使用率。
+  why: 懂两阶段才懂「节点空闲却 Pending」：过滤看 requests 账本不是实时用量；message 计数直接告诉哪类淘汰了多少。
+  failure_signs:
+  - 看实时使用率判断可调度
+  - 忽略污点/亲和
+  - 不看 FailedScheduling message
+  diagnostics:
+  - kubectl get events -n ecommerce-prod --field-selector reason=FailedScheduling
+  - kubectl describe node <node>
+  - kubectl get pod <pod> -n ecommerce-prod -o yaml
+  interview:
+  - question: 节点空闲为什么 Pod 还 Pending？
+    answer: 过滤阶段按 requests 账本（已分配之和 vs allocatable）而非实时使用率；或污点/亲和/卷拓扑不满足。读 FailedScheduling message 的淘汰计数定位哪类。
+- id: k8s-network-model
+  group: SRE 核心能力
+  title: 网络模型：Service/kube-proxy/DNS/CNI
+  levels:
+  - L03
+  - L12
+  - L14
+  - L28
+  what: k8s 网络四层：CNI 给 Pod IP（每 Pod 一 IP）；Service 给稳定 VIP（kube-proxy iptables/ipvs 转发到 endpoints）；DNS
+    给服务名解析（svc.ns.svc.cluster.local）；NetworkPolicy 做隔离。任一层错配=不同症状。
+  why: 懂四层才懂「Pod 通但 Service 不通」「名解析不出」「跨 ns 不通」各在哪层：endpoints/selector 在 Service 层、解析在 DNS 层、隔离在 NetworkPolicy
+    层。
+  failure_signs:
+  - 混淆 Pod IP 与 Service VIP
+  - 忽略 ndots 搜索域
+  - NetworkPolicy 默认 deny 漏放行
+  diagnostics:
+  - kubectl get endpoints <svc> -n ecommerce-prod
+  - kubectl describe svc <svc> -n ecommerce-prod
+  - dig <svc>.<ns>.svc.cluster.local
+  interview:
+  - question: Pod 通但 Service 不通查哪层？
+    answer: Service 层：selector 是否匹配 Pod label、endpoints 是否有地址、targetPort 是否有人监听。Pod 通说明 CNI 层好；Service
+      不通在 selector/endpoints/端口层。
+- id: cicd-pipeline-design
+  group: SRE 核心能力
+  title: CI/CD 流水线设计：判据门禁+渐进交付
+  levels:
+  - E01
+  - E02
+  - E03
+  - L11
+  what: 流水线设计=构建→测试→金丝雀（带量化判据：错误率/烧录上限）→自动回滚门禁→渐进放量（flag/权重）→全量。每步有判据与回退路径；配置与代码同版本发布。
+  why: 无判据的金丝雀=靠人眼争论；无自动回滚=MTTR 被人反应支配；配置与代码分离=回滚边界不清。
+  failure_signs:
+  - 金丝雀无量化判据
+  - 无自动回滚
+  - 配置与代码不同版本
+  diagnostics:
+  - deployctl canary
+  - deployctl set-criteria --error-rate 0.005 --burn 5 --auto-rollback on
+  - flag list
+  interview:
+  - question: CI/CD 流水线怎么设计才安全？
+    answer: 构建→测试→金丝雀带量化判据（错误率/烧录上限）→自动回滚门禁→渐进放量→全量；配置与代码同版本；每步有回退路径。判据门禁+自动回滚是核心。
+- id: capacity-loadtest
+  group: SRE 核心能力
+  title: 容量规划与压测：峰值数学+余量+饱和点
+  levels:
+  - S04
+  - S05
+  - L02
+  what: 容量=峰值 QPS×(1+余量)/单实例容量（压测饱和点而非目录值）。压测找饱和点（RT 拐点/错误率上升），目录标称≠实际饱和。余量应对突发与故障转移。
+  why: 用目录值算容量会高估单实例能力→峰值压垮；压测饱和点才是真容量。余量不足=故障转移时雪崩。
+  failure_signs:
+  - 用目录标称算容量
+  - 无余量
+  - 不压测直接上线
+  diagnostics:
+  - cap show --service checkout-service
+  - cap plan --service checkout-service --replicas 20
+  - dep simulate --kill payment
+  interview:
+  - question: 容量怎么算？
+    answer: 所需副本=ceil(峰值 QPS×(1+余量%)/单实例压测饱和 QPS)。单实例容量用压测饱和点（RT 拐点）而非目录标称；余量应对突发与故障转移。
+- id: middleware-depth
+  group: SRE 核心能力
+  title: 中间件深度：锁/积压/淘汰/重平衡
+  levels:
+  - L34
+  - L38
+  - L42
+  - L44
+  what: MySQL 行锁属于事务（长事务持锁→排队）；Redis 大 key/淘汰策略决定内存与延迟；Kafka 消费积压=生产>消费（重平衡期间暂停消费）；各自判据不同：processlist
+    Time/innodb 锁、INFO memory/SLOWLOG、consumer LAG。
+  why: 中间件故障各有专属判据，不能用通用「CPU/内存」套：锁等待看 Time+innodb、淘汰看 evicted_keys、积压看 LAG。
+  failure_signs:
+  - 长事务持锁当慢查询
+  - 大 key 当内存不足
+  - 重平衡当消费 bug
+  diagnostics:
+  - mysql -e 'SHOW FULL PROCESSLIST'
+  - redis-cli INFO memory
+  - kafka-consumer-groups.sh --describe --group order-events
+  interview:
+  - question: MySQL 慢但 CPU 空闲查什么？
+    answer: 锁等待：processlist 的 Time 列排队+innodb STATUS 的锁等待；长事务持锁是常见根因。CPU 空闲+慢=锁/IO 而非算力。
+- id: cloud-vpc-lb-dns
+  group: SRE 核心能力
+  title: 云网络：VPC/SLB/DNS/安全组/SNAT
+  levels:
+  - C16
+  - C17
+  - C18
+  - C19
+  - L28
+  what: 云网络五件：VPC 地域级私网、vSwitch 可用区级子网、SLB 三段端口对齐、安全组实例级默认拒绝、NAT SNAT 出网；DNS 解析链（PrivateZone/公网）。任一件错配=不同症状（502/超时/出网失败/解析失败）。
+  why: 云网络故障先定件：502 查 SLB 端口、超时查安全组、出网失败查 SNAT、解析失败查 DNS、跨可用区查 vSwitch 分布。
+  failure_signs:
+  - SLB 端口错配当应用 bug
+  - 安全组漏放行当网络故障
+  - 缺 SNAT 当镜像问题
+  diagnostics:
+  - aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web
+  - aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web
+  - aliyun vpc DescribeSnatTableEntries --NatGatewayId ngw-bp1out
+  interview:
+  - question: 云上 502 查哪几件？
+    answer: SLB 三段端口对齐（监听→后端→实例监听）、后端健康检查、安全组放行、实例就绪。502 多在端口错配或后端不健康；超时多在安全组；出网失败在 SNAT。

@@ -1,0 +1,92 @@
+id: K01
+title: 控制器原理：reconcile 循环——删 Pod 为什么会被重建
+act: 17
+difficulty: 3
+concept: 控制器原理：reconcile 循环——删 Pod 为什么会被重建
+concepts:
+- 读 ReplicaSet 期望副本
+- 读 Pod 的控制器归属
+- 删 Pod 后控制器重建回 2 副本
+tags:
+- k8s
+- act17
+stack: k8s
+incident:
+  title: 控制器原理：reconcile 循环——删 Pod 为什么会被重建
+  timeline:
+  - T+00m  原理实战关。
+  impact: 原理实战，无直接损失。
+  sla_deadline_minutes: 30
+  symptoms:
+  - 读 ReplicaSet 期望副本
+  - 读 Pod 的控制器归属
+  - 删 Pod 后控制器重建回 2 副本
+  red_herrings: []
+briefing:
+  theory: 控制器不是「执行一次命令」，是持续运行的 reconcile 循环：每轮比对 spec 期望与 status 实际，不一致就修正。ReplicaSet 期望 2 副本，你删一个 Pod，下一轮发现实际
+    1 < 期望 2，就重建一个。所以「重启服务」在 k8s 里是删 Pod 让控制器重建，而不是登录机器重启进程。本关删一个 Pod 观察它被重建回 2。
+  tools_intro:
+  - kubectl get rs -n ecommerce-prod：读 ReplicaSet 期望副本
+  - kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod：读 Pod 的控制器归属
+  - kubectl get pods -n ecommerce-prod -l app=checkout-service：删 Pod 后控制器重建回 2 副本
+  success_criteria:
+  - 原理通过操作验证
+  mental_model: 懂工作原理，不是背命令。
+lab:
+  namespace: ecommerce-prod
+  injected_faults: []
+  manifests:
+  - path: lab/manifests/Z01/deployment.yaml
+    purpose: 健康基线版本的 checkout-service Deployment，DATABASE_URL 完整存在。
+  - path: lab/manifests/Z01/configmap.yaml
+    purpose: 配置源，含 database-url 与 payment-gateway-url 两个 key。
+  - path: lab/manifests/Z01/service.yaml
+    purpose: selector 与 Pod 标签完全一致的 Service，端点正常填充。
+  - path: lab/manifests/Z01/node-1.yaml
+    purpose: 健康基线节点一，Ready 无污点。
+  - path: lab/manifests/Z01/node-2.yaml
+    purpose: 健康基线节点二，Ready 无污点。
+  - path: lab/manifests/Z01/node-3.yaml
+    purpose: 健康基线节点三，Ready 无污点。
+environment: {}
+fault:
+  type: none
+  params: {}
+  description: 控制器原理：reconcile 循环——删 Pod 为什么会被重建
+  expected_symptom: 见检查。
+  applied_where: 见 lab
+checks:
+- id: k01_c0
+  description: 读 ReplicaSet 期望副本
+  category: diagnosis
+  command: kubectl get rs -n ecommerce-prod
+  expect: contains:checkout-service
+- id: k01_c1
+  description: 读 Pod 的控制器归属
+  category: diagnosis
+  command: kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod
+  expect: contains:Controlled By
+- id: k01_c2
+  description: 删 Pod 后控制器重建回 2 副本
+  category: fix
+  command: kubectl get pods -n ecommerce-prod -l app=checkout-service
+  expect: count_gte:2
+scoring:
+  diagnosis_correct:
+    label: 原理读对
+    weight: 40
+    description: 诊断。
+    from: diagnosis
+  fix_applied:
+    label: 操作验证
+    weight: 60
+    description: 修复检查。
+    from: fix
+hints:
+- tier: 1
+  text: 按候选操作一遍，观察控制器/云侧的反应。
+solution:
+  fix_command: kubectl delete pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod
+  explanation: 控制器不是「执行一次命令」，是持续运行的 reconcile 循环：每轮比对 spec 期望与 status 实际，不一致就修正。ReplicaSet 期望 2 副本，你删一个
+    Pod，下一轮发现实际 1 < 期望 2，就重建一个。所以「重启服务」在 k8s 里是删 Pod 让控制器重建，而不是登录机器重启进程。本关删一个 Pod 观察它被重建回 2。
+  lesson: 控制器是 reconcile 循环：比对期望与实际并修正；删 Pod 触发重建。

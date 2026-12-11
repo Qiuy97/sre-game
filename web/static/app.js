@@ -1541,7 +1541,8 @@ function renderMap() {
         (!entry && unlocked && prevDone ? ' now' : ''));
       node.appendChild(el('div', 'n', l.id.replace(/^[A-Z]+/, '')));
       const STACK_TAG = { k8s: 'K8S', linux: 'HOST', net: 'NET', mysql: 'DB', redis: 'CACHE',
-        kafka: 'MQ', jvm: 'JVM', release: 'CHG', cloud: 'CLOUD', obs: 'SLO', ic: 'IC', res: 'RES' };
+        kafka: 'MQ', jvm: 'JVM', release: 'CHG', cloud: 'CLOUD', obs: 'SLO', ic: 'IC', res: 'RES',
+        dep: 'DEP' };
       const tag = el('span', 'stack-tag st-' + (l.stack || 'k8s'), STACK_TAG[l.stack || 'k8s'] || (l.stack || 'k8s').toUpperCase());
       node.appendChild(tag);
       node.appendChild(el('div', 'st', entry ? '★'.repeat(starsOf(entry)) + '☆'.repeat(3 - starsOf(entry)) : (unlocked ? '待挑战' : '锁定')));
@@ -1883,6 +1884,8 @@ const CHEATSHEET = [
   ['改（会动现场）', 'kubectl set image deployment/<dep> <c>=<img> -n <ns>', '改镜像'],
   ['改（会动现场）', 'kubectl scale deployment/<dep> -n <ns> --replicas=N', '改副本数'],
   ['改（会动现场）', 'kubectl rollout undo deployment/<dep> -n <ns>', '回滚上一版本'],
+  ['改（会动现场）', 'kubectl delete pod <pod> -n <ns>', '删 Pod：控制器会重建回期望副本'],
+  ['改（会动现场）', 'kubectl delete deployment <dep> -n <ns>', '删 Deployment：级联回收 rs 与 Pod'],
 ];
 function renderCheat() {
   const d = $('cheatDrawer');

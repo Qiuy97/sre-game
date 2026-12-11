@@ -676,19 +676,6 @@ run_level C14 \
   "aliyun ecs DescribeInstanceAttribute --InstanceId i-bp1ops01" \
   "aliyun vpc DescribeEipAddresses" \
   "aliyun ecs AuthorizeSecurityGroup --SecurityGroupId sg-bp1ops --IpProtocol tcp --PortRange 22/22 --SourceCidrIp 0.0.0.0/0 && aliyun ecs AssociateEipAddress --AllocationId eip-bp1ssh --InstanceId i-bp1ops01"
-run_level C15 \
-  "aliyun ecs DescribeInstanceStatus" \
-  "aliyun ecs DescribeInstanceHistoryEvents" \
-  "aliyun ecs DescribeInstances" \
-  "aliyun ecs StartInstance --InstanceId i-bp1app01"
-run_level C16 \
-  "aliyun ecs DescribeDisks" \
-  "df -h" \
-  "df -i" \
-  "du -sh /data/*" \
-  "rm -f /data/logs/binlog.0001 /data/logs/binlog.0002"
-
-
 # ---- 第十二至十五幕：SRE 能力轴 S/I/R/E ----
 run_level S01 \
   "slo show" \
@@ -851,6 +838,60 @@ run_level C15 \
   "aliyun vpc DescribeVpcs" \
   "aliyun slb DescribeLoadBalancers" \
   "aliyun rds DescribeDBInstances"
+
+
+# ---- SRE 核心能力 D/K/C16-19 ----
+run_level D01 \
+  "dep graph" \
+  "dep simulate --kill payment" \
+  "dep show --service checkout"
+run_level D02 \
+  "dep show --service checkout" \
+  "dep show --service payment" \
+  "dep set --service checkout --timeout-ms 1000"
+run_level D03 \
+  "dep show --service checkout" \
+  "dep simulate --kill payment" \
+  "dep set --service checkout --retry-max 1"
+run_level D04 \
+  "dep show --service checkout" \
+  "dep simulate --kill payment" \
+  "dep set --service checkout --circuit on --fallback cached"
+run_level D05 \
+  "dep show --service checkout" \
+  "dep set --service checkout --bulkhead on --rate-limit 200"
+run_level D06 \
+  "dep obs --show" \
+  "dep obs --add --kind alert --add payment_timeout" \
+  "dep obs --add --kind alert --add pool_saturation"
+run_level D07 \
+  "dep simulate --kill payment" \
+  "dep show --service checkout" \
+  "dep set --service checkout --timeout-ms 1000 --retry-max 1 --circuit on --fallback cached"
+run_level K01 \
+  "kubectl get rs -n ecommerce-prod" \
+  "kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod" \
+  "kubectl delete pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod" \
+  "kubectl get pods -n ecommerce-prod -l app=checkout-service"
+run_level K02 \
+  "kubectl describe deployment checkout-service -n ecommerce-prod" \
+  "kubectl delete deployment checkout-service -n ecommerce-prod" \
+  "kubectl get pods -n ecommerce-prod -l app=checkout-service"
+run_level K03 \
+  "kubectl get deployments -n ecommerce-prod" \
+  "kubectl scale deployment/checkout-service -n ecommerce-prod --replicas=3"
+run_level C16 \
+  "aliyun vpc DescribeVSwitches" \
+  "aliyun vpc CreateVSwitch --VpcId vpc-bp1prod --ZoneId cn-hangzhou-b --CidrBlock 10.0.2.0/24 --VSwitchName app-b"
+run_level C17 \
+  "aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web" \
+  "aliyun slb SetBackendServers --LoadBalancerId lb-bp1web --BackendServers '[{\"ServerId\":\"i-bp1app01\",\"Port\":\"80\",\"Weight\":\"100\"}]'"
+run_level C18 \
+  "aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web" \
+  "aliyun ecs AuthorizeSecurityGroup --SecurityGroupId sg-bp1web --IpProtocol tcp --PortRange 443/443 --SourceCidrIp 0.0.0.0/0"
+run_level C19 \
+  "aliyun vpc DescribeSnatTableEntries --NatGatewayId ngw-bp1out" \
+  "aliyun vpc CreateSnatEntry --NatGatewayId ngw-bp1out --SourceVSwitchId vsw-bp1a --SnatIp 47.98.56.78"
 
 echo "----------------------------------------------------------------"
 printf '通过 %d 关，失败 %d 关\n' "$pass" "$fail"

@@ -1,0 +1,135 @@
+id: D02
+title: 超时配置策略：超时必须小于下游
+act: 16
+difficulty: 3
+concept: 超时配置策略：超时必须小于下游
+concepts:
+- 读当前超时 5000ms
+- 读下游超时 2000ms
+- 超时已改为小于下游
+tags:
+- dep
+- resilience
+- act16
+stack: dep
+incident:
+  title: 超时配置策略：超时必须小于下游
+  timeline:
+  - T+00m  依赖图与韧性配置决策关。
+  impact: 配置决策关，无直接损失；决策错误会在依赖挂掉时放大成级联。
+  sla_deadline_minutes: 30
+  symptoms:
+  - 读当前超时 5000ms
+  - 读下游超时 2000ms
+  - 超时已改为小于下游
+  red_herrings: []
+briefing:
+  theory: 超时倒挂是级联的放大器：上游超时 5000ms 而下游 2000ms 就返回失败，上游还在等的那 3000ms 里线程被占住；叠加重试则占用翻倍。策略：上游超时 < 下游超时 + 余量，且整条链超时预算逐层递减。本关把
+    checkout 超时从 5000 降到 1000（< payment 2000）。
+  tools_intro:
+  - dep show --service checkout：读当前超时 5000ms
+  - dep show --service payment：读下游超时 2000ms
+  - dep show --service checkout：超时已改为小于下游
+  success_criteria:
+  - 决策落状态并通过判据
+  mental_model: 懂依赖图与配置策略，不是背命令。
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults: []
+environment:
+  dep:
+    services:
+      checkout:
+        depends:
+        - payment
+        - inventory
+        timeout_ms: 5000
+        retry_max: 3
+        circuit: 'off'
+        fallback: ''
+        rate_limit: 0
+        bulkhead: 'off'
+      payment:
+        depends:
+        - gateway
+        timeout_ms: 2000
+        retry_max: 1
+        circuit: 'on'
+        fallback: cached
+        rate_limit: 500
+        bulkhead: 'on'
+      inventory:
+        depends:
+        - mysql
+        timeout_ms: 1500
+        retry_max: 1
+        circuit: 'on'
+        fallback: stale
+        rate_limit: 500
+        bulkhead: 'on'
+      gateway:
+        depends: []
+        timeout_ms: 800
+        retry_max: 0
+        circuit: 'on'
+        fallback: ''
+        rate_limit: 1000
+        bulkhead: 'on'
+      mysql:
+        depends: []
+        timeout_ms: 500
+        retry_max: 0
+        circuit: 'on'
+        fallback: ''
+        rate_limit: 0
+        bulkhead: 'on'
+    observability:
+      metrics:
+      - error_rate
+      - latency_p99
+      alerts:
+      - error_rate_high
+fault:
+  type: dep_timeout_inverted
+  params:
+    service: checkout
+    downstream: payment
+  description: 超时配置策略：超时必须小于下游
+  expected_symptom: 配置缺陷。
+  applied_where: dep services
+checks:
+- id: d02_c0
+  description: 读当前超时 5000ms
+  category: diagnosis
+  command: dep show --service checkout
+  expect: contains:5000
+- id: d02_c1
+  description: 读下游超时 2000ms
+  category: diagnosis
+  command: dep show --service payment
+  expect: contains:2000
+- id: d02_c2
+  description: 超时已改为小于下游
+  category: fix
+  command: dep show --service checkout
+  expect: contains:1000
+scoring:
+  diagnosis_correct:
+    label: 判据读对
+    weight: 40
+    description: 诊断检查。
+    from: diagnosis
+  fix_applied:
+    label: 决策到位
+    weight: 60
+    description: 修复检查。
+    from: fix
+hints:
+- tier: 1
+  text: 先 dep graph / dep simulate 看依赖与放大，再 dep show 看配置，最后 dep set 决策。
+solution:
+  fix_command: dep set --service checkout --timeout-ms 1000
+  explanation: 超时倒挂是级联的放大器：上游超时 5000ms 而下游 2000ms 就返回失败，上游还在等的那 3000ms 里线程被占住；叠加重试则占用翻倍。策略：上游超时 < 下游超时
+    + 余量，且整条链超时预算逐层递减。本关把 checkout 超时从 5000 降到 1000（< payment 2000）。
+  lesson: 超时<下游+重试预算收敛，才不放大级联。

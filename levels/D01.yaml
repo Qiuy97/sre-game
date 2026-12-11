@@ -1,0 +1,130 @@
+id: D01
+title: 依赖图推理：payment 挂掉会波及谁
+act: 16
+difficulty: 2
+concept: 依赖图推理：payment 挂掉会波及谁
+concepts:
+- 读依赖图与每个节点的爆炸半径
+- 推演 payment 挂掉的上游症状
+- 读 checkout 的依赖与配置
+tags:
+- dep
+- resilience
+- act16
+stack: dep
+incident:
+  title: 依赖图推理：payment 挂掉会波及谁
+  timeline:
+  - T+00m  依赖图与韧性配置决策关。
+  impact: 配置决策关，无直接损失；决策错误会在依赖挂掉时放大成级联。
+  sla_deadline_minutes: 30
+  symptoms:
+  - 读依赖图与每个节点的爆炸半径
+  - 推演 payment 挂掉的上游症状
+  - 读 checkout 的依赖与配置
+  red_herrings: []
+briefing:
+  theory: SRE 要懂系统完整依赖图：谁依赖谁、挂掉波及谁。dep graph 给邻接表与爆炸半径；dep simulate --kill 推演某依赖挂掉的上游症状与重试放大。checkout
+    依赖 payment 与 inventory，payment 挂掉 checkout 直接受影响；若 checkout 无熔断且重试 3 次，压力放大 4 倍打向已坏的 payment，线程池被占满级联到
+    inventory。tory。
+  tools_intro:
+  - dep graph：读依赖图与每个节点的爆炸半径
+  - dep simulate --kill payment：推演 payment 挂掉的上游症状
+  - dep show --service checkout：读 checkout 的依赖与配置
+  success_criteria:
+  - 决策落状态并通过判据
+  mental_model: 懂依赖图与配置策略，不是背命令。
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults: []
+environment:
+  dep:
+    services:
+      checkout:
+        depends:
+        - payment
+        - inventory
+        timeout_ms: 5000
+        retry_max: 3
+        circuit: 'off'
+        fallback: ''
+        rate_limit: 0
+        bulkhead: 'off'
+      payment:
+        depends:
+        - gateway
+        timeout_ms: 2000
+        retry_max: 1
+        circuit: 'on'
+        fallback: cached
+        rate_limit: 500
+        bulkhead: 'on'
+      inventory:
+        depends:
+        - mysql
+        timeout_ms: 1500
+        retry_max: 1
+        circuit: 'on'
+        fallback: stale
+        rate_limit: 500
+        bulkhead: 'on'
+      gateway:
+        depends: []
+        timeout_ms: 800
+        retry_max: 0
+        circuit: 'on'
+        fallback: ''
+        rate_limit: 1000
+        bulkhead: 'on'
+      mysql:
+        depends: []
+        timeout_ms: 500
+        retry_max: 0
+        circuit: 'on'
+        fallback: ''
+        rate_limit: 0
+        bulkhead: 'on'
+    observability:
+      metrics:
+      - error_rate
+      - latency_p99
+      alerts:
+      - error_rate_high
+fault:
+  type: none
+  params: {}
+  description: 依赖图推理：payment 挂掉会波及谁
+  expected_symptom: 配置缺陷。
+  applied_where: dep services
+checks:
+- id: d01_c0
+  description: 读依赖图与每个节点的爆炸半径
+  category: diagnosis
+  command: dep graph
+  expect: contains:BlastRadius
+- id: d01_c1
+  description: 推演 payment 挂掉的上游症状
+  category: diagnosis
+  command: dep simulate --kill payment
+  expect: contains:checkout
+- id: d01_c2
+  description: 读 checkout 的依赖与配置
+  category: diagnosis
+  command: dep show --service checkout
+  expect: contains:payment
+scoring:
+  diagnosis_correct:
+    label: 判据读对
+    weight: 100
+    description: 诊断检查。
+    from: diagnosis
+hints:
+- tier: 1
+  text: 先 dep graph / dep simulate 看依赖与放大，再 dep show 看配置，最后 dep set 决策。
+solution:
+  fix_command: ''
+  explanation: SRE 要懂系统完整依赖图：谁依赖谁、挂掉波及谁。dep graph 给邻接表与爆炸半径；dep simulate --kill 推演某依赖挂掉的上游症状与重试放大。checkout
+    依赖 payment 与 inventory，payment 挂掉 checkout 直接受影响；若 checkout 无熔断且重试 3 次，压力放大 4 倍打向已坏的 payment，线程池被占满级联到
+    inventory。
+  lesson: 知道哪个依赖挂了会怎样，是止血决策的前提。

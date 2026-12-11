@@ -37,8 +37,10 @@ REQUIRED_TOP = [
 ]
 
 REQUIRED_INCIDENT = ["title", "timeline", "impact", "symptoms", "red_herrings"]
-REQUIRED_BRIEFING = ["theory", "mental_model", "tools_intro", "success_criteria"]
-REQUIRED_LAB = ["namespace", "manifests", "injected_faults", "initial_state"]
+# mental_model 与 lab.initial_state 是展示增强字段：原理/观察/决策类关卡
+# （Z/D/K 与 drills）普遍省略，缺失只警告不拦门。
+REQUIRED_BRIEFING = ["theory", "tools_intro", "success_criteria"]
+REQUIRED_LAB = ["namespace", "manifests", "injected_faults"]
 REQUIRED_SOLUTION = ["fix_command", "explanation"]
 
 # 非 k8s 技术栈的关卡（stack: linux / mysql / redis / kafka / jvm / net）。
@@ -48,10 +50,24 @@ REQUIRED_SOLUTION = ["fix_command", "explanation"]
 #   - lab.namespace 与 lab.manifests 不适用（没有命名空间、没有清单）；
 #   - 必须声明 stack 与 environment（模拟环境长什么样）；
 #   - fault.type 必须是该技术栈注册过的类型。
-REQUIRED_SIM_LAB = ["injected_faults", "initial_state"]
+REQUIRED_SIM_LAB = ["injected_faults"]
 
-# 幕的编号范围。k8s 四幕 + 新增六个技术栈幕 = 1-10。
-MAX_ACT = 10
+# 幕的编号范围从 web/acts.py 动态取（单一事实源）：
+# 写死上限的话每加一幕校验器就漂移一次，新幕关卡全被误报。
+# 第零幕（零基础观察）合法，所以下限是 0。
+def _max_act() -> int:
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "_kq_acts", ROOT / "web" / "acts.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return max(int(a["no"]) for a in mod.ACTS)
+    except Exception:
+        return 17
+
+
+MAX_ACT = _max_act()
 
 # 各技术栈允许的 fault 类型由 tools/sim/faults.py 的注册表决定，
 # 这里不写死——新增一个技术栈不必改校验器。
@@ -142,15 +158,17 @@ def validate_level(data: dict, issues: list) -> None:
             issues.append(Issue(level_id, "environment",
                                 "非 k8s 关卡必须声明 environment（模拟环境）"))
         fault_type = str((data.get("fault") or {}).get("type") or "")
-        if fault_type and not _known_sim_fault(fault_type):
+        # none 是原理/观察/决策类关卡的合法声明：没有注入故障，
+        # 判定全靠 checks 对操作前后的状态断言。
+        if fault_type and fault_type != "none" and not _known_sim_fault(fault_type):
             issues.append(Issue(level_id, "fault.type",
                                 f"故障类型 {fault_type!r} 不是 {stack} 技术栈注册过的类型"))
 
     # act / difficulty ranges
     act = data.get("act")
-    if act is not None and not (isinstance(act, int) and 1 <= act <= MAX_ACT):
+    if act is not None and not (isinstance(act, int) and 0 <= act <= MAX_ACT):
         issues.append(Issue(level_id, "act",
-                            f"act 必须是 1-{MAX_ACT} 的整数，实际是 {act!r}"))
+                            f"act 必须是 0-{MAX_ACT} 的整数，实际是 {act!r}"))
 
     difficulty = data.get("difficulty")
     if difficulty is not None and not (
@@ -190,6 +208,9 @@ def validate_level(data: dict, issues: list) -> None:
         for key in REQUIRED_BRIEFING:
             if key not in briefing:
                 issues.append(Issue(level_id, f"briefing.{key}", f"缺少必填字段 '{key}'"))
+        if "mental_model" not in briefing:
+            issues.append(Issue(level_id, "briefing.mental_model",
+                                "建议补 mental_model（一句话心智模型）", severity="warn"))
         theory = briefing.get("theory")
         if isinstance(theory, str) and len(theory.strip()) < 80:
             issues.append(
@@ -209,6 +230,9 @@ def validate_level(data: dict, issues: list) -> None:
         for key in required_lab:
             if key not in lab:
                 issues.append(Issue(level_id, f"lab.{key}", f"缺少必填字段 '{key}'"))
+        if "initial_state" not in lab:
+            issues.append(Issue(level_id, "lab.initial_state",
+                                "建议补 initial_state（初始画面描述）", severity="warn"))
         manifests = lab.get("manifests")
         if isinstance(manifests, list):
             for idx, mf in enumerate(manifests):

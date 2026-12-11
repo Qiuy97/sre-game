@@ -1,0 +1,84 @@
+id: K03
+title: 控制器原理：spec 与 status 的收敛
+act: 17
+difficulty: 3
+concept: 控制器原理：spec 与 status 的收敛
+concepts:
+- 读当前收敛 2/2
+- scale 后收敛到 3/3
+tags:
+- k8s
+- act17
+stack: k8s
+incident:
+  title: 控制器原理：spec 与 status 的收敛
+  timeline:
+  - T+00m  原理实战关。
+  impact: 原理实战，无直接损失。
+  sla_deadline_minutes: 30
+  symptoms:
+  - 读当前收敛 2/2
+  - scale 后收敛到 3/3
+  red_herrings: []
+briefing:
+  theory: spec 是期望、status 是事实；控制器的工作就是缩小两者差。scale 改 spec.replicas=3，控制器逐步建 Pod 直到 status 就绪 3。读 READY/UP-TO-DATE/AVAILABLE
+    三数是否相等判断收敛完成；不等就是还在收敛或卡住。本关 scale 到 3 观察收敛。
+  tools_intro:
+  - kubectl get deployments -n ecommerce-prod：读当前收敛 2/2
+  - kubectl get deployments -n ecommerce-prod：scale 后收敛到 3/3
+  success_criteria:
+  - 原理通过操作验证
+  mental_model: 懂工作原理，不是背命令。
+lab:
+  namespace: ecommerce-prod
+  injected_faults: []
+  manifests:
+  - path: lab/manifests/Z01/deployment.yaml
+    purpose: 健康基线版本的 checkout-service Deployment，DATABASE_URL 完整存在。
+  - path: lab/manifests/Z01/configmap.yaml
+    purpose: 配置源，含 database-url 与 payment-gateway-url 两个 key。
+  - path: lab/manifests/Z01/service.yaml
+    purpose: selector 与 Pod 标签完全一致的 Service，端点正常填充。
+  - path: lab/manifests/Z01/node-1.yaml
+    purpose: 健康基线节点一，Ready 无污点。
+  - path: lab/manifests/Z01/node-2.yaml
+    purpose: 健康基线节点二，Ready 无污点。
+  - path: lab/manifests/Z01/node-3.yaml
+    purpose: 健康基线节点三，Ready 无污点。
+environment: {}
+fault:
+  type: none
+  params: {}
+  description: 控制器原理：spec 与 status 的收敛
+  expected_symptom: 见检查。
+  applied_where: 见 lab
+checks:
+- id: k03_c0
+  description: 读当前收敛 2/2
+  category: diagnosis
+  command: kubectl get deployments -n ecommerce-prod
+  expect: contains:2/2
+- id: k03_c1
+  description: scale 后收敛到 3/3
+  category: fix
+  command: kubectl get deployments -n ecommerce-prod
+  expect: contains:3/3
+scoring:
+  diagnosis_correct:
+    label: 原理读对
+    weight: 40
+    description: 诊断。
+    from: diagnosis
+  fix_applied:
+    label: 操作验证
+    weight: 60
+    description: 修复检查。
+    from: fix
+hints:
+- tier: 1
+  text: 按候选操作一遍，观察控制器/云侧的反应。
+solution:
+  fix_command: kubectl scale deployment/checkout-service -n ecommerce-prod --replicas=3
+  explanation: spec 是期望、status 是事实；控制器的工作就是缩小两者差。scale 改 spec.replicas=3，控制器逐步建 Pod 直到 status 就绪 3。读 READY/UP-TO-DATE/AVAILABLE
+    三数是否相等判断收敛完成；不等就是还在收敛或卡住。本关 scale 到 3 观察收敛。
+  lesson: 改 spec 期望→控制器收敛 status；READY/UP-TO-DATE/AVAILABLE 三数相等=收敛完成。

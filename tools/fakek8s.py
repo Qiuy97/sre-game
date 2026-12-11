@@ -2081,6 +2081,40 @@ def _pod_name_for(workload: str, index: int, stable: bool = False) -> str:
     return "%s-7c9d4f6b8-%s" % (workload, _pod_suffix(index))
 
 
+def _fill_pods(ns_data: Dict[str, Any], ns: str, dep: Dict[str, Any],
+               cfg: Dict[str, Any], stable: Optional[bool] = None) -> None:
+    """控制器 reconcile：把 Pod 补齐到 spec.replicas。
+
+    删 Pod 之后控制器重建、scale 扩容，走的都是同一条收敛逻辑。
+    名字按序号生成但**跳过已占用的名字**——删掉中间一个 Pod 再重建时，
+    按 len(owned) 直接取名会撞上幸存 Pod 的名字，把幸存 Pod 覆盖掉。
+    """
+    name = dep["metadata"]["name"]
+    pods = ns_data.setdefault("resources", {}).setdefault("pods", {})
+    desired = int(dep["spec"].get("replicas", 1))
+    owned = [p for p in pods.values()
+             if p.get("metadata", {}).get("ownerDeployment") == name]
+    template = dep["spec"]["template"]
+    if stable is None:
+        stable = bool(cfg.get("stable_pod_names"))
+    i = 0
+    while len(owned) < desired:
+        pod_name = _pod_name_for(name, i, stable)
+        i += 1
+        if pod_name in pods:
+            continue
+        pod = _build_pod(
+            pod_name,
+            {"metadata": {"name": pod_name}, "spec": template.get("spec", {})},
+            ns, cfg,
+            dict((template.get("metadata") or {}).get("labels") or {}),
+        )
+        pod["metadata"]["ownerDeployment"] = name
+        pod["metadata"]["labels"]["pod-template-hash"] = "7c9d4f6b8"
+        pods[pod_name] = pod
+        owned.append(pod)
+
+
 def _build_pod(name: str, manifest: Dict[str, Any], namespace: str, cfg: Dict[str, Any],
                labels: Dict[str, str]) -> Dict[str, Any]:
     """构造一个 Pod 资源条目。
@@ -4000,6 +4034,7 @@ class FakeK8s:
         """scale deployment/NAME --replicas=N"""
         rkind, name = _split_target(target)
         ns = namespace or DEFAULT_NAMESPACE
+        cfg = self._cfg()
         # 只加载一次：dep 必须与后面保存的 ns_data 是同一个对象
         ns_data = load_namespace(ns)
         dep = ns_data.get("resources", {}).get("deployments", {}).get(name)
@@ -4022,21 +4057,65 @@ class FakeK8s:
             for pod in owned[replicas:]:
                 pods.pop(pod["metadata"]["name"], None)
         else:
-            template = dep["spec"]["template"]
-            for i in range(len(owned), replicas):
-                pod_name = _pod_name_for(name, i, bool(cfg.get("stable_pod_names")))
-                pod = _build_pod(
-                    pod_name,
-                    {"metadata": {"name": pod_name}, "spec": template.get("spec", {})},
-                    ns,
-                    self._cfg(),
-                    dict((template.get("metadata") or {}).get("labels") or {}),
-                )
-                pod["metadata"]["ownerDeployment"] = name
-                pod["metadata"]["labels"]["pod-template-hash"] = "7c9d4f6b8"
-                pods[pod_name] = pod
+            _fill_pods(ns_data, ns, dep, cfg)
         self._after_mutation(ns_data, ns)
         self._out('deployment.apps/%s scaled' % name)
+        return 0
+
+    # -- delete ----------------------------------------------------------
+    def cmd_delete(self, kind: str, name: Optional[str], namespace: Optional[str]) -> int:
+        """delete pod NAME / delete deployment NAME。
+
+        删 Pod 不是破坏而是触发 reconcile：父控制器还在，就会按期望副本
+        重建回来；删 Deployment 则沿所有权树级联回收 ReplicaSet 与 Pod。
+        这两个行为的差异正是控制器原理关（K01/K02）的教学点。
+        """
+        if "/" in kind and not name:
+            kind, name = kind.split("/", 1)
+        if not name:
+            return self._err("error: 用法为 delete <kind> <name>")
+        rkind = resolve_kind(kind)
+        if rkind not in ("pods", "deployments"):
+            return self._err("error: delete 暂不支持资源类型 %s" % kind)
+        ns = namespace or DEFAULT_NAMESPACE
+        ns_data = load_namespace(ns)
+        res = ns_data.get("resources", {})
+        if name not in res.get(rkind, {}):
+            for candidate_ns in list_namespaces():
+                candidate = load_namespace(candidate_ns)
+                if name in candidate.get("resources", {}).get(rkind, {}):
+                    ns_data = candidate
+                    ns = candidate_ns
+                    res = candidate.get("resources", {})
+                    break
+        bucket = res.get(rkind, {})
+        if name not in bucket:
+            return self._err('Error from server (NotFound): %s "%s" not found' % (kind, name))
+        cfg = self._cfg()
+        if rkind == "pods":
+            pod = bucket.pop(name)
+            owner = pod.get("metadata", {}).get("ownerDeployment") or ""
+            dep = res.get("deployments", {}).get(owner) if owner else None
+            stable = None
+            if dep is None and owner:
+                dep = res.get("statefulsets", {}).get(owner)
+                stable = True
+            if dep is not None:
+                _fill_pods(ns_data, ns, dep, cfg, stable)
+            self._after_mutation(ns_data, ns)
+            self._out('pod "%s" deleted' % name)
+            return 0
+        # Deployment：级联回收。ReplicaSet 没有 ownerDeployment 字段，
+        # 按命名约定（<dep>-<hash>）与名字前缀匹配。
+        bucket.pop(name)
+        for rs_name in list(res.get("replicasets", {})):
+            if rs_name.startswith(name + "-"):
+                res["replicasets"].pop(rs_name, None)
+        for pod_name, pod in list(res.get("pods", {}).items()):
+            if pod.get("metadata", {}).get("ownerDeployment") == name:
+                res["pods"].pop(pod_name, None)
+        self._after_mutation(ns_data, ns)
+        self._out('deployment.apps "%s" deleted' % name)
         return 0
 
     # -- patch -----------------------------------------------------------
@@ -4294,6 +4373,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_scale.add_argument("--replicas", type=int, required=True, help="目标副本数")
     add_common(p_scale)
 
+    p_delete = sub.add_parser("delete", help="删除资源（删 Pod 触发控制器重建，删 Deployment 级联回收）")
+    p_delete.add_argument("kind", help="资源类型，如 pod / deployment，也支持 pod/NAME 写法")
+    p_delete.add_argument("name", nargs="?", default=None, help="资源名")
+    add_common(p_delete)
+
     p_patch = sub.add_parser("patch", help="打补丁")
     p_patch.add_argument("target", help="deployment/NAME")
     p_patch.add_argument("-p", "--patch", required=True, help="补丁内容（JSON）")
@@ -4409,6 +4493,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return cli._err("error: 不支持的 rollout 子命令")
         if cmd == "scale":
             return cli.cmd_scale(args.target, args.replicas, args.namespace)
+        if cmd == "delete":
+            return cli.cmd_delete(args.kind, args.name, args.namespace)
         if cmd == "patch":
             try:
                 patch = json.loads(args.patch)

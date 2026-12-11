@@ -748,3 +748,34 @@ RES_REPAIR_ALTERNATIVES = {
 RES_FALLBACK_DISTRACTORS = ["res set --service checkout-service --retry-max 3 --timeout-ms 5000",
                             "res set --service checkout-service --circuit-breaker off",
                             "dr restore --snapshot snap-old"]
+
+
+# --------------------------------------------------------------------------
+# 依赖图与韧性配置 dep
+# --------------------------------------------------------------------------
+
+DEP_COMMANDS = ("dep",)
+DEP_DIAGNOSIS_ORDER = [("graph", 10), ("simulate", 15), ("show", 20), ("obs", 25), ("other", 90)]
+DEP_FIX_ORDER = [("set", 10), ("add", 15), ("other", 90)]
+DEP_COMMON_CHOICES = {
+    "graph": ["dep graph", "dep show --service checkout", "dep simulate --kill payment"],
+    "simulate": ["dep simulate --kill payment", "dep graph", "dep show --service checkout"],
+    "show": ["dep show --service checkout", "dep graph", "dep obs --show"],
+    "obs": ["dep obs --show", "dep graph", "dep show --service checkout"],
+}
+DEP_FOCUS = {
+    "graph": "看 Depends 与 BlastRadius：谁依赖谁、挂掉波及谁",
+    "simulate": "看 AffectedUpstream 与 RetryAmplification：挂掉的症状与放大",
+    "show": "看 TimeoutMs 与下游超时的大小关系、RetryMax、Circuit、Fallback、RateLimit、Bulkhead",
+    "obs": "看 Metrics/Alerts 覆盖：每个故障模式有没有对应告警",
+    "other": "看配置与判据的差",
+}
+DEP_TITLES = {"graph": "读依赖图与爆炸半径", "simulate": "推演依赖挂掉", "show": "读韧性配置", "obs": "读可观测覆盖"}
+DEP_MUTATING = ("dep set", "dep obs")
+DEP_REPAIR_ALTERNATIVES = {
+    "set": ["dep set --service checkout --timeout-ms 5000 --retry-max 3",
+            "dep set --service checkout --circuit off"],
+    "add": ["dep obs --add --kind metric --add cpu_usage"],
+}
+DEP_FALLBACK_DISTRACTORS = ["dep set --service checkout --timeout-ms 5000 --retry-max 3",
+                            "dep set --service checkout --circuit off"]

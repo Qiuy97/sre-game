@@ -1305,7 +1305,33 @@ def _res_classify(command: str) -> str:
     return "other"
 
 
+def _dep_classify(command: str) -> str:
+    c = command.lower()
+    if "graph" in c:
+        return "graph"
+    if "simulate" in c:
+        return "simulate"
+    if "obs" in c:
+        return "obs"
+    if "show" in c:
+        return "show"
+    return "other"
+
+
 STACK_PROFILES: Dict[str, Dict[str, Any]] = {
+    "dep": {
+        "commands": sp.DEP_COMMANDS,
+        "wellformed": _generic_is_wellformed(sp.DEP_COMMANDS),
+        "classify": _dep_classify,
+        "diagnosis_order": sp.DEP_DIAGNOSIS_ORDER,
+        "fix_order": sp.DEP_FIX_ORDER,
+        "common_choices": sp.DEP_COMMON_CHOICES,
+        "focus": sp.DEP_FOCUS,
+        "titles": sp.DEP_TITLES,
+        "mutating": _generic_is_mutating(sp.DEP_MUTATING),
+        "repair_alternatives": sp.DEP_REPAIR_ALTERNATIVES,
+        "fallback_distractors": sp.DEP_FALLBACK_DISTRACTORS,
+    },
     "obs": {
         "commands": sp.OBS_COMMANDS,
         "wellformed": _generic_is_wellformed(sp.OBS_COMMANDS),

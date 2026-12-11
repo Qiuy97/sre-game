@@ -543,6 +543,7 @@ body.blind #choices, body.blind #btnHint, body.blind #btnMech, body.blind #btnSc
 .stack-tag.st-obs { background: #2E7D5B; }
 .stack-tag.st-ic { background: #C8321E; }
 .stack-tag.st-res { background: #4E5A66; }
+.stack-tag.st-dep { background: #4A6FA5; }
 .camp-node.lock { opacity: .45; cursor: not-allowed; }
 .camp-node.now { border-color: var(--p0); box-shadow: 0 0 0 2px rgba(200,50,30,.15); }
 .camp-node.boss { border-width: 2px; }

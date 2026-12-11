@@ -1,0 +1,182 @@
+id: C18
+title: 云网络：安全组放行策略
+act: 11
+difficulty: 3
+concept: 云网络：安全组放行策略
+concepts:
+- 读 443 未放行
+- 443 已放行
+tags:
+- cloud
+- act11
+stack: cloud
+incident:
+  title: 云网络：安全组放行策略
+  timeline:
+  - T+00m  原理实战关。
+  impact: 原理实战，无直接损失。
+  sla_deadline_minutes: 30
+  symptoms:
+  - 读 443 未放行
+  - 443 已放行
+  red_herrings: []
+briefing:
+  theory: 安全组是实例级虚拟防火墙，默认拒绝入方向流量，需显式放行端口+源网段。它与 guest 内 iptables 是两层独立过滤。漏放行=平台侧丢包、guest 无痕迹。本关放行 443。
+  tools_intro:
+  - aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web：读 443 未放行
+  - aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web：443 已放行
+  success_criteria:
+  - 原理通过操作验证
+  mental_model: 懂工作原理，不是背命令。
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults:
+  - id: sg_port_80_removed
+    type: cloud_sg_missing_port
+    description: 安全整改变更重写 sg-bp1web 入方向规则时丢失了 80/80 放行规则，SLB 健康检查包被安全组丢弃，后端全部摘除。
+    applied_where: security group sg-bp1web 的入方向规则列表
+    expected_symptom: SLB 健康检查全失败、对外 502，而 ECS Running、应用本机 curl 200，DescribeSecurityGroupAttribute 无
+      80/80 规则。
+  initial_state: 地域 cn-hangzhou，vpc-bp1prod 下两个可用区 vSwitch，两台应用实例 i-bp1app01 与 i-bp1app02 均 Running，应用监听
+    80。安全组 sg-bp1web 原有 80、443、22 三条入方向规则，变更后 80 丢失。SLB lb-bp1web 状态 active，监听 80 后端端口 80，两台后端权重 100。RDS
+    rm-bp1order 高可用跨区，白名单含应用网段。
+environment:
+  cloud:
+    region: cn-hangzhou
+    vpcs:
+    - id: vpc-bp1prod
+      name: prod-vpc
+      cidr: 10.0.0.0/16
+    vswitches:
+    - id: vsw-bp1a
+      name: app-a
+      vpc: vpc-bp1prod
+      zone: cn-hangzhou-a
+      cidr: 10.0.1.0/24
+    - id: vsw-bp1b
+      name: app-b
+      vpc: vpc-bp1prod
+      zone: cn-hangzhou-b
+      cidr: 10.0.2.0/24
+    sgs:
+    - id: sg-bp1web
+      name: web-sg
+      rules:
+      - direction: ingress
+        protocol: tcp
+        port: 80
+        source: 0.0.0.0/0
+        policy: Accept
+      - direction: ingress
+        protocol: tcp
+        port: 443
+        source: 0.0.0.0/0
+        policy: Accept
+      - direction: ingress
+        protocol: tcp
+        port: 22
+        source: 10.0.0.0/16
+        policy: Accept
+    instances:
+    - id: i-bp1app01
+      name: web-app-01
+      zone: cn-hangzhou-a
+      vswitch: vsw-bp1a
+      sg:
+      - sg-bp1web
+      family: ecs.c7.xlarge
+      vcpu: 4
+      mem_gb: 8
+      billing: PostPaid
+      disk:
+        category: cloud_essd
+        pl: PL1
+        size_gb: 100
+      status: Running
+    - id: i-bp1app02
+      name: web-app-02
+      zone: cn-hangzhou-b
+      vswitch: vsw-bp1b
+      sg:
+      - sg-bp1web
+      family: ecs.c7.xlarge
+      vcpu: 4
+      mem_gb: 8
+      billing: PostPaid
+      disk:
+        category: cloud_essd
+        pl: PL1
+        size_gb: 100
+      status: Running
+    slbs:
+    - id: lb-bp1web
+      name: web-slb
+      address: 47.98.12.34
+      address_type: internet
+      internet_charge_type: paybytraffic
+      bandwidth_mbps: 200
+      listeners:
+      - port: 80
+        protocol: tcp
+        backend_port: 80
+        status: running
+      backends:
+      - instance: i-bp1app01
+        port: 80
+        weight: 100
+      - instance: i-bp1app02
+        port: 80
+        weight: 100
+    rds:
+    - id: rm-bp1order
+      engine: MySQL
+      version: '8.0'
+      spec: mysql.x4.large.2c
+      category: HighAvailability
+      zone: cn-hangzhou-a
+      zone_slave: cn-hangzhou-b
+      whitelist:
+      - 10.0.1.0/24
+      - 10.0.2.0/24
+      connection: rm-bp1order.mysql.rds.aliyuncs.com
+      status: Running
+fault:
+  type: cloud_sg_missing_port
+  params:
+    sg: sg-bp1web
+    port: '443'
+  description: 云网络：安全组放行策略
+  expected_symptom: 见检查。
+  applied_where: 见 lab
+checks:
+- id: c18_c0
+  description: 读 443 未放行
+  category: diagnosis
+  command: aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web
+  expect: not_contains:443/443
+- id: c18_c1
+  description: 443 已放行
+  category: fix
+  command: aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web
+  expect: contains:443/443
+scoring:
+  diagnosis_correct:
+    label: 原理读对
+    weight: 40
+    description: 诊断。
+    from: diagnosis
+  fix_applied:
+    label: 操作验证
+    weight: 60
+    description: 修复检查。
+    from: fix
+hints:
+- tier: 1
+  text: 按候选操作一遍，观察控制器/云侧的反应。
+solution:
+  fix_command: aliyun ecs AuthorizeSecurityGroup --SecurityGroupId sg-bp1web --IpProtocol tcp --PortRange
+    443/443 --SourceCidrIp 0.0.0.0/0
+  explanation: 安全组是实例级虚拟防火墙，默认拒绝入方向流量，需显式放行端口+源网段。它与 guest 内 iptables 是两层独立过滤。漏放行=平台侧丢包、guest 无痕迹。本关放行
+    443。
+  lesson: 安全组是实例级状态ful防火墙；默认拒绝入方向，需显式放行。

@@ -96,7 +96,7 @@ def build_world(level: Any) -> Dict[str, Any]:
             world["links"].append([str(link[0]), str(link[1])])
 
     # 云栈与 SRE 能力轴栈：整段决策世界原样带入，命令在其上 CRUD。
-    for _k in ("cloud", "obs", "ic", "res", "release"):
+    for _k in ("cloud", "obs", "ic", "res", "release", "dep"):
         world[_k] = copy.deepcopy(env.get(_k) or {})
 
     world["fault"] = _make_fault(fault, world)

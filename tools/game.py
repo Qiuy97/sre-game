@@ -637,6 +637,11 @@ def _dispatch_fake(cli: fakek8s.FakeK8s, argv: List[str]) -> int:
             return cli._err("error: scale 需要指定 deployment/NAME")
         return cli.cmd_scale("%s/%s" % (kind, target_name), flags["replicas"],
                              flags["namespace"])
+    if cmd == "delete":
+        if not positional:
+            return cli._err("error: delete 需要指定 <kind> <name>")
+        name = positional[1] if len(positional) > 1 else None
+        return cli.cmd_delete(positional[0], name, flags["namespace"])
     if cmd == "patch":
         if not positional:
             return cli._err("error: patch 需要指定 deployment/NAME")
@@ -1045,7 +1050,7 @@ def _print_briefing(level: engine.Level, runner: ClusterRunner) -> None:
         out(level.theory)
     out()
     out(SUB_BANNER)
-    out("可用命令：kubectl get/describe/logs/exec/apply/set image/rollout undo/scale/patch/top")
+    out("可用命令：kubectl get/describe/logs/exec/apply/set image/rollout undo/scale/delete/patch/top")
     out("交互命令：hint（要提示）、solve（评分）、status（看进度）、reset（重置本关）、exit（退出）")
     out(SUB_BANNER)
 

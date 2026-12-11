@@ -1,0 +1,142 @@
+id: D04
+title: 熔断能力：有没有熔断+降级路径
+act: 16
+difficulty: 3
+concept: 熔断能力：有没有熔断+降级路径
+concepts:
+- 读当前熔断 off
+- 推演无熔断的级联后果
+- 熔断已开启
+- 降级路径已配置
+tags:
+- dep
+- resilience
+- act16
+stack: dep
+incident:
+  title: 熔断能力：有没有熔断+降级路径
+  timeline:
+  - T+00m  依赖图与韧性配置决策关。
+  impact: 配置决策关，无直接损失；决策错误会在依赖挂掉时放大成级联。
+  sla_deadline_minutes: 30
+  symptoms:
+  - 读当前熔断 off
+  - 推演无熔断的级联后果
+  - 熔断已开启
+  - 降级路径已配置
+  red_herrings: []
+briefing:
+  theory: 熔断是「知道依赖坏了就快速失败」的能力：错误率/慢调用超阈值则打开熔断，直接走降级路径（缓存/默认值/排队），不再把线程耗在坏依赖上。没有熔断=依赖坏时线程池被占满级联。本关给 checkout
+    开熔断并配 cached 降级。
+  tools_intro:
+  - dep show --service checkout：读当前熔断 off
+  - dep simulate --kill payment：推演无熔断的级联后果
+  - dep show --service checkout：熔断已开启
+  - dep show --service checkout：降级路径已配置
+  success_criteria:
+  - 决策落状态并通过判据
+  mental_model: 懂依赖图与配置策略，不是背命令。
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults: []
+environment:
+  dep:
+    services:
+      checkout:
+        depends:
+        - payment
+        - inventory
+        timeout_ms: 5000
+        retry_max: 3
+        circuit: 'off'
+        fallback: ''
+        rate_limit: 0
+        bulkhead: 'off'
+      payment:
+        depends:
+        - gateway
+        timeout_ms: 2000
+        retry_max: 1
+        circuit: 'on'
+        fallback: cached
+        rate_limit: 500
+        bulkhead: 'on'
+      inventory:
+        depends:
+        - mysql
+        timeout_ms: 1500
+        retry_max: 1
+        circuit: 'on'
+        fallback: stale
+        rate_limit: 500
+        bulkhead: 'on'
+      gateway:
+        depends: []
+        timeout_ms: 800
+        retry_max: 0
+        circuit: 'on'
+        fallback: ''
+        rate_limit: 1000
+        bulkhead: 'on'
+      mysql:
+        depends: []
+        timeout_ms: 500
+        retry_max: 0
+        circuit: 'on'
+        fallback: ''
+        rate_limit: 0
+        bulkhead: 'on'
+    observability:
+      metrics:
+      - error_rate
+      - latency_p99
+      alerts:
+      - error_rate_high
+fault:
+  type: dep_no_circuit
+  params:
+    service: checkout
+  description: 熔断能力：有没有熔断+降级路径
+  expected_symptom: 配置缺陷。
+  applied_where: dep services
+checks:
+- id: d04_c0
+  description: 读当前熔断 off
+  category: diagnosis
+  command: dep show --service checkout
+  expect: contains:off
+- id: d04_c1
+  description: 推演无熔断的级联后果
+  category: diagnosis
+  command: dep simulate --kill payment
+  expect: contains:级联
+- id: d04_c2
+  description: 熔断已开启
+  category: fix
+  command: dep show --service checkout
+  expect: contains:on
+- id: d04_c3
+  description: 降级路径已配置
+  category: fix
+  command: dep show --service checkout
+  expect: contains:cached
+scoring:
+  diagnosis_correct:
+    label: 判据读对
+    weight: 40
+    description: 诊断检查。
+    from: diagnosis
+  fix_applied:
+    label: 决策到位
+    weight: 60
+    description: 修复检查。
+    from: fix
+hints:
+- tier: 1
+  text: 先 dep graph / dep simulate 看依赖与放大，再 dep show 看配置，最后 dep set 决策。
+solution:
+  fix_command: dep set --service checkout --circuit on --fallback cached
+  explanation: 熔断是「知道依赖坏了就快速失败」的能力：错误率/慢调用超阈值则打开熔断，直接走降级路径（缓存/默认值/排队），不再把线程耗在坏依赖上。没有熔断=依赖坏时线程池被占满级联。本关给
+    checkout 开熔断并配 cached 降级。
+  lesson: 熔断+降级=依赖坏时保核心链路。

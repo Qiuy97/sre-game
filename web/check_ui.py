@@ -244,6 +244,39 @@ def main() -> int:
     for g in ("可靠性预防", "故障指挥", "架构韧性", "变更工程与自动化"):
         check(g in html, "知识库含「" + g + "」分类")
 
+    # ---- 依赖图与韧性配置 dep ----
+    print("\n[依赖图与韧性配置 D01/D02/D06]")
+    html = dump(BASE + "?probe=play&level=D01")
+    check(len(re.findall(r'class="choice"', html)) >= 3, "D01 候选动作已渲染")
+    check("dep graph" in html, "D01 dep 命令进入候选")
+    html = dump(BASE + "?probe=review&level=D01")
+    check("100/100" in text_of(html, "reviewFields"), "D01 观察关满分结算")
+    m = re.search(r'id="fixHead"([^>]*)>', html)
+    check(bool(m) and "hidden" in m.group(1), "D01 观察关公文隐藏处置动作节")
+    for lid in ("D02", "D06"):
+        html = dump(BASE + "?probe=play&level=" + lid)
+        check(len(re.findall(r'class="choice"', html)) >= 3, lid + " 候选动作已渲染")
+        html = dump(BASE + "?probe=review&level=" + lid)
+        check("100/100" in text_of(html, "reviewFields"), lid + " 满分结算")
+
+    # ---- 控制器原理幕 K01-K03 ----
+    print("\n[控制器原理 K01/K02/K03]")
+    html = dump(BASE + "?probe=play&level=K02")
+    check("kubectl delete" in html, "K02 delete 命令进入候选")
+    for lid in ("K01", "K02", "K03"):
+        html = dump(BASE + "?probe=play&level=" + lid)
+        check(len(re.findall(r'class="choice"', html)) >= 3, lid + " 候选动作已渲染")
+        html = dump(BASE + "?probe=review&level=" + lid)
+        check("100/100" in text_of(html, "reviewFields"), lid + " 满分结算")
+
+    # ---- 云网络新关 C16-C19 ----
+    print("\n[云网络 C16/C17/C18/C19]")
+    for lid in ("C16", "C17", "C18", "C19"):
+        html = dump(BASE + "?probe=play&level=" + lid)
+        check(len(re.findall(r'class="choice"', html)) >= 3, lid + " 候选动作已渲染")
+        html = dump(BASE + "?probe=review&level=" + lid)
+        check("100/100" in text_of(html, "reviewFields"), lid + " 满分结算")
+
     print("\n" + "=" * 62)
     if FAILED:
         print("  失败 %d 项" % FAILED)

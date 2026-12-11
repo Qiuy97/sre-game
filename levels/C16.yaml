@@ -1,190 +1,170 @@
 id: C16
-title: "guest 磁盘满而平台磁盘指标正常：两层存储的边界"
+title: 云网络：VPC/vSwitch 多可用区规划
 act: 11
 difficulty: 3
-concept: "平台块存储与 guest 文件系统是两层：云盘指标正常不代表 guest 内不满"
+concept: 云网络：VPC/vSwitch 多可用区规划
 concepts:
-  - "云盘是块设备：平台侧看容量/IOPS/吞吐，guest 内看文件系统 Use% 与 inode"
-  - "guest 内 df -h 满而 DescribeDisks 正常，说明满在文件系统层而非块设备层"
-  - "块满与 inode 满是两回事：df -h 与 df -i 分开判"
-  - "扩容云盘只扩块设备，guest 内还要扩分区与文件系统（growpart/resize2fs）"
+- 读当前单可用区
+- b 区 vSwitch 已建
 tags:
-  - "ecs"
-  - "disk"
-  - "guest-vs-platform"
-  - "act11"
+- cloud
+- act11
 stack: cloud
 incident:
-  title: "数据库写入报 No space left on device：云盘指标却一切正常"
+  title: 云网络：VPC/vSwitch 多可用区规划
   timeline:
-    - "T+00m  订单库写入失败，应用日志报 No space left on device。"
-    - "T+02m  值班看云监控磁盘指标正常，一度怀疑应用误报。"
-    - "T+05m  交接给本关玩家：分清平台块设备与 guest 文件系统两层。"
-  impact: "写入失败期间新订单无法落库（模拟口径按分钟累计）；读路径仍可用，故障表现为写失败而非全停。"
+  - T+00m  原理实战关。
+  impact: 原理实战，无直接损失。
   sla_deadline_minutes: 30
   symptoms:
-    - "guest 内 df -h 显示 /data 挂载点 Use% 98%。"
-    - "guest 内 df -i 显示 IUse% 3%：inode 充足，是块满不是 inode 满。"
-    - "aliyun ecs DescribeDisks 显示该盘 Category cloud_essd、PerformanceLevel PL1、IOPS 上限正常，平台侧无异常事件。"
-    - "du -sh /data/* 显示 /data/logs 占 86G，是增长主体。"
-  red_herrings:
-    - what: "看云监控磁盘指标正常就认为磁盘没问题，转去查应用代码。"
-      why_wrong: "云监控的磁盘指标是块设备层（容量配额/IOPS/吞吐），guest 文件系统使用率不在其中；两层各自独立，块层正常不代表文件系统不满。"
-    - what: "直接扩容云盘规格，认为扩了就不满。"
-      why_wrong: "扩容只扩块设备；guest 内分区与文件系统不会自动跟着扩（需 growpart 与 resize2fs/xfs_growfs），不扩文件系统 Use% 不变；且本例主因是日志堆积，先清理比扩容更直接。"
-    - what: "按 inode 满处理，找小文件海删除。"
-      why_wrong: "df -i 的 IUse% 只有 3%，inode 充足；块满与 inode 满的判据不同，删小文件海对本例无效。"
+  - 读当前单可用区
+  - b 区 vSwitch 已建
+  red_herrings: []
 briefing:
-  theory: |
-    云上存储是两层：平台提供块设备（云盘），guest 在其上建分区与文件系统。
-    平台侧能看到的只有块设备层：容量配额、IOPS、吞吐、挂载状态；
-    guest 文件系统里写了多少文件、占了多少块，平台看不到——那是 guest 内 df 的领域。
-    所以"云监控磁盘正常"与"guest 报 No space left"可以同时成立，且不矛盾。
-
-    guest 内满又分两种：块满（df -h 的 Use% 高）与 inode 满（df -i 的 IUse% 高）。
-    前者是大文件占空间，后者是小文件海占 inode；清理策略完全不同。
-    本例 df -h 98% 而 df -i 3%，是块满；du 定位到 /data/logs 86G 是增长主体。
-
-    处置顺序：先清理可再生的增长主体（旧日志/binlog 归档），验证 Use% 回落；
-    清理不够或增长是业务必需时才扩容，且扩容后必须在 guest 内扩分区与文件系统，
-    否则块设备大了文件系统还是原来大小。快照是清理前的保险：误删可回滚。
-
-    这一关的判据链因此是跨层的：平台 DescribeDisks 排除块层故障 →
-    guest df -h/df -i 定满的类型 → du 定增长主体 → 清理 → df 验证回落。
-    任何一层跳过都会修错对象。
+  theory: VPC 是地域级隔离私有网络（网段自定）；vSwitch 是可用区级子网，一个 vSwitch 只属一个可用区。多可用区高可用=在多个可用区各建 vSwitch 并把实例分布进去。单
+    vSwitch=单可用区=可用区故障全灭。本关建 b 区 vSwitch 完成多可用区规划。
   tools_intro:
-    - "aliyun ecs DescribeDisks：平台块设备层指标（Category/PerformanceLevel/IOPS）"
-    - "df -h：guest 文件系统块使用率"
-    - "df -i：guest inode 使用率，区分块满与 inode 满"
-    - "du -sh /data/*：guest 内定位增长主体"
+  - aliyun vpc DescribeVSwitches：读当前单可用区
+  - aliyun vpc DescribeVSwitches：b 区 vSwitch 已建
   success_criteria:
-    - "跨层判据齐全：平台块层正常、guest 块满、inode 充足、增长主体定位"
-    - "清理后 guest Use% 回落安全水位"
+  - 原理通过操作验证
+  mental_model: 懂工作原理，不是背命令。
 lab:
-  namespace: "ecommerce-prod"
+  namespace: ecommerce-prod
   manifests: []
-  injected_faults:
-    - id: "guest_fs_block_full"
-      type: "linux_disk_block_full"
-      description: "guest 内 /data 文件系统被日志堆到 98%，平台块设备层指标正常。"
-      applied_where: "host db-node-guest filesystem /data"
-      expected_symptom: "df -h Use% 98%；df -i IUse% 3%；DescribeDisks 正常；du 显示 /data/logs 86G。"
-  initial_state: "云盘 essd PL1 100G 平台指标正常；guest /data 使用 98G，其中 /data/logs 86G。"
+  injected_faults: []
+  initial_state: 地域 cn-hangzhou，vpc-bp1prod 下只有一个可用区 a 的 vSwitch vsw-bp1a，两台应用实例 i-bp1app01 与
+    i-bp1app02 均 Running 但都落在 a 区，应用监听 80。安全组 sg-bp1web 有 80、443、22 三条入方向规则。SLB lb-bp1web
+    状态 active，监听 80 后端端口 80，两台后端权重 100。RDS rm-bp1order 高可用跨区，白名单含应用网段。可用区 a
+    故障时全部实例与子网一起失联，需要建 b 区 vSwitch 完成多可用区规划。
 environment:
   cloud:
     region: cn-hangzhou
     vpcs:
-      - {id: vpc-bp1prod, name: prod-vpc, cidr: 10.0.0.0/16}
+    - id: vpc-bp1prod
+      name: prod-vpc
+      cidr: 10.0.0.0/16
     vswitches:
-      - {id: vsw-bp1a, name: app-a, vpc: vpc-bp1prod, zone: cn-hangzhou-a, cidr: 10.0.1.0/24}
+    - id: vsw-bp1a
+      name: app-a
+      vpc: vpc-bp1prod
+      zone: cn-hangzhou-a
+      cidr: 10.0.1.0/24
     sgs:
-      - id: sg-bp1db
-        name: db-sg
-        rules:
-          - {direction: ingress, protocol: tcp, port: "3306", source: 10.0.1.0/24, policy: accept}
+    - id: sg-bp1web
+      name: web-sg
+      rules:
+      - direction: ingress
+        protocol: tcp
+        port: 80
+        source: 0.0.0.0/0
+        policy: Accept
+      - direction: ingress
+        protocol: tcp
+        port: 443
+        source: 0.0.0.0/0
+        policy: Accept
+      - direction: ingress
+        protocol: tcp
+        port: 22
+        source: 10.0.0.0/16
+        policy: Accept
     instances:
-      - id: i-bp1db01
-        name: db-guest-host
-        zone: cn-hangzhou-a
-        vswitch: vsw-bp1a
-        sg: [sg-bp1db]
-        family: ecs.r7.xlarge
-        billing: PrePaid
-        disk: {category: cloud_essd, pl: PL1, size_gb: 100}
-        status: Running
-    eips: []
-    slbs: []
-    rds: []
-    ess: []
-    oss: []
-    nats: []
-    snats: []
-    acks: []
-    cdns: []
-  hosts:
-    - name: db-node-guest
-      role: database
-      cpu_cores: 8
-      baseline: {cpu_used_pct: 12, mem_used_pct: 55, disk_total_gb: 100, disk_used_gb: 40, load: [1.1, 1.2, 1.0]}
-      mounts:
-        - device: /dev/vdb1
-          mount: /data
-          total_gb: 100
-          used_gb: 40
-          inode_total: 6553600
-          inode_used: 196608
-          files:
-            /data/logs/binlog.0001: 43
-            /data/logs/binlog.0002: 43
-            /data/mysql/ibdata1: 12
-      processes:
-        - {pid: 2101, user: mysql, cmd: mysqld --datadir=/data/mysql, cpu_pct: 12.0, mem_pct: 55.0, rss_mb: 18000, fds: 640, virt_mb: 24000, shr_mb: 4096, time: "38:12:04"}
-      services: [mysql-guest]
-  services:
-    - {name: mysql-guest, kind: database, host: db-node-guest, port: 3306, role: mysql, healthy: true, state: running}
-  links: []
+    - id: i-bp1app01
+      name: web-app-01
+      zone: cn-hangzhou-a
+      vswitch: vsw-bp1a
+      sg:
+      - sg-bp1web
+      family: ecs.c7.xlarge
+      vcpu: 4
+      mem_gb: 8
+      billing: PostPaid
+      disk:
+        category: cloud_essd
+        pl: PL1
+        size_gb: 100
+      status: Running
+    - id: i-bp1app02
+      name: web-app-02
+      zone: cn-hangzhou-a
+      vswitch: vsw-bp1a
+      sg:
+      - sg-bp1web
+      family: ecs.c7.xlarge
+      vcpu: 4
+      mem_gb: 8
+      billing: PostPaid
+      disk:
+        category: cloud_essd
+        pl: PL1
+        size_gb: 100
+      status: Running
+    slbs:
+    - id: lb-bp1web
+      name: web-slb
+      address: 47.98.12.34
+      address_type: internet
+      internet_charge_type: paybytraffic
+      bandwidth_mbps: 200
+      listeners:
+      - port: 80
+        protocol: tcp
+        backend_port: 80
+        status: running
+      backends:
+      - instance: i-bp1app01
+        port: 80
+        weight: 100
+      - instance: i-bp1app02
+        port: 80
+        weight: 100
+    rds:
+    - id: rm-bp1order
+      engine: MySQL
+      version: '8.0'
+      spec: mysql.x4.large.2c
+      category: HighAvailability
+      zone: cn-hangzhou-a
+      zone_slave: cn-hangzhou-b
+      whitelist:
+      - 10.0.1.0/24
+      connection: rm-bp1order.mysql.rds.aliyuncs.com
+      status: Running
 fault:
-  type: "linux_disk_block_full"
-  target: db-node-guest
-  params: {host: db-node-guest}
-  description: "guest 文件系统块满（日志堆积），平台块设备层正常。"
-  expected_symptom: "df -h 98%；df -i 3%；DescribeDisks 正常。"
-  applied_where: "host db-node-guest /data"
+  type: none
+  params: {}
+  description: 云网络：VPC/vSwitch 多可用区规划
+  expected_symptom: 见检查。
+  applied_where: 见 lab
 checks:
-  - id: "c16_platform_disk_ok"
-    description: "平台块设备层正常：essd PL1、IOPS 上限正常，排除块层故障"
-    category: "diagnosis"
-    command: "aliyun ecs DescribeDisks"
-    expect: "contains:PL1"
-  - id: "c16_guest_block_full"
-    description: "guest df -h Use% 98%：满在文件系统块层"
-    category: "diagnosis"
-    command: "df -h"
-    expect: "contains:98%"
-  - id: "c16_inode_ok"
-    description: "df -i IUse% 3%：inode 充足，不是 inode 满"
-    category: "diagnosis"
-    command: "df -i"
-    expect: "contains:3%"
-  - id: "c16_growth_source"
-    description: "du 定位 /data/logs 为增长主体"
-    category: "diagnosis"
-    command: "du -sh /data/*"
-    expect: "contains:/data/logs"
-  - id: "c16_guest_recovered"
-    description: "清理后 guest Use% 回落安全水位"
-    category: "fix"
-    command: "df -h"
-    expect: "not_contains:98%"
+- id: c16_c0
+  description: 读当前单可用区
+  category: diagnosis
+  command: aliyun vpc DescribeVSwitches
+  expect: not_contains:cn-hangzhou-b
+- id: c16_c1
+  description: b 区 vSwitch 已建
+  category: fix
+  command: aliyun vpc DescribeVSwitches
+  expect: contains:cn-hangzhou-b
 scoring:
   diagnosis_correct:
-    label: "跨层判据齐全"
+    label: 原理读对
     weight: 40
-    description: "平台块层正常、guest 块满、inode 充足、增长主体四项。"
+    description: 诊断。
     from: diagnosis
   fix_applied:
-    label: "guest 水位回落"
-    weight: 30
-    description: "清理后 df -h 不再 98%。"
+    label: 操作验证
+    weight: 60
+    description: 修复检查。
     from: fix
-  no_red_herring:
-    label: "未被错误线索误导"
-    weight: 15
-    description: "没有盲目扩云盘、没有按 inode 满处理。"
-    from: builtin:red_herring
-  time_bonus:
-    label: "SLA 内完成"
-    weight: 15
-    description: "按 SLA 剩余比例"
-    from: builtin:time_bonus
 hints:
-  - tier: 1
-    text: "云监控磁盘指标是块设备层，guest 文件系统使用率需要 guest 内 df 看。两层分开判。"
-  - tier: 2
-    text: "df -h 定块满、df -i 定 inode 满；du -sh /data/* 找增长主体。"
-  - tier: 3
-    text: "清理 /data/logs 下可再生旧日志（rm），再 df -h 验证回落；扩容是清理不够时的后手且需 guest 内扩文件系统。"
+- tier: 1
+  text: 按候选操作一遍，观察控制器/云侧的反应。
 solution:
-  fix_command: "rm -f /data/logs/binlog.0001 /data/logs/binlog.0002"
-  explanation: "增长主体是可再生旧日志，清理后文件系统水位回落；平台块层自始至终正常，无需扩容。"
-  lesson: "平台块设备与 guest 文件系统是两层存储：云监控正常不等于 guest 不满。块满与 inode 满判据不同，扩容后还需 guest 内扩文件系统。"
+  fix_command: aliyun vpc CreateVSwitch --VpcId vpc-bp1prod --ZoneId cn-hangzhou-b --CidrBlock 10.0.2.0/24
+    --VSwitchName app-b
+  explanation: VPC 是地域级隔离私有网络（网段自定）；vSwitch 是可用区级子网，一个 vSwitch 只属一个可用区。多可用区高可用=在多个可用区各建 vSwitch 并把实例分布进去。单
+    vSwitch=单可用区=可用区故障全灭。本关建 b 区 vSwitch 完成多可用区规划。
+  lesson: VPC 是地域级私有网络；vSwitch 是可用区级子网；多可用区靠多 vSwitch。

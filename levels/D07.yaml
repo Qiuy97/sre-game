@@ -1,0 +1,148 @@
+id: D07
+title: 综合止血：依赖挂掉时的配置组合决策
+act: 16
+difficulty: 4
+concept: 综合止血：依赖挂掉时的配置组合决策
+concepts:
+- 推演波及面
+- 读超时倒挂
+- 超时已收敛
+- 熔断已开
+- 降级已配
+tags:
+- dep
+- resilience
+- act16
+stack: dep
+incident:
+  title: 综合止血：依赖挂掉时的配置组合决策
+  timeline:
+  - T+00m  依赖图与韧性配置决策关。
+  impact: 配置决策关，无直接损失；决策错误会在依赖挂掉时放大成级联。
+  sla_deadline_minutes: 30
+  symptoms:
+  - 推演波及面
+  - 读超时倒挂
+  - 超时已收敛
+  - 熔断已开
+  - 降级已配
+  red_herrings: []
+briefing:
+  theory: 真实止血是组合决策：超时收敛（不放大）+重试预算（不压垮）+熔断（快速失败）+降级（保核心）。单改一个数不够。本关一次性把 checkout 的四项配置决策到位。
+  tools_intro:
+  - dep simulate --kill payment：推演波及面
+  - dep show --service checkout：读超时倒挂
+  - dep show --service checkout：超时已收敛
+  - dep show --service checkout：熔断已开
+  - dep show --service checkout：降级已配
+  success_criteria:
+  - 决策落状态并通过判据
+  mental_model: 懂依赖图与配置策略，不是背命令。
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults: []
+environment:
+  dep:
+    services:
+      checkout:
+        depends:
+        - payment
+        - inventory
+        timeout_ms: 5000
+        retry_max: 3
+        circuit: 'off'
+        fallback: ''
+        rate_limit: 0
+        bulkhead: 'off'
+      payment:
+        depends:
+        - gateway
+        timeout_ms: 2000
+        retry_max: 1
+        circuit: 'on'
+        fallback: cached
+        rate_limit: 500
+        bulkhead: 'on'
+      inventory:
+        depends:
+        - mysql
+        timeout_ms: 1500
+        retry_max: 1
+        circuit: 'on'
+        fallback: stale
+        rate_limit: 500
+        bulkhead: 'on'
+      gateway:
+        depends: []
+        timeout_ms: 800
+        retry_max: 0
+        circuit: 'on'
+        fallback: ''
+        rate_limit: 1000
+        bulkhead: 'on'
+      mysql:
+        depends: []
+        timeout_ms: 500
+        retry_max: 0
+        circuit: 'on'
+        fallback: ''
+        rate_limit: 0
+        bulkhead: 'on'
+    observability:
+      metrics:
+      - error_rate
+      - latency_p99
+      alerts:
+      - error_rate_high
+fault:
+  type: dep_no_circuit
+  params:
+    service: checkout
+  description: 综合止血：依赖挂掉时的配置组合决策
+  expected_symptom: 配置缺陷。
+  applied_where: dep services
+checks:
+- id: d07_c0
+  description: 推演波及面
+  category: diagnosis
+  command: dep simulate --kill payment
+  expect: contains:checkout
+- id: d07_c1
+  description: 读超时倒挂
+  category: diagnosis
+  command: dep show --service checkout
+  expect: contains:5000
+- id: d07_c2
+  description: 超时已收敛
+  category: fix
+  command: dep show --service checkout
+  expect: contains:1000
+- id: d07_c3
+  description: 熔断已开
+  category: fix
+  command: dep show --service checkout
+  expect: contains:on
+- id: d07_c4
+  description: 降级已配
+  category: fix
+  command: dep show --service checkout
+  expect: contains:cached
+scoring:
+  diagnosis_correct:
+    label: 判据读对
+    weight: 40
+    description: 诊断检查。
+    from: diagnosis
+  fix_applied:
+    label: 决策到位
+    weight: 60
+    description: 修复检查。
+    from: fix
+hints:
+- tier: 1
+  text: 先 dep graph / dep simulate 看依赖与放大，再 dep show 看配置，最后 dep set 决策。
+solution:
+  fix_command: dep set --service checkout --timeout-ms 1000 --retry-max 1 --circuit on --fallback cached
+  explanation: 真实止血是组合决策：超时收敛（不放大）+重试预算（不压垮）+熔断（快速失败）+降级（保核心）。单改一个数不够。本关一次性把 checkout 的四项配置决策到位。
+  lesson: 止血=超时收敛+重试预算+熔断+降级组合，不是单点改一个数。

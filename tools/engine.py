@@ -1531,6 +1531,11 @@ def execute_checks(level: Level, timeout: float = 30.0,
                 past_matches = [match_expectation(exp, past) for exp in check.expect]
                 if all(m.passed for m in past_matches):
                     matches = past_matches
+                    # 回看命中时，判定依据是那次历史观察而不是当前这次执行。
+                    # 当前执行可能 NotFound（对象已被玩家删除，如 K02 删
+                    # Deployment），不能拿它的返回码否定玩家曾经做对的观察。
+                    result = CommandResult(command=check.command, stdout=past,
+                                           stderr="", returncode=0, duration=0.0)
                     break
 
         outcomes.append(CheckOutcome(check=check, result=result, matches=matches))

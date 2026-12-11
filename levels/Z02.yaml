@@ -55,6 +55,7 @@ briefing:
     - "本关不要求任何修复动作"
 lab:
   namespace: "ecommerce-prod"
+  injected_faults: []
   manifests:
     - path: "lab/manifests/L01/deployment.yaml"
       purpose: "带故障点的 Deployment：env 段缺 DATABASE_URL，与 L01 同一现场。"

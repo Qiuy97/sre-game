@@ -50,6 +50,7 @@ briefing:
   - 本关不要求任何修复动作
 lab:
   namespace: ecommerce-prod
+  injected_faults: []
   manifests:
   - path: lab/manifests/Z01/deployment.yaml
     purpose: 健康基线版本的 checkout-service Deployment，DATABASE_URL 完整存在。

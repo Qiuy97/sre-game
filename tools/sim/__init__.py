@@ -105,7 +105,8 @@ def _load_systems() -> None:
                               ("cloud", "CloudSystem"),
                               ("obs", "ObsSystem"),
                               ("ic", "IcSystem"),
-                              ("res", "ResSystem")):
+                              ("res", "ResSystem"),
+                              ("dep", "DepSystem")):
         try:
             mod = importlib.import_module("." + modname, __package__)
         except Exception as exc:  # pragma: no cover - 单个技术栈坏了不该拖垮全局
@@ -163,7 +164,7 @@ def known_fault_types() -> set:
 
 # 全部技术栈都应当注册成功。
 # selftest 用它来守住"某个栈悄悄消失"这种问题。
-EXPECTED_SYSTEMS = ("linux", "net", "mysql", "redis", "kafka", "jvm", "release", "cloud", "obs", "ic", "res")
+EXPECTED_SYSTEMS = ("linux", "net", "mysql", "redis", "kafka", "jvm", "release", "cloud", "obs", "ic", "res", "dep")
 
 
 def stack_of(level: Any) -> str:

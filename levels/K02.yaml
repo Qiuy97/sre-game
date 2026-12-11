@@ -1,0 +1,84 @@
+id: K02
+title: 控制器原理：ownerReferences 与级联删除
+act: 17
+difficulty: 3
+concept: 控制器原理：ownerReferences 与级联删除
+concepts:
+- 读 Deployment 期望
+- 删 Deployment 后 Pod 被级联回收
+tags:
+- k8s
+- act17
+stack: k8s
+incident:
+  title: 控制器原理：ownerReferences 与级联删除
+  timeline:
+  - T+00m  原理实战关。
+  impact: 原理实战，无直接损失。
+  sla_deadline_minutes: 30
+  symptoms:
+  - 读 Deployment 期望
+  - 删 Deployment 后 Pod 被级联回收
+  red_herrings: []
+briefing:
+  theory: 对象间用 ownerReferences 构成所有权树：Deployment 拥有 ReplicaSet、ReplicaSet 拥有 Pod。删除父对象默认级联回收子对象（garbage
+    collection）。所以删 Deployment 会连 rs 和 Pod 一起回收；而删 Pod 只触发重建（因为父还在）。理解所有权树才懂「删什么会波及什么」。
+  tools_intro:
+  - kubectl describe deployment checkout-service -n ecommerce-prod：读 Deployment 期望
+  - kubectl get pods -n ecommerce-prod -l app=checkout-service：删 Deployment 后 Pod 被级联回收
+  success_criteria:
+  - 原理通过操作验证
+  mental_model: 懂工作原理，不是背命令。
+lab:
+  namespace: ecommerce-prod
+  injected_faults: []
+  manifests:
+  - path: lab/manifests/Z01/deployment.yaml
+    purpose: 健康基线版本的 checkout-service Deployment，DATABASE_URL 完整存在。
+  - path: lab/manifests/Z01/configmap.yaml
+    purpose: 配置源，含 database-url 与 payment-gateway-url 两个 key。
+  - path: lab/manifests/Z01/service.yaml
+    purpose: selector 与 Pod 标签完全一致的 Service，端点正常填充。
+  - path: lab/manifests/Z01/node-1.yaml
+    purpose: 健康基线节点一，Ready 无污点。
+  - path: lab/manifests/Z01/node-2.yaml
+    purpose: 健康基线节点二，Ready 无污点。
+  - path: lab/manifests/Z01/node-3.yaml
+    purpose: 健康基线节点三，Ready 无污点。
+environment: {}
+fault:
+  type: none
+  params: {}
+  description: 控制器原理：ownerReferences 与级联删除
+  expected_symptom: 见检查。
+  applied_where: 见 lab
+checks:
+- id: k02_c0
+  description: 读 Deployment 期望
+  category: diagnosis
+  command: kubectl describe deployment checkout-service -n ecommerce-prod
+  expect: contains:Replicas
+- id: k02_c1
+  description: 删 Deployment 后 Pod 被级联回收
+  category: fix
+  command: kubectl get pods -n ecommerce-prod -l app=checkout-service
+  expect: not_contains:checkout-service
+scoring:
+  diagnosis_correct:
+    label: 原理读对
+    weight: 40
+    description: 诊断。
+    from: diagnosis
+  fix_applied:
+    label: 操作验证
+    weight: 60
+    description: 修复检查。
+    from: fix
+hints:
+- tier: 1
+  text: 按候选操作一遍，观察控制器/云侧的反应。
+solution:
+  fix_command: kubectl delete deployment checkout-service -n ecommerce-prod
+  explanation: 对象间用 ownerReferences 构成所有权树：Deployment 拥有 ReplicaSet、ReplicaSet 拥有 Pod。删除父对象默认级联回收子对象（garbage
+    collection）。所以删 Deployment 会连 rs 和 Pod 一起回收；而删 Pod 只触发重建（因为父还在）。理解所有权树才懂「删什么会波及什么」。
+  lesson: ownerReferences 构成所有权树；删父对象级联回收子对象。

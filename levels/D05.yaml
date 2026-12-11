@@ -1,0 +1,134 @@
+id: D05
+title: 限流与舱壁：隔离爆炸半径
+act: 16
+difficulty: 3
+concept: 限流与舱壁：隔离爆炸半径
+concepts:
+- 读当前舱壁 off
+- 限流已配置
+- 舱壁已开启
+tags:
+- dep
+- resilience
+- act16
+stack: dep
+incident:
+  title: 限流与舱壁：隔离爆炸半径
+  timeline:
+  - T+00m  依赖图与韧性配置决策关。
+  impact: 配置决策关，无直接损失；决策错误会在依赖挂掉时放大成级联。
+  sla_deadline_minutes: 30
+  symptoms:
+  - 读当前舱壁 off
+  - 限流已配置
+  - 舱壁已开启
+  red_herrings: []
+briefing:
+  theory: 舱壁（bulkhead）把线程池/连接池按依赖隔离：一个慢依赖只耗自己的池，不拖垮整服务。限流保护下游不被突发压垮。两者配合把爆炸半径控制在单依赖。本关给 checkout 开舱壁并限流
+    200。
+  tools_intro:
+  - dep show --service checkout：读当前舱壁 off
+  - dep show --service checkout：限流已配置
+  - dep show --service checkout：舱壁已开启
+  success_criteria:
+  - 决策落状态并通过判据
+  mental_model: 懂依赖图与配置策略，不是背命令。
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults: []
+environment:
+  dep:
+    services:
+      checkout:
+        depends:
+        - payment
+        - inventory
+        timeout_ms: 5000
+        retry_max: 3
+        circuit: 'off'
+        fallback: ''
+        rate_limit: 0
+        bulkhead: 'off'
+      payment:
+        depends:
+        - gateway
+        timeout_ms: 2000
+        retry_max: 1
+        circuit: 'on'
+        fallback: cached
+        rate_limit: 500
+        bulkhead: 'on'
+      inventory:
+        depends:
+        - mysql
+        timeout_ms: 1500
+        retry_max: 1
+        circuit: 'on'
+        fallback: stale
+        rate_limit: 500
+        bulkhead: 'on'
+      gateway:
+        depends: []
+        timeout_ms: 800
+        retry_max: 0
+        circuit: 'on'
+        fallback: ''
+        rate_limit: 1000
+        bulkhead: 'on'
+      mysql:
+        depends: []
+        timeout_ms: 500
+        retry_max: 0
+        circuit: 'on'
+        fallback: ''
+        rate_limit: 0
+        bulkhead: 'on'
+    observability:
+      metrics:
+      - error_rate
+      - latency_p99
+      alerts:
+      - error_rate_high
+fault:
+  type: dep_no_isolation
+  params:
+    service: checkout
+  description: 限流与舱壁：隔离爆炸半径
+  expected_symptom: 配置缺陷。
+  applied_where: dep services
+checks:
+- id: d05_c0
+  description: 读当前舱壁 off
+  category: diagnosis
+  command: dep show --service checkout
+  expect: contains:off
+- id: d05_c1
+  description: 限流已配置
+  category: fix
+  command: dep show --service checkout
+  expect: contains:200
+- id: d05_c2
+  description: 舱壁已开启
+  category: fix
+  command: dep show --service checkout
+  expect: contains:on
+scoring:
+  diagnosis_correct:
+    label: 判据读对
+    weight: 40
+    description: 诊断检查。
+    from: diagnosis
+  fix_applied:
+    label: 决策到位
+    weight: 60
+    description: 修复检查。
+    from: fix
+hints:
+- tier: 1
+  text: 先 dep graph / dep simulate 看依赖与放大，再 dep show 看配置，最后 dep set 决策。
+solution:
+  fix_command: dep set --service checkout --bulkhead on --rate-limit 200
+  explanation: 舱壁（bulkhead）把线程池/连接池按依赖隔离：一个慢依赖只耗自己的池，不拖垮整服务。限流保护下游不被突发压垮。两者配合把爆炸半径控制在单依赖。本关给 checkout
+    开舱壁并限流 200。
+  lesson: 舱壁隔离线程池+限流保护下游=爆炸半径受控。
