@@ -76,6 +76,9 @@ def scan_repo(root: str, rules: List[Dict[str, Any]]) -> Tuple[List[str], List[s
         except (OSError, UnicodeDecodeError):
             continue
         for r in rules:
+            # scope: cases 的规则只扫案例文件（云栈模拟阿里云产品是游戏设计）
+            if r.get("scope") == "cases" and rel != os.path.join("knowledge", "cases.yaml"):
+                continue
             for line, ctx in matches(text, r):
                 tag = "%s:%d [%s] %s" % (rel, line, r.get("id"), ctx)
                 if allowed(rel, r):
@@ -118,6 +121,8 @@ def scan_url(base: str, rules: List[Dict[str, Any]]) -> Tuple[List[str], List[st
             hits.append("%s 读取失败：%s" % (u, exc))
             continue
         for r_ in rules:
+            if r_.get("scope") == "cases" and "/api/case" not in u:
+                continue
             for line, ctx in matches(text, r_):
                 tag = "%s:%d [%s] %s" % (u, line, r_.get("id"), ctx)
                 if allowed(u, r_):

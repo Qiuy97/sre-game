@@ -331,6 +331,11 @@ def main() -> int:
     raw = subprocess.run(["curl", "-s", BASE + "api/case/list"],
                          capture_output=True, text=True).stdout
     check('"total": 10' in raw or '"total":10' in raw, "案例列表 10 个案例（7 公开+3 脱敏）")
+    detail = subprocess.run(["curl", "-s", BASE + "api/case?id=A07"],
+                            capture_output=True, text=True).stdout
+    blob = raw + detail
+    check(not any(w in blob for w in ("阿里", "猫超", "天猫", "百补", "千问", "百炼", "钉钉")),
+          "案例响应无具体公司/产品名（严格脱敏）")
 
     print("\n" + "=" * 62)
     if FAILED:

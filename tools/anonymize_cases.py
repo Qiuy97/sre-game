@@ -66,10 +66,72 @@ def scan_text(text: str, rules: List[Dict[str, Any]]) -> List[str]:
     return found
 
 
+def _tidy(text: str) -> str:
+    """替换后整理：泛化词与中文之间的单空格缝隙合并（「未校验 某信贷产品 信贷」→ 通顺）。"""
+    return re.sub(r"(?<=[一-鿿]) (?=[一-鿿])", "", text)
+
+
+def _tidy_strings(obj: Any) -> Any:
+    if isinstance(obj, str):
+        return _tidy(obj)
+    if isinstance(obj, list):
+        return [_tidy_strings(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _tidy_strings(v) for k, v in obj.items()}
+    return obj
+
+
+def inplace(path: str, literals: List[Tuple[str, str]],
+            rules: List[Dict[str, Any]], rules_dir: str) -> int:
+    """对已有 cases.yaml 就地应用映射：公开案例的公司/产品名严格泛化。
+
+    保留文件头部注释；转换后自检零命中才写回，否则阻塞并列出未覆盖标识。
+    """
+    with open(path, "r", encoding="utf-8") as fh:
+        raw = fh.read()
+    header = []
+    for line in raw.splitlines():
+        if line.startswith("#"):
+            header.append(line)
+        else:
+            break
+    data = yaml.safe_load(raw)
+    hits: Dict[str, int] = {}
+    new = walk_strings(data, literals, hits)
+    # width 关掉折行：dump 折行会在解析时折回空格，把整理好的缝隙又塞回来
+    blob = yaml.safe_dump(_tidy_strings(new), allow_unicode=True,
+                          sort_keys=False, width=1000000)
+    leftover = scan_text(blob, rules)
+    report = ["# 就地脱敏对照报告（%s）" % os.path.basename(path), ""]
+    if hits:
+        report.append("| 原值 | 替换为 | 命中次数 |")
+        report.append("|---|---|---|")
+        for src, n in sorted(hits.items()):
+            report.append("| %s | %s | %d |" % (src, dict(literals).get(src, ""), n))
+    else:
+        report.append("（无映射命中）")
+    report.append("")
+    if leftover:
+        report.append("**未覆盖标识（阻塞）：%s**" % "、".join(leftover))
+    rep = os.path.join(rules_dir, "inplace_report.md")
+    with open(rep, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(report) + "\n")
+    print("对照报告：%s（%d 处替换）" % (rep, sum(hits.values())))
+    if leftover:
+        print("存在未覆盖标识，未写回：补 mapping.yaml 后重跑", file=sys.stderr)
+        return 1
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(header) + "\n" + blob)
+    print("已写回 %s，自检零命中" % path)
+    return 0
+
+
 def main(argv: List[str]) -> int:
     ap = argparse.ArgumentParser(description="案例脱敏流水线")
     ap.add_argument("--rules", required=True, help="私有规则目录")
     ap.add_argument("--out", default=None, help="草稿输出路径（默认私有目录内）")
+    ap.add_argument("--inplace", default=None,
+                    help="对已有 cases.yaml 就地应用映射（公开案例严格脱敏用）")
     args = ap.parse_args(argv[1:])
     rules_dir = os.path.expanduser(args.rules)
     mapping = load_yaml(os.path.join(rules_dir, "mapping.yaml")) or {}
@@ -77,6 +139,9 @@ def main(argv: List[str]) -> int:
     tokens = load_yaml(os.path.join(rules_dir, "tokens.yaml")) or {}
     literals = [(str(k), str(v)) for k, v in (mapping.get("literals") or {}).items()]
     rules = tokens.get("rules") or []
+
+    if args.inplace:
+        return inplace(args.inplace, literals, rules, rules_dir)
 
     draft = []
     report = ["# 脱敏对照报告", ""]
