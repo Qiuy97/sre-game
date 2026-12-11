@@ -1,0 +1,128 @@
+id: Z09
+title: 命令选择小测：给目标选对命令（选错会看到不对的输出）
+act: 0
+difficulty: 2
+concept: 同一目标有多条看似合理的命令，只有一条拿到需要的信息；选错不判错但输出自己暴露不对
+concepts:
+- 看上一个已死实例 → logs --previous（普通 logs 只看当前）
+- 只看某标签 → get pods -l（普通 get pods 是全量）
+- 看配置 key → get configmap -o yaml（表格不显示 key）
+- 看 Service 选中了谁 → get endpoints（get svc 只给入口不给后端）
+tags:
+- kubectl
+- command-selection
+- basics
+- act0
+stack: k8s
+incident:
+  title: 命令选择小测：四个目标各选一条命令
+  timeline:
+  - T+00m  教练关：集群健康。四个目标，候选里混着看似合理但拿不到信息的命令。
+  impact: 命令练习，无故障无损失。选错不判错，但输出会自己暴露拿不到需要的信息。
+  sla_deadline_minutes: 30
+  symptoms:
+  - 目标一：看上一个已死实例的日志（健康 Pod 无 previous，应看到明确报错而非当前日志）。
+  - 目标二：只看 checkout-service 的 Pod（不应混入 cart-service）。
+  - 目标三：确认配置源里 database-url key 在不在。
+  - 目标四：确认 Service 实际选中了哪些后端地址。
+  red_herrings:
+  - what: 用 get nodes 表格看可分配量。
+    why_wrong: 表格只给 Ready/版本/角色，Allocatable 与 Allocated 账本在 describe node 里。
+  - what: 用普通 get pods 只看某标签。
+    why_wrong: 普通 get pods 是全量表格，会混入其他服务；按标签筛选要 -l app=checkout-service。
+  - what: 用 get configmap 表格看 key。
+    why_wrong: 表格只给名字与数据条数，不展开 key；看 key 要 -o yaml。
+  - what: 用 get svc 看选中了谁。
+    why_wrong: get svc 给入口（CLUSTER-IP/端口），不给后端；选中结果在 endpoints。
+briefing:
+  theory: '真实排障里最贵的失误不是敲错命令，而是选了一条「看似合理但拿不到需要信息」的命令。
+
+    本关四个目标，每个都有一条正确命令和一条看似合理的错误命令。
+
+
+    看节点可分配量：describe node。get nodes 表格只给 Ready，Allocatable/Allocated 账本在 describe 里。
+
+    只看某标签：get pods -l app=checkout-service。普通 get pods 是全量。
+
+    看配置 key：get configmap <name> -o yaml。表格不展开 data。
+
+    看 Service 选中了谁：get endpoints <svc>。get svc 只给入口不给后端。
+
+
+    选错不判错：你会看到错误命令的真实输出，它自己暴露拿不到需要的信息
+
+    （全量表格混入别的服务、表格没有 key、svc 没有后端地址）。换正确命令再查即通关。
+
+    '
+  tools_intro:
+  - kubectl describe node node-1
+  - kubectl get pods -n ecommerce-prod -l app=checkout-service
+  - kubectl get configmap checkout-service-config -n ecommerce-prod -o yaml
+  - kubectl get endpoints checkout-service -n ecommerce-prod
+  success_criteria:
+  - 四个目标各用正确命令观察到一次
+lab:
+  namespace: ecommerce-prod
+  manifests:
+  - path: lab/manifests/Z01/deployment.yaml
+    purpose: 健康基线 Deployment。
+  - path: lab/manifests/Z01/configmap.yaml
+    purpose: 配置源。
+  - path: lab/manifests/Z01/service.yaml
+    purpose: 健康 Service。
+  - path: lab/manifests/Z01/node-1.yaml
+    purpose: 健康节点（describe node 用）。
+  injected_faults: []
+  initial_state: 健康集群。
+fault:
+  type: none
+  namespace: ecommerce-prod
+  description: 命令选择练习关。
+  expected_symptom: 全部健康。
+  applied_where: 无
+red_herring_commands:
+- kubectl get nodes
+- kubectl get pods -n ecommerce-prod
+- kubectl get configmap checkout-service-config -n ecommerce-prod
+- kubectl get svc checkout-service -n ecommerce-prod
+checks:
+- id: z09_node
+  description: 目标一：describe node 看 Allocatable（get nodes 表格没有）
+  category: diagnosis
+  command: kubectl describe node node-1
+  expect: contains:Allocatable
+- id: z09_selector
+  description: 目标二：-l 筛选后不混入 cart-service
+  category: diagnosis
+  command: kubectl get pods -n ecommerce-prod -l app=checkout-service
+  expect: not_contains:cart-service
+- id: z09_yaml
+  description: 目标三：-o yaml 展开 database-url key
+  category: diagnosis
+  command: kubectl get configmap checkout-service-config -n ecommerce-prod -o yaml
+  expect: contains:database-url
+- id: z09_endpoints
+  description: 目标四：endpoints 给后端地址而非入口
+  category: diagnosis
+  command: kubectl get endpoints checkout-service -n ecommerce-prod
+  expect: not_contains:ClusterIP
+scoring:
+  diagnosis_correct:
+    label: 四目标选对命令
+    weight: 70
+    description: 四项观察检查。
+    from: diagnosis
+  no_red_herring:
+    label: 未选看似合理的错误命令
+    weight: 30
+    description: 四条红鲱鱼命令均未执行。
+    from: builtin:red_herring
+hints:
+- tier: 1
+  text: 四个目标对应 describe node / -l / -o yaml / get endpoints。
+- tier: 2
+  text: 选错会看到不对的输出：全量混入别服务、表格无 key、svc 无后端。换正确命令再查。
+solution:
+  fix_command: ''
+  explanation: 命令选择练习关，无修复动作。
+  lesson: 选命令先问「这条命令拿到的是我需要的信息吗」：--previous 看上一个、-l 筛选、-o yaml 展开、endpoints 看选中。

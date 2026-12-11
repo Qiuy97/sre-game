@@ -1,0 +1,116 @@
+id: Z04
+title: 认命令一：get 看表格——pods / deployments / svc 各看什么
+act: 0
+difficulty: 1
+concept: get 是列表动词：pods 看运行实例、deployments 看副本管理者、svc 看访问入口；三张表各读哪几列
+concepts:
+- kubectl get pods 读 READY/STATUS/RESTARTS 三列
+- kubectl get deployments 读 READY/UP-TO-DATE/AVAILABLE
+- kubectl get svc 读 TYPE/CLUSTER-IP/PORT(S)
+- -n 指定命名空间，-l 按标签筛选，-o wide 加宽列
+tags:
+- kubectl
+- basics
+- act0
+stack: k8s
+incident:
+  title: 命令练习一：在健康集群上认三张表
+  timeline:
+  - T+00m  教练关：集群健康，无故障。任务是把三张表各读一遍。
+  impact: 本关为命令练习，无故障无损失。目的是建立「get 看什么表、读哪几列」的肌肉记忆。
+  sla_deadline_minutes: 30
+  symptoms:
+  - kubectl get pods -n ecommerce-prod 表格全 READY 1/1、STATUS Running、RESTARTS 0。
+  - kubectl get deployments -n ecommerce-prod 的 READY 与 UP-TO-DATE、AVAILABLE 相等。
+  - kubectl get svc -n ecommerce-prod 有 CLUSTER-IP 与 PORT(S)。
+  red_herrings: []
+briefing:
+  theory: 'kubectl 的动词决定你拿到什么形态的信息。get 是列表动词：一次看一类对象的表格摘要。
+
+
+    kubectl get pods -n ecommerce-prod：看运行实例。读三列——READY「就绪容器/总容器」，
+
+    1/1 表示通过就绪检查；STATUS 是阶段或等待原因（Running/Pending/CrashLoopBackOff）；
+
+    RESTARTS 是重启次数，0 表示没死过。加 -o wide 多看 IP 与所在节点。
+
+
+    kubectl get deployments -n ecommerce-prod：看副本管理者。读 READY「就绪/期望」、
+
+    UP-TO-DATE「已更新到最新模板的副本」、AVAILABLE「可用副本」。三个数相等表示收敛完成。
+
+
+    kubectl get svc -n ecommerce-prod：看访问入口。读 TYPE（ClusterIP/NodePort/LoadBalancer）、
+
+    CLUSTER-IP（稳定虚拟 IP）、PORT(S)「服务端口:目标端口」。
+
+
+    三个修饰符：-n 指定命名空间（对象住的房间，漏了会在 default 找空）；
+
+    -l app=checkout-service 按标签筛选；-o wide/yaml/name 换输出形态。
+
+    本关集群健康，把三张表各跑一遍、把列读对即通关。
+
+    '
+  tools_intro:
+  - kubectl get pods -n ecommerce-prod：读 READY/STATUS/RESTARTS
+  - kubectl get deployments -n ecommerce-prod：读 READY/UP-TO-DATE/AVAILABLE
+  - kubectl get svc -n ecommerce-prod：读 TYPE/CLUSTER-IP/PORT(S)
+  - kubectl get pods -n ecommerce-prod -o wide：加宽列看 IP 与节点
+  success_criteria:
+  - 三张表各观察到一次并读对关键列
+lab:
+  namespace: ecommerce-prod
+  manifests:
+  - path: lab/manifests/Z01/deployment.yaml
+    purpose: 健康基线 Deployment。
+  - path: lab/manifests/Z01/configmap.yaml
+    purpose: 配置源。
+  - path: lab/manifests/Z01/service.yaml
+    purpose: 健康 Service。
+  - path: lab/manifests/Z01/node-1.yaml
+    purpose: 健康节点。
+  injected_faults: []
+  initial_state: 健康集群，无故障。
+fault:
+  type: none
+  namespace: ecommerce-prod
+  description: 命令练习关，不注入故障。
+  expected_symptom: 全部健康。
+  applied_where: 无
+checks:
+- id: z04_get_pods
+  description: get pods 表格：READY 1/1 且 Running
+  category: diagnosis
+  command: kubectl get pods -n ecommerce-prod
+  expect: contains:1/1
+- id: z04_get_deploy
+  description: get deployments：READY 与 AVAILABLE 收敛
+  category: diagnosis
+  command: kubectl get deployments -n ecommerce-prod
+  expect: contains:checkout-service
+- id: z04_get_svc
+  description: get svc：有 CLUSTER-IP 与端口
+  category: diagnosis
+  command: kubectl get svc -n ecommerce-prod
+  expect: contains:ClusterIP
+- id: z04_wide
+  description: -o wide 加宽列：看到 Pod IP（NODE 未赋值时为 <none>）
+  category: diagnosis
+  command: kubectl get pods -n ecommerce-prod -o wide
+  expect: contains:10.244
+scoring:
+  diagnosis_correct:
+    label: 三张表读对
+    weight: 100
+    description: 四项观察检查。
+    from: diagnosis
+hints:
+- tier: 1
+  text: 依次跑 get pods / get deployments / get svc，再跑一次 get pods -o wide。
+- tier: 2
+  text: pods 读 READY/STATUS/RESTARTS；deployments 读 READY/UP-TO-DATE/AVAILABLE；svc 读 TYPE/CLUSTER-IP/PORT(S)。
+solution:
+  fix_command: ''
+  explanation: 命令练习关，无修复动作。
+  lesson: get 是列表动词：pods 看实例三列、deployments 看副本三数、svc 看入口三字段；-n/-l/-o 是三个修饰符。

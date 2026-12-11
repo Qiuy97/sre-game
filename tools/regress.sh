@@ -777,6 +777,34 @@ run_level E04 \
   "runbook show --id rb-rollback-payment" \
   "runbook execute --id rb-scale-order --dry-run"
 
+
+# ---- 命令入门桥 Z04-Z09 ----
+run_level Z04 \
+  "kubectl get pods -n ecommerce-prod" \
+  "kubectl get deployments -n ecommerce-prod" \
+  "kubectl get svc -n ecommerce-prod" \
+  "kubectl get pods -n ecommerce-prod -o wide"
+run_level Z05 \
+  "kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod" \
+  "kubectl describe deployment checkout-service -n ecommerce-prod"
+run_level Z06 \
+  "kubectl get events -n ecommerce-prod" \
+  "kubectl logs checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod --tail=20"
+run_level Z07 \
+  "kubectl get endpoints checkout-service -n ecommerce-prod" \
+  "kubectl get configmap checkout-service-config -n ecommerce-prod -o yaml" \
+  "kubectl get nodes"
+run_level Z08 \
+  "kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod" \
+  "kubectl get rs -n ecommerce-prod" \
+  "kubectl describe svc checkout-service -n ecommerce-prod" \
+  "kubectl get pods -n ecommerce-prod --show-labels"
+run_level Z09 \
+  "kubectl describe node node-1" \
+  "kubectl get pods -n ecommerce-prod -l app=checkout-service" \
+  "kubectl get configmap checkout-service-config -n ecommerce-prod -o yaml" \
+  "kubectl get endpoints checkout-service -n ecommerce-prod"
+
 echo "----------------------------------------------------------------"
 printf '通过 %d 关，失败 %d 关\n' "$pass" "$fail"
 [ "$fail" -eq 0 ] || exit 1

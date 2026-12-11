@@ -1,0 +1,101 @@
+id: Z06
+title: 认命令三：events 与 logs——集群的叙述 vs 应用的叙述
+act: 0
+difficulty: 1
+concept: events 是集群视角（调度/拉镜像/探针/重启），logs 是应用视角（启动/业务报错）；--previous 看上一个已死实例
+concepts:
+- get events 读 REASON 分类与 MESSAGE 病因
+- logs 读应用自述；--previous 看上一个已终止实例
+- 调度/拉镜像失败只在 events 有信号，logs 里没有
+- 日志有噪声：无关 INFO 要自己滤
+tags:
+- kubectl
+- events
+- logs
+- basics
+- act0
+stack: k8s
+incident:
+  title: 命令练习三：分清两种叙述
+  timeline:
+  - T+00m  教练关：集群健康。任务是把 events 与 logs 各读一遍并分清视角。
+  impact: 命令练习，无故障无损失。
+  sla_deadline_minutes: 30
+  symptoms:
+  - get events 有 Normal 的 Scheduled/Pulled/Created/Started。
+  - logs 有应用启动 INFO 与业务请求日志，混着无关 INFO 噪声。
+  red_herrings: []
+briefing:
+  theory: '排查有两种叙述，视角不同、信号不同。
+
+
+    kubectl get events -n ecommerce-prod 是集群的叙述：哪个组件对哪个对象做了什么、为什么。
+
+    读 REASON（分类：Scheduled/Pulled/Created/Started/BackOff/Failed/Unhealthy/FailedScheduling）
+
+    与 MESSAGE（具体病因）。加 --sort-by=.lastTimestamp 按时间看最近动作。健康集群跑这条会看到 No resources found——事件只在有事时出现，这本身就是判据。
+
+    调度失败、拉镜像失败、探针失败只在这里有信号——应用日志里完全看不到。
+
+
+    kubectl logs <pod> -n ecommerce-prod 是应用的叙述：启动期读配置/连依赖的原话、业务期请求处理。
+
+    --tail=N 只看最后 N 行；--previous 看上一个已终止实例（崩溃循环时当前实例还没输出，死因在上一个里）；
+
+    -c 指定多容器 Pod 里的某个容器。日志混着无关 INFO（缓存刷新/健康检查），要自己滤出 ERROR 与启动失败行。
+
+
+    分工：events 定「集群认为发生了什么」并做排除（没有 ErrImagePull 就排除拉镜像）；
+
+    logs 定「应用自己怎么说」。两者互补，单看任何一个都会漏。
+
+    '
+  tools_intro:
+  - kubectl get events -n ecommerce-prod --sort-by=.lastTimestamp
+  - kubectl logs <pod名> -n ecommerce-prod --tail=20
+  - kubectl logs <pod名> -n ecommerce-prod --previous（崩溃时用）
+  success_criteria:
+  - events 与 logs 各观察到一次，视角分清
+lab:
+  namespace: ecommerce-prod
+  manifests:
+  - path: lab/manifests/Z01/deployment.yaml
+    purpose: 健康基线 Deployment。
+  - path: lab/manifests/Z01/configmap.yaml
+    purpose: 配置源。
+  - path: lab/manifests/Z01/service.yaml
+    purpose: 健康 Service。
+  injected_faults: []
+  initial_state: 健康集群。
+fault:
+  type: none
+  namespace: ecommerce-prod
+  description: 命令练习关。
+  expected_symptom: 全部健康。
+  applied_where: 无
+checks:
+- id: z06_events
+  description: get events：健康集群无事件（No resources found）——事件只在有事时出现
+  category: diagnosis
+  command: kubectl get events -n ecommerce-prod
+  expect: contains:No resources found
+- id: z06_logs
+  description: logs：读到应用启动/请求日志
+  category: diagnosis
+  command: kubectl logs checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod --tail=20
+  expect: contains:INFO
+scoring:
+  diagnosis_correct:
+    label: 两种叙述分清
+    weight: 100
+    description: 两项观察检查。
+    from: diagnosis
+hints:
+- tier: 1
+  text: 跑 get events 与 logs --tail=20，对照 REASON/MESSAGE 与应用自述。
+- tier: 2
+  text: events 是集群视角（调度/拉镜像/探针），logs 是应用视角；崩溃时 logs 加 --previous。
+solution:
+  fix_command: ''
+  explanation: 命令练习关，无修复动作。
+  lesson: events 定集群认为发生了什么并做排除，logs 定应用自己怎么说；崩溃死因日志在 --previous 里。

@@ -3241,10 +3241,17 @@ def describe_node(node: Dict[str, Any]) -> str:
     for c in status.get("conditions", []) or []:
         lines.append("  %-16s %s" % (c.get("type", ""), c.get("status", "")))
     alloc = status.get("allocatable", {}) or {}
-    if alloc:
-        lines.append("Allocatable:")
-        for k, v in sorted(alloc.items()):
-            lines.append("  %-14s %s" % (k, v))
+    cap = status.get("capacity", {}) or {}
+    if not cap:
+        cap = {"cpu": "8", "memory": "32Gi", "pods": "110"}
+    if not alloc:
+        alloc = dict(cap)
+    lines.append("Capacity:")
+    for k, v in sorted(cap.items()):
+        lines.append("  %-14s %s" % (k, v))
+    lines.append("Allocatable:")
+    for k, v in sorted(alloc.items()):
+        lines.append("  %-14s %s" % (k, v))
     lines.append("Events:             <none>")
     return "\n".join(lines)
 

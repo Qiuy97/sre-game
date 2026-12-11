@@ -5686,3 +5686,29 @@ topics:
       用零生产代价换取参数、顺序、依赖全部正确的证据， 是自动化预案上线前唯一的验证手段，DryRunOk 为 true 才算完成。 lint 与 dry-run 是前后两道检查：lint 静态检查步骤形态，
       automated 为 off 时 Issues 含 manual-step，说明存在机器无法执行的 人工动作，此时 dry-run 根本跑不起来；先把步骤全部机器可执行化， lint 清零，再干跑验证动态正确性。跳过任何一道都把风险留给真实执行。
       预案每次修订后必须重新干跑，旧的验证结论不能证明新的链路， 验证跟着变更走，演练记录同时是复盘时区分预案缺陷与执行缺陷的审计证据。
+- id: zero-verbs-objects
+  group: 零基础入门
+  title: 动词 × 对象 × 修饰符：命令速查矩阵
+  levels:
+  - Z04
+  - Z05
+  - Z06
+  - Z07
+  - Z08
+  - Z09
+  what: kubectl 命令 = 动词 + 对象 + 名字 + 修饰符。动词决定信息形态：get 列表表格、describe 单对象详情、logs 应用自述、top 用量；对象决定看哪类资源：pods/deployments/svc/endpoints/events/nodes/rs/configmap/resourcequota；修饰符
+    -n 命名空间、-l 标签筛选、-o wide/yaml/name 输出形态、--previous 上一个实例、--tail 行数。改现场的动词是 set/patch/scale/rollout/apply/delete，与只读动词分开记。
+  why: 把命令拆成四元组后，陌生命令也能读出意图，选命令时先问「这个动词+对象拿到的是我需要的信息吗」：看上一个死实例要 logs --previous 而非 logs；只看某标签要 -l；看配置
+    key 要 -o yaml；看选中后端要 endpoints 而非 svc。选错命令的代价是拿到不对的信息却以为查过了。
+  failure_signs:
+  - 用普通 logs 找崩溃死因（应 --previous）
+  - 用 get svc 看后端（应 endpoints）
+  - 用 get configmap 表格找 key（应 -o yaml）
+  diagnostics:
+  - kubectl get pods -n <ns>：实例三列
+  - kubectl describe pod <pod> -n <ns>：详情四段
+  - kubectl get endpoints <svc> -n <ns>：选中后端
+  interview:
+  - question: kubectl get 和 describe 和 logs 各什么时候用？
+    answer: get 看一类对象的表格摘要定大类（READY/STATUS/RESTARTS）；describe 看单对象详情定成因（State/Last State/Environment/Events）；logs
+      看应用自述定应用侧原话（崩溃时 --previous 看上一个实例）。三者视角不同：集群表格/集群详情/应用自述；调度与拉镜像失败只在 events 有信号，logs 看不到。

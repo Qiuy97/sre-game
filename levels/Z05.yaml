@@ -1,0 +1,97 @@
+id: Z05
+title: "认命令二：describe 读详情——State / Last State / Environment / Events"
+act: 0
+difficulty: 1
+concept: "describe 是详情动词：单对象的 spec+status 翻译成人读字段；崩溃死因在 Last State 的 Exit Code"
+concepts:
+  - "describe pod 读 State（当前）与 Last State（上次退出）"
+  - "Exit Code 1 应用自退 / 137 被 SIGKILL / 143 被 SIGTERM"
+  - "Environment 段看配置给了什么、缺什么"
+  - "describe deployment 读 Replicas 行与 Pod Template"
+tags:
+  - "kubectl"
+  - "describe"
+  - "basics"
+  - "act0"
+stack: k8s
+incident:
+  title: "命令练习二：把 describe 的四个段读一遍"
+  timeline:
+    - "T+00m  教练关：集群健康。任务是把 describe 的关键段认全。"
+  impact: "命令练习，无故障无损失。"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "describe pod 的 State 为 Running，Ready: True，Restart Count: 0。"
+    - "describe pod 的 Environment 段有 DATABASE_URL 与 PAYMENT_GATEWAY_URL。"
+    - "describe deployment 的 Replicas 行五数相等。"
+  red_herrings: []
+briefing:
+  theory: |
+    get 给表格摘要，describe 给单对象详情：把 spec 与 status 翻译成人读字段，并附 Events。
+
+    describe pod 按段读：Conditions（Pod 级 Ready）；Containers 段每个容器有
+    State（当前：Running/Waiting/Terminated）、Last State（上一次退出：Reason + Exit Code）、
+    Ready、Restart Count；Limits/Requests（资源声明）；Environment（环境变量与来源）；
+    Mounts（卷）；Events（集群对该对象做过什么）。
+
+    崩溃类故障的死因在 Last State：Exit Code 1 = 应用进程自己以状态码 1 退出（读配置/连依赖失败）；
+    137 = 被内核 SIGKILL（内存超 limits）；143 = 被 SIGTERM（探针或优雅停机）。
+    当前 State 是 Waiting(CrashLoopBackOff) 时，死因要看 Last State 而不是 State。
+
+    describe deployment 读 Replicas 行「desired | updated | total | ready | available」
+    与 Pod Template（镜像/env/探针/资源）——改配置要改的就是这个 template。
+    本关集群健康，把四个段认全即通关；Exit Code 的分水岭在下一关故障里才会用到。
+  tools_intro:
+    - "kubectl describe pod <pod名> -n ecommerce-prod：读 State/Last State/Environment/Events"
+    - "kubectl describe deployment checkout-service -n ecommerce-prod：读 Replicas 与 Pod Template"
+    - "kubectl get pods -n ecommerce-prod：先拿 pod 名再 describe"
+  success_criteria:
+    - "describe pod 与 describe deployment 各观察到一次，关键段读对"
+lab:
+  namespace: "ecommerce-prod"
+  manifests:
+    - path: "lab/manifests/Z01/deployment.yaml"
+      purpose: "健康基线 Deployment。"
+    - path: "lab/manifests/Z01/configmap.yaml"
+      purpose: "配置源。"
+    - path: "lab/manifests/Z01/service.yaml"
+      purpose: "健康 Service。"
+  injected_faults: []
+  initial_state: "健康集群。"
+fault:
+  type: "none"
+  namespace: "ecommerce-prod"
+  description: "命令练习关。"
+  expected_symptom: "全部健康。"
+  applied_where: "无"
+checks:
+  - id: "z05_describe_pod"
+    description: "describe pod：Environment 段有 DATABASE_URL"
+    category: "diagnosis"
+    command: "kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod"
+    expect: "contains:DATABASE_URL"
+  - id: "z05_describe_pod_state"
+    description: "describe pod：State Running 且 Ready True"
+    category: "diagnosis"
+    command: "kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod"
+    expect: "contains:Running"
+  - id: "z05_describe_deploy"
+    description: "describe deployment：Replicas 五数收敛"
+    category: "diagnosis"
+    command: "kubectl describe deployment checkout-service -n ecommerce-prod"
+    expect: "contains:2 desired"
+scoring:
+  diagnosis_correct:
+    label: "详情段读对"
+    weight: 100
+    description: "三项观察检查。"
+    from: diagnosis
+hints:
+  - tier: 1
+    text: "先 get pods 拿名字，再 describe pod 与 describe deployment。"
+  - tier: 2
+    text: "pod 读 State/Last State/Environment/Events；deployment 读 Replicas 行与 Pod Template。"
+solution:
+  fix_command: ""
+  explanation: "命令练习关，无修复动作。"
+  lesson: "describe 是详情动词：State 看当前、Last State 看死因（1/137/143 分水岭）、Environment 看配置、Events 看集群动作。"

@@ -1,0 +1,117 @@
+id: Z08
+title: 认对象关系：deployment → rs → pod，svc → endpoints → pod
+act: 0
+difficulty: 2
+concept: 两条所有权/选中链：控制器链管生死与版本，选中链管流量；改配置改 template 而非 Pod
+concepts:
+- describe pod 的 Controlled By 指向 ReplicaSet
+- get rs 看 ReplicaSet 的 DESIRED/CURRENT 与所属 deployment
+- svc 的 selector 选中 pod label → endpoints
+- 改配置改 deployment 的 spec.template，Pod 会被重建
+tags:
+- object-model
+- ownership
+- basics
+- act0
+stack: k8s
+incident:
+  title: 命令练习五：把两条链走一遍
+  timeline:
+  - T+00m  教练关：集群健康。任务是用命令把两条关系链走通。
+  impact: 命令练习，无故障无损失。
+  sla_deadline_minutes: 30
+  symptoms:
+  - 'describe pod 的 Controlled By: ReplicaSet/checkout-service-7c9d4f6b8。'
+  - get rs 显示该 rs 的 DESIRED=2 CURRENT=2。
+  - describe svc 的 Selector 与 pod label 一致，endpoints 有地址。
+  red_herrings: []
+briefing:
+  theory: 'Kubernetes 的对象不是平的，是两条链。
+
+
+    控制器链（管生死与版本）：Deployment → ReplicaSet → Pod。
+
+    Deployment 声明副本数与 Pod 模板；ReplicaSet 锁住一个模板版本并保证数量；Pod 是运行实例。
+
+    用 describe pod 看 Controlled By 确认谁管它；用 get rs 看中间层；
+
+    用 describe deployment 看 Replicas 与 template。改镜像/env/探针要改 deployment 的
+
+    spec.template——直接改 Pod 会被控制器按旧模板重建覆盖。
+
+
+    选中链（管流量）：Service → selector → Pod label → endpoints。
+
+    Service 不拥有 Pod，只按 label 精确匹配选中就绪 Pod 进 endpoints。
+
+    用 describe svc 看 Selector，用 get pods --show-labels 看 label，用 get endpoints 看选中结果。
+
+    两条链独立：控制器链全健康不代表选中链通（selector 写错就是全绿但无流量）。
+
+
+    本关把两条链各走一遍：describe pod 看 Controlled By → get rs → describe deployment；
+
+    describe svc 看 Selector → get pods --show-labels → get endpoints。
+
+    '
+  tools_intro:
+  - kubectl describe pod <pod名> -n ecommerce-prod：看 Controlled By
+  - kubectl get rs -n ecommerce-prod：看中间层 DESIRED/CURRENT
+  - kubectl describe svc checkout-service -n ecommerce-prod：看 Selector
+  - kubectl get pods -n ecommerce-prod --show-labels：看 label
+  success_criteria:
+  - 两条链各走通一次
+lab:
+  namespace: ecommerce-prod
+  manifests:
+  - path: lab/manifests/Z01/deployment.yaml
+    purpose: 健康基线 Deployment。
+  - path: lab/manifests/Z01/configmap.yaml
+    purpose: 配置源。
+  - path: lab/manifests/Z01/service.yaml
+    purpose: 健康 Service。
+  injected_faults: []
+  initial_state: 健康集群。
+fault:
+  type: none
+  namespace: ecommerce-prod
+  description: 命令练习关。
+  expected_symptom: 全部健康。
+  applied_where: 无
+checks:
+- id: z08_controlled_by
+  description: describe pod：Controlled By 字段存在（指向管理者）
+  category: diagnosis
+  command: kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod
+  expect: contains:Controlled By
+- id: z08_rs
+  description: get rs：中间层 DESIRED/CURRENT 收敛
+  category: diagnosis
+  command: kubectl get rs -n ecommerce-prod
+  expect: contains:checkout-service
+- id: z08_selector
+  description: describe svc：Selector 与 pod label 对照
+  category: diagnosis
+  command: kubectl describe svc checkout-service -n ecommerce-prod
+  expect: contains:app=checkout-service
+- id: z08_labels
+  description: get pods --show-labels：看到 label 列
+  category: diagnosis
+  command: kubectl get pods -n ecommerce-prod --show-labels
+  expect: contains:app=checkout-service
+scoring:
+  diagnosis_correct:
+    label: 两条链走通
+    weight: 100
+    description: 四项观察检查。
+    from: diagnosis
+hints:
+- tier: 1
+  text: 控制器链：describe pod → get rs → describe deployment；选中链：describe svc → get pods --show-labels → get
+    endpoints。
+- tier: 2
+  text: Controlled By 看谁管 Pod；Selector 看谁选中 Pod；改配置改 template 不改 Pod。
+solution:
+  fix_command: ''
+  explanation: 命令练习关，无修复动作。
+  lesson: 两条链：控制器链管生死版本（改 template），选中链管流量（selector 精确匹配）；两链独立，全绿不代表有流量。

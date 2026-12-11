@@ -1801,6 +1801,52 @@ $('btnScaffold').addEventListener('click', () => {
   $('btnScaffold').textContent = state.scaffold ? '辅助选项 开' : '辅助选项 关';
   $('choices').style.display = state.scaffold ? '' : 'none';
 });
+const CHEATSHEET = [
+  ['看列表', 'kubectl get pods -n <ns>', '实例表格：READY/STATUS/RESTARTS'],
+  ['看列表', 'kubectl get deployments -n <ns>', '副本管理者：READY/UP-TO-DATE/AVAILABLE'],
+  ['看列表', 'kubectl get svc -n <ns>', '入口：TYPE/CLUSTER-IP/PORT(S)'],
+  ['看列表', 'kubectl get endpoints <svc> -n <ns>', 'Service 选中的后端地址'],
+  ['看列表', 'kubectl get events -n <ns> --sort-by=.lastTimestamp', '集群动作：REASON+MESSAGE'],
+  ['看列表', 'kubectl get nodes', '执行侧 Ready'],
+  ['看列表', 'kubectl get rs -n <ns>', '中间层 ReplicaSet'],
+  ['看详情', 'kubectl describe pod <pod> -n <ns>', 'State/Last State/Environment/Events'],
+  ['看详情', 'kubectl describe deployment <dep> -n <ns>', 'Replicas 行 + Pod Template'],
+  ['看详情', 'kubectl describe svc <svc> -n <ns>', 'Selector + 端口'],
+  ['看详情', 'kubectl describe node <node>', 'Allocatable + Allocated（requests 账本）'],
+  ['看日志', 'kubectl logs <pod> -n <ns> --tail=20', '应用自述（当前实例）'],
+  ['看日志', 'kubectl logs <pod> -n <ns> --previous', '上一个已死实例（崩溃死因）'],
+  ['看配置', 'kubectl get configmap <name> -n <ns> -o yaml', '展开 data key'],
+  ['看配额', 'kubectl get resourcequota -n <ns>', 'USED/HARD'],
+  ['修饰符', '-n <ns>', '命名空间（房间）'],
+  ['修饰符', '-l app=<x>', '按标签筛选'],
+  ['修饰符', '-o wide / yaml / name', '换输出形态'],
+  ['改（会动现场）', 'kubectl set env deployment/<dep> -n <ns> K=V', '改环境变量'],
+  ['改（会动现场）', 'kubectl set image deployment/<dep> <c>=<img> -n <ns>', '改镜像'],
+  ['改（会动现场）', 'kubectl scale deployment/<dep> -n <ns> --replicas=N', '改副本数'],
+  ['改（会动现场）', 'kubectl rollout undo deployment/<dep> -n <ns>', '回滚上一版本'],
+];
+function renderCheat() {
+  const d = $('cheatDrawer');
+  d.innerHTML = '';
+  d.appendChild(el('h3', 'side-title', '命令速查（动词 × 对象 × 修饰符）'));
+  const table = el('table', 'criteria-table');
+  const tbody = el('tbody');
+  for (const [g, c, m] of CHEATSHEET) {
+    const tr = el('tr');
+    tr.appendChild(el('td', 'ct-mean', g));
+    tr.appendChild(el('td', 'ct-obs', c));
+    tr.appendChild(el('td', 'ct-next', m));
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  d.appendChild(table);
+}
+$('btnCheat').addEventListener('click', () => {
+  const d = $('cheatDrawer');
+  d.hidden = !d.hidden;
+  if (!d.hidden) renderCheat();
+});
+
 $('btnMech').addEventListener('click', () => {
   const d = $('mechDrawer');
   d.hidden = !d.hidden;

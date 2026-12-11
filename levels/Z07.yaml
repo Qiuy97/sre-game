@@ -1,0 +1,105 @@
+id: Z07
+title: "认命令四：周边关系——endpoints / configmap / quota / nodes"
+act: 0
+difficulty: 2
+concept: "对象自己没问题时查周边：endpoints 看流量路径、configmap 看配置源、quota 看配额、nodes 看执行侧"
+concepts:
+  - "get endpoints 看 Service 选中的后端地址（<none> = 没选中）"
+  - "get configmap -o yaml 看配置 key 在不在"
+  - "get resourcequota 看 USED/HARD 配额余量"
+  - "get nodes 看执行侧 Ready 与可分配量"
+tags:
+  - "kubectl"
+  - "endpoints"
+  - "configmap"
+  - "quota"
+  - "basics"
+  - "act0"
+stack: k8s
+incident:
+  title: "命令练习四：把周边四张表认全"
+  timeline:
+    - "T+00m  教练关：集群健康。任务是把周边关系四张表各读一遍。"
+  impact: "命令练习，无故障无损失。"
+  sla_deadline_minutes: 30
+  symptoms:
+    - "get endpoints checkout-service 有地址（非 <none>）。"
+    - "get configmap checkout-service-config -o yaml 有 database-url key。"
+    - "get resourcequota 的 USED 低于 HARD。"
+    - "get nodes 全 Ready。"
+  red_herrings: []
+briefing:
+  theory: |
+    对象自己全绿但业务坏时，答案在周边关系里。四张表各回答一个问题。
+
+    kubectl get endpoints <svc> -n ecommerce-prod：流量路径。ENDPOINTS 列是 Service
+    选中的就绪后端地址；<none> 表示 selector 没选中任何 Pod——Service 存在不等于有后端。
+
+    kubectl get configmap <name> -n ecommerce-prod -o yaml：配置源。data 里的 key 在不在、
+    值对不对。Pod 的 Environment 段缺项时，来这里对照是「对象缺失」还是「key 缺失」。
+
+    kubectl get resourcequota -n ecommerce-prod：配额。USED/HARD 两列；触顶时新 Pod 建不出来
+    （FailedCreate），与节点容量是两层独立限制。
+
+    kubectl get nodes：执行侧。STATUS Ready 与否；describe node 看 Allocatable 与
+    Allocated resources（requests 账本）——节点实时使用率低不代表还能调度。
+
+    排查顺序：先对象自己（get/describe），再周边（endpoints/configmap/quota/nodes）。
+    本关集群健康，把四张表认全即通关。
+  tools_intro:
+    - "kubectl get endpoints checkout-service -n ecommerce-prod"
+    - "kubectl get configmap checkout-service-config -n ecommerce-prod -o yaml"
+    - "kubectl get resourcequota -n ecommerce-prod"
+    - "kubectl get nodes"
+  success_criteria:
+    - "周边四张表各观察到一次"
+lab:
+  namespace: "ecommerce-prod"
+  manifests:
+    - path: "lab/manifests/Z01/deployment.yaml"
+      purpose: "健康基线 Deployment。"
+    - path: "lab/manifests/Z01/configmap.yaml"
+      purpose: "配置源。"
+    - path: "lab/manifests/Z01/service.yaml"
+      purpose: "健康 Service。"
+    - path: "lab/manifests/Z01/node-1.yaml"
+      purpose: "健康节点。"
+  injected_faults: []
+  initial_state: "健康集群。"
+fault:
+  type: "none"
+  namespace: "ecommerce-prod"
+  description: "命令练习关。"
+  expected_symptom: "全部健康。"
+  applied_where: "无"
+checks:
+  - id: "z07_endpoints"
+    description: "endpoints 有地址：流量路径通"
+    category: "diagnosis"
+    command: "kubectl get endpoints checkout-service -n ecommerce-prod"
+    expect: "contains::8080"
+  - id: "z07_configmap"
+    description: "configmap 有 database-url key"
+    category: "diagnosis"
+    command: "kubectl get configmap checkout-service-config -n ecommerce-prod -o yaml"
+    expect: "contains:database-url"
+  - id: "z07_nodes"
+    description: "nodes 全 Ready"
+    category: "diagnosis"
+    command: "kubectl get nodes"
+    expect: "contains:Ready"
+scoring:
+  diagnosis_correct:
+    label: "周边四表认全"
+    weight: 100
+    description: "三项观察检查。"
+    from: diagnosis
+hints:
+  - tier: 1
+    text: "依次跑 get endpoints / get configmap -o yaml / get resourcequota / get nodes。"
+  - tier: 2
+    text: "endpoints 看流量路径、configmap 看配置 key、quota 看 USED/HARD、nodes 看 Ready 与账本。"
+solution:
+  fix_command: ""
+  explanation: "命令练习关，无修复动作。"
+  lesson: "对象全绿但业务坏时查周边：endpoints 流量路径、configmap 配置源、quota 配额、nodes 执行侧。"
