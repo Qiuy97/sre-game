@@ -174,6 +174,19 @@ class GameSession:
         self.history = []
         self.step_index = 0
         self.wrong_choices = []
+        # 初始现场：预跑第一步观察命令。玩家点开处置页就该看到集群现场
+        # （告警附带的第一手观察），「看哪里」注解的是这份输出——
+        # 提示跟随现场，而不是预览还没执行的下一步。判定仍全走引擎：
+        # 预跑输出进 history，diagnosis 回看与 CLI 版口径一致。
+        self.initial_obs = None
+        steps = levels_api.build_steps(self.level, self.id)
+        if steps and steps[0]["kind"] == "diagnosis":
+            cmd = str(steps[0]["command"])
+            out = self.run(cmd)
+            self.record(cmd, out, str(steps[0]["id"]), True)
+            self.initial_obs = {"command": cmd, "output": out,
+                                "focus": str(steps[0].get("focus") or "")}
+            self.step_index = 1
 
     # -- 执行一个动作 --------------------------------------------------
     def run(self, command: str) -> Dict[str, Any]:
@@ -859,6 +872,7 @@ class Handler(BaseHTTPRequestHandler):
             "wrong_count": len(session.wrong_choices),
             "current": _public_step(current, session) if current else None,
             "step_kinds": [st["kind"] for st in steps],
+            "initial_observation": session.initial_obs,
             "has_fix_step": any(s["kind"] == "fix" for s in steps),
             "output": session.history[-1]["output"] if session.history else None,
         }

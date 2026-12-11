@@ -626,7 +626,7 @@ def build_steps(level: Level, salt: str = "") -> List[Dict[str, Any]]:
             "command": command,
             "description": "\n".join(c.description or c.name for c in checks),
             "check_ids": [c.id for c in checks],
-            "choices": _choices_for(command, rh_cmds, ns, profile, salt),
+            "choices": _choices_for(command, rh_cmds, ns, profile, salt, level),
             "focus": profile["focus"].get(classify(command),
                                           profile["focus"].get("other", "")),
             "hint": hint_texts[0] if idx == 0 and hint_texts else "",
@@ -690,7 +690,7 @@ def _decision_steps(level: Level, salt: str, ns: str, profile: Dict[str, Any],
             "command": command,
             "description": "\n".join(c.description or c.name for c in checks),
             "check_ids": [c.id for c in checks],
-            "choices": _choices_for(command, rh_cmds, ns, profile, salt),
+            "choices": _choices_for(command, rh_cmds, ns, profile, salt, level),
             "focus": profile["focus"].get(classify(command),
                                           profile["focus"].get("other", "")),
             "hint": hint_texts[0] if idx == 0 and hint_texts else "",
@@ -1120,9 +1120,41 @@ def _fix_title(check: Check) -> str:
     return "执行修复动作"
 
 
+def _level_pod_name(level: Level) -> str:
+    """从关卡断言命令里取主 Pod 名（干扰项模板补名用）。"""
+    for c in level.checks:
+        m = re.search(r"(?:describe pod|logs|exec) (\S+)", c.command)
+        if m and not m.group(1).startswith("-"):
+            return m.group(1)
+    return ""
+
+
+def _fill_object_names(cmd: str, level: Optional[Level]) -> str:
+    """干扰项模板里 describe pod/logs 等缺对象名会生成必报错的坏命令。
+
+    坏命令当干扰项教不了任何东西（玩家点了只看到用法错误），
+    按关卡主对象补名，让干扰项是「方向错但命令合法」的真实误判。
+    """
+    if level is None:
+        return cmd
+    pod = _level_pod_name(level)
+    dep = _level_deployment_name(level)
+    svc = _level_service_name(level)
+    if pod:
+        cmd = cmd.replace("describe pod -n", "describe pod %s -n" % pod)
+        cmd = cmd.replace("logs -n", "logs %s -n" % pod)
+    if dep:
+        cmd = cmd.replace("describe deployment -n", "describe deployment %s -n" % dep)
+    if svc:
+        cmd = cmd.replace("describe svc -n", "describe svc %s -n" % svc)
+        cmd = cmd.replace("describe service -n", "describe service %s -n" % svc)
+    return cmd
+
+
 def _choices_for(correct: str, red_herrings: List[str], ns: str,
                  profile: Optional[Dict[str, Any]] = None,
-                 salt: str = "") -> List[Dict[str, Any]]:
+                 salt: str = "",
+                 level: Optional[Level] = None) -> List[Dict[str, Any]]:
     """为一步生成候选动作：1 个正确 + 若干个真实的误判方向。"""
     profile = profile or STACK_PROFILES["k8s"]
     choices: List[Dict[str, Any]] = []
@@ -1135,7 +1167,7 @@ def _choices_for(correct: str, red_herrings: List[str], ns: str,
     # 再补两条同阶段的常见动作，让选项不至于只有 3 个、也不至于太多
     kind = profile["classify"](correct)
     for extra in profile["common_choices"].get(kind, []):
-        pool.append(extra.replace("{ns}", ns))
+        pool.append(_fill_object_names(extra.replace("{ns}", ns), level))
     picked: List[str] = []
     for cmd in pool:
         if cmd == correct or cmd in picked:

@@ -183,6 +183,9 @@ def main() -> int:
     check(len(re.findall(r'id="progressList".*?</ol>', html, re.S)) == 1,
           "排查进度列表已渲染")
     check(len(re.findall(r'class="step-badge"', html)) == 1, "步骤标识已渲染")
+    # 干扰项必须是「方向错但命令合法」：缺对象名的 describe pod/logs 是坏命令
+    check(not re.search(r'kubectl (describe pod|logs) -n', html),
+          "候选动作无缺对象名的坏命令")
     check("第" in text_of(html, "termMeta"), "终端元信息已渲染")
     check('id="tensionBar"' in html and "资损累计" in html, "常驻状态条已渲染")
     check('id="slaElapsed"' in html, "SLA 已用时标记已渲染")
@@ -228,6 +231,9 @@ def main() -> int:
     print("\n[第零幕观察关]")
     html = dump(BASE + "?probe=play&level=Z01")
     check(len(re.findall(r'class="choice"', html)) >= 3, "Z01 候选动作已渲染")
+    check(not re.search(r'kubectl (describe pod|logs) -n', html),
+          "Z01 候选动作无缺对象名的坏命令")
+    check("cmd-line" in html, "Z01 点开即有初始现场输出")
     check("观察" not in text_of(html, "stepBadge") and "诊断" in text_of(html, "stepBadge"),
           "Z01 为观察步骤而非修复步骤")
     html = dump(BASE + "?probe=review&level=Z02")

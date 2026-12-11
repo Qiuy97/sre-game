@@ -876,10 +876,23 @@ function enterPlay() {
   $('btnHint').disabled = false;
   $('btnRestart').hidden = false;
   $('scoreChip').hidden = true;
+  renderInitialObs();
   initTension();
   showScreen('play');
   renderStep();
   refreshCluster();
+}
+
+/* 初始现场：会话创建时服务端已预跑第一步观察，点开即有集群现场；
+   「看哪里」注解这份输出（state.lastFocus），执行新命令后跟随更新。 */
+function renderInitialObs() {
+  const io = state.session && state.session.initial_observation;
+  if (io) {
+    appendTerminal(io.command, io.output || {}, io.focus || '');
+    state.lastFocus = io.focus || '';
+  } else {
+    state.lastFocus = '';
+  }
 }
 
 function renderStep() {
@@ -902,11 +915,14 @@ function renderStep() {
   $('taskDesc').textContent = cur.description || '';
 
   const fb = $('focusBox');
-  if (cur.focus) {
+  // 提示注解「最新一份输出」，不是预览下一步：点开时注解初始现场，
+  // 执行后注解刚产出的输出；下一步的指引在任务标题与候选动作里。
+  const focusText = state.lastFocus || cur.focus;
+  if (focusText) {
     fb.hidden = false;
     fb.innerHTML = '';
     fb.appendChild(el('span', 'focus-tag', '看哪里'));
-    fb.appendChild(el('span', 'focus-text', cur.focus));
+    fb.appendChild(el('span', 'focus-text', focusText));
   } else {
     fb.hidden = true;
   }
@@ -1038,6 +1054,7 @@ async function doAction(btn, command, cur) {
 
   const out = res.output || {};
   appendTerminal(command, out, (cur && cur.focus) || '');
+  state.lastFocus = (cur && cur.focus) || '';
   state.actionLog.push({ t: elapsedSec(), command: command, correct: !!res.correct,
                          decision: cur.kind === 'decision' });
 
@@ -1882,6 +1899,7 @@ async function freeRun() {
     const res = await post('/api/run', { sid: state.session.sid, command });
     state.session = res.state;
     appendTerminal(command, res.output || {}, focus);
+    state.lastFocus = focus;
     refreshCluster();
   } catch (e) { toast(e.message); }
 }
@@ -2000,6 +2018,7 @@ async function resetSession() {
   $('termOut').innerHTML = '';
   $('hintBox').hidden = true;
   $('btnHint').disabled = false;
+  renderInitialObs();
   initTension();
   showScreen('play');
   renderStep();
@@ -2041,6 +2060,13 @@ $('btnNextLevel').addEventListener('click', () => {
       state.brief = brief;
       const s = await post('/api/session', { level_id: levelId, probe: true });
       state.session = s;
+      if (screen === 'play' || screen === 'review') {
+        const io = s.initial_observation;
+        if (io) {
+          appendTerminal(io.command, io.output || {}, io.focus || '');
+          state.lastFocus = io.focus || '';
+        }
+      }
       if (screen === 'knowledge') {
         await openKnowledge();
         await new Promise((r) => setTimeout(r, 700));
@@ -2063,8 +2089,8 @@ $('btnNextLevel').addEventListener('click', () => {
           const r = await post('/api/action', { sid: state.session.sid, command: pick });
           state.session = r.state;
           state.actionLog.push({ t: 0, command: pick, correct: !!r.correct });
-          $('termOut').innerHTML = '';
           appendTerminal(pick, r.output || {}, cur.focus || '');
+          state.lastFocus = cur.focus || '';
           if (r.finished) break;
         }
         initTension();
