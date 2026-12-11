@@ -124,36 +124,103 @@ checks:
     category: "diagnosis"
     command: "kubectl describe deployment order-service -n ecommerce-prod"
     expect: "contains:2 updated | 2 total | 0 ready"
+    why: |
+      事件只有 BackOff/Failed/Started，容器在反复退出。竞争假设：发布做完了但代码有 bug（修法回滚）、
+      发布没做完——配置缺失让新 Pod 起不来（修法补齐配置）。describe deployment 的 Replicas 行
+      updated/total/ready 三个数是判别字段：updated 等于 total 而 ready 为 0，
+      说明新版本已全部替换、没有一个就绪，旧版本已不在。
+    read: |
+      Replicas 行是 2 desired | 2 updated | 2 total | 0 ready | 0 available——updated 等于 total，
+      滚动更新把两个副本全换成了新版本，但 ready 为 0：推进条件是新 Pod 通过就绪探针，
+      而新 Pod 永远起不来，更新卡死在这一步。
+    knowledge:
+      - release-rollout
+      - obj-deployment-replicaset
   - id: "diag_no_available"
     description: "诊断依据：available 也是 0，可用副本归零，这是滚动更新最糟糕的卡法"
     category: "diagnosis"
     command: "kubectl describe deployment order-service -n ecommerce-prod"
     expect: "contains:0 available"
+    read: |
+      同一行里 0 available 说明旧版本已被替换掉、可用副本归零——这不是"新版本上线了一半"的从容局面，
+      而是完全不可用，处置紧迫度最高。它排除了"旧版本还在兜底"的假设，止血与根治要同时考虑。
+    knowledge:
+      - release-rollout
   - id: "diag_new_image_in_template"
     description: "诊断依据：模板里的镜像已经是 v3.1.0，确认新版本确实已经替换上来"
     category: "diagnosis"
     command: "kubectl describe deployment order-service -n ecommerce-prod"
     expect: "contains:v3.1.0"
+    read: |
+      Pod Template 的 Image 行是 registry.internal.ecommerce-prod/order-service:v3.1.0，
+      确认替换上来的就是新版本镜像，且镜像拉取成功——否则到不了反复重启这一步。
+      StrategyType 是 RollingUpdate，卡住的是"等新 Pod 就绪"而不是"等新 Pod 创建"。
+      下一步看容器日志，判断退出发生在哪个阶段。
+    knowledge:
+      - obj-deployment-replicaset
+      - release-rollout
   - id: "diag_nullpointer_in_main"
     description: "诊断依据：异常出现在 App.main 的初始化阶段，说明是配置分支未初始化而不是业务逻辑出错"
     category: "diagnosis"
     command: "kubectl logs order-service-7c9d4f6b8-x2k4p -n ecommerce-prod --tail=20"
     expect: "contains:NullPointerException at com.shop.App.main"
+    why: |
+      新版本镜像已生效但 0 ready，容器反复退出。竞争假设：代码 bug（修法回滚版本）、
+      数据库挂了（修法查数据库实例）、配置缺失让初始化走空分支（修法补配置）。
+      logs 的异常堆栈位置是判别字段：落在 App.main 初始化阶段指向配置，落在业务方法指向代码；
+      connection refused 若紧跟在配置加载之后又接空指针，则是空连接串而不是数据库宕机。
+    read: |
+      日志反复出现 INFO starting app, config loaded，随后是 ERROR Failed to connect to database: connection refused
+      与 ERROR NullPointerException at com.shop.App.main(App.java:42)，最后 INFO shutting down。
+      空指针落在 main 的初始化阶段、紧跟配置加载——是配置分支未初始化，不是业务逻辑异常，
+      也不是数据库宕机（那会卡在连接池获取阶段）。下一步列出模板 env 段，确认缺了哪几项。
+    knowledge:
+      - troubleshoot-exit-code-table
+      - release-config-drift
   - id: "diag_missing_feature_flag"
     description: "诊断依据：容器环境变量里查不到 ORDER_V2_FEATURE_FLAG，根因是发布流水线覆盖掉了模板的 env 段"
     category: "diagnosis"
     command: "kubectl get deployment order-service -n ecommerce-prod -o jsonpath='{.spec.template.spec.containers[0].env[*].name}'"
     expect: "not_contains:ORDER_V2_FEATURE_FLAG"
+    why: |
+      异常定位在配置初始化阶段，还要确认缺的是哪几项、是不是流水线覆盖造成。竞争假设：
+      Git 模板本来就缺配置（修法改版本库）、流水线拼装模板时丢了 env（修法补回当前模板并修流水线）。
+      jsonpath 列出容器 env 的全部 name，与 v3.1.0 新功能所需清单对照，缺项即判别证据。
+    read: |
+      env name 列表只有 PAYMENT_GATEWAY_URL JAVA_OPTS SPRING_PROFILES_ACTIVE 三项，
+      没有 ORDER_V2_FEATURE_FLAG——新订单状态机的开关缺失，应用读不到开关走了未初始化分支，
+      与 main 里的空指针吻合。
+    knowledge:
+      - release-config-drift
+      - cfg-env-vs-volume
   - id: "diag_missing_endpoint"
     description: "诊断依据：容器环境变量里查不到 ORDER_V2_ENDPOINT，第二项配置同样缺失"
     category: "diagnosis"
     command: "kubectl get deployment order-service -n ecommerce-prod -o jsonpath='{.spec.template.spec.containers[0].env[*].name}'"
     expect: "not_contains:ORDER_V2_ENDPOINT"
+    read: |
+      同一份列表里也没有 ORDER_V2_ENDPOINT，第二项新链路地址同样缺失——
+      两项都是 v3.1.0 必需而旧模板没有的，指向流水线沿用了旧 env 段。诊断闭合：发布没做完。
+      修法选 set env 补齐两项让发布推进，而不是回滚放弃 v3.1.0。
+    knowledge:
+      - release-config-drift
   - id: "diag_no_imagepull_error"
     description: "诊断依据：事件里没有镜像拉取失败，排除镜像与仓库这条方向"
     category: "diagnosis"
     command: "kubectl get events -n ecommerce-prod -o jsonpath='{.items[*].reason}'"
     expect: "not_contains:ImagePullBackOff"
+    why: |
+      发布 v3.1.0 后可用副本归零、订单接口全超时。竞争假设：镜像拉不到（修法查仓库与 tag）、
+      调度失败（修法查节点与约束）、新版本起不来（修法看容器为什么退出）。
+      get events 的 reason 列表是第一道分流：ImagePullBackOff/ErrImagePull 指向拉取，
+      FailedScheduling 指向调度，BackOff+Failed+Started 组合说明容器被创建过、在反复退出。
+    read: |
+      reason 输出是 BackOff Failed Started BackOff Failed Started——有 Started 说明容器被成功创建并启动过，
+      镜像拉取假设裁掉；没有 FailedScheduling，调度假设也裁掉。BackOff 与 Failed 成对出现指向容器反复退出。
+      下一步 describe deployment 看滚动更新推进到哪一步、新旧版本各剩多少。
+    knowledge:
+      - obs-events-logs
+      - lifecycle-image-pull
   - id: "fix_feature_flag_present"
     description: "修复依据：ORDER_V2_FEATURE_FLAG 已补回模板"
     category: "fix"
@@ -187,6 +254,21 @@ checks:
 solution:
   fix_command: "kubectl set env deployment/order-service -n ecommerce-prod ORDER_V2_FEATURE_FLAG=true ORDER_V2_ENDPOINT=https://order-v2-gateway.internal"
   explanation: "根因是这次发布的流水线用了自己拼装的 Deployment 模板，env 段沿用了旧版本的三项配置，把 v3.1.0 新功能需要的 ORDER_V2_FEATURE_FLAG 与 ORDER_V2_ENDPOINT 两项漏掉了。镜像和代码都是新的，配置还是旧的，应用启动时读不到开关，判断逻辑走了未初始化的分支，构造连接对象时拿到空值抛出空指针，进程以退出码 1 结束，kubelet 反复重启。滚动更新的推进条件是新 Pod 通过就绪探针，而新 Pod 永远起不来，于是更新卡住；同时因为旧版本副本已经被替换，可用副本归零，describe deployment 里呈现 2 updated | 0 ready | 0 available 这组数字。判断“发布没做完”而不是“发布做完了但坏了”的依据是异常出现的位置：NullPointerException 落在 App.main 的初始化阶段、紧跟在 config loaded 之后，说明是读配置阶段的分支没初始化，而不是业务逻辑出错；如果是代码 bug，堆栈会落在具体的业务方法里。修复动作是把缺失的两项配置补回 Deployment 模板，用 set env 提交后控制器派生出新 Pod，新 Pod 带着完整配置启动并通过就绪探针，滚动更新推进完成，两个副本就绪，Service 端点重新填充，订单接口恢复。为什么不用其它手段：回滚到 v3.0.2 能立刻止血让可用副本恢复，但它只是绕过发布缺陷，v3.1.0 的功能仍然缺着配置，下次发布还会踩同一个坑；调探针参数不起作用，因为容器连启动都完成不了；扩容节点与查数据库都偏离了方向，调度早已成功、异常发生在读配置阶段。需要单独记住的是回滚的边界：它只恢复 Deployment 模板里的镜像与配置引用，不恢复 ConfigMap 与 Secret 对象本身，也不恢复已经写入数据库的数据。最后要说明这次故障的流程根因不在集群而在发布流水线：Git 里的模板是正确的，是流水线没有使用它，所以修复环境变量之外，流程上应该让流水线直接 apply Git 里的模板，避免自拼装模板与版本库脱节。"
+fix_reasoning:
+  why: |
+    根因是流水线自拼装模板丢了 ORDER_V2_FEATURE_FLAG 与 ORDER_V2_ENDPOINT，代码与镜像都是好的。
+    竞争修法：回滚 v3.0.2——能立刻止血但只是绕过发布缺陷，v3.1.0 功能继续缺着，下次发布还踩；
+    调探针参数——容器连启动都完成不了，放宽探针不会让它起得来；查数据库——异常在读配置阶段，
+    数据库没有病。set env 补齐两项是完成这次发布，流程上再让流水线改用 Git 模板。
+  read: |
+    set env 返回 deployment.apps/order-service env updated 后，jsonpath env name 列表应出现
+    ORDER_V2_FEATURE_FLAG 与 ORDER_V2_ENDPOINT（共五项）；containerStatuses 的 ready 输出 true true，
+    waiting.reason 输出为空（CrashLoopBackOff 消失）；endpoints 的 ip 列表重新有地址；
+    image 仍是 v3.1.0——若镜像变回 v3.0.2，说明走的是回滚而不是补配置，发布缺陷被掩盖了。
+  knowledge:
+    - release-config-drift
+    - release-rollback-boundary
+    - cicd-pipeline-design
 hints:
   - tier: 1
     text: "先看 kubectl describe deployment order-service -n ecommerce-prod 的 Replicas 那一行。updated 等于 total 而 ready 是 0，说明新版本全部替换上来了却没有一个就绪，旧版本也已经不在了。"

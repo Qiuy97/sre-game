@@ -186,6 +186,30 @@ def main() -> int:
     # 干扰项必须是「方向错但命令合法」：缺对象名的 describe pod/logs 是坏命令
     check(not re.search(r'kubectl (describe pod|logs) -n', html),
           "候选动作无缺对象名的坏命令")
+    # --- 决策时刻推理链（结构断言；authored 断言在作者化后生效） ---
+    check('id="whyBox"' in html and 'hidden' not in
+          re.search(r'id="whyBox"([^>]*)>', html).group(1), "whyBox 渲染且默认展开")
+    check(len(text_of(html, "whyBox")) > 60, "whyBox 有实质内容")
+    check('data-authored="1"' in html and "推理链" in html, "L01 推理链已作者化")
+    check(len(re.findall(r'class="know-chip"', html)) >= 1, "知识点 chip 已渲染")
+    check('data-topic=' in html, "chip 带 data-topic")
+    m = re.search(r'id="readBox"([^>]*)>', html)
+    check(bool(m) and 'hidden' not in m.group(1), "readBox 渲染且非 hidden")
+    check('data-step="d2"' in html, "readBox 锚定停步前一步 d2")
+    check(len(text_of(html, "readBox")) > 40, "readBox 有实质内容")
+    check(html.find('id="termOut"') < html.find('id="readBox"') < html.find('id="noticeLine"'),
+          "DOM 序 termOut→readBox→noticeLine")
+    css = subprocess.run(["curl", "-s", BASE + "static/style.css"],
+                         capture_output=True, text=True).stdout
+    check(all(s in css for s in (".why-box", ".read-box", ".know-chip", "body.blind #whyBox")),
+          "推理链 CSS 规则真实存在（防假绿）")
+    check('id="knowDrawer"' in html, "knowDrawer 容器存在")
+    whytext = text_of(html, "whyBox") + text_of(html, "readBox")
+    check("正确选项" not in whytext and "参考答案" not in whytext, "推理链不泄露选项对错")
+    h2 = dump(BASE + "?probe=play&level=L01&open_know=1")
+    m = re.search(r'id="knowDrawer"([^>]*)>', h2)
+    check(bool(m) and 'hidden' not in m.group(1), "open_know 探针打开知识点抽屉")
+    check("是什么" in text_of(h2, "knowDrawer"), "抽屉渲染知识点四层摘要")
     check("第" in text_of(html, "termMeta"), "终端元信息已渲染")
     check('id="tensionBar"' in html and "资损累计" in html, "常驻状态条已渲染")
     check('id="slaElapsed"' in html, "SLA 已用时标记已渲染")
@@ -234,6 +258,15 @@ def main() -> int:
     check(not re.search(r'kubectl (describe pod|logs) -n', html),
           "Z01 候选动作无缺对象名的坏命令")
     check("cmd-line" in html, "Z01 点开即有初始现场输出")
+    check('data-step="d4"' in html, "Z01 readBox 锚定 d4")
+    check('data-authored="1"' in html, "Z01 推理链已作者化")
+    check(len(re.findall(r'class="know-chip"', html)) >= 1, "Z01 知识点 chip 已渲染")
+    # 兜底抽查：未作者化关同构卡（本步判据），不标占位
+    h3 = dump(BASE + "?probe=play&level=L14")
+    check('data-authored="0"' in h3, "L14 兜底卡 data-authored=0")
+    check("本步判据" in h3, "L14 兜底头部为本步判据")
+    check(not any(w in h3 for w in ("未编写", "占位", "TODO", "敬请期待")),
+          "兜底卡不标占位字样")
     check("观察" not in text_of(html, "stepBadge") and "诊断" in text_of(html, "stepBadge"),
           "Z01 为观察步骤而非修复步骤")
     html = dump(BASE + "?probe=review&level=Z02")

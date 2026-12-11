@@ -888,11 +888,102 @@ function enterPlay() {
 function renderInitialObs() {
   const io = state.session && state.session.initial_observation;
   if (io) {
-    appendTerminal(io.command, io.output || {}, io.focus || '');
+    appendTerminal(io.command, io.output || {}, io.focus || '', io.read || '', io.step_id || 'd0');
     state.lastFocus = io.focus || '';
   } else {
     state.lastFocus = '';
   }
+}
+
+/* ---------------- 决策时刻推理链：why 卡 / read 卡 / 知识点抽屉 ---------------- */
+function renderWhyBox(cur) {
+  const box = $('whyBox');
+  if (!box) return;
+  const why = cur.why || '';
+  const chips = cur.knowledge || [];
+  if (!why && !chips.length) { box.hidden = true; box.innerHTML = ''; return; }
+  box.hidden = false;
+  box.classList.remove('collapsed');
+  box.dataset.authored = cur.authored ? '1' : '0';
+  box.innerHTML = '';
+  const head = el('div', 'why-head');
+  head.appendChild(el('span', 'why-tag', cur.authored ? '推理链' : '本步判据'));
+  const tog = el('button', 'why-toggle');
+  tog.textContent = '收起';
+  tog.setAttribute('aria-expanded', 'true');
+  tog.addEventListener('click', () => {
+    const c = box.classList.toggle('collapsed');
+    tog.textContent = c ? '展开' : '收起';
+    tog.setAttribute('aria-expanded', c ? 'false' : 'true');
+  });
+  head.appendChild(tog);
+  box.appendChild(head);
+  const body = el('div', 'why-body');
+  for (const seg of why.split('\n')) if (seg.trim()) body.appendChild(el('p', null, seg));
+  box.appendChild(body);
+  if (chips.length) {
+    const row = el('div', 'know-chips');
+    for (const k of chips) {
+      const chip = el('button', 'know-chip');
+      chip.dataset.topic = k.id;
+      chip.textContent = k.title || k.id;
+      chip.addEventListener('click', () => openKnowDrawer(k.id));
+      row.appendChild(chip);
+    }
+    box.appendChild(row);
+  }
+}
+
+function renderReadBox(read, command, stepId) {
+  const box = $('readBox');
+  if (!box) return;
+  if (!read) { box.hidden = true; box.innerHTML = ''; return; }
+  box.hidden = false;
+  box.dataset.step = stepId || '';
+  box.innerHTML = '';
+  const head = el('div', 'read-head');
+  head.appendChild(el('span', 'read-tag', '怎么读'));
+  head.appendChild(el('span', 'read-cmd', command || ''));
+  box.appendChild(head);
+  const body = el('div', 'read-body');
+  for (const seg of String(read).split('\n')) if (seg.trim()) body.appendChild(el('p', null, seg));
+  box.appendChild(body);
+}
+
+async function openKnowDrawer(topicId) {
+  const d = $('knowDrawer');
+  if (!d) return;
+  const t = await api('/api/knowledge/topic?id=' + encodeURIComponent(topicId));
+  d.hidden = false;
+  d.innerHTML = '';
+  d.appendChild(el('h3', 'side-title', t.title || topicId));
+  d.appendChild(el('div', 'know-group-name', t.group || ''));
+  const sec = (label, text) => {
+    if (!text) return;
+    d.appendChild(el('div', 'topic-q', label));
+    d.appendChild(el('div', 'topic-a', text));
+  };
+  sec('是什么', t.what);
+  sec('为什么这样设计', t.why);
+  if ((t.interview || []).length) {
+    sec('面试首问', t.interview[0].question);
+    sec('答题要点', t.interview[0].answer);
+  }
+  if ((t.diagnostics || []).length) sec('排查判据', t.diagnostics.join('；'));
+  const foot = el('div', 'know-foot');
+  const close = el('button', 'know-chip');
+  close.textContent = '收起';
+  close.addEventListener('click', () => { d.hidden = true; });
+  const full = el('button', 'know-chip');
+  full.textContent = '在知识库读全文';
+  full.addEventListener('click', () => {
+    d.hidden = true;
+    showScreen('knowledge');
+    openTopic(topicId);
+  });
+  foot.appendChild(close);
+  foot.appendChild(full);
+  d.appendChild(foot);
 }
 
 function renderStep() {
@@ -913,6 +1004,7 @@ function renderStep() {
     : ('诊断 ' + (s.step_index + 1 - decBefore) + ' / ' + diagTotal);
   $('taskTitle').textContent = cur.title;
   $('taskDesc').textContent = cur.description || '';
+  renderWhyBox(cur);
 
   const fb = $('focusBox');
   // 提示注解「最新一份输出」，不是预览下一步：点开时注解初始现场，
@@ -1053,7 +1145,7 @@ async function doAction(btn, command, cur) {
   }
 
   const out = res.output || {};
-  appendTerminal(command, out, (cur && cur.focus) || '');
+  appendTerminal(command, out, (cur && cur.focus) || '', (cur && cur.read) || '', cur && cur.id);
   state.lastFocus = (cur && cur.focus) || '';
   state.actionLog.push({ t: elapsedSec(), command: command, correct: !!res.correct,
                          decision: cur.kind === 'decision' });
@@ -1250,7 +1342,7 @@ function hlLine(text, focus) {
   return out;
 }
 
-function appendTerminal(command, out, focus) {
+function appendTerminal(command, out, focus, read, stepId) {
   const pre = $('termOut');
   if (focus === undefined) {
     focus = (state.session && state.session.current && state.session.current.focus) || '';
@@ -1268,6 +1360,7 @@ function appendTerminal(command, out, focus) {
   if (!body.trim()) {
     pre.appendChild(el('div', 'empty', '（无输出）'));
     pre.scrollTop = pre.scrollHeight;
+    renderReadBox(read, command, stepId);
     return;
   }
   const lines = body.replace(/\n+$/, '').split('\n');
@@ -1283,6 +1376,7 @@ function appendTerminal(command, out, focus) {
     d.style.opacity = '1';
     pre.scrollTop = pre.scrollHeight;
   }, i * step));
+  renderReadBox(read, command, stepId);
 }
 
 async function askHint() {
@@ -1898,7 +1992,7 @@ async function freeRun() {
   try {
     const res = await post('/api/run', { sid: state.session.sid, command });
     state.session = res.state;
-    appendTerminal(command, res.output || {}, focus);
+    appendTerminal(command, res.output || {}, focus, res.read || '', res.read_step || 'free');
     state.lastFocus = focus;
     refreshCluster();
   } catch (e) { toast(e.message); }
@@ -2018,6 +2112,7 @@ async function resetSession() {
   $('termOut').innerHTML = '';
   $('hintBox').hidden = true;
   $('btnHint').disabled = false;
+  const kd = $('knowDrawer'); if (kd) { kd.hidden = true; kd.innerHTML = ''; }
   renderInitialObs();
   initTension();
   showScreen('play');
@@ -2063,7 +2158,7 @@ $('btnNextLevel').addEventListener('click', () => {
       if (screen === 'play' || screen === 'review') {
         const io = s.initial_observation;
         if (io) {
-          appendTerminal(io.command, io.output || {}, io.focus || '');
+          appendTerminal(io.command, io.output || {}, io.focus || '', io.read || '', io.step_id || 'd0');
           state.lastFocus = io.focus || '';
         }
       }
@@ -2089,13 +2184,20 @@ $('btnNextLevel').addEventListener('click', () => {
           const r = await post('/api/action', { sid: state.session.sid, command: pick });
           state.session = r.state;
           state.actionLog.push({ t: 0, command: pick, correct: !!r.correct });
-          appendTerminal(pick, r.output || {}, cur.focus || '');
+          appendTerminal(pick, r.output || {}, cur.focus || '', cur.read || '', cur.id);
           state.lastFocus = cur.focus || '';
           if (r.finished) break;
         }
         initTension();
         renderStep();
         showScreen('play');
+        if (q.get('open_know')) {
+          const chip = document.querySelector('#whyBox .know-chip');
+          if (chip) {
+            chip.click();
+            await new Promise((r) => setTimeout(r, 500));
+          }
+        }
       } else if (screen === 'review') {
         let guard = 0;
         while (state.session && state.session.current && guard++ < 15) {

@@ -281,6 +281,19 @@ def _same_command(a: str, b: str) -> bool:
         # 去掉 kubectl 前缀，统一参数顺序
         if parts and parts[0] == "kubectl":
             parts = parts[1:]
+        # 资源别名归一（svc/service、po/pod、deploy/deployment…）：
+        # 玩家敲 describe svc 与检查写 describe service 是同一条观察，
+        # 不归一会让诊断回看找不到修复前的证据（L03 实测踩坑）。
+        if parts and parts[0] in ("get", "describe", "delete") and len(parts) > 1:
+            kind = parts[1]
+            try:
+                if "/" in kind:
+                    k, _, n = kind.partition("/")
+                    parts[1] = fakek8s.resolve_kind(k) + "/" + n
+                else:
+                    parts[1] = fakek8s.resolve_kind(kind)
+            except Exception:
+                pass
         cleaned = []
         for part in parts:
             if part.lower().startswith("jsonpath="):

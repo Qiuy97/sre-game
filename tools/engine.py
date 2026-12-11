@@ -555,6 +555,10 @@ class Check:
     description: str = ""
     category: str = ""
     optional: bool = False
+    # 决策时刻推理链（可选，作者化内容；缺省走 levels_api 兜底）
+    why: str = ""
+    read: str = ""
+    knowledge: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -697,6 +701,17 @@ def derive_fault_type(fault_id: str, extra: Optional[Dict[str, Any]] = None) -> 
     if extra and extra.get("type"):
         return str(extra["type"])
     return None
+
+
+def _normalize_knowledge(value: Any) -> List[str]:
+    """knowledge 允许单个 id 字符串或列表；字符串误写不能拆成字符。"""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value] if value else []
+    if isinstance(value, (list, tuple)):
+        return [str(k) for k in value if k]
+    return []
 
 
 def _normalize_expect(value: Any) -> List[str]:
@@ -888,6 +903,9 @@ def normalize_level_doc(data: Dict[str, Any]) -> Dict[str, Any]:
                     "weight": item.get("weight", 0),
                     "category": item.get("category", ""),
                     "optional": item.get("optional", False),
+                    "why": str(item.get("why", "") or ""),
+                    "read": str(item.get("read", "") or ""),
+                    "knowledge": _normalize_knowledge(item.get("knowledge")),
                 }
             )
         norm["checks"] = checks
@@ -1231,6 +1249,9 @@ def _parse_level_uncached(path: str) -> Level:
                 description=str(item.get("description", "") or ""),
                 category=str(item.get("category", "") or ""),
                 optional=bool(item.get("optional", False)),
+                why=str(item.get("why", "") or ""),
+                read=str(item.get("read", "") or ""),
+                knowledge=_normalize_knowledge(item.get("knowledge")),
             )
         )
 

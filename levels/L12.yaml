@@ -211,31 +211,95 @@ checks:
     category: "diagnosis"
     command: "kubectl get pods -n ecommerce-prod -l app=order-processor"
     expect: "contains:Running"
+    why: |
+      升到 v4.0.0 后队列积压、网关报 connection refused，但值班确认 Pod 全绿。竞争假设：
+      应用层坏了——消费者组或选主逻辑出错（修法查应用配置）、寻址层坏了——Service 转发到错误端口
+      （修法改 Service）。get pods 的 STATUS 与 READY 列先验证"应用进程活着"这一半：
+      全 Running 且 1/1 就把应用崩溃方向裁掉，排查转向流量链路。
+    read: |
+      三个副本 STATUS 全是 Running、RESTARTS 0——容器进程活着且从未崩溃，"应用挂了"假设裁掉。
+      但 Running 只描述容器自身，不描述 Service 能不能寻址到它。下一步看 events 里有没有连接层面的措辞。
+    knowledge:
+      - troubleshoot-state-branching
+      - probe-liveness-readiness
   - id: "diag_pods_ready"
     description: "诊断依据：READY 是 1/1，探针通过——但探针直连容器端口，不经过 Service，所以这不能证明流量进得来"
     category: "diagnosis"
     command: "kubectl get pods -n ecommerce-prod -l app=order-processor"
     expect: "contains:1/1"
+    read: |
+      READY 全是 1/1，就绪探针通过——而探针是 kubelet 直连容器端口做的，不经过 Service。
+      所以 1/1 不能证明流量进得来，它只证明容器自己的端口有人监听。
+      这组读数把"探针失败"方向也裁掉，矛盾集中在 Service 转发链路上。
+    knowledge:
+      - probe-liveness-readiness
+      - net-service-endpoints
   - id: "diag_endpoints_wrong_port"
     description: "诊断依据：Endpoints 里有地址但端口是 8080，流量被转发到没人监听的端口"
     category: "diagnosis"
     command: "kubectl get endpoints order-processor -n ecommerce-prod"
     expect: "contains:8080"
+    why: |
+      targetPort 8080 与容器 9090 的错配已从配置上确认，还差最后一环：kube-proxy 实际按哪个端口写转发规则。
+      假设两支：Endpoints 为空（selector 或就绪问题）、Endpoints 有地址但端口是 8080（targetPort 错配实锤）。
+      get endpoints 的 ENDPOINTS 列直接给出答案。
+    read: |
+      ENDPOINTS 列有三个地址但全部带 :8080 后缀——selector 选中了全部三个副本（地址齐全），
+      转发端口却是没人监听的 8080，与网关的 connection refused 完全对上。
+      诊断闭合：错在 targetPort 这一层，不在 selector。修法选 patch Service 把 targetPort 改成 9090，
+      而不是回滚 v3.9.0 让端口"蒙对"。
+    knowledge:
+      - net-service-endpoints
+      - net-kube-proxy-forwarding
   - id: "diag_target_port_mismatch"
     description: "诊断依据：Service 的 targetPort 是 8080"
     category: "diagnosis"
     command: "kubectl describe svc order-processor -n ecommerce-prod"
     expect: "contains:8080"
+    why: |
+      容器侧基准确认是 9090。剩下的鉴别在 Service 侧两个字段：selector 错（后端列表应为空，
+      修法改 selector）、targetPort 错（后端有地址但端口不对，修法改 targetPort）。
+      describe svc 同时给出 Selector 与 Ports 行，一次判别两层。
+    read: |
+      Ports 行是 http/80 -> 8080 (protocol TCP)——targetPort 还是旧版本的 8080，与容器侧 9090 对不上；
+      Selector 是 app=order-processor,version=v4.0.0，与 Deployment 的 Labels 完全一致，selector 层没有病。
+      下一步 get endpoints 验证转发后果：后端地址应在、端口应是错的 8080。
+    knowledge:
+      - net-port-mismatch
+      - net-service-endpoints
   - id: "diag_container_port"
     description: "诊断依据：容器实际监听的 containerPort 是 9090，与 targetPort 对不上"
     category: "diagnosis"
     command: "kubectl describe deployment order-processor -n ecommerce-prod"
     expect: "contains:9090"
+    why: |
+      拒绝措辞指向端口错配，但错配有两层可能：Service 的 selector 选不中 Pod（修法是改标签或 selector）、
+      targetPort 与容器监听端口不一致（修法是改端口）。describe deployment 给出容器侧的基准数字——
+      探针 port 与版本标签，先确立"容器实际在哪个端口活着"，再去 Service 侧对照。
+    read: |
+      Liveness 与 Readiness Probe 都是 HTTP GET (port 9090)，Labels 的 version 是 v4.0.0——
+      v4.0.0 把管理端口改到了 9090，探针直连它所以通过，READY 1/1 与 refused 事件并存就不矛盾了。
+      容器侧基准是 9090。下一步 describe svc 读 Service 的 targetPort 与 selector。
+    knowledge:
+      - net-port-mismatch
+      - probe-liveness-readiness
   - id: "diag_connection_refused"
     description: "诊断依据：事件里是 connection refused，指向没有进程监听的端口，而不是超时"
     category: "diagnosis"
     command: "kubectl get events -n ecommerce-prod"
     expect: "contains:connection refused"
+    why: |
+      Pod 全绿但网关连不上，竞争假设收窄到链路层：网络策略或路由不通（表现为超时，修法是查网络）、
+      端口上没人监听（表现为拒绝，修法是核对端口）。get events 的 Message 措辞是判别字段：
+      connection refused 是内核直接回 RST，与 timeout 指向完全不同的修法。
+    read: |
+      三条 Unhealthy 事件的 Message 都是 Readiness probe failed: connection refused——
+      措辞是拒绝而不是超时，网络不通假设裁掉，指向"被寻址的端口上没有进程监听"。
+      结合 READY 1/1（探针直连的端口是通的），被拒的只能是另一条链路——Service 转发用的端口。
+      下一步读 Deployment 侧容器与探针实际用的端口号。
+    knowledge:
+      - net-refused-vs-timeout
+      - obs-events-logs
 
   # ---- 修复类：断言"修好之后"的样子 ----
   - id: "fix_endpoints_port_corrected"
@@ -318,6 +382,22 @@ solution:
     leader election 选出谁来做，但不解决旧的那个会不会停；
     租约失效到新 leader 接管之间必然有重叠窗口，
     所以幂等（业务唯一键去重）与 fencing（租约版本号）是必需品而不是可选项。
+
+fix_reasoning:
+  why: |
+    根因是 Service 的 targetPort 停在 8080，容器监听 9090。竞争修法：回滚 v3.9.0——
+    容器端口变回 8080 顺带"对上"，现象消失但根因没除，下次升级重演，且整个模板变更被撤销；
+    改容器端口迁就 Service——等于放弃 v4.0.0 的端口变更；重启 Pod 或扩副本——转发规则不变，拒绝照旧。
+    patch Service 的 targetPort 只改转发规则、不触发 Pod 重建，是让 v4.0.0 正常工作的最小改动。
+  read: |
+    patch 返回 services/order-processor patched 后，describe svc 的 Ports 行应变为 http/80 -> 9090；
+    get endpoints 三个地址的端口全部变为 :9090；get pods 三副本保持 Running、READY 1/1
+    （Service 改动不碰 Pod）；events 回到 No resources found，refused 不再出现。
+    若 Endpoints 端口仍是 8080，说明 patch 没写进 spec.ports[0].targetPort，改错层了。
+  knowledge:
+    - net-port-mismatch
+    - net-kube-proxy-forwarding
+    - release-rollback-boundary
 
 hints:
   - tier: 1

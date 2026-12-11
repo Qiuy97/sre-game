@@ -76,41 +76,90 @@ checks:
   category: diagnosis
   command: kubectl get pods -n ecommerce-prod -l app=checkout-service
   expect: contains:1/1
+  why: |
+    大促封网前巡检，任务书说 checkout-service 是核心链路。「没告警」有两种可能：服务真健康，记录基线即可；也可能探针太宽松或容器刚重建，表格假绿而业务已坏，要去查探针定义与应用本身。get pods 的 READY、STATUS、RESTARTS 三列是最便宜的第一层分类：就绪比例分辨是否通过就绪检查，RESTARTS 分辨稳定运行还是刚重建。
+  read: |
+    两个副本 READY 都是 1/1，就绪检查通过，容器可以接流量。但 1/1 只证明探针放行，不证明探针本身严格，假就绪的可能还没排除。下一步 describe pod 读 Conditions 与 Readiness Probe 定义，用对象 status 详情印证表格。
+  knowledge:
+  - probe-liveness-readiness
 - id: z01_pods_running
   description: STATUS 为 Running：容器活着，且 RESTARTS 为 0 表示没死过
   category: diagnosis
   command: kubectl get pods -n ecommerce-prod -l app=checkout-service
   expect: contains:Running
+  read: |
+    STATUS 两行都是 Running，RESTARTS 为 0：容器活着，且从启动到现在没死过，「刚重建掩盖崩溃历史」的读法不成立。Running 不等于业务可用，还要独立信号。下一步 describe pod 的 Ready 与 Restart Count 字段会再印证这两列。
+  knowledge:
+  - zero-pod
+  - lifecycle-crashloopbackoff
 - id: z01_endpoints_filled
   description: endpoints 有地址：Service 选中了就绪后端，流量有地方去
   category: diagnosis
   command: kubectl get endpoints checkout-service -n ecommerce-prod
   expect: contains::8080
+  why: |
+    上一步 Replicas 五数相等，控制器侧无欠账。但控制器就绪与流量可达是两条链：可能 selector 与 Pod 标签匹配、endpoints 已填充，无需动作；也可能 selector 写错、endpoints 为空，要改 Service。ENDPOINTS 列判别：有地址说明控制器把就绪 Pod 放进了后端列表，<none> 说明选中链断。
+  read: |
+    ENDPOINTS 列两个地址都带 :8080 端口，数量与 Replicas 行的 2 ready 一致，Service 选中了全部就绪后端，selector 不匹配的假设排除。下一步 get nodes 看执行侧，补上基线的最后一环。
+  knowledge:
+  - net-service-endpoints
+  - zero-service-labels
 - id: z01_replicas_converged
   description: Replicas 行 ready 与 available 等于 desired：控制器没有欠账
   category: diagnosis
   command: kubectl describe deployment checkout-service -n ecommerce-prod
   expect: contains:2 ready | 2 available
+  why: |
+    上一步 Conditions Ready True 确认单 Pod 真就绪。但单 Pod 就绪不等于整个 Deployment 收敛：可能期望副本全部就绪、无需动作，也可能滚动更新卡住、新旧模板混跑，要去查 rollout。Replicas 行五个数判别：updated 低于 desired 说明新模板没铺完，ready 低于 total 说明有副本未就绪。
+  read: |
+    Replicas 行 2 desired | 2 updated | 2 total | 2 ready | 2 available，五数相等，滚动更新卡住的假设排除；Events 段只有 Normal ScalingReplicaSet，无失败记录。下一步 get endpoints 换到流量侧：Pod 就绪不代表 Service 选中了它们。
+  knowledge:
+  - obj-deployment-replicaset
+  - release-rollout
 - id: z01_nodes_ready
   description: 节点全 Ready：执行侧可用，kubelet 心跳正常
   category: diagnosis
   command: kubectl get nodes
   expect: contains:Ready
+  why: |
+    上一步 ENDPOINTS 有两个 :8080 地址，流量路径通。但 Pod 就绪与 Service 选中都发生在节点上：可能节点健康、基线完整，也可能节点 NotReady、kubelet 心跳丢失，Pod 状态即将漂移，要去查节点。STATUS 列判别执行侧可用性，它是前四个读数的底层依赖。
+  read: |
+    node-1、node-2、node-3 三节点 STATUS 全 Ready，节点故障假设排除；ROLES 列 <none> 只是没打角色标签，不影响可用。被动读数全部正常，最后一步 exec curl 主动探测健康端点，不信任任何被动信号。
+  knowledge:
+  - troubleshoot-node-conditions
 - id: z01_corroborate_describe
   description: 印证一：describe 的 Conditions Ready=True（对象 status 详情，独立于表格）
   category: diagnosis
   command: kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod
   expect: contains:Ready
+  why: |
+    上一步表格两个副本 1/1 Running、RESTARTS 0。表格是摘要，存在两种解释：对象 status 真就绪，无需动作；或 kubelet 探针太宽松造成假就绪，要改探针定义。describe pod 的 Conditions 段 Ready/ContainersReady 是 Pod 级状态详情，Readiness Probe 段给出探测路径与失败阈值，两者合起来判别真就绪还是探针造出来的就绪。
+  read: |
+    Conditions 段 ContainersReady True、Ready True，与表格 1/1 咬合；Readiness Probe 是 HTTP GET /actuator/health/readiness 端口 8080，Failure Threshold 2，有真实路径不是恒真探测，假就绪假设被削弱。下一步 describe deployment 读 Replicas 行，确认控制器侧也没有欠账。
+  knowledge:
+  - zero-describe-reading
+  - probe-liveness-readiness
 - id: z01_corroborate_endpoints
   description: 印证二：endpoints 有地址（控制器侧独立信号：它认为这些 Pod 就绪）
   category: diagnosis
   command: kubectl get endpoints checkout-service -n ecommerce-prod
   expect: contains::8080
+  read: |
+    这一读是控制器侧的独立印证：endpoints 控制器只把它认为就绪的 Pod 放进 ENDPOINTS，两个 :8080 地址与 describe 的 Ready True 来自不同组件却一致，被动信号互证完成。下一步 get nodes 确认执行侧，最后 exec curl 主动探测收口。
+  knowledge:
+  - net-service-endpoints
 - id: z01_corroborate_probe
   description: 印证三：exec curl 健康端点返回 UP（主动探测，不信任任何被动信号）
   category: diagnosis
   command: kubectl exec checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod -- curl -s localhost:8080/actuator/health/readiness
   expect: contains:UP
+  why: |
+    上一步三节点全 Ready，被动信号已经多源一致。但被动信号有同源风险：探针太宽松时表格、Conditions、endpoints 会一起绿，要改探针；应用真健康则无需动作。exec curl 绕过所有 Kubernetes 状态直接问应用的 readiness 端点，响应体的 status 字段是应用自己的回答。
+  read: |
+    响应 {"status":"UP"}，应用自述就绪，与被动信号一致，探针造假绿假设裁掉。多源印证闭合，健康基线成立，进入结算：本关五个读数就是后续所有故障判据的对照物。
+  knowledge:
+  - probe-liveness-readiness
+  - troubleshooting-signal-order
 scoring:
   diagnosis_correct:
     label: 健康基线读数全部读对

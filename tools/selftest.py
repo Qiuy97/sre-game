@@ -1615,6 +1615,70 @@ def _decision_level_checks(t: TestRunner, sim, simstate) -> None:
     t.check("M01 超预算 build 被拒", res.returncode != 0, "rc=%d" % res.returncode)
 
 
+def test_reasoning_schema(t: TestRunner) -> None:
+    """推理链字段透传守卫 + 首批作者化覆盖守卫。
+
+    1. normalize_level_doc 的 checks 是白名单重建——why/read/knowledge
+       必须显式在白名单里，否则被吞（历史踩坑模式）。临时关卡验证三字段
+       与顶层 fix_reasoning 透传后仍在。
+    2. 首批 22 关 authored==total：防后续轮误删字段把推理链静默降回兜底。
+    """
+    t.section("推理链 schema 与覆盖守卫")
+    doc = {
+        "id": "TREASON", "title": "推理链透传", "act": 1, "difficulty": 1,
+        "concept": "x", "stack": "k8s",
+        "incident": {"title": "x", "timeline": ["t"], "impact": "x",
+                     "symptoms": ["x"], "red_herrings": []},
+        "briefing": {"theory": "x" * 90, "tools_intro": ["x"],
+                     "success_criteria": ["x"], "mental_model": "x"},
+        "lab": {"namespace": "shop", "manifests": [], "injected_faults": []},
+        "fault": {"type": "none"},
+        "checks": [{"id": "c1", "description": "观察，含义", "command": "kubectl get pods",
+                    "expect": "exists", "category": "diagnosis",
+                    "why": "为什么查", "read": "怎么读", "knowledge": ["obj-pod-container"]}],
+        "fix_reasoning": {"why": "fix 为什么", "read": "fix 怎么读", "knowledge": []},
+        "scoring": {"d": {"label": "d", "weight": 100, "from": "diagnosis"}},
+        "solution": {"fix_command": "", "explanation": "x"},
+    }
+    norm = engine.normalize_level_doc(doc)
+    c0 = norm["checks"][0]
+    t.check("normalize 保留 check.why", c0.get("why") == "为什么查")
+    t.check("normalize 保留 check.read", c0.get("read") == "怎么读")
+    t.check("normalize 保留 check.knowledge", c0.get("knowledge") == ["obj-pod-container"])
+    t.check("normalize 透传 fix_reasoning", (norm.get("fix_reasoning") or {}).get("why") == "fix 为什么")
+    import yaml as _yaml
+    rpath = os.path.join(os.environ["SELFTEST_TMP"], "TREASON.yaml")
+    with open(rpath, "w", encoding="utf-8") as fh:
+        _yaml.safe_dump(doc, fh, allow_unicode=True, sort_keys=False)
+    lv = engine.parse_level(rpath)
+    t.check("parse_level Check.why/read/knowledge", lv.checks[0].why == "为什么查"
+            and lv.checks[0].read == "怎么读" and lv.checks[0].knowledge == ["obj-pod-container"])
+    t.check("knowledge 字符串误写不拆字符",
+            engine._normalize_knowledge("abc") == ["abc"])
+    # 首批覆盖守卫：读真实关卡（临时环境 LEVELS_DIR 指空，需指回）
+    real_levels = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "levels")
+    saved = engine.LEVELS_DIR
+    engine.LEVELS_DIR = real_levels
+    engine._LEVEL_CACHE.clear()
+    engine._LEVEL_ID_INDEX = None
+    try:
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web"))
+        import levels_api
+        first = ["Z0%d" % i for i in range(1, 10)] + ["L01"] + \
+                ["L0%d" % i for i in range(2, 10)] + ["L10", "L11", "L12", "L13"]
+        bad = []
+        for lid in first:
+            lv = engine.load_level(lid)
+            steps = levels_api.build_steps(lv, "selftest")
+            if any(not s.get("authored") for s in steps):
+                bad.append(lid)
+        t.check("首批 22 关推理链全作者化", not bad, "未作者化：%s" % ",".join(bad))
+    finally:
+        engine.LEVELS_DIR = saved
+        engine._LEVEL_CACHE.clear()
+        engine._LEVEL_ID_INDEX = None
+
+
 def test_same_command_quote_aware(t: TestRunner) -> None:
     """命令等价判断必须尊重引号。
 
@@ -1682,6 +1746,7 @@ def main() -> int:
             ("check 的状态复用", test_check_state_reuse),
             ("多技术栈模拟器", test_sim_systems_registered),
             ("决策关结构守卫", test_decision_levels),
+            ("推理链 schema 与覆盖守卫", test_reasoning_schema),
             ("命令等价判断", test_same_command_quote_aware),
         ]
         for name, fn in stages:

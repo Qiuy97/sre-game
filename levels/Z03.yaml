@@ -26,7 +26,7 @@ incident:
     - "kubectl get pods -n ecommerce-prod -l app=product-page-service 表格全为 READY 1/1、STATUS Running。"
     - "kubectl get service product-page-service -n ecommerce-prod 存在，类型 ClusterIP，有集群 IP。"
     - "kubectl get endpoints product-page-service -n ecommerce-prod 的 ENDPOINTS 列为 <none>。"
-    - "kubectl describe service product-page-service -n ecommerce-prod 的 selector 含 version=v1.3，而 Pod 标签是 version=v1.3.0。"
+    - "kubectl describe service product-page-service -n ecommerce-prod 的 selector 是 app=product-page-service-canary,version=v1.3.0，而 Pod 标签的 app 键没有 -canary 后缀。"
   red_herrings: []
 briefing:
   theory: |
@@ -36,7 +36,7 @@ briefing:
     读法是把这条链逐环对照。第一环 Service 存在且有集群 IP，说明入口对象在；
     第二环 endpoints 是否为 <none>：为空说明 selector 没选中任何就绪 Pod，流量无处可去；
     第三环对照两组字符串：describe service 的 selector 与 get pods --show-labels 的标签，
-    精确匹配意味着 v1.3 与 v1.3.0 不相等，一个字符之差就是全部病因。
+    精确匹配意味着 app 键多一个 -canary 后缀就选不中任何 Pod，一个后缀之差就是全部病因。
 
     为什么 Pod 全绿：就绪探针只问容器自己好不好，不问 Service 选不选得中它。
     两套判断互相独立，所以「容器健康」与「能被访问」是两件事。
@@ -58,13 +58,13 @@ lab:
     - path: "lab/manifests/L03/deployment.yaml"
       purpose: "product-page-service 的健康 Deployment，Pod 标签 version=v1.3.0。"
     - path: "lab/manifests/L03/service.yaml"
-      purpose: "带故障点的 Service：selector 的 version 写成 v1.3，与 Pod 标签不匹配。"
+      purpose: "带故障点的 Service：引擎注入把 selector 的 app 值改成 product-page-service-canary，与 Pod 标签不匹配。"
 fault:
   type: "service_no_endpoints"
   namespace: "ecommerce-prod"
   target_deployment: "product-page-service"
   target_service: "product-page-service"
-  description: "与 L03 同一故障：selector 的 version=v1.3 与 Pod 标签 version=v1.3.0 不匹配，端点为空。本关只观察不修复。"
+  description: "与 L03 同一故障：selector 的 app=product-page-service-canary 与 Pod 标签 app=product-page-service 不匹配，端点为空。本关只观察不修复。"
   expected_symptom: "Pod 全绿 Running 1/1，Service 存在，ENDPOINTS 为 <none>。"
   applied_where: "service product-page-service 的 spec.selector"
 checks:
@@ -73,26 +73,60 @@ checks:
     category: "diagnosis"
     command: "kubectl get pods -n ecommerce-prod -l app=product-page-service"
     expect: "contains:1/1"
+    why: |
+      商品详情接口错误率 100%，两个方向：容器层故障，要查 Pod 状态与应用日志、修应用；或容器健康但流量路径断，要查 Service 选中链、修 Service 配置。get pods -l 先看容器层：READY 与 STATUS 有异常指向前者，全绿说明信号不在容器层，必须换流量路径。
+    read: |
+      三个副本全 READY 1/1、STATUS Running、RESTARTS 0，容器层故障假设排除。就绪探针只问容器自己好不好，不问 Service 选不选得中它，全绿与请求全失败可以并存。下一步 --show-labels 展开 Pod 标签，为对照 selector 做准备。
+    knowledge:
+    - probe-liveness-readiness
+    - troubleshoot-layered-method
   - id: "z03_service_exists"
     description: "Service 存在且有集群 IP：入口对象在，故障不在对象缺失"
     category: "diagnosis"
     command: "kubectl get service product-page-service -n ecommerce-prod"
     expect: "contains:ClusterIP"
+    why: |
+      上一步 ENDPOINTS <none> 确认无后端。无后端有两种解释：Service 对象被删或入口配置错，要重建 Service；或对象在但 selector 选错，要修 selector。get service 的 NAME/TYPE/CLUSTER-IP 列判别对象存在性，把流量路径的最后一环合上。
+    read: |
+      product-page-service 存在，TYPE ClusterIP，PORT(S) 80/TCP，入口对象完好，对象缺失假设排除。四环链读通：容器全绿、标签稳定、selector 的 app 键不匹配、endpoints 空。进入结算复盘，修复版在 L03。
+    knowledge:
+    - core-object-relations
+    - net-service-endpoints
   - id: "z03_endpoints_none"
     description: "ENDPOINTS 为 <none>：selector 没选中任何就绪 Pod，流量无处可去"
     category: "diagnosis"
     command: "kubectl get endpoints product-page-service -n ecommerce-prod"
     expect: "contains:<none>"
+    why: |
+      上一步 Selector 的 app 键带 -canary 后缀，与 Pod 标签不等。但静态对照只是推断：可能 endpoints 控制器已按 selector 把全部 Pod 排除，流量直接失败；也可能对照看错、endpoints 其实有地址，要重查。ENDPOINTS 列是选中结果，判别不匹配是否真的造成流量断。
+    read: |
+      ENDPOINTS 列 <none>，一个后端地址都没有，selector 不匹配切断流量坐实：请求在 Service 层就失败，与容器健康无关。下一步 get service 确认入口对象本身存在，排除 Service 被删的替代解释。
+    knowledge:
+    - net-service-endpoints
   - id: "z03_selector_short"
-    description: "selector 的 version 是 v1.3：对照的一半"
+    description: "selector 的 app 键带 -canary 后缀：对照的一半"
     category: "diagnosis"
     command: "kubectl describe service product-page-service -n ecommerce-prod"
-    expect: "contains:version=v1.3"
+    expect: "contains:product-page-service-canary"
+    why: |
+      上一步 LABELS 列确认 Pod 标签是 app=product-page-service、version=v1.3.0。现在两种可能：selector 与标签一致，endpoints 空另有原因，要查就绪与控制器；或 selector 不匹配，要修 selector。describe service 的 Selector 行是对照的另一半，精确匹配意味着任何一个 key 的值差一个字符都选不中。
+    read: |
+      Selector: app=product-page-service-canary,version=v1.3.0。version 与 Pod 一致，但 app 键多了 -canary 后缀，与 Pod 的 app=product-page-service 不相等，selector 不匹配假设成立。下一步 get endpoints 验证不匹配的后果：选中链断则 ENDPOINTS 应为 <none>。
+    knowledge:
+    - net-service-endpoints
+    - zero-service-labels
   - id: "z03_pod_label_full"
     description: "Pod 标签的 version 是 v1.3.0：对照的另一半，精确匹配不相等"
     category: "diagnosis"
     command: "kubectl get pods -n ecommerce-prod -l app=product-page-service --show-labels"
     expect: "contains:version=v1.3.0"
+    why: |
+      上一步三副本 1/1 Running，容器层无信号。流量路径断有两种常见原因：Pod 标签变了而 Service 还按旧标签选，要修 selector；或 Pod 未就绪不被选中，要修探针。--show-labels 的 LABELS 列给出 Pod 实际标签，是对照的一半，与 selector 逐字符比才能判别哪边变了。
+    read: |
+      LABELS 列三个 Pod 一致：app=product-page-service、version=v1.3.0、component=product、pod-template-hash=7c9d4f6b8。Pod 侧标签稳定完整，标签漂移假设暂未成立，还差另一半。下一步 describe service 读 Selector，两组字符串逐字符对照。
+    knowledge:
+    - zero-service-labels
+    - net-service-endpoints
 scoring:
   diagnosis_correct:
     label: "静默故障流量路径读通"

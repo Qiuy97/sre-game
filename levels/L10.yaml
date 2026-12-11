@@ -190,31 +190,87 @@ checks:
     category: "diagnosis"
     command: "kubectl get pods -n ecommerce-prod -l app=checkout-service"
     expect: "contains:ImagePullBackOff"
+    why: |
+      灰度发布后订单接口 503，值班回滚过一次但故障重演。竞争假设：新版本代码崩溃（修法是回滚或修代码）、
+      镜像拉取失败（修法是改 image 或凭据）、调度失败（修法是改调度约束）。
+      get pods 的 STATUS 列直接分流：CrashLoopBackOff 是运行阶段，ImagePullBackOff 是拉取阶段，
+      Pending 是调度阶段，三者修法完全不同。
+    read: |
+      两个副本 STATUS 都是 ImagePullBackOff——容器从未创建，代码崩溃假设裁掉，
+      回滚镜像版本治不了拉取失败。下一步看 events 里 Failed 事件的错误码，
+      它区分 tag 不存在、凭据不对还是网络不通。
+    knowledge:
+      - lifecycle-image-pull
+      - troubleshoot-state-branching
   - id: "diag_never_restarted"
     description: "诊断依据：RESTARTS 为 0，容器从未创建过，排查不该往容器日志方向走"
     category: "diagnosis"
     command: "kubectl get pods -n ecommerce-prod -l app=checkout-service"
     expect: "contains:0/1"
+    read: |
+      READY 0/1 且 RESTARTS 0：没有容器日志可看，也没有退出码可查，往应用内部排查没有入口。
+      这组读数把问题锁在 kubelet 与 registry 之间，下一步去 events 读拉取失败的具体错误码。
+    knowledge:
+      - lifecycle-image-pull
   - id: "diag_pull_failed_event"
     description: "诊断依据：事件里有 Failed，说明镜像拉取失败"
     category: "diagnosis"
     command: "kubectl get events -n ecommerce-prod"
     expect: "contains:Failed to pull image"
+    why: |
+      上一步 ImagePullBackOff、RESTARTS 0 确定卡在拉取阶段。拉取失败内部还有竞争假设：
+      tag 写错或镜像没构建（修法改 image）、凭据问题（修法补 imagePullSecrets）、
+      网络或限流（修法查连通性）。events 里 Failed 事件的 rpc error 错误码是判别字段：
+      NotFound、Unauthorized、timeout 各指一条路。
+    read: |
+      事件里有 Failed 行，Message 是 Failed to pull image
+      "registry.internal.ecommerce-prod/checkout-service:v1.3.0-rc1-build.7"，
+      并伴随 BackOff 行 Back-off pulling image——反复失败进入退避，与 Pod 状态吻合。
+      失败对象精确到完整镜像名，下一步读同一行的错误码定性。
+    knowledge:
+      - lifecycle-image-pull
+      - obs-events-logs
   - id: "diag_not_found_error"
     description: "诊断依据：错误码是 NotFound，registry 里没有这个 tag，不是拉不动也不是权限问题"
     category: "diagnosis"
     command: "kubectl get events -n ecommerce-prod"
     expect: "contains:NotFound"
+    read: |
+      Failed 行末尾是 rpc error: code = NotFound desc = failed to pull and unpack image——
+      registry 里没有这个 tag。Unauthorized（凭据）与超时（网络）两条假设裁掉，病因是名字对不上。
+      下一步 describe deployment 读出模板里写的完整 tag，与 CI 实际产物对照。
+    knowledge:
+      - lifecycle-image-pull
+      - obs-events-logs
   - id: "diag_bad_tag_in_template"
     description: "诊断依据：Deployment 模板里的镜像 tag 是 v1.3.0-rc1-build.7"
     category: "diagnosis"
     command: "kubectl describe deployment checkout-service -n ecommerce-prod"
     expect: "contains:v1.3.0-rc1-build.7"
+    why: |
+      NotFound 说明 registry 没有这个 tag，但还要区分模板写错与 CI 没推上去——
+      前者改 Deployment 的 image 即可，后者要重跑构建。describe deployment 的 Image 行
+      给出模板当前写的完整 tag，对照 Labels 里的 version 与 CI 产物名，判别错在哪一侧。
+    read: |
+      Image 行是 registry.internal.ecommerce-prod/checkout-service:v1.3.0-rc1-build.7，
+      而 Labels 的 version 是 v1.3.0-rc1——模板 tag 比发布版本多了 -build.7 后缀，
+      CI 实际推的是不带后缀的 v1.3.0-rc1。诊断闭合：tag 拼错，不是凭据也不是网络。
+      修法选 set image 改成真实存在的 tag 让灰度继续，而不是 rollout undo 撤销整个发布。
+    knowledge:
+      - zero-container-image
+      - lifecycle-image-pull
   - id: "diag_no_crashloop"
     description: "诊断依据：事件里没有 CrashLoopBackOff 相关的容器崩溃记录，说明不是运行阶段的问题"
     category: "diagnosis"
     command: "kubectl get events -n ecommerce-prod"
     expect: "not_contains:Back-off restarting failed container"
+    read: |
+      事件里的退避措辞是 Back-off pulling image，没有 Back-off restarting failed container——
+      退避发生在拉取阶段而不是容器重启阶段，再次确认与 CrashLoopBackOff 无关。
+      方向收敛到镜像名本身，去模板里核对 tag。
+    knowledge:
+      - lifecycle-crashloopbackoff
+      - lifecycle-image-pull
 
   # ---- 修复类：断言"修好之后"的样子 ----
   - id: "fix_pod_running"
@@ -289,6 +345,23 @@ solution:
     与 CrashLoopBackOff 是不同阶段的故障；错误码 NotFound 精确指向 tag 写错。
     rollout undo 撤销整个模板变更，不解决新版本本身的问题，
     也不恢复被新版本写入的数据——回滚是止损手段，不是完成变更的手段。
+
+fix_reasoning:
+  why: |
+    病因是模板 tag 多了 -build.7 后缀，registry 里只有 v1.3.0-rc1。竞争修法：
+    rollout undo——撤销的是整个模板变更，配置项与灰度开关一起被撤掉，且流水线会把新版本再推上来，
+    故障重演，现场已经验证过一次；调 imagePullPolicy——NotFound 不是拉取策略问题，
+    Always 只会每次再问一遍 registry；删 Pod 换节点——所有节点问 registry 得到的答案一样。
+    set image 改对 tag 是完成这次发布，而不是放弃它。
+  read: |
+    set image 返回 deployment.apps/checkout-service image updated 后，get pods 两副本应变为 Running、READY 1/1；
+    describe deployment 的 Image 行应为 registry.internal.ecommerce-prod/checkout-service:v1.3.0-rc1，
+    Labels 的 version 仍是 v1.3.0-rc1（没有被退回旧版本）；get endpoints 重新有两个地址。
+    若 Image 行变回 v1.2.x 一类旧 tag，说明动的是回滚而不是改 tag，发布被整个撤销了。
+  knowledge:
+    - release-rollback-boundary
+    - lifecycle-image-pull
+    - release-rollout
 
 hints:
   - tier: 1

@@ -630,6 +630,10 @@ def build_steps(level: Level, salt: str = "") -> List[Dict[str, Any]]:
             "focus": profile["focus"].get(classify(command),
                                           profile["focus"].get("other", "")),
             "hint": hint_texts[0] if idx == 0 and hint_texts else "",
+            **_reasoning_fields("\n".join(c.why for c in checks if c.why),
+                                "\n".join(c.read for c in checks if c.read),
+                                _union_knowledge(checks),
+                                [c.description or c.name for c in checks], level),
         })
 
     # ---- 修复阶段：只有一步 -------------------------------------------
@@ -664,6 +668,7 @@ def build_steps(level: Level, salt: str = "") -> List[Dict[str, Any]]:
                                        salt),
             "focus": FIX_FOCUS,
             "hint": hint_texts[1] if len(hint_texts) > 1 else "",
+            **_fix_reasoning_fields(level, fix_checks),
         })
     return steps
 
@@ -694,6 +699,10 @@ def _decision_steps(level: Level, salt: str, ns: str, profile: Dict[str, Any],
             "focus": profile["focus"].get(classify(command),
                                           profile["focus"].get("other", "")),
             "hint": hint_texts[0] if idx == 0 and hint_texts else "",
+            **_reasoning_fields("\n".join(c.why for c in checks if c.why),
+                                "\n".join(c.read for c in checks if c.read),
+                                _union_knowledge(checks),
+                                [c.description or c.name for c in checks], level),
         })
     for idx, d in enumerate(level.raw.get("decisions") or []):
         options = d.get("options") or []
@@ -716,8 +725,79 @@ def _decision_steps(level: Level, salt: str, ns: str, profile: Dict[str, Any],
             "focus": str(d.get("focus") or profile["focus"].get(
                 "decide", profile["focus"].get("other", ""))),
             "hint": "",
+            **_decision_reasoning(d, level),
         })
     return steps
+
+
+def _union_knowledge(checks) -> List[str]:
+    kids: List[str] = []
+    for c in checks:
+        for k in c.knowledge:
+            if k not in kids:
+                kids.append(k)
+    return kids
+
+
+def _resolve_knowledge(kids: List[str], level) -> List[Dict[str, str]]:
+    import knowledge_api
+    titles = {t["id"]: t["title"] for t in knowledge_api.load_topics()}
+    return [{"id": k, "title": titles.get(k, k)} for k in kids]
+
+
+def _reasoning_fields(why: str, read: str, kids: List[str],
+                      descriptions: List[str], level) -> Dict[str, Any]:
+    """决策时刻推理链：先算 authored 再注兜底（三路径 doAction/freeRun/probe 一致）。
+
+    兜底不是占位：why 降为判据句、read 降为判据含义段、knowledge 降为关卡级
+    知识点；前端头部措辞从「推理链」降为「本步判据」，同构同色不标占位。
+    """
+    import deep_content
+    import knowledge_api
+    authored = bool(why and read)
+    if not why:
+        why = "\n".join(d for d in descriptions if d)
+    if not read:
+        parts = []
+        for d in descriptions:
+            obs, meaning = deep_content._split_judgement(d)
+            parts.append(meaning or obs or d)
+        read = "\n".join(p for p in parts if p)
+    if not kids:
+        kids = [t["id"] for t in knowledge_api.level_map().get(level.id, [])[:4]]
+    return {"why": why, "read": read,
+            "knowledge": _resolve_knowledge(kids, level), "authored": authored}
+
+
+def _fix_reasoning_fields(level, fix_checks) -> Dict[str, Any]:
+    fr = level.raw.get("fix_reasoning") or {}
+    descs = [c.description or c.name for c in fix_checks]
+    return _reasoning_fields(str(fr.get("why") or ""), str(fr.get("read") or ""),
+                             [str(k) for k in (fr.get("knowledge") or []) if k],
+                             descs, level)
+
+
+def _decision_reasoning(d: Dict[str, Any], level) -> Dict[str, Any]:
+    """决策步推理链：条目级 why/read/knowledge；兜底 why=prompt、read=参考项 tradeoff。"""
+    import knowledge_api
+    ref = next((o for o in (d.get("options") or []) if o.get("reference")), None)
+    why = str(d.get("why") or "") or str(d.get("prompt") or "")
+    read = str(d.get("read") or "") or str((ref or {}).get("tradeoff") or "") \
+        or str(d.get("prompt") or "")
+    kids = [str(k) for k in (d.get("knowledge") or []) if k]
+    authored = bool(d.get("why") and d.get("read"))
+    if not kids:
+        kids = [t["id"] for t in knowledge_api.level_map().get(level.id, [])[:4]]
+    return {"why": why, "read": read,
+            "knowledge": _resolve_knowledge(kids, level), "authored": authored}
+
+
+def reasoning_for_command(level, salt: str, command: str) -> Optional[Dict[str, str]]:
+    """自由命令命中步表时附该步 read；不命中返回 None（宁缺勿造）。"""
+    for st in build_steps(level, salt):
+        if st["command"] == command:
+            return {"read": st.get("read", ""), "step_id": st["id"]}
+    return None
 
 
 def _solution_fix_command(level: Level) -> str:

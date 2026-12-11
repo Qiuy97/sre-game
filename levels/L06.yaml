@@ -33,12 +33,12 @@ incident:
   symptoms:
     - "kubectl get pods -n ecommerce-prod -l app=payment-service 显示两个副本都是 CrashLoopBackOff，RESTARTS 为 6，AGE 明显小于 Deployment 的发布时间"
     - "kubectl describe pod 显示 Last State 是 Terminated (Exit Code: 143, Reason: Error)"
-    - "kubectl get events -n ecommerce-prod 里有 Unhealthy 事件，Message 是 Liveness probe failed，HTTP 状态码是 404"
+    - "kubectl get events -n ecommerce-prod 里有 Unhealthy 事件，Message 是 Liveness probe failed: dial tcp: connect: connection refused（模拟器对探测路径不存在的表示）"
     - "事件里还有 Killing 事件，Message 是 Container app failed liveness probe, will be restarted"
     - "kubectl logs <pod> -n ecommerce-prod --previous 显示应用本身启动正常，报的是 health check timed out，没有异常堆栈"
     - "节点内存使用率 43%，没有 memory pressure 事件，也没有 OOMKilled 的记录"
     - "kubectl describe deployment payment-service 显示 livenessProbe 的 httpGet path 是 /healthz"
-    - "应用实际的健康检查接口在 /actuator/health/liveness，访问 /healthz 返回 404"
+    - "应用实际的健康检查接口在 /actuator/health/liveness，访问 /healthz 探测失败（模拟器表示为 connection refused）"
   red_herrings:
     - what: "怀疑内存不足导致容器被杀，准备调大 limits.memory 并观察。"
       why_wrong: >
@@ -99,7 +99,7 @@ briefing:
     接下来是本关的具体故障：探针路径写错了。
     应用提供的存活检查接口是 /actuator/health/liveness，
     而 Deployment 里配的是 /healthz，这个路径在应用里不存在，
-    每次探测都返回 404。
+    每次探测都失败（模拟器表示为 connection refused）。
     从 kubelet 的角度看，404 和连接被拒绝一样，都是"这个实例不健康"，
     于是照常发 SIGTERM 重启。
     这类故障的隐蔽之处在于：配置本身完全合法，
@@ -185,26 +185,49 @@ checks:
     category: "diagnosis"
     command: "kubectl get pods -n ecommerce-prod -l app=payment-service"
     expect: "contains:CrashLoopBackOff"
+    why: |
+      晚高峰 payment-service 周期性重启（约 90 秒一次），回调成功率跌到 71%，节点内存 43% 且无 memory pressure 事件。竞争假设：内存不足被杀（OOMKilled，调 limits）、应用自身崩溃（exit 1，读堆栈）、探针误判杀进程（143，查探针）。get pods 先确认被反复重启的事实与规模，再靠事件和退出码分辨是谁动的手。
+    read: |
+      两副本都是 0/1、CrashLoopBackOff、RESTARTS 6——容器确实在被反复重启，不是摘流量（readiness 失败只摘端点不重启）。下一步 get events 找 Unhealthy 与 Killing，判别杀进程的是 kubelet 还是内核。
+    knowledge: [lifecycle-crashloopbackoff, probe-liveness-readiness]
   - id: "diag_exit_code_143"
     description: "诊断依据：退出码是 143，对应 SIGTERM，是 kubelet 主动终止而不是应用崩溃(1)或被强杀(137)"
     category: "diagnosis"
     command: "kubectl describe pod payment-service-7c9d4f6b8-m9z7q -n ecommerce-prod"
     expect: "contains:Exit Code: 143"
+    why: |
+      上一步 Unhealthy 加 Killing 指向 liveness 探针。竞争假设：内存超限被杀（137 加 OOMKilled，调 limits）、应用崩溃（1，修代码）、探针 SIGTERM（143，修探针）。describe pod 的 Last State 用 Exit Code 与 Reason 做最终裁决，Liveness Probe 段同时给出探测路径与阈值。
+    read: |
+      Last State 一行是 Terminated (Exit Code: 143, Reason: Error)——143=128+15 对应 SIGTERM，是 kubelet 主动终止，137 内存与 1 应用崩溃排除。Liveness Probe 段探测 /healthz (port 8080)，而 Readiness Probe 是 /actuator/health/readiness——存活路径与 actuator 风格不一致，嫌疑集中到路径本身。下一步 describe deployment 确认模板里的探针配置。
+    knowledge: [troubleshoot-exit-code-table, zero-describe-reading, probe-liveness-readiness]
   - id: "diag_unhealthy_event"
     description: "诊断依据：事件里有 Unhealthy，写明是 liveness 探测失败"
     category: "diagnosis"
     command: "kubectl get events -n ecommerce-prod"
     expect: "contains:Liveness probe failed"
+    why: |
+      上一步确认 CrashLoopBackOff、RESTARTS 6。竞争假设：内核 OOM 杀（应有 OOMKilling 事件、退出码 137）、应用自己崩（只有 Failed/BackOff、退出码 1）、kubelet 探针杀（Unhealthy 加 Killing、退出码 143）。get events 的 REASON 与 MESSAGE 判别动手者，节点内存 43% 只是背景不是判据。
+    read: |
+      Unhealthy 事件的 MESSAGE 以 Liveness probe failed 开头，探测路径是 /healthz，错误措辞是 dial tcp: connect: connection refused——失败的是 liveness 探针，探测打到一个拒绝连接的路径上，而不是业务异常。
+    knowledge: [probe-liveness-readiness, zero-events-reading]
   - id: "diag_killing_event"
     description: "诊断依据：事件里有 Killing，写明容器因探针失败将被重启"
     category: "diagnosis"
     command: "kubectl get events -n ecommerce-prod"
     expect: "contains:failed liveness probe"
+    read: |
+      Killing 事件的 MESSAGE 是 Container payment-service failed liveness probe, will be restarted——kubelet 明说因 liveness 失败而重启容器，探针杀的这条链闭合。下一步 describe pod 读退出码，验证是 143 而不是 137 或 1。
+    knowledge: [troubleshoot-exit-code-table]
   - id: "diag_probe_path_wrong"
     description: "诊断依据：Deployment 里 livenessProbe 的探测路径是 /healthz"
     category: "diagnosis"
     command: "kubectl describe deployment payment-service -n ecommerce-prod"
     expect: "contains:/healthz"
+    why: |
+      上一步确认 Exit Code: 143，liveness 路径是 /healthz。竞争假设：探针路径写错（探测永远失败，修路径）、阈值过严（高峰响应慢被误判，放宽阈值）、应用真的死了（修代码）。describe deployment 确认模板里的探针配置；readiness 走 /actuator/health/readiness，liveness 应是同族的 /actuator/health/liveness，/healthz 是否存在由此可判。
+    read: |
+      模板里 Liveness Probe 探测 /healthz (port 8080)，Initial Delay 30、Period 10、Timeout 3、Failure Threshold 3——阈值本身保守，问题在路径：应用没有 /healthz 这个路由，每次探测都被拒，调多大阈值都只是推迟被杀。诊断链闭合：kubectl patch 把 livenessProbe.httpGet.path 改成 /actuator/health/liveness（port 8080），让探针指向应用真实提供的接口。
+    knowledge: [probe-liveness-readiness, zero-probes, release-config-drift]
 
   # ---- 修复类：断言"修好之后"的样子 ----
   - id: "fix_pod_running"
@@ -270,6 +293,13 @@ solution:
     liveness 管重启、readiness 管流量，liveness 的阈值必须保守，
     过载该由 readiness 摘流量而不是由 liveness 杀进程。
     探针路径写错这类故障没有任何校验会拦下，只能靠读。
+
+fix_reasoning:
+  why: |
+    诊断链闭合：liveness 探测 /healthz 不存在，kubelet 周期性 SIGTERM 活着的进程。竞争修法：调大 timeoutSeconds 或 failureThreshold——路径不存在，探测永远失败，只是把被杀时间点往后推，还破坏了 liveness 死了才杀的保守语义；扩副本到 6——新副本带同样的错误路径，副本越多被杀次数越多，重启风暴更强；调大 limits.memory——退出码是 143 不是 137，内存不是死因。patch livenessProbe 把路径改对是唯一治本动作，高峰过载应交给 readiness 摘流量而不是 liveness 杀进程。
+  read: |
+    fix_command 输出 deployment.apps/payment-service patched。验证读数：describe deployment 的 Liveness Probe 路径变为 /actuator/health/liveness (port 8080)，Replicas 变为 2 ready | 2 available；get pods 显示两个副本 1/1、Running、RESTARTS 为 0；get endpoints 的 ENDPOINTS 列填上两个带 :8080 的后端地址；get events 输出 No resources found，Unhealthy 与 Killing 消失。若 RESTARTS 仍在涨，说明路径仍与应用实际接口不符。
+  knowledge: [probe-liveness-readiness, troubleshoot-exit-code-table, lifecycle-crashloopbackoff]
 
 hints:
   - tier: 1

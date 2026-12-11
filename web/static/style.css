@@ -349,6 +349,24 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .btn-export { background: var(--p1-fill); border: none; padding: 8px 14px; font-size: 13px; font-weight: 700; cursor: pointer; margin-top: 10px; }
 .drill-ok { color: var(--ok); font-weight: 700; font-size: 13px; margin: 6px 0; }
 .drill-bad { color: var(--p0); font-weight: 700; font-size: 13px; margin: 6px 0; }
+/* 决策时刻推理链：why=信息青 / read=结论绿 / chip 方点（DESIGN.md 语义独占色） */
+.why-box { border: 1px solid var(--line); border-left: 3px solid var(--p2); background: var(--raised); padding: 10px 14px; margin-bottom: 12px; font-size: 13px; line-height: 1.8; }
+.why-head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+.why-tag { color: var(--p2); font-weight: 700; font-size: 12px; }
+.why-toggle { margin-left: auto; background: none; border: 1px solid var(--line); font-size: 12px; padding: 2px 8px; cursor: pointer; color: var(--dim); }
+.why-body p { margin: 0 0 6px; }
+.why-box.collapsed .why-body, .why-box.collapsed .know-chips { display: none; }
+.know-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.know-chip { border: 1px solid var(--line); background: var(--panel); font-size: 12px; padding: 2px 8px; cursor: pointer; color: var(--text); }
+.know-chip::before { content: ""; display: inline-block; width: 6px; height: 6px; background: var(--p2); margin-right: 6px; }
+.know-chip:hover { border-color: var(--p2); }
+.read-box { border: 1px solid var(--line); border-left: 3px solid var(--ok); background: var(--raised); padding: 10px 14px; margin-top: 8px; font-size: 13px; line-height: 1.8; }
+.read-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 6px; }
+.read-tag { color: var(--ok); font-weight: 700; font-size: 12px; }
+.read-cmd { font-family: var(--mono); font-size: 11px; color: var(--faint); }
+.read-body p { margin: 0 0 6px; }
+.know-foot { display: flex; gap: 8px; margin-top: 10px; }
+body.blind #whyBox, body.blind #readBox, body.blind #knowDrawer { display: none; }
 .paper p { font-size: 15px; line-height: 1.95; margin: 6px 0; }
 .paper .fix-cmd { font-family: var(--mono); font-size: 12px; background: var(--raised); border: 1px solid var(--line); padding: 8px 12px; word-break: break-all; }
 .paper .bd-row { display: flex; gap: 12px; align-items: baseline; border-bottom: 1px solid var(--line); padding: 4px 0; font-size: 13px; }

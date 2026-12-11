@@ -113,26 +113,47 @@ checks:
     category: "diagnosis"
     command: "kubectl logs payment-service-7c9d4f6b8-m9z7q -n ecommerce-prod --tail=30"
     expect: "contains:no such host"
+    why: |
+      上一步 describe pod 拿到 Exit Code: 2，Environment 缺 DNS_RESOLVER_CONF。no such host 有三种可能：名字本身不存在（拼写或命名空间错）、Pod 的 resolv.conf 被改坏（nameserver 指向错误地址）、应用绕过集群 DNS 用了自己指定的解析器（配置缺失）。logs 的解析目标与错误行判别失败发生在哪一层。
+    read: |
+      日志先 resolving upstream db.default.svc.cluster.local，随后 failed to resolve upstream address (lookup db.default.svc.cluster.local: no such host)，再 ERROR retrying in 5s——应用确实在解析这个名字并确定性失败；其间夹着 refresh tick ok 与 GET /actuator/health 200 的正常行，说明进程能启动、死在上游解析这一步。下一步 exec cat /etc/resolv.conf 验证 Pod 侧 DNS 配置是否被改坏。
+    knowledge: [net-dns-resolution, zero-logs-reading]
   - id: "diag_log_shows_resolve_target"
     description: "诊断依据：日志指出被解析的上游名字是集群内的服务名，而不是外部支付网关"
     category: "diagnosis"
     command: "kubectl describe pod payment-service-7c9d4f6b8-m9z7q -n ecommerce-prod"
     expect: "contains:failed to resolve upstream address"
+    why: |
+      告警现场是 payment-service 两副本 CrashLoopBackOff、RESTARTS 6，支付回调全部超时。竞争假设：外部支付网关故障（联系支付方）、order-db 实例故障（查数据库）、容器启动期配置或解析失败（读 describe）。describe pod 的 Last State 退出码、Environment 段与 Events 消息三处一起判别失败发生在哪一段。
+    read: |
+      Events 段 Failed 的 Message 是 Error: failed to resolve upstream address (lookup db.default.svc.cluster.local: no such host)——失败在解析集群内服务名这一步，请求根本没发出去，外部网关与数据库实例两个方向排除。
+    knowledge: [net-dns-resolution, zero-describe-reading]
   - id: "diag_exit_code_is_two"
     description: "诊断依据：上一次退出的 exit code 是 2，指向调用方式或参数不合法这一类失败，而不是应用自身的通用错误 1"
     category: "diagnosis"
     command: "kubectl describe pod payment-service-7c9d4f6b8-m9z7q -n ecommerce-prod"
     expect: "contains:Exit Code: 2"
+    read: |
+      Last State 一行是 Terminated (Exit Code: 2, Reason: Error)——2 指向调用方式或参数不合法这一类失败，不是应用通用错误 1，更不是被杀的 137/143；排查方向定在配置参数而不是应用堆栈。
+    knowledge: [troubleshoot-exit-code-table]
   - id: "diag_resolv_conf_intact"
     description: "诊断依据：Pod 侧的 DNS 解析器配置未被改坏，resolv.conf 里仍有集群 DNS 地址与完整的搜索域，排除了 resolv.conf 被改坏这条线索"
     category: "diagnosis"
     command: "kubectl exec payment-service-7c9d4f6b8-m9z7q -n ecommerce-prod -- cat /etc/resolv.conf"
     expect: "contains:ndots:5"
+    why: |
+      上一步日志确认 no such host 且重试无效。竞争假设：Pod 的 resolv.conf 被改坏（修 Pod DNS 配置）、CoreDNS 集群级故障（所有服务应同时解析失败，而现场只有 payment-service 挂）、应用侧解析器配置缺失（补配置）。exec cat /etc/resolv.conf 的 nameserver 与 options 行判别 Pod 侧配置是否完好。
+    read: |
+      nameserver 10.96.0.10、search 域含 ecommerce-prod.svc.cluster.local、options ndots:5——Pod 侧 DNS 配置完好，resolv.conf 被改坏的假设排除；其它服务正常也排除 CoreDNS 整体故障。结合 describe pod 里 Environment 缺 DNS_RESOLVER_CONF，根因收敛到应用上游解析器配置缺失。诊断链闭合：kubectl set env 给 deployment/payment-service 补 DNS_RESOLVER_CONF=10.96.0.10，即集群 DNS 地址。
+    knowledge: [net-dns-resolution-chain, cfg-env-vs-volume]
   - id: "diag_resolver_conf_absent"
     description: "诊断依据：容器环境变量里查不到 DNS_RESOLVER_CONF，根因是上游解析器配置缺失"
     category: "diagnosis"
     command: "kubectl describe pod payment-service-7c9d4f6b8-m9z7q -n ecommerce-prod"
     expect: "not_contains:DNS_RESOLVER_CONF"
+    read: |
+      Environment 段只有 PAYMENT_GATEWAY_URL、ORDER_DB_URL、JAVA_OPTS、SPRING_PROFILES_ACTIVE 与 envFrom 行，查不到 DNS_RESOLVER_CONF——上游解析器配置没有注入容器。下一步 logs 确认失败时正在解析的名字与错误措辞。
+    knowledge: [cfg-env-vs-volume]
   - id: "pod_ready"
     description: "payment-service 的全部副本恢复就绪，READY 列变为 1/1"
     category: "fix"
@@ -161,6 +182,13 @@ checks:
 solution:
   fix_command: "kubectl set env deployment/payment-service -n ecommerce-prod DNS_RESOLVER_CONF=10.96.0.10"
   explanation: "根因是 payment-service 的 Deployment 模板缺少 DNS_RESOLVER_CONF。应用启动时需要用这个配置项指定的上游解析器去解析 order-db 的地址，配置缺失后容器按一个不存在的上游地址发起解析，CoreDNS 返回 no such host，进程以退出码 2 结束，kubelet 反复重启后进入 CrashLoopBackOff，两个副本始终无法就绪，Service 端点因此为空，支付回调全部超时。把 DNS_RESOLVER_CONF 补成集群 DNS 的地址 10.96.0.10 之后，Pod 模板变更触发 ReplicaSet 创建新 Pod，新 Pod 读取到正确配置后正常启动，副本恢复就绪，Service 端点重新填充，支付回调恢复。选择补配置而不是回滚镜像，是因为 exit code 2 与 no such host 指向的是配置层面的解析失败，v2.1.0 的代码在这条链路上没有问题，回滚只会让同样缺失的环境变量在新版本里重现。需要说明的是，kubectl set env 只更新 Deployment 的模板，Pod 必须重建后才会拿到新环境变量，因此修复之后应观察新 Pod 的 READY 列变为 1/1，而不是期待原地 Pod 立刻变化。"
+fix_reasoning:
+  why: |
+    诊断链闭合：DNS_RESOLVER_CONF 缺失，应用按错误的上游地址解析 order-db，exit 2 退出。竞争修法：回滚镜像——v2.1.0 代码在这条链路上没变，回滚后新 Pod 读到的仍是同一份缺变量的 env；反复重启 Pod——故障是确定性的，每次重启走同一条代码路径必然同样失败；改 CoreDNS 的 ConfigMap——Pod 侧 resolv.conf 完好、其它服务正常，集群 DNS 没有故障。kubectl set env 把 DNS_RESOLVER_CONF 补成 10.96.0.10 写回模板，触发重建后新 Pod 才拿到配置，是治本动作。
+  read: |
+    fix_command 输出 deployment.apps/payment-service env updated。验证读数：containerStatuses ready 的 jsonpath 输出 true true；waiting.reason 为空（CrashLoopBackOff 消失）；env 名单输出 PAYMENT_GATEWAY_URL ORDER_DB_URL JAVA_OPTS SPRING_PROFILES_ACTIVE DNS_RESOLVER_CONF；endpoints 的 jsonpath 能取到两个 Pod IP；镜像仍是 registry.internal.ecommerce-prod/payment-service:v2.1.0。哪个读数没回来，就是配置没落到模板或 Pod 没重建。
+  knowledge: [cfg-env-vs-volume, release-rollback-boundary, net-dns-resolution]
+
 hints:
   - tier: 1
     text: "no such host 不等于 CoreDNS 挂了。先确认被解析的那个名字在集群里存不存在，再确认 Pod 侧的 resolv.conf 有没有被改过。"

@@ -70,16 +70,34 @@ checks:
     category: "diagnosis"
     command: "kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod"
     expect: "contains:DATABASE_URL"
+    why: |
+      教练关要认 describe 的段。表格只给摘要，配置这类信息必须进详情：可能配置真注入了，Environment 段有 key 与来源；也可能 key 缺失或引用失效，要对照 Environment 与 ConfigMap。describe pod 把 spec 与 status 翻译成人读字段，Environment 段的来源注记直接给出配置链。
+    read: |
+      Environment 段 DATABASE_URL: <set to the key 'database-url' in config map 'checkout-service-config'>，key 在且来源指向 ConfigMap，Optional: false 意味着缺了它启动会失败。配置注入假设确认。下一步 describe deployment 读 Replicas 行与 Pod Template，看模板原文。
+    knowledge:
+    - cfg-env-vs-volume
+    - zero-configmap-secret
   - id: "z05_describe_pod_state"
     description: "describe pod：State Running 且 Ready True"
     category: "diagnosis"
     command: "kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod"
     expect: "contains:Running"
+    read: |
+      State: Running、Ready: True、Restart Count: 0，Last State: <none>——没退出过就没有死因可读；Conditions 段 Ready True 与容器级 Ready 一致。下一步 describe deployment 的 Replicas 行验证控制器侧收敛。
+    knowledge:
+    - zero-describe-reading
   - id: "z05_describe_deploy"
     description: "describe deployment：Replicas 五数收敛"
     category: "diagnosis"
     command: "kubectl describe deployment checkout-service -n ecommerce-prod"
     expect: "contains:2 desired"
+    why: |
+      上一步 Pod 详情 Environment 完整、State Running。但 Pod 是模板渲染出来的实例：可能模板本身就完整，改配置改这里即可；也可能实例被临时改过而模板仍是旧的，下次重建会打回原形。Pod Template 段是模板原文，Replicas 行判别收敛，两者合起来回答改配置该改哪。
+    read: |
+      Replicas 行 2 desired | 2 updated | 2 total | 2 ready | 2 available 五数相等；Pod Template 的 Environment 与上一步 Pod 详情一致，DATABASE_URL 同样引用 checkout-service-config 的 database-url key。两段认全，进入结算复盘：State 看当前、Last State 看死因、Environment 看配置、template 是改动落点。
+    knowledge:
+    - obj-deployment-replicaset
+    - zero-describe-reading
 scoring:
   diagnosis_correct:
     label: "详情段读对"

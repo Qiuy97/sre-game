@@ -84,21 +84,49 @@ checks:
   category: diagnosis
   command: kubectl get pods -n ecommerce-prod
   expect: contains:1/1
+  why: |
+    教练关集群健康，但健康要用读数证明而不是假设：可能全部实例真就绪，记录基线即可；也可能个别服务异常混在全量表里，要按服务定位。get pods 不带 -l 是全量视角，READY/STATUS/RESTARTS 三列一次扫完所有运行实例，是巡检最便宜的第一层。
+  read: |
+    全量表从 cart-service 到 user-profile-service 都 READY 1/1、STATUS Running、RESTARTS 0，kafka-events-0、mysql-order-0 这类有状态实例也全绿，无异常实例。下一步 -o wide 加宽列，看普通表格没有的 IP 与 NODE 两列。
+  knowledge:
+  - zero-kubectl-reading
+  - zero-first-look
 - id: z04_get_deploy
   description: get deployments：READY 与 AVAILABLE 收敛
   category: diagnosis
   command: kubectl get deployments -n ecommerce-prod
   expect: contains:checkout-service
+  why: |
+    上一步实例级全绿，但实例健康不等于控制器收敛：可能期望副本全部就绪、无欠账；也可能滚动更新进行到一半、新旧混跑，要查 rollout。READY、UP-TO-DATE、AVAILABLE 三列判别：第一列是就绪/期望比，后两列分别回答更新到新模板的副本数与可用副本数。
+  read: |
+    checkout-service 行 READY 2/2、UP-TO-DATE 2、AVAILABLE 2，三数相等即收敛完成；inventory-service、order-service 的 3/3 行同样收敛。下一步 get svc 看访问入口，把三张表的最后一张读完。
+  knowledge:
+  - obj-deployment-replicaset
+  - release-rollout
 - id: z04_get_svc
   description: get svc：有 CLUSTER-IP 与端口
   category: diagnosis
   command: kubectl get svc -n ecommerce-prod
   expect: contains:ClusterIP
+  why: |
+    上一步 Deployment 三数收敛，副本侧无欠账。但副本就绪不代表入口可用：可能 Service 存在且端口正确，流量有入口；也可能 Service 缺失或端口写错，要修 Service。TYPE/CLUSTER-IP/PORT(S) 三字段判别入口形态：ClusterIP 是集群内虚拟 IP，PORT(S) 给服务端口到目标端口的映射。
+  read: |
+    各服务 TYPE 都是 ClusterIP，PORT(S) 80/TCP，EXTERNAL-IP <none> 表示没有对外暴露，是纯集群内入口。三张表读完，进入结算复盘：pods 读实例三列、deployments 读副本三数、svc 读入口三字段。
+  knowledge:
+  - zero-kubectl-reading
+  - net-service-endpoints
 - id: z04_wide
   description: -o wide 加宽列：看到 Pod IP（NODE 未赋值时为 <none>）
   category: diagnosis
   command: kubectl get pods -n ecommerce-prod -o wide
   expect: contains:10.244
+  why: |
+    上一步全量表三列全绿，但普通表格不给网络位置：可能 Pod 有 IP、可被定位，基线完整；也可能 IP 缺失意味着 CNI 没分配，要查网络插件。-o wide 的 IP 与 NODE 列判别：IP 是 Pod 的网络身份，NODE 是它落在哪台主机，跨节点定位时两者缺一不可。
+  read: |
+    IP 列每个 Pod 都有 10.244 段地址，网络身份已分配；NODE 列全是 <none>，本环境未赋值主机列，属环境特性而非故障。下一步 get deployments 从实例视角换到副本管理者视角。
+  knowledge:
+  - net-pod-network-model
+  - zero-kubectl-reading
 scoring:
   diagnosis_correct:
     label: 三张表读对

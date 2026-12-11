@@ -199,31 +199,87 @@ checks:
     category: "diagnosis"
     command: "kubectl get pods -n ecommerce-prod -l app=checkout-service"
     expect: "contains:Pending"
+    why: |
+      值班已扩过 3 个节点仍无效，节点监控 CPU 不到 30%。资源不足假设指向继续扩容或调低 requests；
+      调度约束（污点、亲和性）假设指向改 Pod 的调度声明；镜像拉取失败假设指向改 image。
+      get pods 的 STATUS 列先分清卡在哪一段：Pending 是调度没成功，ImagePullBackOff 才是拉取阶段。
+    read: |
+      两个副本 STATUS 都是 Pending，不是 ImagePullBackOff 也不是 CrashLoopBackOff——
+      镜像与容器运行两条方向裁掉，故障在调度阶段。下一步看 events 里 FailedScheduling 的措辞，
+      调度器会写明是哪一类约束淘汰了节点。
+    knowledge:
+      - troubleshoot-state-branching
+      - zero-scheduling-basics
   - id: "diag_never_started"
     description: "诊断依据：RESTARTS 为 0、READY 为 0/1，容器从未创建过，排查不该往容器内部走"
     category: "diagnosis"
     command: "kubectl get pods -n ecommerce-prod -l app=checkout-service"
     expect: "contains:0/1"
+    read: |
+      READY 列 0/1 且 RESTARTS 为 0：容器一次都没创建过，不存在"起来又挂"的过程，
+      调探针、看容器日志都没有作用对象。这组读数把排查锁在调度器侧，去 events 找淘汰理由。
+    knowledge:
+      - zero-scheduling-basics
   - id: "diag_untolerated_taint_event"
     description: "诊断依据：事件里写明是 untolerated taint，指向污点而不是资源不足"
     category: "diagnosis"
     command: "kubectl get events -n ecommerce-prod"
     expect: "contains:untolerated taint"
+    why: |
+      上一步 get pods 给出 Pending、0/1、RESTARTS 0，确定卡在调度。竞争假设各有修法：
+      资源不足要扩容或降 requests，污点未容忍要补 toleration，亲和性无解要改 nodeSelector。
+      get events 的 FailedScheduling Message 按约束类别给出淘汰措辞，是这三者的判别字段。
+    read: |
+      两条 FailedScheduling 的 Message 都是 0/1 nodes are available: 1 node(s) had untolerated taint.——
+      untolerated taint 这个短语把病因定在污点过滤这一轮，亲和性假设裁掉。
+      下一步对照 Pod 模板有没有 toleration，确认缺的是通行证还是配错了通行证。
+    knowledge:
+      - sched-pending-quota
+      - k8s-scheduler-internals
   - id: "diag_node_taint_visible"
     description: "诊断依据：节点上有 special=true:NoSchedule 污点"
     category: "diagnosis"
     command: "kubectl get nodes"
     expect: "contains:special=true:NoSchedule"
+    why: |
+      模板确认没有任何 toleration，但污点的具体参数还没拿到。假设分两支：NoSchedule 只挡新 Pod，
+      补容忍即可；NoExecute 还会驱逐存量 Pod，要评估节点上其它负载。get nodes 的 TAINTS 列
+      给出 key=value:effect 完整三元组，effect 决定修法的影响面。
+    read: |
+      node-1 的 TAINTS 列是 special=true:NoSchedule，节点 STATUS 是 Ready——不是节点故障，是隔离声明。
+      key=special、value=true、effect=NoSchedule 三样齐了，且 NoSchedule 不驱逐存量 Pod。
+      诊断闭合：节点有污点、Pod 无容忍，修法选给 Pod 模板补 toleration，而不是摘掉平台团队的节点污点。
+    knowledge:
+      - sched-pending-quota
+      - troubleshoot-node-conditions
   - id: "diag_no_toleration_on_pod"
     description: "诊断依据：Pod 模板上没有 toleration，对不上节点污点"
     category: "diagnosis"
     command: "kubectl describe deployment checkout-service -n ecommerce-prod"
     expect: "not_contains:Tolerations"
+    why: |
+      events 已写明 untolerated taint，且没有 Insufficient cpu。剩下的鉴别是节点真有污点，
+      还是 Pod 带了 toleration 但 key/effect 配错——前者修法在 Pod 侧补声明，后者要改配对字段。
+      describe deployment 的 Pod Template 段有没有 Tolerations 小节直接判别：没有就是完全缺通行证。
+    read: |
+      Pod Template 里从 Containers 到探针配置都没有 Tolerations 小节，模板一个容忍都没声明——
+      不是配错而是缺失。Replicas 行 0 ready | 0 available 与 Pending 一致。
+      下一步 get nodes 读节点侧污点的 key、value、effect，三样凑齐才能写出 toleration。
+    knowledge:
+      - zero-scheduling-basics
+      - k8s-scheduler-internals
   - id: "diag_not_insufficient_cpu"
     description: "诊断依据：事件里没有 Insufficient cpu，排除了节点容量不足这条方向"
     category: "diagnosis"
     command: "kubectl get events -n ecommerce-prod"
     expect: "not_contains:Insufficient cpu"
+    read: |
+      同一份事件输出里没有 Insufficient cpu 字样，资源不足假设正式排除——
+      这解释了为什么扩 3 个节点无效：淘汰节点的不是容量账本。污点假设成立后，
+      下一步 describe deployment 确认 Pod 侧缺什么。
+    knowledge:
+      - sched-resource-requests
+      - sched-pending-quota
 
   # ---- 修复类：断言"修好之后"的样子 ----
   - id: "fix_pod_running"
@@ -293,6 +349,22 @@ solution:
     污点在节点侧、容忍在 Pod 侧，key 与 effect 必须配对；
     NoSchedule 只挡新 Pod，NoExecute 还会驱逐已在那里的 Pod。
     改 Pod 模板不会就地修改已存在的 Pod，要删掉旧的让控制器按新模板重建。
+
+fix_reasoning:
+  why: |
+    诊断链闭合在 node-1 带 special=true:NoSchedule、模板无 Tolerations。竞争修法：
+    摘节点污点——影响该节点组全部负载，是平台侧变更，且业务本就要求 checkout-service 用大促专用节点；
+    扩普通节点绕过——放弃隔离，事件措辞也证明不是容量问题；删 Pod 重建——新 Pod 仍无容忍，原样被拒。
+    补 toleration 是应用侧最小改动，key 与 effect 同污点配对即可放行。
+  read: |
+    patch 返回 deployment.apps/checkout-service patched 后，get pods 两个副本变为 Running、READY 1/1；
+    describe deployment 的 Pod Template 出现 Tolerations 小节（special: true operator: Equal effect: NoSchedule），
+    Replicas 行变 2 ready | 2 available；get endpoints 从空变为两个 8080 地址；events 回到 No resources found。
+    任一读数没回来——尤其 Tolerations 仍缺——说明 patch 没写进 Pod 模板的 spec 层。
+  knowledge:
+    - zero-scheduling-basics
+    - sched-pending-quota
+    - obj-deployment-replicaset
 
 hints:
   - tier: 1

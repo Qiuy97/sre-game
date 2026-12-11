@@ -195,31 +195,86 @@ checks:
     category: "diagnosis"
     command: "kubectl get pods -n ecommerce-prod -l app=order-service"
     expect: "contains:Pending"
+    why: |
+      交接背景是迁到带持久卷的规格后副本排不上，扩了两个节点无效、节点 CPU 不到 25%。
+      竞争假设：资源不足要继续扩容，卷绑定失败要补存储对象，污点或亲和性要改调度声明。
+      get pods 的 STATUS 与 READY 列先定阶段：Pending 且 0/1 说明调度没成功，容器层修法没有作用对象。
+    read: |
+      两个副本都是 Pending，RESTARTS 0——不是镜像拉取也不是崩溃重启，排查锁定调度阶段。
+      扩容无效与资源充裕的矛盾说明淘汰节点的不是容量。下一步读 events 里 FailedScheduling 的 Message，
+      调度器会写明是哪一轮过滤拦下的。
+    knowledge:
+      - troubleshoot-state-branching
+      - zero-scheduling-basics
   - id: "diag_never_started"
     description: "诊断依据：READY 为 0/1，容器从未创建过，排查不该往容器内部走"
     category: "diagnosis"
     command: "kubectl get pods -n ecommerce-prod -l app=order-service"
     expect: "contains:0/1"
+    read: |
+      READY 0/1 表示容器从未创建，"调大探针超时"这类修法没有意义——
+      探针要等 Pod 落到节点后才执行。这组读数把方向压到调度器的过滤轮次上，去 events 找具体措辞。
+    knowledge:
+      - zero-scheduling-basics
   - id: "diag_pvc_not_found_event"
     description: "诊断依据：事件里写明是卷找不到，卡在卷绑定那一轮"
     category: "diagnosis"
     command: "kubectl get events -n ecommerce-prod"
     expect: "contains:persistentvolumeclaim"
+    why: |
+      上一步确认 Pending、0/1、RESTARTS 0，卡在调度。调度过滤有多轮，竞争假设各对应不同修法：
+      资源不足要扩容，污点要补 toleration，卷绑定失败要补存储对象。
+      FailedScheduling 的 Message 是判别字段——它按轮次给出措辞，persistentvolumeclaim 字样指向卷绑定这一轮。
+    read: |
+      两条 FailedScheduling 的 Message 都是 persistentvolumeclaim "order-data" not found——
+      不是 untolerated taint 也不是 Insufficient cpu，污点与资源两条方向裁掉，病因在卷绑定轮。
+      下一步确认 Deployment 模板引用的卷名与事件点名的是否同一个。
+    knowledge:
+      - sched-pending-quota
+      - zero-storage-basics
   - id: "diag_pvc_name"
     description: "诊断依据：事件里点名了缺的是 order-data 这个 PVC"
     category: "diagnosis"
     command: "kubectl get events -n ecommerce-prod"
     expect: "contains:order-data"
+    read: |
+      事件点名的缺失对象是 order-data，给出了要补的 PVC 名字。措辞是 not found（对象不存在）
+      而不是绑定失败——这区分了"补建 PVC"与"查 StorageClass/访问模式"两种修法。
+      下一步 describe deployment 核对模板里的引用。
+    knowledge:
+      - zero-storage-basics
   - id: "diag_pvc_absent"
     description: "诊断依据：命名空间里确实查不到 order-data 这个 PVC"
     category: "diagnosis"
     command: "kubectl get pvc -n ecommerce-prod"
     expect: "not_contains:order-data"
+    why: |
+      模板引用与事件点名一致，剩下最后一种可能：PVC 对象存在但绑不上（要查 StorageClass 与访问模式），
+      或者根本不存在（要补提交清单）。get pvc 列表直接判别：查不到 order-data 就是后者，
+      StorageClass 方向可以整个裁掉。
+    read: |
+      get pvc 返回 No resources found——命名空间里一个 PVC 都没有，order-data 确实不存在，不是绑定失败。
+      诊断闭合：Deployment 写了 volumes 引用不等于 PVC 会被自动创建，两份清单要分别提交。
+      修法选单独 apply 那份 PVC 清单，而不是改模板或动存储类。
+    knowledge:
+      - zero-storage-basics
+      - sched-pending-quota
   - id: "diag_volume_claim_in_template"
     description: "诊断依据：Deployment 的 Pod 模板里声明了 claimName 是 order-data"
     category: "diagnosis"
     command: "kubectl describe deployment order-service -n ecommerce-prod"
     expect: "contains:order-data"
+    why: |
+      事件说 order-data 这个 PVC 找不到。竞争假设：模板引用写错了名字（修法改 Deployment 的卷引用），
+      或 PVC 确实没提交（修法单独 apply PVC 清单）。describe deployment 的 Mounts 段给出模板实际引用的名字，
+      与事件点名对照即可判别是哪一边错。
+    read: |
+      Pod Template 里 Mounts 行是 order-data -> /var/lib/order (read-write)，
+      模板引用的名字与事件点名的完全一致——引用没写错，是集群里缺这个对象。
+      Replicas 行 0 ready 与 Pending 吻合。下一步 get pvc 直接确认命名空间里有没有它。
+    knowledge:
+      - zero-storage-basics
+      - core-declarative-vs-imperative
 
   # ---- 修复类：断言"修好之后"的样子 ----
   - id: "fix_pvc_bound"
@@ -290,6 +345,22 @@ solution:
     PVC 绑定失败的排查顺序是：PVC 在不在 → StorageClass 在不在 →
     访问模式满不满足 → 供应者有没有报错。
     Deployment 里写了 volumes 段不等于 PVC 会被自动创建，两份清单要分别提交。
+
+fix_reasoning:
+  why: |
+    根因是 order-data 这个 PVC 对象缺失，模板引用本身没错。竞争修法：
+    改 Deployment 去掉卷引用——等于放弃订单快照功能，业务迁移目标落空；
+    调 StorageClass 或访问模式——集群里 standard 存储类存在，供给侧没有病，改它无效；
+    重建 Pod——不会凭空造出集群对象。正解是把 PVC 清单单独 apply 进 ecommerce-prod，
+    让调度器的卷绑定轮有对象可绑。
+  read: |
+    apply 返回 persistentvolumeclaim/order-data configured 后，get pvc 应看到 order-data 一行
+    STATUS 为 Bound、VOLUME 是 pv-001、CAPACITY 20Gi、ACCESS MODES ReadWriteOnce、STORAGECLASS standard；
+    随后 get pods 两副本 Running 且 READY 1/1，get endpoints 重新有两个地址，events 回到 No resources found。
+    若 PVC 停在 Pending 而不是 Bound，说明绑定的下一层（存储类/供应者）还有问题，改错层了。
+  knowledge:
+    - zero-storage-basics
+    - stor-reclaim-policy
 
 hints:
   - tier: 1

@@ -79,26 +79,58 @@ checks:
     category: "diagnosis"
     command: "kubectl get pods -n ecommerce-prod -l app=checkout-service"
     expect: "contains:CrashLoopBackOff"
+    why: |
+      发布后订单接口 503，两个方向指向不同修法：镜像或调度问题让 Pod 起不来，要查镜像与调度；应用起来又死，要查退出码与配置。get pods 的 READY/STATUS/RESTARTS 三列定大类：Pending 指向前者，CrashLoopBackOff 且 RESTARTS 持续涨指向后者，大类定错后面全错。
+    read: |
+      两个副本 READY 0/1、STATUS CrashLoopBackOff，RESTARTS 非零，属于起来又死而非起不来。CrashLoopBackOff 只是 kubelet 的重启退避，不是死因；下一步 get events 读集群侧叙述，看重启前组件记录了什么。
+    knowledge:
+    - lifecycle-crashloopbackoff
+    - troubleshoot-state-branching
   - id: "z02_exit_code_one"
     description: "describe 读到死因：Exit Code 1，应用自己退出，不是被杀"
     category: "diagnosis"
     command: "kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod"
     expect: "contains:Exit Code: 1"
+    why: |
+      上一步 events 的 Failed message 说应用以退出码 1 结束，但 message 是集群转述：可能应用自退，要修配置与依赖；也可能被 SIGKILL/SIGTERM 杀，要修资源或探针。Last State 的 Exit Code 与 Reason 是分水岭：1 配 Error 是自退，137 配 OOMKilled 是内存杀，143 是 SIGTERM。
+    read: |
+      Last State: Terminated (Exit Code: 1, Reason: Error)，1 配 Error 确认应用自退，OOM 与探针杀假设裁掉；Ready: False 与表格 0/1 一致。Environment 段只有 PAYMENT_GATEWAY_URL、JAVA_OPTS 等，没有 DATABASE_URL，缺配置成为死因候选。下一步 describe deployment 核对模板 env 段是否真缺这一项。
+    knowledge:
+    - troubleshoot-exit-code-table
+    - cfg-env-vs-volume
   - id: "z02_env_missing"
     description: "Environment 段缺 DATABASE_URL：死因的候选解释"
     category: "diagnosis"
     command: "kubectl describe deployment checkout-service -n ecommerce-prod"
     expect: "not_contains:DATABASE_URL"
+    why: |
+      上一步 Last State Exit Code 1、Environment 缺 DATABASE_URL，死因指向配置。但缺项有两种来源：模板根本没写这个 env，要改 Deployment 的 env 段；或写了但 ConfigMap 缺 key 导致引用失效，要改 ConfigMap。describe deployment 的 Pod Template Environment 段是模板原文，判别缺项在哪一层。
+    read: |
+      Pod Template 的 Environment 段列出 PAYMENT_GATEWAY_URL、JAVA_OPTS、SPRING_PROFILES_ACTIVE，始终没有 DATABASE_URL，确认是模板级缺失而非引用失效；Replicas 行 0 ready | 0 available 与表格 0/1 呼应。证据链闭合，进入结算复盘：修法方向是补模板 env，本关只读不修。
+    knowledge:
+    - cfg-env-vs-volume
+    - zero-describe-reading
   - id: "z02_no_image_pull"
     description: "events 无 ErrImagePull：排除拉镜像方向"
     category: "diagnosis"
     command: "kubectl get events -n ecommerce-prod"
     expect: "not_contains:ErrImagePull"
+    why: |
+      上一步表格 CrashLoopBackOff、READY 0/1，大类是起来又死。但退避只是症状：可能应用进程自己退出，要修配置或代码；也可能探针失败被 kubelet 杀，要修探针。events 的 REASON 与 MESSAGE 记录组件动作：Failed 的 message 给出退出形态，有没有 Unhealthy 区分探针杀，有没有 ErrImagePull 反向排除镜像方向。
+    read: |
+      REASON 列只有 BackOff、Failed、Started 三种，没有 ErrImagePull，拉镜像失败假设排除；Failed 的 MESSAGE 是 Error: application exited with exit code 1，指向应用自退。下一步 describe pod 读 Last State 确认退出码。
+    knowledge:
+    - lifecycle-image-pull
+    - obs-events-logs
   - id: "z02_no_failed_scheduling"
     description: "events 无 FailedScheduling：排除调度方向"
     category: "diagnosis"
     command: "kubectl get events -n ecommerce-prod"
     expect: "not_contains:FailedScheduling"
+    read: |
+      events 里没有 FailedScheduling，OBJECT 列全是 Pod/checkout-service-*，调度侧无异议，资源不足起不来的假设排除；Started 出现过说明容器创建成功，问题在启动之后。下一步 describe pod 的 Last State 段给出退出码分水岭。
+    knowledge:
+    - zero-events-reading
 scoring:
   diagnosis_correct:
     label: "崩溃现场三层读完整"

@@ -91,21 +91,49 @@ checks:
   category: diagnosis
   command: kubectl describe node node-1
   expect: contains:Allocatable
+  why: |
+    上一步配置 key 确认。目标一问节点可分配量：get nodes 表格的 STATUS 列只回答活没活，容量账本不在那里；describe node 的 Capacity 与 Allocatable 段给 cpu/memory/pods 三本账，Taints 段回答调度是否被挡。两条命令的信息边界是本关最后一个判别。
+  read: |
+    Allocatable 段 cpu 8、memory 32Gi、pods 110，与 Capacity 一致；Taints: <none>，Conditions 段 Ready True，调度侧无遮挡。四个目标各拿到需要的信息，进入结算复盘：选命令先问这条命令拿到的是不是我需要的信息。
+  knowledge:
+  - sched-node-allocatable
+  - troubleshoot-node-conditions
 - id: z09_selector
   description: 目标二：-l 筛选后不混入 cart-service
   category: diagnosis
   command: kubectl get pods -n ecommerce-prod -l app=checkout-service
   expect: not_contains:cart-service
+  why: |
+    目标二是只看 checkout-service 的 Pod。两种取表方式服务不同目标：全量 get pods 适合巡检整个命名空间，但会混入 cart-service 等十几个服务；-l app=checkout-service 按标签筛选，只留目标。选错不判错，但输出自己暴露信息密度不对。
+  read: |
+    表格只有 checkout-service-7c9d4f6b8 的两个 Pod，READY 1/1 Running，没有 cart-service 混入，-l 筛选生效。下一步 get endpoints 回答目标四：Service 实际选中了哪些后端地址，get svc 只给入口不给后端。
+  knowledge:
+  - zero-kubectl-reading
+  - zero-service-labels
 - id: z09_yaml
   description: 目标三：-o yaml 展开 database-url key
   category: diagnosis
   command: kubectl get configmap checkout-service-config -n ecommerce-prod -o yaml
   expect: contains:database-url
+  why: |
+    上一步确认了后端地址。目标三问 database-url key 在不在：get configmap 表格只给 NAME 与 DATA 条数，条数对不代表 key 对；-o yaml 展开 data 段才看得到 key 名与值。表格回答有几个，yaml 回答是哪几个，两种形态判别不同的问题。
+  read: |
+    data 段 database-url key 在，值指向 orderdb 的 mysql 连接串，payment-gateway-url 也在。key 级确认完成，下一步 describe node 回答目标一：节点可分配账本，get nodes 表格只给 Ready 不给 Allocatable。
+  knowledge:
+  - zero-configmap-secret
+  - zero-yaml-reading
 - id: z09_endpoints
   description: 目标四：endpoints 给后端地址而非入口
   category: diagnosis
   command: kubectl get endpoints checkout-service -n ecommerce-prod
   expect: not_contains:ClusterIP
+  why: |
+    上一步筛出 checkout-service 两个就绪 Pod。目标四问 Service 选中了谁：get svc 给的是 CLUSTER-IP 与端口这类入口信息，答不了后端列表；get endpoints 的 ENDPOINTS 列才是选中结果。两条命令看似都查 Service，信息并不重叠。
+  read: |
+    ENDPOINTS 列两个 :8080 地址，数量与上一步两个就绪 Pod 一致，选中结果符合预期；表里没有 ClusterIP 列，这是后端视角而非入口视角。下一步 get configmap -o yaml 回答目标三：配置源的 key 在不在。
+  knowledge:
+  - net-service-endpoints
+  - zero-kubectl-map
 scoring:
   diagnosis_correct:
     label: 四目标选对命令

@@ -153,25 +153,50 @@ checks:
     category: "diagnosis"
     command: "kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod"
     expect: "contains:Exit Code: 1"
+    why: |
+      上一步事件只有 BackOff/Failed/Started，Failed 写明 exit code 1。反复退出有三种死法：内存超限被内核 SIGKILL（137、OOMKilled，调 limits）、探针判死被 SIGTERM（143，修探针）、应用自己以错误码退出（1，修配置或代码）。describe pod 的 Last State 一行用 Exit Code 加 Reason 把三者钉死，Environment 段同时给出启动配置清单。
+    read: |
+      Last State 一行是 Terminated (Exit Code: 1, Reason: Error)——1 是应用自身失败，137 与 143 两种被杀死法排除；Restart Count 累计到 6、Ready 为 False，与事件吻合。Environment 段只有 PAYMENT_GATEWAY_URL、JAVA_OPTS、SPRING_PROFILES_ACTIVE 三项，没有 DATABASE_URL；容器能启动（有 Started 事件）说明 envFrom 引用的 configmap 对象不缺，缺的是 env 条目本身。下一步 describe deployment 确认模板层是否同样缺，修复必须落在模板上。
+    knowledge: [troubleshoot-exit-code-table, zero-describe-reading, lifecycle-crashloopbackoff]
   - id: "diag_env_missing_database_url"
     description: "诊断依据：Deployment 的 env 列表里查不到 DATABASE_URL，配置项缺失是启动失败的直接原因"
     category: "diagnosis"
     command: "kubectl describe deployment checkout-service -n ecommerce-prod"
     expect: "not_contains:DATABASE_URL"
+    why: |
+      上一步 describe pod 拿到 Exit Code: 1，且 Environment 里没有 DATABASE_URL。缺配置有两种落点：只是当前 Pod 实例的 env 缺（重建即可），或 Deployment 模板的 env 段缺（重建必复现，必须改模板）；还要与 configmap 对象缺失区分：那会卡在容器创建前而不是启动后 exit 1。describe deployment 的 Pod Template Environment 与 Replicas 行判别缺在哪一层。
+    read: |
+      Pod Template 的 Environment 同样只有 PAYMENT_GATEWAY_URL、JAVA_OPTS、SPRING_PROFILES_ACTIVE，没有 DATABASE_URL；Replicas 行是 2 desired | 2 updated | 2 total | 0 ready | 0 available——模板层缺失坐实，delete pod 只会按同一份模板重建出同样失败的 Pod。诊断链到此闭合：用 kubectl set env 给 deployment/checkout-service 补回 DATABASE_URL，模板变更触发重建，新 Pod 才拿得到配置；回滚镜像与重启 Pod 都不触及这一层。
+    knowledge: [obj-deployment-replicaset, cfg-env-vs-volume, release-config-drift]
   - id: "diag_no_image_pull_error"
     description: "诊断依据：事件里没有镜像拉取失败，排除了 ErrImagePull/ImagePullBackOff 这条错误方向"
     category: "diagnosis"
     command: "kubectl get events -n ecommerce-prod"
     expect: "not_contains:ErrImagePull"
+    why: |
+      告警现场是两个副本 READY 0/1、CrashLoopBackOff、RESTARTS 6。此时有三个方向：镜像拉不下来（事件应出现 ErrImagePull/ImagePullBackOff）、节点资源不足或调度失败（事件应出现 FailedScheduling、Pod 停在 Pending）、应用启动后自己退出（事件是 BackOff 加 Failed）。get events 的 REASON 列直接把这三类分开，先排除前两类再往容器内部查。
+    read: |
+      事件流里 REASON 只有 BackOff、Failed、Started 三类，没有任何 ErrImagePull 或 ImagePullBackOff——镜像方向排除，容器已经多次完成拉取并启动过。
+    knowledge: [zero-events-reading, lifecycle-image-pull]
   - id: "diag_no_failed_scheduling"
     description: "诊断依据：事件里没有调度失败，排除了节点资源不足这条错误方向"
     category: "diagnosis"
     command: "kubectl get events -n ecommerce-prod"
     expect: "not_contains:FailedScheduling"
+    read: |
+      事件里同样没有 FailedScheduling，调度与节点容量方向排除；Failed 的 MESSAGE 是 Error: application exited with exit code 1，说明容器起来后以退出码 1 结束。下一步 describe pod 读 Last State 的 Exit Code 与 Reason，确认这是应用自身失败而不是被杀。
+    knowledge: [troubleshoot-state-branching]
 
 solution:
   fix_command: "kubectl set env deployment/checkout-service -n ecommerce-prod DATABASE_URL='mysql://orderdb.ecommerce-prod.svc.cluster.local:3306/orders?pool_size=20'"
   explanation: "根因是 Deployment 模板的 env 段缺少 DATABASE_URL，checkout-service 在启动阶段构造数据库连接池时拿到空地址并抛出空指针，进程以退出码 1 退出，kubelet 反复重启后进入 CrashLoopBackOff，因此 Pod 一直无法进入 Running，Service 端点为空导致下单接口 503。把 DATABASE_URL 补回 Deployment 的 env 后，Pod 模板变更会触发 ReplicaSet 创建新 Pod，新 Pod 读取到配置后正常启动，Deployment 的副本数随之恢复，Service 端点重新填充，下单接口恢复。选择修补 env 而不是回滚镜像，是因为 v1.3.0 的代码本身没有问题，缺失的是发布流水线覆盖 env 时漏掉的那一项配置；回滚到 v1.2.4 会让旧版本继续跑，但同样的模板缺陷会在下一次发布时重现，且本次事故范围内该版本还引入了其它待修复问题。需要说明的是，kubectl set env 只更新 Deployment 的模板，Pod 必须重建后才会拿到新环境变量，因此修复之后应观察新 Pod 的 READY 列变为 1/1，而不是期待原地 Pod 立刻变化。"
+fix_reasoning:
+  why: |
+    诊断链已闭合：模板 env 缺 DATABASE_URL，应用启动期连不上订单库以 exit 1 退出。竞争修法逐个过：回滚镜像到旧版本——v1.3.0 代码本身没坏，缺的是流水线覆盖 env 时漏掉的配置项，回滚不改变模板缺陷，下次发布照样复发；delete pod 重启——ReplicaSet 按同一份错误模板重建，RESTARTS 继续涨；补建 configmap 对象——对象不缺（容器能启动、envFrom 引用仍在），缺的是 env 列表里的那一条。kubectl set env 直接把 DATABASE_URL 写回 Deployment 模板，是唯一触及根因的动作。
+  read: |
+    fix_command 输出 deployment.apps/checkout-service env updated。验证读数：jsonpath ready 输出 true true；waiting.reason 输出为空（CrashLoopBackOff 消失）；running.startedAt 有值（容器处于运行态）；env 名单输出 PAYMENT_GATEWAY_URL JAVA_OPTS SPRING_PROFILES_ACTIVE DATABASE_URL；endpoints jsonpath 输出两个后端地址；镜像仍是 registry.internal.ecommerce-prod/checkout-service:v1.3.0，证明修的是配置不是代码。任一读数没回来，说明改的不是模板这一层。
+  knowledge: [obj-deployment-replicaset, release-rollback-boundary, cfg-env-vs-volume]
+
 hints:
   - tier: 1
     text: "CrashLoopBackOff 描述的是 kubelet 的重启退避行为，不是错误本身。先看 Pod 的 restartCount 和 AGE，再去看它上一次退出留下的状态。"

@@ -185,7 +185,9 @@ class GameSession:
             out = self.run(cmd)
             self.record(cmd, out, str(steps[0]["id"]), True)
             self.initial_obs = {"command": cmd, "output": out,
-                                "focus": str(steps[0].get("focus") or "")}
+                                "focus": str(steps[0].get("focus") or ""),
+                                "read": str(steps[0].get("read") or ""),
+                                "step_id": str(steps[0]["id"])}
             self.step_index = 1
 
     # -- 执行一个动作 --------------------------------------------------
@@ -408,6 +410,10 @@ def _public_step(step: Dict[str, Any], session: GameSession) -> Dict[str, Any]:
         "description": step["description"],
         "hint": step.get("hint", ""),
         "focus": step.get("focus", ""),
+        "why": step.get("why", ""),
+        "read": step.get("read", ""),
+        "knowledge": step.get("knowledge", []),
+        "authored": bool(step.get("authored")),
         "choices": [
             {"label": c["label"], "command": c["command"],
              **({"correct": c["correct"]} if session.probe else {})}
@@ -702,7 +708,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             output = session.run(command)
             session.record(command, output, "free", False)
-            self._send_json({"output": output, "state": self._session_state(session)})
+            payload = {"output": output, "state": self._session_state(session)}
+            m = levels_api.reasoning_for_command(session.level, session.id, command)
+            if m and m["read"]:
+                payload["read"] = m["read"]
+                payload["read_step"] = m["step_id"]
+            self._send_json(payload)
             return
 
         if route == "/api/solve":

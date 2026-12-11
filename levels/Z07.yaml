@@ -78,16 +78,35 @@ checks:
     category: "diagnosis"
     command: "kubectl get endpoints checkout-service -n ecommerce-prod"
     expect: "contains::8080"
+    why: |
+      对象自己全绿但业务坏时，第一个要查的周边是流量路径：可能 Service 选中了就绪后端，路径通、去查别处；也可能 selector 没选中任何 Pod，要修 selector。ENDPOINTS 列判别：有地址说明选中链通，<none> 说明 Service 存在但没有后端。
+    read: |
+      ENDPOINTS 列两个地址都带 :8080，流量路径通，selector 不匹配假设排除。下一步 get nodes 看执行侧，节点是所有 Pod 的底层依赖。
+    knowledge:
+    - net-service-endpoints
   - id: "z07_configmap"
     description: "configmap 有 database-url key"
     category: "diagnosis"
     command: "kubectl get configmap checkout-service-config -n ecommerce-prod -o yaml"
     expect: "contains:database-url"
+    why: |
+      上一步节点 Ready，执行侧无异常。Pod 的 Environment 缺项时配置源有两种可能：ConfigMap 对象缺失，要重建对象；或对象在但 key 缺，要补 key。get configmap -o yaml 展开 data 段，一次判别对象与 key 两层；表格的 DATA 列只给条数不给 key 名。
+    read: |
+      在 items 里找到 checkout-service-config 的 data 段：database-url key 在，值是 mysql:// 连接串，另有 payment-gateway-url、feature-flags.yaml、log-level。周边三表认全，进入结算复盘：endpoints 管流量、nodes 管执行、configmap 管配置源。
+    knowledge:
+    - zero-configmap-secret
+    - cfg-env-vs-volume
   - id: "z07_nodes"
     description: "nodes 全 Ready"
     category: "diagnosis"
     command: "kubectl get nodes"
     expect: "contains:Ready"
+    why: |
+      上一步 endpoints 有地址，流量侧通。但执行侧有独立的故障模式：可能节点 Ready、底层稳；也可能节点 NotReady 或带污点，Pod 将被驱逐，要查节点。STATUS 列判别 kubelet 心跳，它与配额、对象状态是互相独立的层。
+    read: |
+      node-1 STATUS Ready，本关执行侧只有这一台节点，没有 NotReady 或 SchedulingDisabled。下一步 get configmap -o yaml 读配置源，确认 key 在不在。
+    knowledge:
+    - troubleshoot-node-conditions
 scoring:
   diagnosis_correct:
     label: "周边四表认全"

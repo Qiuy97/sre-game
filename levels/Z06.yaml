@@ -79,11 +79,25 @@ checks:
   category: diagnosis
   command: kubectl get events -n ecommerce-prod
   expect: contains:No resources found
+  why: |
+    两种叙述各有盲区：调度、拉镜像、探针这类集群动作只在 events，应用启动报错只在 logs。健康集群有两种可能：真没有事件，基线干净；或应用层在静默出错而 events 看不到，要转 logs。get events 用 REASON/MESSAGE 判别集群侧有没有动作，No resources found 本身就是一个读数。
+  read: |
+    输出 No resources found，没有任何 Warning 事件，集群侧认为无事发生。这不等于应用没问题：events 不记录业务错误。下一步 logs 读应用自述，看请求处理是否正常。
+  knowledge:
+  - obs-events-logs
+  - zero-events-reading
 - id: z06_logs
   description: logs：读到应用启动/请求日志
   category: diagnosis
   command: kubectl logs checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod --tail=20
   expect: contains:INFO
+  why: |
+    上一步 events 为空，集群侧叙述无异常。但应用层有两种可能：请求处理正常，基线成立；或应用在静默报错，events 看不到，要按 ERROR 行定位。logs 是应用自述，--tail=20 只取最近若干行，用请求日志的状态码与耗时判别业务是否健康。
+  read: |
+    request handled GET /api/orders 200 连续出现，状态码 200、耗时毫秒级，应用自述健康；混在中间的 CacheRefresher refresh tick ok 与 AccessLog 健康检查行是无关 INFO 噪声，要自己滤掉。两种叙述读完，进入结算复盘：events 定集群动作并做排除，logs 定应用自述，崩溃死因去 --previous 找。
+  knowledge:
+  - zero-logs-reading
+  - obs-events-logs
 scoring:
   diagnosis_correct:
     label: 两种叙述分清
