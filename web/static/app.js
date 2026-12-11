@@ -1029,7 +1029,7 @@ async function doAction(btn, command, cur) {
   }
 
   const out = res.output || {};
-  appendTerminal(command, out);
+  appendTerminal(command, out, (cur && cur.focus) || '');
   state.actionLog.push({ t: elapsedSec(), command: command, correct: !!res.correct });
 
   if (res.correct) {
@@ -1175,17 +1175,45 @@ function focusKeysFrom(focus) {
   for (const [word, re] of probes) if (focus.includes(word)) keys.push(re);
   return keys;
 }
+/* 焦点文本里点名的字段名（TimeoutMs/BlastRadius/BackendServerPort 这类）。
+   通用提取而不是逐栈维护探针表：新栈加进来不用改这里，
+   focus 文案里写了什么字段，输出里含该字段的行就整行加粗。 */
+const FOCUS_STOP = new Set(['kubectl', 'aliyun', 'dep', 'app', 'the', 'and', 'for', 'with', 'vs']);
+function focusTokens(focus) {
+  if (!focus) return [];
+  const toks = (focus.match(/[A-Za-z_][A-Za-z0-9_]+/g) || [])
+    .filter((t) => !FOCUS_STOP.has(t.toLowerCase()));
+  return Array.from(new Set(toks));
+}
+function lineHasFocus(text, focus) {
+  if (!focus) return false;
+  for (const re of focusKeysFrom(focus)) if (text.match(re)) return true;
+  return focusTokens(focus).some((t) => text.includes(t));
+}
 function hlLine(text, focus) {
   const esc = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   let out = esc.replace(HL_RE, '<span class="hl">$1</span>');
   for (const re of focusKeysFrom(focus)) {
     out = out.replace(re, (m) => m.includes('class="hl"') ? m : '<span class="hl-focus">' + m + '</span>');
   }
+  // 焦点点名的字段名本身朱红加粗（通用 token，覆盖 dep/cloud 等新栈字段）。
+  // 已落在其它 span 里的匹配跳过，避免嵌套重复包裹。
+  for (const t of focusTokens(focus)) {
+    const re = new RegExp('(?<![A-Za-z0-9_])' + t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![A-Za-z0-9_])', 'g');
+    out = out.replace(re, (m, off) => {
+      if (out.lastIndexOf('<span', off) > out.lastIndexOf('</span>', off)) return m;
+      return '<span class="hl-focus">' + m + '</span>';
+    });
+  }
+  if (lineHasFocus(text, focus)) out = '<span class="hl-focus-line">' + out + '</span>';
   return out;
 }
 
-function appendTerminal(command, out) {
+function appendTerminal(command, out, focus) {
   const pre = $('termOut');
+  if (focus === undefined) {
+    focus = (state.session && state.session.current && state.session.current.focus) || '';
+  }
   if (!pre.firstChild) pre.appendChild(el('span', 'empty', '还没有执行任何动作。'));
   const empty = pre.querySelector('.empty');
   if (empty) empty.remove();
@@ -1204,7 +1232,7 @@ function appendTerminal(command, out) {
   const lines = body.replace(/\n+$/, '').split('\n');
   const nodes = lines.map((line) => {
     const d = el('div', out.stderr && line === out.stderr.trim() ? 'err-line' : null);
-    d.innerHTML = hlLine(line, (state.session && state.session.current && state.session.current.focus) || '');
+    d.innerHTML = hlLine(line, focus);
     d.style.opacity = '0';
     pre.appendChild(d);
     return d;
@@ -1807,10 +1835,12 @@ async function freeRun() {
   const command = (input.value || '').trim();
   if (!command || !state.session) return;
   input.value = '';
+  // 先取执行时那一步的 focus：session 更新后 current 已是下一步
+  const focus = (state.session.current && state.session.current.focus) || '';
   try {
     const res = await post('/api/run', { sid: state.session.sid, command });
     state.session = res.state;
-    appendTerminal(command, res.output || {});
+    appendTerminal(command, res.output || {}, focus);
     refreshCluster();
   } catch (e) { toast(e.message); }
 }
@@ -1989,7 +2019,7 @@ $('btnNextLevel').addEventListener('click', () => {
           state.session = r.state;
           state.actionLog.push({ t: 0, command: pick, correct: !!r.correct });
           $('termOut').innerHTML = '';
-          appendTerminal(pick, r.output || {});
+          appendTerminal(pick, r.output || {}, cur.focus || '');
           if (r.finished) break;
         }
         initTension();

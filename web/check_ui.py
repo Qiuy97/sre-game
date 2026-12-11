@@ -168,6 +168,18 @@ def main() -> int:
     term = re.search(r'id="termOut"[^>]*>(.*?)</pre>', html, re.S)
     check(term is not None and "kubectl" in term.group(1),
           "终端区有命令输出")
+    # 标红必须视觉生效：DOM 有 span 且 CSS 有规则，两者缺一都是假绿。
+    # 曾发生 span 包了而样式表没有规则，DOM 计数全过、玩家看到的却是纯文本。
+    css = subprocess.run(["curl", "-s", BASE + "static/style.css"],
+                         capture_output=True, text=True).stdout
+    check(".term-out .hl " in css or ".term-out .hl{" in css,
+          "终端核心判据标红 CSS 规则存在")
+    check(".hl-focus" in css and ".hl-focus-line" in css,
+          "焦点标红 CSS 规则存在（hl-focus/hl-focus-line）")
+    check(term is not None and 'class="hl-focus-line"' in term.group(1),
+          "焦点行整行加粗标记已渲染")
+    check(term is not None and 'class="hl-focus"' in term.group(1),
+          "焦点字段朱红标记已渲染")
     check(len(re.findall(r'id="progressList".*?</ol>', html, re.S)) == 1,
           "排查进度列表已渲染")
     check(len(re.findall(r'class="step-badge"', html)) == 1, "步骤标识已渲染")
