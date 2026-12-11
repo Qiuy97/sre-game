@@ -1521,6 +1521,100 @@ def test_sim_systems_registered(t: TestRunner) -> None:
             "实际 %d 种" % len(types))
 
 
+def test_decision_levels(t: TestRunner) -> None:
+    """决策关（mode: decision）的结构守卫与参考链满分不变式。
+
+    守四件事：
+      1. 每个决策步选项 ≥2 且**恰好一个 reference**——漏标会让 regress_web
+         试遍所有选项导致步数错乱，多标会让满分路径不唯一；
+      2. 决策点 ≤10（加观察步总步数 ≤14，probeMode guard=15）；
+      3. 参考链（先跑观察命令再跑 fix_command）终态满分——rubric 关的
+         内容编写成本全在这条不变式上；
+      4. chaos 关确定性（同序列两遍逐字节一致）且**评分不推进回合**
+         （checks 只许只读命令，execute_checks 不能改变现场）。
+    """
+    t.section("决策关结构守卫")
+    import sim
+    from sim import state as simstate
+    sim._load_systems()
+    # selftest 的临时环境把 LEVELS_DIR 指空；守卫要读真实关卡，
+    # 临时指回仓库 levels 并清解析缓存，用完还原。
+    real_levels = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "levels")
+    saved_levels = engine.LEVELS_DIR
+    engine.LEVELS_DIR = real_levels
+    engine._LEVEL_CACHE.clear()
+    engine._LEVEL_ID_INDEX = None
+    try:
+        _decision_level_checks(t, sim, simstate)
+    finally:
+        engine.LEVELS_DIR = saved_levels
+        engine._LEVEL_CACHE.clear()
+        engine._LEVEL_ID_INDEX = None
+
+
+def _decision_level_checks(t: TestRunner, sim, simstate) -> None:
+    decision_levels = []
+    for path in engine.list_level_files():
+        lv = engine.load_level(os.path.splitext(os.path.basename(path))[0])
+        if lv.raw.get("mode") == "decision":
+            decision_levels.append(lv)
+    t.check("存在决策关", len(decision_levels) >= 7, "实际 %d 关" % len(decision_levels))
+    for lv in decision_levels:
+        decs = lv.raw.get("decisions") or []
+        t.check("%s 决策点数 1-10" % lv.id, 1 <= len(decs) <= 10, "实际 %d" % len(decs))
+        obs_cmds = {c.command for c in lv.checks if c.category == "diagnosis"}
+        t.check("%s 总步数 ≤14" % lv.id, len(obs_cmds) + len(decs) <= 14,
+                "观察 %d + 决策 %d" % (len(obs_cmds), len(decs)))
+        t.check("%s environment 含栈 %s" % (lv.id, lv.raw.get("stack")),
+                bool((lv.raw.get("environment") or {}).get(lv.raw.get("stack"))))
+        for d in decs:
+            opts = d.get("options") or []
+            refs = [o for o in opts if o.get("reference")]
+            t.check("%s/%s 选项≥2 且恰一 reference" % (lv.id, d.get("id")),
+                    len(opts) >= 2 and len(refs) == 1,
+                    "选项 %d reference %d" % (len(opts), len(refs)))
+        # 参考链满分：先跑观察命令（diagnosis 回看需要），再跑 && 参考链
+        state = engine.reset_state(lv.id)
+        os.environ[fakek8s.STATE_DIR_ENV] = state
+        simstate.reset_world(lv)
+        runner = game.ClusterRunner()
+        for cmd in sorted(obs_cmds):
+            runner.run(cmd)
+        chain = lv.raw.get("fix_command") or ""
+        runner.run(chain)
+        outcomes = engine.execute_checks(lv, runner=runner.check_command,
+                                         history_lookup=runner.matching_history)
+        score = engine.compute_score(lv, outcomes, {})
+        t.check("%s 参考链终态满分" % lv.id, score.score >= score.max_score,
+                "%d/%d" % (score.score, score.max_score))
+        if lv.raw.get("stack") == "chaos":
+            turn_before = int((simstate.load_world().get("chaos") or {}).get("turn") or 0)
+            engine.execute_checks(lv, runner=runner.check_command,
+                                  history_lookup=runner.matching_history)
+            turn_after = int((simstate.load_world().get("chaos") or {}).get("turn") or 0)
+            t.check("%s 评分不推进回合" % lv.id, turn_before == turn_after,
+                    "%d -> %d" % (turn_before, turn_after))
+            # 确定性：两个全新世界同序列重放逐字节一致
+            seq = sorted(obs_cmds) + [chain]
+            outs = []
+            for _ in range(2):
+                st = engine.reset_state(lv.id)
+                os.environ[fakek8s.STATE_DIR_ENV] = st
+                simstate.reset_world(lv)
+                rr = game.ClusterRunner()
+                outs.append([rr.run(cmd).combined() for cmd in seq])
+            t.check("%s 同序列重放逐字节一致" % lv.id, outs[0] == outs[1])
+    # 超预算拒绝：M01 参考四笔 36 万后再投 12 万的大盘必须被拒
+    m01 = engine.load_level("M01")
+    state = engine.reset_state("M01")
+    os.environ[fakek8s.STATE_DIR_ENV] = state
+    simstate.reset_world(m01)
+    runner = game.ClusterRunner()
+    runner.run(m01.raw.get("fix_command") or "")
+    res = runner.run("mech build --mechanism pretty-dashboard")
+    t.check("M01 超预算 build 被拒", res.returncode != 0, "rc=%d" % res.returncode)
+
+
 def test_same_command_quote_aware(t: TestRunner) -> None:
     """命令等价判断必须尊重引号。
 
@@ -1587,6 +1681,7 @@ def main() -> int:
             ("game CLI", test_game_cli),
             ("check 的状态复用", test_check_state_reuse),
             ("多技术栈模拟器", test_sim_systems_registered),
+            ("决策关结构守卫", test_decision_levels),
             ("命令等价判断", test_same_command_quote_aware),
         ]
         for name, fn in stages:

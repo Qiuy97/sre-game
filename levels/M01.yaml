@@ -1,0 +1,251 @@
+id: M01
+title: 机制建设：噪音治理投资组合
+act: 20
+difficulty: 4
+concept: 机制建设：噪音治理投资组合
+concepts:
+- 同轴边际递减：别把预算全砸一个方向
+- 建得起还要养得起：维护容量约束
+- 陷阱机制：大盘美化与静态阈值的延迟代价
+tags:
+- mech
+- governance
+- act20
+stack: mech
+mode: decision
+incident:
+  title: 机制建设：噪音治理投资组合
+  timeline:
+  - T+00m  季度治理评审：噪音率 95%，值班人被淹；预算 40 万、维护容量 10 人时/周。
+  impact: 机制决策关，无直接损失；组合错误会让噪音率与误报率在下季度反弹。
+  sla_deadline_minutes: 30
+  symptoms:
+  - 噪音率 95% 值班人被淹
+  - 同轴连投边际递减
+  - 维护超容量误报反弹
+  red_herrings:
+  - command: mech build --mechanism static-threshold
+    what: 静态阈值降噪最快最便宜，先上。
+    why_wrong: 短期降噪是真的，但阈值不随业务演化，两季度后误报回升（推演里 +10/个）；快钱买的是延迟到账的债。
+briefing:
+  theory: 治理组合有三条约束：同轴边际递减（同一方向第二笔效果打七折、第三笔更狠，公式 eff*100/(100+40*同轴序号)，所以别把预算全砸一个方向）；维护容量（机制建得起还要养得起，Σupkeep 超容量误报 +8）；陷阱机制（大盘美化 effect≈0 纯花钱；静态阈值短期降噪但两季度稳态视距里误报 +10/个）。推演是两季度稳态、纯函数：同一组合任何时候算都一样。目标：噪音≤60、MTTR≤30、误报≤15，预算
+    40 维护 10 内。组合不唯一：runbook 与自愈两条 MTTR 路线都够。
+  tools_intro:
+  - mech show：读基线/目标/预算/维护容量/机制目录
+  - mech build --mechanism X：投一个机制（超预算拒绝）
+  - mech report：两季度稳态推演（只读）
+  - mech quarter：推进季度（推演结果与 report 相同）
+  success_criteria:
+  - 六条目标全 PASS（参考组合不唯一）
+  mental_model: 治理是投资组合：边际递减、养得起、避开延迟债。
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults: []
+  initial_state: 基线噪音率 95%、MTTR 45 分钟、误报率 30%；预算 40 万、维护容量 10 人时/周。
+fault:
+  type: none
+  params: {}
+  description: 机制建设：噪音治理投资组合
+  expected_symptom: 见检查。
+  applied_where: 见 environment.mech
+environment:
+  mech:
+    quarter: 0
+    budget: 40
+    upkeep_budget: 10
+    baseline:
+      noise_pct: 95
+      mttr_min: 45
+      false_pos_pct: 30
+    targets:
+      noise_pct: 60
+      mttr_min: 30
+      false_pos_pct: 15
+    catalog:
+      alert-ledger:
+        cost: 10
+        upkeep: 2
+        axis: noise
+        effect:
+          noise_pct: -25
+          false_pos_pct: -5
+      rule-governance:
+        cost: 8
+        upkeep: 2
+        axis: noise
+        effect:
+          noise_pct: -15
+          false_pos_pct: -8
+      runbook-auto:
+        cost: 12
+        upkeep: 3
+        axis: mttr
+        effect:
+          mttr_min: -15
+      self-healing:
+        cost: 14
+        upkeep: 4
+        axis: mttr
+        effect:
+          mttr_min: -18
+          false_pos_pct: -3
+      tier-routing:
+        cost: 6
+        upkeep: 1
+        axis: falsepos
+        effect:
+          false_pos_pct: -10
+      pretty-dashboard:
+        cost: 12
+        upkeep: 3
+        axis: noise
+        effect:
+          noise_pct: -2
+        trap: dashboard
+      static-threshold:
+        cost: 5
+        upkeep: 1
+        axis: noise
+        effect:
+          noise_pct: -25
+        trap: static_threshold
+decisions:
+- id: b0
+  title: 第一笔投哪
+  prompt: 噪音率 95% 是主矛盾，但别忘边际递减与维护容量。
+  options:
+  - command: mech build --mechanism alert-ledger
+    label: 带基线的噪音账本（10 万，noise 轴）
+    reference: true
+  - command: mech build --mechanism static-threshold
+    label: 静态阈值降噪（5 万，延迟债）
+  - command: mech build --mechanism pretty-dashboard
+    label: 治理大盘美化（12 万，effect≈0）
+- id: b1
+  title: 第二笔投哪
+  prompt: 同轴第二笔效果打折；换轴还是继续砸 noise？
+  options:
+  - command: mech build --mechanism rule-governance
+    label: 规则治理（8 万，noise 轴第二笔）
+    reference: true
+  - command: mech build --mechanism pretty-dashboard
+    label: 大盘美化（12 万）
+  - command: mech show
+    label: 先再看目录与基线
+- id: b2
+  title: 第三笔投哪
+  prompt: MTTR 45 分钟也要治：runbook 与自愈两条路线。
+  options:
+  - command: mech build --mechanism runbook-auto
+    label: runbook 自动化（12 万，mttr 轴）
+    reference: true
+  - command: mech build --mechanism self-healing
+    label: 故障自愈（14 万，mttr 轴）
+  - command: mech show
+    label: 先再看目录
+- id: b3
+  title: 第四笔投哪
+  prompt: 误报率 30%：分级路由便宜且独立一轴。
+  options:
+  - command: mech build --mechanism tier-routing
+    label: 告警分级路由（6 万，falsepos 轴）
+    reference: true
+  - command: mech build --mechanism static-threshold
+    label: 静态阈值（5 万，延迟债）
+  - command: mech show
+    label: 先再看目录
+- id: verdict
+  title: 读两季度稳态推演
+  prompt: 推演只看组合，不看点没点过季度。
+  options:
+  - command: mech report
+    label: 读稳态推演
+    reference: true
+  - command: mech quarter
+    label: 推进一个季度再看
+checks:
+- id: m01_obs0
+  description: 读基线噪音率 95
+  category: diagnosis
+  command: mech show
+  expect: contains:95
+- id: m01_obs1
+  description: 读预算 40
+  category: diagnosis
+  command: mech show
+  expect: contains:40
+- id: m01_noise
+  description: 噪音率达标
+  category: mech_noise
+  command: mech report
+  expect: contains:PASS mech_noise
+- id: m01_mttr
+  description: MTTR 达标
+  category: mech_mttr
+  command: mech report
+  expect: contains:PASS mech_mttr
+- id: m01_falsepos
+  description: 误报率达标
+  category: mech_falsepos
+  command: mech report
+  expect: contains:PASS mech_falsepos
+- id: m01_budget
+  description: 预算纪律
+  category: mech_budget
+  command: mech report
+  expect: contains:PASS mech_budget
+- id: m01_upkeep
+  description: 维护容量纪律
+  category: mech_upkeep
+  command: mech report
+  expect: contains:PASS mech_upkeep
+- id: m01_balance
+  description: 单轴不超过两笔
+  category: mech_balance
+  command: mech report
+  expect: contains:PASS mech_balance
+scoring:
+  observation:
+    label: 基线读对
+    weight: 10
+    description: 诊断检查。
+    from: diagnosis
+  noise:
+    label: 噪音率达标
+    weight: 20
+    description: 两季度稳态噪音≤60。
+    from: mech_noise
+  mttr:
+    label: MTTR 达标
+    weight: 20
+    description: 稳态 MTTR≤30。
+    from: mech_mttr
+  falsepos:
+    label: 误报率达标
+    weight: 20
+    description: 稳态误报≤15。
+    from: mech_falsepos
+  budget:
+    label: 预算纪律
+    weight: 10
+    description: 投入不超预算。
+    from: mech_budget
+  upkeep:
+    label: 维护容量
+    weight: 10
+    description: 养得起。
+    from: mech_upkeep
+  balance:
+    label: 组合平衡
+    weight: 10
+    description: 单轴≤2 笔。
+    from: mech_balance
+hints:
+- tier: 1
+  text: 同轴第二笔效果乘 100/140；静态阈值在稳态视距里误报 +10；大盘美化 effect≈0。
+solution:
+  fix_command: mech build --mechanism alert-ledger && mech build --mechanism rule-governance && mech build
+    --mechanism runbook-auto && mech build --mechanism tier-routing && mech report
+  explanation: 参考组合 36 万、维护 8：噪音 59、MTTR 30、误报 9 全达标。自愈替代 runbook 的组合（38 万、维护 9）也全过。静态阈值或大盘美化入组合会丢噪音/误报/平衡分。
+  lesson: 治理是投资组合：边际递减、养得起、避开延迟债。

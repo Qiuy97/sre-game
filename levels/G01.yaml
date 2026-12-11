@@ -1,0 +1,240 @@
+id: G01
+title: 架构设计：预算约束下的核心链路拓扑
+act: 18
+difficulty: 4
+concept: 架构设计：预算约束下的核心链路拓扑
+concepts:
+- 读预算/QPS/SLA 约束与选项代价
+- 故障域隔离与容量冗余折扣
+- 降级路径与数据一致性方案的配套
+tags:
+- arch
+- design
+- act18
+stack: arch
+mode: decision
+incident:
+  title: 架构设计：预算约束下的核心链路拓扑
+  timeline:
+  - T+00m  大促前架构评审：核心链路现状单可用区，预算 80 万/年。
+  impact: 设计决策关，无直接损失；决策错误会在故障时放大成级联或预算超支。
+  sla_deadline_minutes: 30
+  symptoms:
+  - 读预算/QPS/SLA 约束与选项代价
+  - 故障域隔离与容量冗余折扣
+  - 降级路径与数据一致性方案的配套
+  red_herrings:
+  - command: arch decide --id zone --pick single-az-failover
+    what: 单可用区加快速故障转移最省钱，看起来够用。
+    why_wrong: 故障域没拆开：机房级故障时切换窗口内全损，隔离原则 FAIL；省钱省掉的是冗余本身。
+briefing:
+  theory: 冗余的单位是故障域不是实例。同一可用区里放十个副本，机房断电一起没。设计先拆故障域（应用跨区、数据跨区副本），再算容量冗余折扣：挂一个区后剩下的容量要扛住目标
+    QPS，所以双区方案的标称容量至少是目标的 2 倍、三区是 1.5 倍。预算是硬约束：各选项年成本求和不能超。降级路要和数据方案配套：读缓存降级依赖数据层有副本可读。多写必须配冲突解决决策，否则双写互相覆盖。这些原则是约束不是路径：双活加单写副本、三区加分片两条组合都能全过，单区加快切只过预算与数据两条，拿部分分。
+  tools_intro:
+  - arch show --constraints：读预算/QPS/SLA 约束
+  - arch show --design：读当前已落决策与总代价
+  - arch decide --id X --pick Y：落一个设计决策
+  - arch verify：逐原则验收（PASS/FAIL 结论行）
+  success_criteria:
+  - 五条设计原则全部 PASS（参考组合不唯一）
+  mental_model: 原则是约束不是路径，权衡是在约束下把原则覆盖面做满。
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults: []
+  initial_state: 核心链路现状单可用区单库，年预算 80 万，目标 10 万 QPS，SLA 99.95%，三个可用区可选。
+fault:
+  type: none
+  params: {}
+  description: 架构设计：预算约束下的核心链路拓扑
+  expected_symptom: 见检查。
+  applied_where: 见 environment.arch
+environment:
+  arch:
+    constraints:
+      budget_wan: 80
+      qps_target: 100000
+      sla: 99.95%
+      zones_available: 3
+    catalog:
+      zone:
+        multi-az-2:
+          cost_wan: 18
+          zones: 2
+          capacity_kqps: 240
+        single-az-failover:
+          cost_wan: 4
+          zones: 1
+          capacity_kqps: 120
+        three-az:
+          cost_wan: 32
+          zones: 3
+          capacity_kqps: 300
+      data:
+        single-writer-replica:
+          cost_wan: 12
+          zones: 2
+          writers: 1
+          replica: true
+        sharded-multi-writer:
+          cost_wan: 20
+          zones: 3
+          writers: 3
+          replica: true
+        single-db:
+          cost_wan: 2
+          zones: 1
+          writers: 1
+          replica: false
+      degradation:
+        cached:
+          cost_wan: 6
+          requires_replica: true
+        queue-async:
+          cost_wan: 8
+          requires_replica: false
+        none:
+          cost_wan: 0
+      conflict:
+        last-write-wins:
+          cost_wan: 4
+        none:
+          cost_wan: 0
+decisions:
+- id: zone
+  title: 故障域拓扑怎么拆
+  prompt: 预算 80 万/年、目标 10 万 QPS。冗余的单位是故障域不是实例；挂一区后剩的容量要扛住目标。
+  options:
+  - command: arch decide --id zone --pick multi-az-2
+    label: 双可用区双活（+18 万/年，标称 240k QPS）
+    reference: true
+    tradeoff: 故障域拆开，挂一区剩 120k 扛住 100k；数据层需配套跨区副本
+  - command: arch decide --id zone --pick single-az-failover
+    label: 单可用区加快速故障转移（+4 万/年）
+    tradeoff: 省钱，但机房级故障切换窗口内全损，隔离原则 FAIL
+  - command: arch decide --id zone --pick three-az
+    label: 三可用区（+32 万/年，标称 300k QPS）
+    tradeoff: 故障域最碎冗余最足，预算吃掉四成
+- id: data
+  title: 数据层放几个故障域
+  prompt: 应用跨区之后数据层单区仍是单点；多写要配冲突解决。
+  options:
+  - command: arch decide --id data --pick single-writer-replica
+    label: 单写加跨区副本（+12 万/年）
+    reference: true
+    tradeoff: 写在一区读副本跨区，故障域 2，配合缓存降级
+  - command: arch decide --id data --pick sharded-multi-writer
+    label: 分片多写（+20 万/年）
+    tradeoff: 三区多写容量最大，必须配冲突解决决策
+  - command: arch decide --id data --pick single-db
+    label: 单库不动（+2 万/年）
+    tradeoff: 最省钱，数据层单故障域，隔离原则 FAIL
+- id: degradation
+  title: 依赖坏时保什么
+  prompt: 降级路要和数据方案配套：读缓存降级依赖数据层有副本可读。
+  options:
+  - command: arch decide --id degradation --pick cached
+    label: 读缓存降级（+6 万/年，依赖副本）
+    reference: true
+    tradeoff: 核心读链路保得住，前提是数据层有跨区副本
+  - command: arch decide --id degradation --pick queue-async
+    label: 写排队异步化（+8 万/年）
+    tradeoff: 不依赖副本，但写链路延迟上升，适合多写组合
+  - command: arch decide --id degradation --pick none
+    label: 不做降级（0 万）
+    tradeoff: 省钱，依赖坏时核心链路直接打穿
+- id: conflict
+  title: 多写冲突怎么解
+  prompt: 单写不需要冲突解决；多写没有冲突解决就是互相覆盖。
+  options:
+  - command: arch decide --id conflict --pick none
+    label: 单写无需冲突解决（0 万）
+    reference: true
+    tradeoff: 与单写副本配套；若选多写此项 FAIL
+  - command: arch decide --id conflict --pick last-write-wins
+    label: 最后写胜出加版本号（+4 万/年）
+    tradeoff: 多写配套；接受极端并发下少量覆盖
+- id: verify
+  title: 提交设计，逐原则验收
+  prompt: 验收只看原则覆盖，不看走了哪条路径。
+  options:
+  - command: arch verify
+    label: 运行设计验收
+    reference: true
+  - command: arch show --design
+    label: 再看一遍当前设计与总代价
+checks:
+- id: g01_obs0
+  description: 读预算与 QPS 约束
+  category: diagnosis
+  command: arch show --constraints
+  expect: contains:80
+- id: g01_obs1
+  description: 读初始验收：未决策时隔离原则 FAIL
+  category: diagnosis
+  command: arch verify
+  expect: contains:FAIL p_isolation
+- id: g01_p_isolation
+  description: 故障域隔离原则
+  category: p_isolation
+  command: arch verify
+  expect: contains:PASS p_isolation
+- id: g01_p_budget
+  description: 预算纪律原则
+  category: p_budget
+  command: arch verify
+  expect: contains:PASS p_budget
+- id: g01_p_capacity
+  description: 容量冗余折扣原则
+  category: p_capacity
+  command: arch verify
+  expect: contains:PASS p_capacity
+- id: g01_p_degradation
+  description: 降级路径原则
+  category: p_degradation
+  command: arch verify
+  expect: contains:PASS p_degradation
+- id: g01_p_data
+  description: 数据一致性配套原则
+  category: p_data
+  command: arch verify
+  expect: contains:PASS p_data
+scoring:
+  observation:
+    label: 约束读对
+    weight: 20
+    description: 诊断检查。
+    from: diagnosis
+  isolation:
+    label: 故障域隔离
+    weight: 20
+    description: 应用与数据都跨故障域。
+    from: p_isolation
+  budget:
+    label: 预算纪律
+    weight: 15
+    description: 年成本求和不超预算。
+    from: p_budget
+  capacity:
+    label: 容量匹配
+    weight: 15
+    description: 挂一区后容量扛住目标 QPS。
+    from: p_capacity
+  degradation:
+    label: 降级路径
+    weight: 15
+    description: 有降级路且与数据方案配套。
+    from: p_degradation
+  data:
+    label: 数据一致性
+    weight: 15
+    description: 多写配冲突解决或单写。
+    from: p_data
+hints:
+- tier: 1
+  text: 先读约束与选项代价，再按原则落决策：隔离看 zones、容量看挂一区折扣、降级看副本配套、多写看冲突解决。
+solution:
+  fix_command: arch decide --id zone --pick multi-az-2 && arch decide --id data --pick single-writer-replica
+    && arch decide --id degradation --pick cached && arch decide --id conflict --pick none && arch verify
+  explanation: 参考路径之一。双活加单写副本加缓存降级总成本 36 万，五原则全过；三区加分片加异步降级加最后写胜出总成本 64 万也全过，区别在预算余量与运维复杂度。单区加快切只过预算与数据两条，得部分分。
+  lesson: 冗余的单位是故障域；原则是约束不是路径，权衡是把原则覆盖面在预算内做满。

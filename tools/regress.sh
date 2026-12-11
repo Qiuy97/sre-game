@@ -892,6 +892,30 @@ run_level C18 \
 run_level C19 \
   "aliyun vpc DescribeSnatTableEntries --NatGatewayId ngw-bp1out" \
   "aliyun vpc CreateSnatEntry --NatGatewayId ngw-bp1out --SourceVSwitchId vsw-bp1a --SnatIp 47.98.56.78"
+run_level G01 \
+  "arch show --constraints" \
+  "arch verify" \
+  "arch decide --id zone --pick multi-az-2 && arch decide --id data --pick single-writer-replica && arch decide --id degradation --pick cached && arch decide --id conflict --pick none && arch verify"
+run_level G02 \
+  "arch show --constraints" \
+  "arch verify" \
+  "arch decide --id zone --pick multi-az-2 && arch decide --id data --pick read-write-split && arch decide --id ratelimit --pick tiered && arch decide --id degradation --pick cached && arch verify"
+run_level G03 \
+  "arch show --constraints" \
+  "arch verify" \
+  "arch decide --id zone --pick cross-region-warm && arch decide --id data --pick async-replica && arch decide --id failover --pick auto-switch && arch decide --id drill --pick quarterly-drill && arch decide --id degradation --pick cached && arch verify"
+run_level H01 \
+  "chaos status" \
+  "chaos triage --incident coupon_loss --action freeze && chaos triage --incident payment_cascade --action degrade && chaos advance && chaos triage --incident search_disk --action fix && chaos advance && chaos report"
+run_level H02 \
+  "chaos status" \
+  "chaos triage --incident refund_loss --action freeze && chaos triage --incident inventory_lock --action degrade && chaos advance && chaos triage --incident alert_storm --action ignore && chaos advance && chaos report"
+run_level M01 \
+  "mech show" \
+  "mech build --mechanism alert-ledger && mech build --mechanism rule-governance && mech build --mechanism runbook-auto && mech build --mechanism tier-routing && mech report"
+run_level M02 \
+  "mech show" \
+  "mech build --mechanism runbook-auto && mech build --mechanism self-healing && mech build --mechanism tier-routing && mech build --mechanism alert-ledger && mech show && mech report"
 
 echo "----------------------------------------------------------------"
 printf '通过 %d 关，失败 %d 关\n' "$pass" "$fail"

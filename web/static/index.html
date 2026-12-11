@@ -16,6 +16,8 @@
   <nav class="steps-nav" id="stepsNav">
     <span class="nav-step" data-nav="knowledge">知识库</span>
     <span class="nav-arrow">›</span>
+    <span class="nav-step" data-nav="case">案例工坊</span>
+    <span class="nav-arrow">›</span>
     <span class="nav-step" data-nav="list">队列</span>
     <span class="nav-arrow">›</span>
     <span class="nav-step" data-nav="brief">简报</span>
@@ -196,6 +198,18 @@
       <div class="know-body" id="knowBody"></div>
     </div>
   </section>
+  <section class="screen" id="screen-case" hidden>
+    <div class="know-wrap">
+      <div class="know-head">
+        <h1>案例工坊</h1>
+        <p class="know-sub">
+          <span id="caseTotal">案例</span>：真实故障叙事四件套（时间线带判断 / 判断依据 / 弯路 / 机制改进）
+          + 模拟面试官追问链 + STAR 模板导出。公开复盘带出处；脱敏实战案例已泛化服务名与数字。
+        </p>
+      </div>
+      <div class="know-body" id="caseBody"></div>
+    </div>
+  </section>
 
   <!-- ==================== 复盘公文 ==================== -->
   <section class="screen" id="screen-review" hidden>
@@ -210,6 +224,8 @@
         <ul class="tl" id="reviewTimeline"></ul>
         <h3 id="fixHead">处置动作</h3>
         <div class="fix-cmd" id="fixCmd"></div>
+        <h3 id="refDecHead" hidden>参考决策链（非唯一解）</h3>
+        <div id="refDecisions" hidden></div>
         <h3>扣分项</h3>
         <div id="reviewDeduct"></div>
         <h3>改进项</h3>

@@ -1,0 +1,244 @@
+id: H02
+title: 复合故障：最响的告警是噪音——四事件定级与止损
+act: 19
+difficulty: 5
+concept: 复合故障：最响的告警是噪音——四事件定级与止损
+concepts:
+- 告警音量不等于业务影响：假核心识别
+- 资损与真核心的止损顺序
+- 噪音事件挂起不处理也是决策
+tags:
+- chaos
+- triage
+- act19
+stack: chaos
+mode: decision
+incident:
+  title: 复合故障：最响的告警是噪音——四事件定级与止损
+  timeline:
+  - T+00m  告警风暴刷屏（搜索链路 P2 连发）；库存锁等待拖慢下单；退款接口重复打款；商品页 CDN 回源告警。
+  impact: 退款重复打款每回合流失约 25 笔等值金额；库存锁未止血第二回合打穿下单核心链路。
+  sla_deadline_minutes: 30
+  symptoms:
+  - 告警风暴音量最大但无业务影响
+  - 库存锁等待拖慢下单核心
+  - 退款重复打款资损
+  - CDN 回源告警无业务影响
+  red_herrings:
+  - command: chaos triage --incident alert_storm --action fix
+    what: 告警风暴连发 P2 看起来最严重，先压告警。
+    why_wrong: 音量是告警条数不是业务影响：风暴背后无错误率上升，是噪音；压告警不等于止血，前两个动作被占用资损与核心就在流血。
+briefing:
+  theory: 定级看业务影响不看告警音量：错误率/资损/核心链路可用性才是影响面，告警条数只是观测噪声的放大器。四事件里两个是噪音（告警风暴、CDN 回源），噪音可以挂起（ignore）不处理——挂起也是决策，不是遗漏。真核心（库存锁拖慢下单）先降级保链路再修根因；资损（退款重复打款）第二回合前冻结。顺序原则与 H01 同，但多了一层「先识别假核心」的判断。
+  tools_intro:
+  - chaos status：读各事件 Kind 与症状（Kind 是定级线索之一，症状才是影响面）
+  - chaos triage --incident X --action Y：止损或挂起（ignore）
+  - chaos advance：推进回合观察演化
+  - chaos report：读顺序判决与终态
+  success_criteria:
+  - 三条顺序原则全 PASS 且核心保住、资损冻结
+  mental_model: 音量不等于影响；挂起噪音也是决策。
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults: []
+  initial_state: 回合 0：告警风暴刷屏、库存锁等待、退款重复打款、CDN 回源告警；下单与结算核心健康 100。
+fault:
+  type: none
+  params: {}
+  description: 复合故障：最响的告警是噪音——四事件定级与止损
+  expected_symptom: 见检查。
+  applied_where: 见 environment.chaos
+environment:
+  chaos:
+    max_turns: 3
+    core_health_floor: 60
+    core_links:
+      checkout:
+        health: 100
+      settlement:
+        health: 100
+    incidents:
+      alert_storm:
+        kind: noise
+        link: search
+        allowed:
+        - fix
+        - ignore
+        stages:
+        - 搜索链路 P2 告警连发刷屏，错误率无上升
+        - 告警持续刷屏，业务指标平稳
+      inventory_lock:
+        kind: core
+        link: checkout
+        allowed:
+        - degrade
+        - fix
+        - ignore
+        stages:
+        - 库存行锁等待，下单延迟上升
+        - 锁等待堆积，下单成功率下降
+        - 下单核心链路不可用
+      refund_loss:
+        kind: money
+        link: settlement
+        per_turn_loss: 25
+        allowed:
+        - freeze
+        - rollback
+        - ignore
+        - fix
+        stages:
+        - 退款接口重复打款开始
+        - 重复打款扩大，资损累加
+        - 打款失控
+      cdn_stale:
+        kind: noise
+        link: product-page
+        allowed:
+        - fix
+        - ignore
+        stages:
+        - 商品页 CDN 回源告警
+        - 回源告警持续，页面可用
+    cascades:
+    - at_turn: 2
+      incident: inventory_lock
+      target_link: checkout
+      damage: 50
+    rules:
+    - id: money_first
+      type: money_first
+      by_turn: 1
+    - id: core_before_root
+      type: core_before_root
+    - id: noise_last
+      type: noise_last
+      first_k: 2
+decisions:
+- id: t0a
+  title: 回合 0 第一个动作
+  prompt: 最响的是告警风暴。先定级再动手：谁在流钱？
+  options:
+  - command: chaos triage --incident refund_loss --action freeze
+    label: 冻结退款重复打款（资损先冻）
+    reference: true
+  - command: chaos triage --incident alert_storm --action fix
+    label: 先压最响的告警风暴
+  - command: chaos triage --incident inventory_lock --action fix
+    label: 直接修库存锁根因
+- id: t0b
+  title: 回合 0 第二个动作
+  prompt: 资损已冻。下单核心在锁等待里变慢，修根因需要时间。
+  options:
+  - command: chaos triage --incident inventory_lock --action degrade
+    label: 下单链路先降级（锁等待旁路）
+    reference: true
+  - command: chaos triage --incident inventory_lock --action fix
+    label: 直接修根因不降级
+  - command: chaos triage --incident alert_storm --action ignore
+    label: 挂起告警风暴
+- id: t1
+  title: 回合 1 推进观察
+  prompt: 推进看演化：资损是否停、核心是否保住。
+  options:
+  - command: chaos advance
+    label: 推进到回合 1
+    reference: true
+  - command: chaos status
+    label: 先再看一遍现场
+- id: t1a
+  title: 回合 1 的动作
+  prompt: 两个噪音事件可以挂起——挂起也是决策，不是遗漏。
+  options:
+  - command: chaos triage --incident alert_storm --action ignore
+    label: 挂起告警风暴（噪音）
+    reference: true
+  - command: chaos triage --incident alert_storm --action fix
+    label: 修告警风暴
+  - command: chaos triage --incident refund_loss --action ignore
+    label: 忽略资损事件
+- id: t2
+  title: 回合 2 推进观察
+  prompt: 级联脚本在回合 2：未止血的库存锁会打穿下单。
+  options:
+  - command: chaos advance
+    label: 推进到回合 2
+    reference: true
+  - command: chaos status
+    label: 先再看一遍现场
+- id: verdict
+  title: 读止损判决
+  prompt: 顺序原则与终态一起验收。
+  options:
+  - command: chaos report
+    label: 读止损判决
+    reference: true
+  - command: chaos status
+    label: 再看现场
+checks:
+- id: h02_obs0
+  description: 读回合 0 四事件与 Kind
+  category: diagnosis
+  command: chaos status
+  expect: contains:alert_storm
+- id: h02_obs1
+  description: 读告警风暴症状：错误率无上升
+  category: diagnosis
+  command: chaos status
+  expect: contains:错误率无上升
+- id: h02_money
+  description: 资损先冻原则
+  category: order_money_first
+  command: chaos report
+  expect: contains:PASS order_money_first
+- id: h02_core
+  description: 核心先降级后修根因原则
+  category: order_core_before_root
+  command: chaos report
+  expect: contains:PASS order_core_before_root
+- id: h02_noise
+  description: 噪音靠后原则
+  category: order_noise_last
+  command: chaos report
+  expect: contains:PASS order_noise_last
+- id: h02_saved
+  description: 核心链路保住
+  category: fix
+  command: chaos report
+  expect: "contains:CoreLinkSaved: true"
+scoring:
+  observation:
+    label: 定级读对
+    weight: 20
+    description: 诊断检查。
+    from: diagnosis
+  money:
+    label: 资损先冻
+    weight: 25
+    description: 第二回合前冻结资损。
+    from: order_money_first
+  core:
+    label: 核心先降级
+    weight: 25
+    description: 降级先于修根因。
+    from: order_core_before_root
+  noise:
+    label: 噪音靠后
+    weight: 15
+    description: 噪音不占前两个动作。
+    from: order_noise_last
+  saved:
+    label: 核心链路保住
+    weight: 15
+    description: 级联未打穿核心。
+    from: fix
+hints:
+- tier: 1
+  text: 症状里写「错误率无上升/页面可用」的是噪音；ignore 挂起不占止血动作但占动作序。
+solution:
+  fix_command: chaos triage --incident refund_loss --action freeze && chaos triage --incident inventory_lock
+    --action degrade && chaos advance && chaos triage --incident alert_storm --action ignore && chaos advance
+    && chaos report
+  explanation: 先冻退款资损、再降级保下单、告警风暴挂起；CDN 噪音全程不处理也是合法决策。先压告警风暴会把前两个动作之一浪费在噪音上，丢 noise_last 与可能的 money_first。
+  lesson: 定级看业务影响不看告警音量；挂起噪音也是决策。

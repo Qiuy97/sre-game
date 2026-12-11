@@ -58,6 +58,7 @@ import cluster_base  # noqa: E402
 import cluster_view  # noqa: E402
 import deep_content  # noqa: E402
 import knowledge_api  # noqa: E402
+import case_api  # noqa: E402
 import acts  # noqa: E402
 import cache  # noqa: E402
 
@@ -94,6 +95,7 @@ class GameSession:
         self.started_at = time.time()
         self.hints_used: List[int] = []
         self.wrong_choices: List[str] = []
+        self.decisions: List[Dict[str, Any]] = []
         self.finished = False
         self.probe = False
         self.outcome: Optional[Dict[str, Any]] = None
@@ -593,6 +595,21 @@ class Handler(BaseHTTPRequestHandler):
             kw = (query.get("q") or [""])[0]
             self._send_json({"results": knowledge_api.search(kw)})
             return
+        if route == "/api/case/list":
+            body = cache.json_bytes(
+                "cases", case_api.fingerprint(), case_api.index_view)
+            self._send_json_bytes(body)
+            return
+        if route == "/api/case":
+            cid = (query.get("id") or [""])[0]
+            detail = case_api.case_detail(cid)
+            if detail is None:
+                self._send_json({"error": "没有这个案例：%s" % cid}, 404)
+                return
+            body = cache.json_bytes(
+                "case:" + cid, case_api.fingerprint(), lambda: detail)
+            self._send_json_bytes(body)
+            return
         if route == "/api/cluster":
             sid = (query.get("sid") or [""])[0]
             with SESSION_LOCK:
@@ -698,6 +715,19 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_action(session, body)
             return
 
+        if route == "/api/case/answer":
+            cid = str(body.get("case_id") or "")
+            try:
+                idx = int(body.get("idx"))
+            except (TypeError, ValueError):
+                self._send_json({"error": "idx 必须是整数"}, 400)
+                return
+            res = case_api.answer(cid, idx, str(body.get("choice") or ""))
+            if res is None:
+                self._send_json({"error": "案例或追问不存在"}, 404)
+                return
+            self._send_json(res)
+            return
         if route == "/api/hint":
             sid = str(body.get("sid") or "")
             with SESSION_LOCK:
@@ -755,6 +785,29 @@ class Handler(BaseHTTPRequestHandler):
         output = session.run(command)
         session.record(command, output, step["id"], bool(chosen.get("correct")))
 
+        # 决策步（设计/混沌/机制关）：任何选择都推进，权衡不是误判。
+        # 不进 wrong_choices（它喂 no_red_herring 与星级），评分只看终态 rubric。
+        if step["kind"] == "decision":
+            session.decisions.append({"step_id": step["id"], "command": command,
+                                      "at": time.time() - session.started_at})
+            session.step_index += 1
+            steps = levels_api.build_steps(session.level, session.id)
+            payload: Dict[str, Any] = {
+                "output": output,
+                "correct": bool(chosen.get("correct")),
+                "step_id": step["id"],
+                "kind": "decision",
+                "message": "决策已记录。没有唯一正确解，终态按原则验收。",
+            }
+            if session.step_index >= len(steps):
+                session.finished = True
+                payload["finished"] = True
+                payload["score"] = _score_session(session)
+                payload["message"] = "决策链走完，正在按原则验收。"
+            payload["state"] = self._session_state(session)
+            self._send_json(payload)
+            return
+
         payload: Dict[str, Any] = {
             "output": output,
             "correct": bool(chosen.get("correct")),
@@ -805,6 +858,7 @@ class Handler(BaseHTTPRequestHandler):
             "hints_used": session.hints_used,
             "wrong_count": len(session.wrong_choices),
             "current": _public_step(current, session) if current else None,
+            "step_kinds": [st["kind"] for st in steps],
             "has_fix_step": any(s["kind"] == "fix" for s in steps),
             "output": session.history[-1]["output"] if session.history else None,
         }

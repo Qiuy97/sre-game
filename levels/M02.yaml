@@ -1,0 +1,266 @@
+id: M02
+title: 机制建设：MTTR 与误报的平衡组合
+act: 20
+difficulty: 5
+concept: 机制建设：MTTR 与误报的平衡组合
+concepts:
+- MTTR 与误报是两笔账：自愈降 MTTR 但维护贵
+- 培训是慢变量但维护便宜
+- 五笔预算的轴分配与边际递减
+tags:
+- mech
+- governance
+- act20
+stack: mech
+mode: decision
+incident:
+  title: 机制建设：MTTR 与误报的平衡组合
+  timeline:
+  - T+00m  季度评审：MTTR 60 分钟、误报 40%、噪音 70%；预算 45 万、维护容量 12 人时/周。
+  impact: 机制决策关，无直接损失；组合失衡会让 MTTR 或误报之一不达标。
+  sla_deadline_minutes: 30
+  symptoms:
+  - MTTR 60 分钟定位慢
+  - 误报 40% 值班信任流失
+  - 维护容量 12 是硬约束
+  red_herrings:
+  - command: mech build --mechanism self-healing
+    what: 自愈降 MTTR 最猛，全押自愈方向。
+    why_wrong: 自愈维护 4 人时/周最贵，同轴再投边际递减；全押 mttr 轴会挤掉误报与噪音的预算，且维护超容量误报反弹。
+briefing:
+  theory: MTTR 与误报是两笔账：自愈降 MTTR 猛但维护贵（4 人时/周），runbook 自动化便宜些（3），培训是慢变量（效果小但维护 2）。误报靠分级路由与账本/规则治理。五笔预算要在三个轴间分配：同轴第二笔效果乘 100/140，单轴超过两笔平衡原则 FAIL；Σupkeep 超 12 误报 +8。目标噪音≤55、MTTR≤25、误报≤20。两条参考路线：自愈路线（runbook+自愈+路由+账本）与培训路线（runbook+培训+路由+账本+规则治理）都全过。
+  tools_intro:
+  - mech show：读基线/目标/预算/维护容量/目录
+  - mech build --mechanism X：投机制（超预算拒绝）
+  - mech report：两季度稳态推演（只读）
+  success_criteria:
+  - 六条目标全 PASS（参考组合不唯一）
+  mental_model: 快变量买效果、慢变量买维护余量；轴间平衡是约束。
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults: []
+  initial_state: 基线噪音 70%、MTTR 60 分钟、误报 40%；预算 45 万、维护容量 12 人时/周。
+fault:
+  type: none
+  params: {}
+  description: 机制建设：MTTR 与误报的平衡组合
+  expected_symptom: 见检查。
+  applied_where: 见 environment.mech
+environment:
+  mech:
+    quarter: 0
+    budget: 45
+    upkeep_budget: 12
+    baseline:
+      noise_pct: 70
+      mttr_min: 60
+      false_pos_pct: 40
+    targets:
+      noise_pct: 55
+      mttr_min: 25
+      false_pos_pct: 20
+    catalog:
+      runbook-auto:
+        cost: 12
+        upkeep: 3
+        axis: mttr
+        effect:
+          mttr_min: -25
+      self-healing:
+        cost: 14
+        upkeep: 4
+        axis: mttr
+        effect:
+          mttr_min: -18
+          false_pos_pct: -3
+      training:
+        cost: 8
+        upkeep: 2
+        axis: mttr
+        effect:
+          mttr_min: -14
+      tier-routing:
+        cost: 6
+        upkeep: 1
+        axis: falsepos
+        effect:
+          false_pos_pct: -12
+      alert-ledger:
+        cost: 10
+        upkeep: 2
+        axis: noise
+        effect:
+          noise_pct: -25
+          false_pos_pct: -5
+      rule-governance:
+        cost: 8
+        upkeep: 2
+        axis: noise
+        effect:
+          noise_pct: -15
+          false_pos_pct: -8
+      static-threshold:
+        cost: 5
+        upkeep: 1
+        axis: noise
+        effect:
+          noise_pct: -25
+        trap: static_threshold
+      pretty-dashboard:
+        cost: 12
+        upkeep: 3
+        axis: noise
+        effect:
+          noise_pct: -2
+        trap: dashboard
+decisions:
+- id: b0
+  title: 第一笔：MTTR 主路线
+  prompt: MTTR 60 是主矛盾之一；runbook 与自愈与培训三选一打底。
+  options:
+  - command: mech build --mechanism runbook-auto
+    label: runbook 自动化（12 万，维护 3）
+    reference: true
+  - command: mech build --mechanism self-healing
+    label: 故障自愈（14 万，维护 4）
+  - command: mech build --mechanism pretty-dashboard
+    label: 大盘美化（12 万，effect≈0）
+- id: b1
+  title: 第二笔：MTTR 补强还是换轴
+  prompt: 同轴第二笔打折；自愈补强或培训慢变量或换轴。
+  options:
+  - command: mech build --mechanism self-healing
+    label: 自愈补强（14 万，mttr 第二笔）
+    reference: true
+  - command: mech build --mechanism training
+    label: 值班培训（8 万，mttr 第二笔）
+  - command: mech build --mechanism static-threshold
+    label: 静态阈值（5 万，延迟债）
+- id: b2
+  title: 第三笔：误报轴
+  prompt: 误报 40% 侵蚀值班信任；分级路由独立一轴且便宜。
+  options:
+  - command: mech build --mechanism tier-routing
+    label: 分级路由（6 万，falsepos 轴）
+    reference: true
+  - command: mech build --mechanism training
+    label: 培训（8 万，mttr 第三笔更狠折）
+  - command: mech show
+    label: 先再看目录
+- id: b3
+  title: 第四笔：噪音轴
+  prompt: 噪音 70%：账本带基线，是噪音轴第一笔的最优解。
+  options:
+  - command: mech build --mechanism alert-ledger
+    label: 噪音账本（10 万，noise 轴）
+    reference: true
+  - command: mech build --mechanism static-threshold
+    label: 静态阈值（5 万，延迟债）
+  - command: mech show
+    label: 先再看目录
+- id: b4
+  title: 第五笔：留余量还是补治理
+  prompt: 预算还剩：留余量（不投）或补规则治理（noise 第二笔）。
+  options:
+  - command: mech show
+    label: 留预算余量不投（确认当前组合）
+    reference: true
+  - command: mech build --mechanism rule-governance
+    label: 规则治理（8 万，noise 第二笔）
+  - command: mech build --mechanism pretty-dashboard
+    label: 大盘美化（12 万，超预算会被拒）
+- id: verdict
+  title: 读两季度稳态推演
+  prompt: 六条目标一起验收。
+  options:
+  - command: mech report
+    label: 读稳态推演
+    reference: true
+  - command: mech quarter
+    label: 推进一个季度再看
+checks:
+- id: m02_obs0
+  description: 读基线 MTTR 60
+  category: diagnosis
+  command: mech show
+  expect: contains:60
+- id: m02_obs1
+  description: 读维护容量 12
+  category: diagnosis
+  command: mech show
+  expect: contains:12
+- id: m02_noise
+  description: 噪音率达标
+  category: mech_noise
+  command: mech report
+  expect: contains:PASS mech_noise
+- id: m02_mttr
+  description: MTTR 达标
+  category: mech_mttr
+  command: mech report
+  expect: contains:PASS mech_mttr
+- id: m02_falsepos
+  description: 误报率达标
+  category: mech_falsepos
+  command: mech report
+  expect: contains:PASS mech_falsepos
+- id: m02_budget
+  description: 预算纪律
+  category: mech_budget
+  command: mech report
+  expect: contains:PASS mech_budget
+- id: m02_upkeep
+  description: 维护容量纪律
+  category: mech_upkeep
+  command: mech report
+  expect: contains:PASS mech_upkeep
+- id: m02_balance
+  description: 单轴不超过两笔
+  category: mech_balance
+  command: mech report
+  expect: contains:PASS mech_balance
+scoring:
+  observation:
+    label: 基线读对
+    weight: 10
+    description: 诊断检查。
+    from: diagnosis
+  noise:
+    label: 噪音率达标
+    weight: 20
+    description: 稳态噪音≤55。
+    from: mech_noise
+  mttr:
+    label: MTTR 达标
+    weight: 20
+    description: 稳态 MTTR≤25。
+    from: mech_mttr
+  falsepos:
+    label: 误报率达标
+    weight: 20
+    description: 稳态误报≤20。
+    from: mech_falsepos
+  budget:
+    label: 预算纪律
+    weight: 10
+    description: 投入不超预算。
+    from: mech_budget
+  upkeep:
+    label: 维护容量
+    weight: 10
+    description: 养得起。
+    from: mech_upkeep
+  balance:
+    label: 组合平衡
+    weight: 10
+    description: 单轴≤2 笔。
+    from: mech_balance
+hints:
+- tier: 1
+  text: 自愈路线维护 10、培训路线维护 10 都够；mttr 轴第三笔效果乘 100/180 几乎无效。
+solution:
+  fix_command: mech build --mechanism runbook-auto && mech build --mechanism self-healing && mech build
+    --mechanism tier-routing && mech build --mechanism alert-ledger && mech show && mech report
+  explanation: 参考组合 42 万、维护 10：MTTR 22、噪音 45、误报 20 全达标。培训路线（runbook+培训+路由+账本+规则治理，44 万、维护 10）也全过。全押自愈或静态阈值入组合会丢分。
+  lesson: 快变量买效果、慢变量买维护余量；轴间平衡与维护容量是硬约束。

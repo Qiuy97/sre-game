@@ -289,6 +289,43 @@ def main() -> int:
         html = dump(BASE + "?probe=review&level=" + lid)
         check("100/100" in text_of(html, "reviewFields"), lid + " 满分结算")
 
+    # ---- 架构设计决策关 G01 ----
+    print("\n[架构设计 G01]")
+    html = dump(BASE + "?probe=play&level=G01")
+    # 决策末步（验收/再看设计）只有两个选项，≥3 不适用；观察步才要求 ≥3
+    check(len(re.findall(r'class="choice"', html)) >= 2, "G01 候选动作已渲染")
+    check("决策" in text_of(html, "stepBadge"), "G01 决策步徽标渲染")
+    html = dump(BASE + "?probe=review&level=G01")
+    check("100/100" in text_of(html, "reviewFields"), "G01 参考链满分结算")
+    check("参考决策链" in html, "G01 参考决策链小节渲染")
+
+    # ---- 设计/混沌/机制决策关抽查 ----
+    print("\n[决策关 G02/G03/H01/H02/M01/M02]")
+    for lid in ("G02", "G03", "H01", "H02", "M01", "M02"):
+        html = dump(BASE + "?probe=play&level=" + lid)
+        check(len(re.findall(r'class="choice"', html)) >= 2, lid + " 候选动作已渲染")
+        html = dump(BASE + "?probe=review&level=" + lid)
+        check("100/100" in text_of(html, "reviewFields"), lid + " 参考链满分结算")
+        check("参考决策链" in html, lid + " 参考决策链小节渲染")
+
+    # ---- 案例工坊 ----
+    print("\n[案例工坊]")
+    html = dump(BASE + "?probe=case")
+    check(visible(html, "case"), "案例屏可见")
+    check("时间线与判断" in html, "案例时间线渲染")
+    check("STAR 叙事模板" in html, "STAR 模板渲染")
+    check("模拟面试官追问链" in html, "追问链面板渲染")
+    m = re.search(r'id="caseDrillPanel"[^>]*>(.*?)</div>\s*</div>', html, re.S)
+    drill = m.group(1) if m else html
+    check(len(re.findall(r'class="choice"', drill)) >= 3, "追问选项已渲染")
+    raw = subprocess.run(["curl", "-s", BASE + "api/case?id=A01"],
+                         capture_output=True, text=True).stdout
+    check('"answer"' not in raw, "案例详情不泄漏追问答案")
+    check('"explain"' not in raw, "案例详情不泄漏追问解析")
+    raw = subprocess.run(["curl", "-s", BASE + "api/case/list"],
+                         capture_output=True, text=True).stdout
+    check('"total": 10' in raw or '"total":10' in raw, "案例列表 10 个案例（7 公开+3 脱敏）")
+
     print("\n" + "=" * 62)
     if FAILED:
         print("  失败 %d 项" % FAILED)

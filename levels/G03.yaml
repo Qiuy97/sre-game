@@ -1,0 +1,299 @@
+id: G03
+title: 架构设计：跨地域容灾的 RPO/RTO 权衡
+act: 18
+difficulty: 5
+concept: 架构设计：跨地域容灾的 RPO/RTO 权衡
+concepts:
+- RPO 由复制模式决定：同步/异步/备份恢复
+- RTO 由切换方式决定：自动/手动/无
+- 容灾方案不演练等于没有
+tags:
+- arch
+- design
+- act18
+stack: arch
+mode: decision
+incident:
+  title: 架构设计：跨地域容灾的 RPO/RTO 权衡
+  timeline:
+  - T+00m  容灾评审：地域级故障要求丢数据不超过 5 分钟、恢复不超过 10 分钟，预算 100 万/年。
+  impact: 设计决策关，无直接损失；RPO/RTO 不达标在地域故障时变成数据丢失与长停机。
+  sla_deadline_minutes: 30
+  symptoms:
+  - RPO 由复制模式决定
+  - RTO 由切换方式决定
+  - 容灾不演练等于没有
+  red_herrings:
+  - command: arch decide --id data --pick backup-restore
+    what: 备份恢复最省钱，数据总归丢不了。
+    why_wrong: 备份恢复的 RPO 是上次备份到故障的间隔（小时级），不是分钟级；省钱省掉的是复制链路本身。
+briefing:
+  theory: RPO（丢多少数据）由复制模式决定：同步复制 RPO≈0 但写延迟跨地域叠加；异步复制 RPO=复制延迟（分钟级）；备份恢复 RPO=备份间隔（小时级）。RTO（停多久）由切换方式决定：自动切换分钟级、手动切换小时级、无切换等于不恢复。两者都是花钱买的：同步比异步贵、自动比手动贵。还有一条容易被省掉的原则：容灾方案不演练等于没有——切换脚本没跑过，真故障时不敢切。预算
+    100 万内把 RPO≤5 分钟、RTO≤10 分钟、演练覆盖做满，路径不唯一。
+  tools_intro:
+  - arch show --constraints：读 RPO/RTO 目标与预算
+  - arch decide --id X --pick Y：落容灾决策
+  - arch verify：逐原则验收（含 RPO/RTO/演练附加原则）
+  success_criteria:
+  - 八条原则全部 PASS（参考组合不唯一）
+  mental_model: RPO 买复制、RTO 买切换、演练买敢切。
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults: []
+  initial_state: 核心数据单地域，无跨地域复制与切换方案，预算 100 万/年。
+fault:
+  type: none
+  params: {}
+  description: 架构设计：跨地域容灾的 RPO/RTO 权衡
+  expected_symptom: 见检查。
+  applied_where: 见 environment.arch
+environment:
+  arch:
+    constraints:
+      budget_wan: 100
+      qps_target: 80000
+      sla: 99.95%
+      zones_available: 2
+      extra_rules:
+      - id: p_rpo
+        type: attr_max
+        decision: data
+        key: rpo_min
+        max: 5
+      - id: p_rto
+        type: attr_max
+        decision: failover
+        key: rto_min
+        max: 10
+      - id: p_drill
+        type: pick_not_none
+        decision: drill
+        not:
+        - none
+    catalog:
+      zone:
+        cross-region-active:
+          cost_wan: 40
+          zones: 2
+          capacity_kqps: 200
+        cross-region-warm:
+          cost_wan: 24
+          zones: 2
+          capacity_kqps: 160
+        single-region-cold:
+          cost_wan: 8
+          zones: 1
+          capacity_kqps: 100
+      data:
+        sync-replica:
+          cost_wan: 18
+          zones: 2
+          writers: 1
+          replica: true
+          rpo_min: 0
+        async-replica:
+          cost_wan: 10
+          zones: 2
+          writers: 1
+          replica: true
+          rpo_min: 5
+        backup-restore:
+          cost_wan: 4
+          zones: 1
+          writers: 1
+          replica: false
+          rpo_min: 60
+      failover:
+        auto-switch:
+          cost_wan: 12
+          rto_min: 2
+        manual-switch:
+          cost_wan: 3
+          rto_min: 30
+        none:
+          cost_wan: 0
+          rto_min: 999
+      drill:
+        quarterly-drill:
+          cost_wan: 6
+        none:
+          cost_wan: 0
+      degradation:
+        cached:
+          cost_wan: 6
+          requires_replica: true
+        none:
+          cost_wan: 0
+      conflict:
+        last-write-wins:
+          cost_wan: 4
+        none:
+          cost_wan: 0
+decisions:
+- id: zone
+  title: 容灾站点怎么放
+  prompt: 地域级故障要求另一个地域能接管；冷备单地域不算容灾。
+  options:
+  - command: arch decide --id zone --pick cross-region-warm
+    label: 跨地域温备（+24 万/年，标称 160k）
+    reference: true
+  - command: arch decide --id zone --pick cross-region-active
+    label: 跨地域双活（+40 万/年，标称 200k）
+  - command: arch decide --id zone --pick single-region-cold
+    label: 单地域冷备（+8 万/年）
+- id: data
+  title: RPO 买哪种复制
+  prompt: 同步 RPO≈0 写延迟高；异步 RPO=复制延迟；备份恢复 RPO=备份间隔。
+  options:
+  - command: arch decide --id data --pick async-replica
+    label: 异步复制 RPO 5 分钟（+10 万/年）
+    reference: true
+  - command: arch decide --id data --pick sync-replica
+    label: 同步复制 RPO≈0（+18 万/年）
+  - command: arch decide --id data --pick backup-restore
+    label: 备份恢复 RPO 60 分钟（+4 万/年）
+- id: failover
+  title: RTO 买哪种切换
+  prompt: 自动切换分钟级敢切；手动切换小时级且真故障时容易不敢切。
+  options:
+  - command: arch decide --id failover --pick auto-switch
+    label: 自动切换 RTO 2 分钟（+12 万/年）
+    reference: true
+  - command: arch decide --id failover --pick manual-switch
+    label: 手动切换 RTO 30 分钟（+3 万/年）
+  - command: arch decide --id failover --pick none
+    label: 不做切换（0 万）
+- id: drill
+  title: 切换脚本跑过吗
+  prompt: 容灾不演练等于没有：没跑过的切换真故障时不敢切。
+  options:
+  - command: arch decide --id drill --pick quarterly-drill
+    label: 季度切换演练（+6 万/年）
+    reference: true
+  - command: arch decide --id drill --pick none
+    label: 不演练（0 万）
+- id: degradation
+  title: 切换窗口内保什么
+  prompt: 切换窗口内读链路靠缓存降级保核心读。
+  options:
+  - command: arch decide --id degradation --pick cached
+    label: 读缓存降级（+6 万/年，依赖副本）
+    reference: true
+  - command: arch decide --id degradation --pick none
+    label: 不降级（0 万）
+- id: verify
+  title: 提交容灾设计验收
+  prompt: 八条原则：五条基础 + RPO + RTO + 演练。
+  options:
+  - command: arch verify
+    label: 运行设计验收
+    reference: true
+  - command: arch show --design
+    label: 再看当前设计
+checks:
+- id: g03_obs0
+  description: 读预算与 QPS 约束
+  category: diagnosis
+  command: arch show --constraints
+  expect: contains:100
+- id: g03_obs1
+  description: 读初始验收：RPO 未决策 FAIL
+  category: diagnosis
+  command: arch verify
+  expect: contains:FAIL p_rpo
+- id: g03_p_isolation
+  description: 故障域隔离
+  category: p_isolation
+  command: arch verify
+  expect: contains:PASS p_isolation
+- id: g03_p_budget
+  description: 预算纪律
+  category: p_budget
+  command: arch verify
+  expect: contains:PASS p_budget
+- id: g03_p_capacity
+  description: 挂一区容量折扣
+  category: p_capacity
+  command: arch verify
+  expect: contains:PASS p_capacity
+- id: g03_p_degradation
+  description: 降级配套
+  category: p_degradation
+  command: arch verify
+  expect: contains:PASS p_degradation
+- id: g03_p_data
+  description: 数据一致性配套
+  category: p_data
+  command: arch verify
+  expect: contains:PASS p_data
+- id: g03_p_rpo
+  description: RPO 达标原则
+  category: p_rpo
+  command: arch verify
+  expect: contains:PASS p_rpo
+- id: g03_p_rto
+  description: RTO 达标原则
+  category: p_rto
+  command: arch verify
+  expect: contains:PASS p_rto
+- id: g03_p_drill
+  description: 演练覆盖原则
+  category: p_drill
+  command: arch verify
+  expect: contains:PASS p_drill
+scoring:
+  observation:
+    label: 约束读对
+    weight: 10
+    description: 诊断检查。
+    from: diagnosis
+  isolation:
+    label: 故障域隔离
+    weight: 15
+    description: 跨地域故障域。
+    from: p_isolation
+  budget:
+    label: 预算纪律
+    weight: 10
+    description: 成本不超预算。
+    from: p_budget
+  capacity:
+    label: 容量匹配
+    weight: 10
+    description: 接管容量扛住目标。
+    from: p_capacity
+  degradation:
+    label: 降级路径
+    weight: 10
+    description: 切换窗口保核心读。
+    from: p_degradation
+  data:
+    label: 数据一致性
+    weight: 10
+    description: 多写配冲突解决。
+    from: p_data
+  rpo:
+    label: RPO 达标
+    weight: 15
+    description: 丢数据不超过 5 分钟。
+    from: p_rpo
+  rto:
+    label: RTO 达标
+    weight: 10
+    description: 恢复不超过 10 分钟。
+    from: p_rto
+  drill:
+    label: 演练覆盖
+    weight: 10
+    description: 切换脚本定期跑过。
+    from: p_drill
+hints:
+- tier: 1
+  text: RPO 看复制模式的 rpo_min、RTO 看切换方式的 rto_min；备份恢复与手动切换都超目标。
+solution:
+  fix_command: arch decide --id zone --pick cross-region-warm && arch decide --id data --pick async-replica
+    && arch decide --id failover --pick auto-switch && arch decide --id drill --pick quarterly-drill
+    && arch decide --id degradation --pick cached && arch verify
+  explanation: 参考路径之一（58 万）。跨地域双活加同步复制（82 万）也全过，买的是 RPO≈0 与更高接管容量；单地域冷备加备份恢复加手动切换只过预算与数据，得部分分。
+  lesson: RPO 买复制、RTO 买切换、演练买敢切；三者都是钱换时间。

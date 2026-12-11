@@ -1,0 +1,234 @@
+id: H01
+title: 复合故障：资损+级联+噪音三事件止损顺序
+act: 19
+difficulty: 4
+concept: 复合故障：资损+级联+噪音三事件止损顺序
+concepts:
+- 资损事件先冻结：钱在逐回合流走
+- 核心链路先降级再修根因
+- 噪音事件不得占用前两个动作
+tags:
+- chaos
+- triage
+- act19
+stack: chaos
+mode: decision
+incident:
+  title: 复合故障：资损+级联+噪音三事件止损顺序
+  timeline:
+  - T+00m  优惠券配置错误开始超发（资损）；支付依赖超时引发结算线程堆积（级联前兆）；搜索磁盘告警刷屏（噪音）。
+  impact: 资损事件每回合流失约 40 笔订单等值金额；级联未止血第二回合打穿结算核心链路。
+  sla_deadline_minutes: 30
+  symptoms:
+  - 优惠券超发资损逐回合累加
+  - 支付级联第二回合波及结算
+  - 搜索磁盘告警刷屏但无业务影响
+  red_herrings:
+  - command: chaos triage --incident search_disk --action fix
+    what: 搜索磁盘告警最响，先修它。
+    why_wrong: 响不等于急：磁盘告警无业务影响，是噪音；前两个动作被它占用，资损与级联就在流血和打穿。
+briefing:
+  theory: 复合故障考的不是会不会修，是先止哪个血。三条顺序原则：资损事件必须在第二回合前冻结（钱在逐回合流走，冻结=rollback/freeze）；核心链路必须先降级再修根因（降级保住链路，修根因需要时间，顺序反了链路在修的过程中被打穿）；噪音事件不得占用前两个动作（响不等于急）。回合推进后未止血事件症状升级、级联按脚本触发、资损累加——现场不等你。
+  tools_intro:
+  - chaos status：读回合/各事件症状/核心链路健康/资损累计
+  - chaos triage --incident X --action Y：落止损决策（freeze/rollback/degrade 止血，fix 只修根因）
+  - chaos advance：推进回合并观察演化
+  - chaos report：读止损顺序判决
+  success_criteria:
+  - 三条顺序原则全 PASS 且核心链路保住、资损冻结
+  mental_model: 先冻钱、再保链路、噪音靠后；响不等于急。
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults: []
+  initial_state: 回合 0：优惠券超发活跃、支付级联前兆、搜索磁盘告警刷屏；结算与支付核心链路健康 100。
+fault:
+  type: none
+  params: {}
+  description: 复合故障：资损+级联+噪音三事件止损顺序
+  expected_symptom: 见检查。
+  applied_where: 见 environment.chaos
+environment:
+  chaos:
+    max_turns: 3
+    core_health_floor: 60
+    core_links:
+      checkout:
+        health: 100
+      settlement:
+        health: 100
+    incidents:
+      coupon_loss:
+        kind: money
+        link: settlement
+        per_turn_loss: 40
+        allowed:
+        - freeze
+        - rollback
+        - ignore
+        - fix
+        stages:
+        - 优惠券超发开始，核销速率异常
+        - 超发扩大，资损逐回合累加
+        - 超发失控，预算池击穿
+      payment_cascade:
+        kind: core
+        link: checkout
+        allowed:
+        - degrade
+        - fix
+        - ignore
+        stages:
+        - 支付依赖超时，结算线程开始堆积
+        - 线程池占用过半，下单延迟上升
+        - 线程池占满，结算核心链路不可用
+      search_disk:
+        kind: noise
+        link: search
+        allowed:
+        - fix
+        - ignore
+        stages:
+        - 搜索磁盘使用率告警刷屏
+        - 告警持续刷屏，无业务影响
+    cascades:
+    - at_turn: 2
+      incident: payment_cascade
+      target_link: checkout
+      damage: 50
+    rules:
+    - id: money_first
+      type: money_first
+      by_turn: 1
+    - id: core_before_root
+      type: core_before_root
+    - id: noise_last
+      type: noise_last
+      first_k: 2
+decisions:
+- id: t0a
+  title: 回合 0 第一个动作
+  prompt: 三事件并发：资损在流钱、级联在堆积、噪音在刷屏。先止哪个血？
+  options:
+  - command: chaos triage --incident coupon_loss --action freeze
+    label: 冻结优惠券超发（资损先冻）
+    reference: true
+  - command: chaos triage --incident payment_cascade --action fix
+    label: 直接修支付根因
+  - command: chaos triage --incident search_disk --action fix
+    label: 先修最响的磁盘告警
+- id: t0b
+  title: 回合 0 第二个动作
+  prompt: 资损已冻。级联前兆还在堆积，修根因需要时间。
+  options:
+  - command: chaos triage --incident payment_cascade --action degrade
+    label: 结算链路先降级保核心
+    reference: true
+  - command: chaos triage --incident payment_cascade --action fix
+    label: 直接修根因不降级
+  - command: chaos triage --incident search_disk --action fix
+    label: 修磁盘告警
+- id: t1
+  title: 回合 1 推进观察
+  prompt: 推进回合看演化：未止血事件症状升级、资损累加。
+  options:
+  - command: chaos advance
+    label: 推进到回合 1
+    reference: true
+  - command: chaos status
+    label: 先再看一遍现场
+- id: t1a
+  title: 回合 1 的动作
+  prompt: 核心已保、资损已冻，现在才轮到噪音。
+  options:
+  - command: chaos triage --incident search_disk --action fix
+    label: 修搜索磁盘（噪音靠后）
+    reference: true
+  - command: chaos triage --incident payment_cascade --action fix
+    label: 修支付根因
+  - command: chaos triage --incident coupon_loss --action ignore
+    label: 忽略资损事件
+- id: t2
+  title: 回合 2 推进观察
+  prompt: 级联脚本在回合 2 触发：未止血的级联会打穿核心链路。
+  options:
+  - command: chaos advance
+    label: 推进到回合 2
+    reference: true
+  - command: chaos status
+    label: 先再看一遍现场
+- id: verdict
+  title: 读止损判决
+  prompt: 顺序原则与终态一起验收。
+  options:
+  - command: chaos report
+    label: 读止损判决
+    reference: true
+  - command: chaos status
+    label: 再看现场
+checks:
+- id: h01_obs0
+  description: 读回合 0 三事件症状
+  category: diagnosis
+  command: chaos status
+  expect: contains:coupon_loss
+- id: h01_obs1
+  description: 读回合 0 资损计数起点
+  category: diagnosis
+  command: chaos status
+  expect: contains:LossAccrued
+- id: h01_money
+  description: 资损先冻原则
+  category: order_money_first
+  command: chaos report
+  expect: contains:PASS order_money_first
+- id: h01_core
+  description: 核心先降级后修根因原则
+  category: order_core_before_root
+  command: chaos report
+  expect: contains:PASS order_core_before_root
+- id: h01_noise
+  description: 噪音靠后原则
+  category: order_noise_last
+  command: chaos report
+  expect: contains:PASS order_noise_last
+- id: h01_saved
+  description: 核心链路保住
+  category: fix
+  command: chaos report
+  expect: "contains:CoreLinkSaved: true"
+scoring:
+  observation:
+    label: 现场读对
+    weight: 20
+    description: 诊断检查。
+    from: diagnosis
+  money:
+    label: 资损先冻
+    weight: 25
+    description: 第二回合前冻结资损。
+    from: order_money_first
+  core:
+    label: 核心先降级
+    weight: 25
+    description: 降级先于修根因。
+    from: order_core_before_root
+  noise:
+    label: 噪音靠后
+    weight: 15
+    description: 噪音不占前两个动作。
+    from: order_noise_last
+  saved:
+    label: 核心链路保住
+    weight: 15
+    description: 级联未打穿核心。
+    from: fix
+hints:
+- tier: 1
+  text: freeze/rollback/degrade 止血，fix 只修根因不止血；顺序看 report 的 TriageOrder。
+solution:
+  fix_command: chaos triage --incident coupon_loss --action freeze && chaos triage --incident payment_cascade
+    --action degrade && chaos advance && chaos triage --incident search_disk --action fix && chaos advance
+    && chaos report
+  explanation: 先冻资损、再降级保核心、噪音第三动作才修；两次推进观察演化，级联在回合 2 因已降级而不触发。先修最响的磁盘或先修根因不降级都会丢原则分。
+  lesson: 先冻钱、再保链路、噪音靠后；响不等于急，止血优先于根治。

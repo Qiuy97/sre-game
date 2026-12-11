@@ -524,7 +524,7 @@ function runGrade(rep) {
 
 /* ---------------- 屏幕切换 ---------------- */
 
-const SCREENS = ['knowledge', 'list', 'brief', 'play', 'review'];
+const SCREENS = ['knowledge', 'case', 'list', 'brief', 'play', 'review'];
 
 function renderNavLevel() {
   const id = (state.session && state.session.level_id) || (state.brief && state.brief.id) || '';
@@ -890,8 +890,14 @@ function renderStep() {
   if (!cur) { finishPlay(); return; }
 
   const isFix = cur.kind === 'fix';
-  const diagTotal = s.has_fix_step ? s.total_steps - 1 : s.total_steps;
-  $('stepBadge').textContent = isFix ? '修复' : ('诊断 ' + (s.step_index + 1) + ' / ' + diagTotal);
+  const isDec = cur.kind === 'decision';
+  const kinds = s.step_kinds || [];
+  const decTotal = kinds.filter((k) => k === 'decision').length;
+  const decBefore = kinds.slice(0, s.step_index).filter((k) => k === 'decision').length;
+  const diagTotal = (s.has_fix_step ? s.total_steps - 1 : s.total_steps) - decTotal;
+  $('stepBadge').textContent = isFix ? '修复'
+    : isDec ? ('决策 ' + (decBefore + 1) + ' / ' + decTotal)
+    : ('诊断 ' + (s.step_index + 1 - decBefore) + ' / ' + diagTotal);
   $('taskTitle').textContent = cur.title;
   $('taskDesc').textContent = cur.description || '';
 
@@ -1004,10 +1010,12 @@ function renderProgress() {
   const list = $('progressList');
   list.innerHTML = '';
   const total = s.total_steps;
+  const kinds = s.step_kinds || [];
   for (let i = 0; i < total; i++) {
     const li = el('li');
-    const isFixSlot = s.has_fix_step && i === total - 1;
-    const label = isFixSlot ? '修复动作' : ('诊断 ' + (i + 1));
+    const kind = kinds[i] || (s.has_fix_step && i === total - 1 ? 'fix' : 'diagnosis');
+    const ord = kinds.slice(0, i + 1).filter((k) => k === kind).length;
+    const label = kind === 'fix' ? '修复动作' : kind === 'decision' ? ('决策 ' + ord) : ('诊断 ' + ord);
     if (i < s.step_index) { li.className = 'done'; li.textContent = label; }
     else if (i === s.step_index) { li.className = 'current'; li.textContent = label + '（当前）'; }
     else li.textContent = label;
@@ -1030,7 +1038,23 @@ async function doAction(btn, command, cur) {
 
   const out = res.output || {};
   appendTerminal(command, out, (cur && cur.focus) || '');
-  state.actionLog.push({ t: elapsedSec(), command: command, correct: !!res.correct });
+  state.actionLog.push({ t: elapsedSec(), command: command, correct: !!res.correct,
+                         decision: cur.kind === 'decision' });
+
+  // 决策步：任何选择都推进（服务器已推进），无条件同步 session——
+  // 原 wrong 分支不更新 session，决策关选非参考项会卡死在旧步。
+  // 权衡不是误判：不做对错脉冲、不扣声誉、不清连击、不罚资损。
+  if (cur.kind === 'decision') {
+    state.session = res.state;
+    toast(res.message || '决策已记录。');
+    if (res.finished) {
+      state.finalElapsed = elapsedSec();
+      runRecoverySequence();
+      return;
+    }
+    setTimeout(() => { renderStep(); }, 300);
+    return;
+  }
 
   if (res.correct) {
     btn.classList.add('is-right');
@@ -1338,9 +1362,25 @@ function finishPlay() {
     const li = el('li');
     li.appendChild(el('span', 't', mmss(a.t)));
     const body = el('span', null, a.command);
-    if (!a.correct) body.appendChild(el('span', 'excluded', '已排除'));
+    if (a.decision) body.appendChild(el('span', 'tradeoff', '权衡'));
+    else if (!a.correct) body.appendChild(el('span', 'excluded', '已排除'));
     li.appendChild(body);
     tl.appendChild(li);
+  }
+
+  const refHead = $('refDecHead');
+  const refBox = $('refDecisions');
+  const refs = review.reference_decisions || [];
+  if (refHead && refBox) {
+    refHead.hidden = !refs.length;
+    refBox.hidden = !refs.length;
+    refBox.innerHTML = '';
+    for (const r of refs) {
+      const row = el('div', 'bd-row');
+      row.appendChild(el('span', 'bd-label', r.title));
+      row.appendChild(el('span', 'bd-note', r.label));
+      refBox.appendChild(row);
+    }
   }
 
   $('fixCmd').textContent = review.fix_command || '';
@@ -1451,6 +1491,7 @@ document.querySelectorAll('.nav-step').forEach((n) => {
   n.style.cursor = 'pointer';
   n.addEventListener('click', () => {
     if (nav === 'knowledge') { openKnowledge(); return; }
+    if (nav === 'case') { openCases(); return; }
     if (nav === 'list') { showScreen('list'); renderQueue(); return; }
     if (nav === 'brief') {
       if (state.brief) { showScreen('brief'); return; }
@@ -2003,6 +2044,10 @@ $('btnNextLevel').addEventListener('click', () => {
       if (screen === 'knowledge') {
         await openKnowledge();
         await new Promise((r) => setTimeout(r, 700));
+      } else if (screen === 'case') {
+        await openCases();
+        await openCase('A01');
+        await new Promise((r) => setTimeout(r, 400));
       } else if (screen === 'brief') {
         await openBrief(levelId);
         await new Promise((r) => setTimeout(r, 500));
@@ -2243,6 +2288,173 @@ function renderArchPanel() {
 }
 
 /* ---------------- 知识库 ---------------- */
+
+/* ---------------- 案例工坊：叙事四件套 + 追问链 + STAR 导出 ---------------- */
+async function openCases() {
+  showScreen('case');
+  const r = await api('/api/case/list');
+  $('caseTotal').textContent = r.total + ' 个案例';
+  const body = $('caseBody');
+  body.innerHTML = '';
+  for (const g of r.groups) {
+    const grp = el('div', 'know-group');
+    const head = el('div', 'know-group-head');
+    head.appendChild(el('span', 'know-group-name', g.group));
+    head.appendChild(el('span', 'know-group-count', g.count + ' 案例'));
+    grp.appendChild(head);
+    const grid = el('div', 'know-grid');
+    for (const c of g.cases) {
+      const card = el('button', 'know-card');
+      card.appendChild(el('div', 'know-card-title', c.title));
+      card.appendChild(el('div', 'know-card-meta',
+        (c.source_kind === 'public' ? '公开复盘' : '脱敏实战') + ' · ' + c.followups + ' 追问'));
+      card.addEventListener('click', () => openCase(c.id));
+      grid.appendChild(card);
+    }
+    grp.appendChild(grid);
+    body.appendChild(grp);
+  }
+}
+
+async function openCase(id) {
+  const c = await api('/api/case?id=' + encodeURIComponent(id));
+  state.case = c;
+  state.caseDrill = { idx: 0, results: [] };
+  showScreen('case');
+  const body = $('caseBody');
+  body.innerHTML = '';
+  const back = el('button', 'know-back');
+  back.textContent = '← 返回案例列表';
+  back.addEventListener('click', () => openCases());
+  body.appendChild(back);
+  const wrap = el('div', 'topic-wrap');
+  const left = el('div', 'topic-left');
+  const side = el('div', 'topic-side');
+  left.appendChild(el('h1', 'topic-title', c.title));
+  left.appendChild(el('p', 'topic-src', '出处：' + ((c.source || {}).name || '未标注')));
+  left.appendChild(el('h2', null, '背景'));
+  left.appendChild(el('p', null, c.background || ''));
+  left.appendChild(el('h2', null, '时间线与判断'));
+  const tl = el('ul', 'timeline');
+  for (const t of c.timeline || []) {
+    const li = el('li');
+    li.appendChild(el('b', null, t.t + '　'));
+    li.appendChild(document.createTextNode(t.event + ' —— ' + (t.judgment || '')));
+    tl.appendChild(li);
+  }
+  left.appendChild(tl);
+  left.appendChild(el('h2', null, '判断依据'));
+  for (const j of c.judgments || []) {
+    left.appendChild(el('div', 'topic-q', j.point));
+    left.appendChild(el('div', 'topic-a', '依据：' + j.basis));
+  }
+  left.appendChild(el('h2', null, '弯路'));
+  for (const w of c.wrong_turns || []) {
+    left.appendChild(el('div', 'topic-q', w.what));
+    left.appendChild(el('div', 'topic-a', w.why_wrong));
+  }
+  if (!(c.wrong_turns || []).length) left.appendChild(el('p', null, '本案例处置无明显弯路（正面样本）。'));
+  left.appendChild(el('h2', null, '机制改进'));
+  for (const m of c.mechanisms || []) {
+    left.appendChild(el('div', 'topic-q', m.what));
+    left.appendChild(el('div', 'topic-a', '效果：' + m.effect));
+  }
+  left.appendChild(el('h2', null, '可迁移教训'));
+  left.appendChild(el('p', null, c.lesson || ''));
+  const star = el('div', 'side-panel');
+  star.appendChild(el('h3', 'side-title', 'STAR 叙事模板'));
+  for (const k of ['situation', 'task', 'action', 'result']) {
+    star.appendChild(el('div', 'topic-q', k.toUpperCase()));
+    star.appendChild(el('div', 'topic-a', (c.star_template || {})[k] || ''));
+  }
+  side.appendChild(star);
+  const drill = el('div', 'side-panel');
+  drill.id = 'caseDrillPanel';
+  side.appendChild(drill);
+  const exp = el('button', 'btn-export');
+  exp.textContent = '导出叙事 markdown';
+  exp.addEventListener('click', () => exportCase());
+  side.appendChild(exp);
+  wrap.appendChild(left);
+  wrap.appendChild(side);
+  body.appendChild(wrap);
+  renderDrill();
+}
+
+function renderDrill() {
+  const panel = $('caseDrillPanel');
+  if (!panel || !state.case) return;
+  panel.innerHTML = '';
+  panel.appendChild(el('h3', 'side-title', '模拟面试官追问链'));
+  const d = state.caseDrill;
+  const fus = state.case.followups || [];
+  if (d.idx >= fus.length) {
+    const ok = d.results.filter((r) => r.correct).length;
+    panel.appendChild(el('p', null, '追问完成：' + ok + '/' + fus.length +
+      ' 答对。导出 markdown 复盘你的答案骨架，再对着时间线练口述。'));
+    return;
+  }
+  const f = fus[d.idx];
+  panel.appendChild(el('div', 'topic-q', '追问 ' + (d.idx + 1) + '/' + fus.length + '：' + f.q));
+  const letters = ['A', 'B', 'C', 'D'];
+  (f.options || []).forEach((opt, i) => {
+    const b = el('button', 'choice');
+    b.appendChild(el('span', 'choice-cmd', letters[i] + '. ' + opt));
+    b.addEventListener('click', async () => {
+      const res = await post('/api/case/answer',
+        { case_id: state.case.id, idx: d.idx, choice: letters[i] });
+      d.results.push({ q: f.q, choice: letters[i], correct: res.correct,
+                       answer: res.answer, explain: res.explain });
+      panel.innerHTML = '';
+      panel.appendChild(el('h3', 'side-title', '模拟面试官追问链'));
+      panel.appendChild(el('div', 'topic-q', f.q));
+      panel.appendChild(el('div', res.correct ? 'drill-ok' : 'drill-bad',
+        res.correct ? '答对（' + res.answer + '）' : '答错，参考 ' + res.answer));
+      panel.appendChild(el('div', 'topic-a', res.explain));
+      const nx = el('button', 'choice');
+      nx.appendChild(el('span', 'choice-cmd', res.done ? '看追问小结' : '下一问'));
+      nx.addEventListener('click', () => {
+        d.idx = res.next_idx == null ? fus.length : res.next_idx;
+        renderDrill();
+      });
+      panel.appendChild(nx);
+    });
+    panel.appendChild(b);
+  });
+}
+
+function exportCase() {
+  const c = state.case;
+  if (!c) return;
+  const d = state.caseDrill || { results: [] };
+  const L = [];
+  L.push('# ' + c.title, '', '出处：' + ((c.source || {}).name || ''), '',
+    '## 背景', c.background || '', '', '## 时间线');
+  for (const t of c.timeline || []) L.push('- ' + t.t + ' ' + t.event + ' —— ' + (t.judgment || ''));
+  L.push('', '## 判断依据');
+  for (const j of c.judgments || []) L.push('- ' + j.point + '（依据：' + j.basis + '）');
+  L.push('', '## 弯路');
+  for (const w of c.wrong_turns || []) L.push('- ' + w.what + ' —— ' + w.why_wrong);
+  L.push('', '## 机制改进');
+  for (const m of c.mechanisms || []) L.push('- ' + m.what + ' → ' + m.effect);
+  L.push('', '## STAR');
+  const s = c.star_template || {};
+  L.push('- S: ' + (s.situation || ''), '- T: ' + (s.task || ''),
+    '- A: ' + (s.action || ''), '- R: ' + (s.result || ''));
+  L.push('', '## 追问演练记录');
+  for (const r of d.results || []) {
+    L.push('- ' + r.q + ' 我选 ' + r.choice +
+      (r.correct ? '（对）' : '（参考 ' + r.answer + '）'));
+    L.push('  ' + r.explain);
+  }
+  L.push('', '## 可迁移教训', c.lesson || '');
+  const blob = new Blob([L.join('\n')], { type: 'text/markdown' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'case-' + c.id + '.md';
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
 
 async function openKnowledge() {
   showScreen('knowledge');

@@ -608,6 +608,11 @@ def build_steps(level: Level, salt: str = "") -> List[Dict[str, Any]]:
         else:
             hint_texts.append(str(v))
 
+    # 决策关（设计/混沌/机制）：观察步照旧 + 若干决策步，无 fix 步。
+    # 决策步任何选择都推进，评分只看终态 rubric checks。
+    if level.raw.get("mode") == "decision":
+        return _decision_steps(level, salt, ns, profile, classify, rh_cmds, hint_texts)
+
     steps: List[Dict[str, Any]] = []
 
     diag_groups = _group_by_command(
@@ -659,6 +664,58 @@ def build_steps(level: Level, salt: str = "") -> List[Dict[str, Any]]:
                                        salt),
             "focus": FIX_FOCUS,
             "hint": hint_texts[1] if len(hint_texts) > 1 else "",
+        })
+    return steps
+
+
+def _decision_steps(level: Level, salt: str, ns: str, profile: Dict[str, Any],
+                    classify: Callable, rh_cmds: List[str],
+                    hint_texts: List[str]) -> List[Dict[str, Any]]:
+    """决策关的步骤编译：观察步 + decisions 声明的决策步。
+
+    决策步的 choices 直接来自选项表，reference: true 编译为 correct——
+    但 correct 只在 probe 下暴露（_public_step），正常游玩前端拿不到，
+    且服务器对决策步任何选择都推进：权衡不是误判，没有唯一正确解。
+    参考链的 correct 标记是给 regress_web/probe 走满分路径用的。
+    """
+    steps: List[Dict[str, Any]] = []
+    diag_groups = _group_by_command(
+        [c for c in level.checks if c.category == "diagnosis"],
+        profile["diagnosis_order"], classify)
+    for idx, (command, checks) in enumerate(diag_groups):
+        steps.append({
+            "id": "d%d" % idx,
+            "kind": "diagnosis",
+            "title": _diagnosis_title(checks[0], profile, classify),
+            "command": command,
+            "description": "\n".join(c.description or c.name for c in checks),
+            "check_ids": [c.id for c in checks],
+            "choices": _choices_for(command, rh_cmds, ns, profile, salt),
+            "focus": profile["focus"].get(classify(command),
+                                          profile["focus"].get("other", "")),
+            "hint": hint_texts[0] if idx == 0 and hint_texts else "",
+        })
+    for idx, d in enumerate(level.raw.get("decisions") or []):
+        options = d.get("options") or []
+        choices = [{"command": str(o.get("command") or ""),
+                    "label": str(o.get("label") or o.get("command") or ""),
+                    "correct": bool(o.get("reference"))} for o in options]
+        random.Random("%s|dec|%s" % (salt, d.get("id"))).shuffle(choices)
+        ref_cmd = ""
+        if options:
+            ref = next((o for o in options if o.get("reference")), options[0])
+            ref_cmd = str(ref.get("command") or "")
+        steps.append({
+            "id": "dec%d" % idx,
+            "kind": "decision",
+            "title": str(d.get("title") or ""),
+            "command": ref_cmd,
+            "description": str(d.get("prompt") or ""),
+            "check_ids": [],
+            "choices": choices,
+            "focus": str(d.get("focus") or profile["focus"].get(
+                "decide", profile["focus"].get("other", ""))),
+            "hint": "",
         })
     return steps
 
@@ -1221,7 +1278,7 @@ def level_review(level: Level) -> Dict[str, Any]:
     sol = level.raw.get("solution", {}) or {}
     if not isinstance(sol, dict):
         sol = {"explanation": str(sol)}
-    return {
+    review = {
         "id": level.id,
         "title": level.title,
         "fix_command": sol.get("fix_command", "") or level.raw.get("fix_command", ""),
@@ -1229,6 +1286,13 @@ def level_review(level: Level) -> Dict[str, Any]:
         "lesson": level.raw.get("lesson", "") or sol.get("lesson", ""),
         "red_herrings": level.raw.get("incident", {}).get("red_herrings", []) or [],
     }
+    if level.raw.get("mode") == "decision":
+        review["reference_decisions"] = [
+            {"title": str(d.get("title") or ""),
+             "label": str(next((o.get("label") or o.get("command")
+                                for o in (d.get("options") or []) if o.get("reference")), ""))}
+            for d in (level.raw.get("decisions") or [])]
+    return review
 
 
 # --------------------------------------------------------------------------
@@ -1318,7 +1382,85 @@ def _dep_classify(command: str) -> str:
     return "other"
 
 
+def _arch_classify(command: str) -> str:
+    c = command.lower()
+    if "decide" in c:
+        return "decide"
+    if "verify" in c:
+        return "verify"
+    if "show" in c:
+        return "show"
+    return "other"
+
+
+def _chaos_classify(command: str) -> str:
+    c = command.lower()
+    if "triage" in c:
+        return "triage"
+    if "advance" in c:
+        return "advance"
+    if "report" in c:
+        return "report"
+    if "status" in c:
+        return "status"
+    return "other"
+
+
+def _mech_classify(command: str) -> str:
+    c = command.lower()
+    if "build" in c:
+        return "build"
+    if "remove" in c:
+        return "remove"
+    if "quarter" in c:
+        return "quarter"
+    if "report" in c:
+        return "report"
+    if "show" in c:
+        return "show"
+    return "other"
+
+
 STACK_PROFILES: Dict[str, Dict[str, Any]] = {
+    "arch": {
+        "commands": sp.ARCH_COMMANDS,
+        "wellformed": _generic_is_wellformed(sp.ARCH_COMMANDS),
+        "classify": _arch_classify,
+        "diagnosis_order": sp.ARCH_DIAGNOSIS_ORDER,
+        "fix_order": sp.ARCH_FIX_ORDER,
+        "common_choices": sp.ARCH_COMMON_CHOICES,
+        "focus": sp.ARCH_FOCUS,
+        "titles": sp.ARCH_TITLES,
+        "mutating": _generic_is_mutating(sp.ARCH_MUTATING),
+        "repair_alternatives": sp.ARCH_REPAIR_ALTERNATIVES,
+        "fallback_distractors": sp.ARCH_FALLBACK_DISTRACTORS,
+    },
+    "chaos": {
+        "commands": sp.CHAOS_COMMANDS,
+        "wellformed": _generic_is_wellformed(sp.CHAOS_COMMANDS),
+        "classify": _chaos_classify,
+        "diagnosis_order": sp.CHAOS_DIAGNOSIS_ORDER,
+        "fix_order": sp.CHAOS_FIX_ORDER,
+        "common_choices": sp.CHAOS_COMMON_CHOICES,
+        "focus": sp.CHAOS_FOCUS,
+        "titles": sp.CHAOS_TITLES,
+        "mutating": _generic_is_mutating(sp.CHAOS_MUTATING),
+        "repair_alternatives": sp.CHAOS_REPAIR_ALTERNATIVES,
+        "fallback_distractors": sp.CHAOS_FALLBACK_DISTRACTORS,
+    },
+    "mech": {
+        "commands": sp.MECH_COMMANDS,
+        "wellformed": _generic_is_wellformed(sp.MECH_COMMANDS),
+        "classify": _mech_classify,
+        "diagnosis_order": sp.MECH_DIAGNOSIS_ORDER,
+        "fix_order": sp.MECH_FIX_ORDER,
+        "common_choices": sp.MECH_COMMON_CHOICES,
+        "focus": sp.MECH_FOCUS,
+        "titles": sp.MECH_TITLES,
+        "mutating": _generic_is_mutating(sp.MECH_MUTATING),
+        "repair_alternatives": sp.MECH_REPAIR_ALTERNATIVES,
+        "fallback_distractors": sp.MECH_FALLBACK_DISTRACTORS,
+    },
     "dep": {
         "commands": sp.DEP_COMMANDS,
         "wellformed": _generic_is_wellformed(sp.DEP_COMMANDS),

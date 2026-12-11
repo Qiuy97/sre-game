@@ -341,6 +341,14 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .paper .tl li { display: flex; gap: 14px; border-bottom: 1px solid var(--line); padding: 4px 0; }
 .paper .tl .t { font-family: var(--mono); font-size: 12px; color: var(--dim); flex: 0 0 72px; padding-top: 3px; }
 .paper .tl .excluded { color: var(--seal); font-size: 12px; margin-left: 8px; }
+.paper .tl .tradeoff { color: var(--p2); font-size: 12px; margin-left: 8px; }
+/* 案例工坊 */
+.know-card-meta { font-size: 12px; color: var(--faint); margin-top: 4px; }
+.know-back { background: none; border: 1px solid var(--line); padding: 6px 12px; font-size: 13px; cursor: pointer; margin-bottom: 12px; }
+.topic-src { font-size: 12px; color: var(--faint); }
+.btn-export { background: var(--p1-fill); border: none; padding: 8px 14px; font-size: 13px; font-weight: 700; cursor: pointer; margin-top: 10px; }
+.drill-ok { color: var(--ok); font-weight: 700; font-size: 13px; margin: 6px 0; }
+.drill-bad { color: var(--p0); font-weight: 700; font-size: 13px; margin: 6px 0; }
 .paper p { font-size: 15px; line-height: 1.95; margin: 6px 0; }
 .paper .fix-cmd { font-family: var(--mono); font-size: 12px; background: var(--raised); border: 1px solid var(--line); padding: 8px 12px; word-break: break-all; }
 .paper .bd-row { display: flex; gap: 12px; align-items: baseline; border-bottom: 1px solid var(--line); padding: 4px 0; font-size: 13px; }

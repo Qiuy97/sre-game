@@ -1,0 +1,272 @@
+id: G02
+title: 架构设计：秒杀读写分离与限流分层
+act: 18
+difficulty: 4
+concept: 架构设计：秒杀读写分离与限流分层
+concepts:
+- 读峰值 QPS 约束与读副本容量
+- 限流要分层：边缘/服务/依赖各挡一段
+- 读写分离与降级配套
+tags:
+- arch
+- design
+- act18
+stack: arch
+mode: decision
+incident:
+  title: 架构设计：秒杀读写分离与限流分层
+  timeline:
+  - T+00m  秒杀活动评审：峰值 30 万 QPS，读多写少，预算 60 万/年。
+  impact: 设计决策关，无直接损失；限流不分层会在峰值把依赖打穿。
+  sla_deadline_minutes: 30
+  symptoms:
+  - 读峰值 QPS 约束与读副本容量
+  - 限流要分层：边缘/服务/依赖各挡一段
+  - 读写分离与降级配套
+  red_herrings:
+  - command: arch decide --id ratelimit --pick single-tier
+    what: 在服务入口加一道限流就够了，便宜。
+    why_wrong: 单层限流挡不住边缘洪峰打到服务、也挡不住服务重试打到依赖；分层是每层各挡一段，单层只保自己。
+briefing:
+  theory: 秒杀是读多写少的洪峰：读靠副本横向扩（读写分离），写靠排队削峰。限流必须分层：边缘挡无效流量、服务层保自身容量、依赖层保下游不被重试打穿——单层限流只保自己那一层。读副本数决定读容量上限，副本少于
+    2 时挂一个副本读容量腰斩。预算 60 万是硬约束。原则是约束不是路径：缓存降级与异步降级两条组合都能全过。
+  tools_intro:
+  - arch show --constraints：读峰值 QPS 与预算
+  - arch decide --id X --pick Y：落设计决策
+  - arch verify：逐原则验收（含限流分层与读副本附加原则）
+  success_criteria:
+  - 七条原则全部 PASS（参考组合不唯一）
+  mental_model: 洪峰靠分层挡与副本扩，不靠一道闸。
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults: []
+  initial_state: 秒杀链路现状单库单区，峰值目标 30 万 QPS，预算 60 万/年。
+fault:
+  type: none
+  params: {}
+  description: 架构设计：秒杀读写分离与限流分层
+  expected_symptom: 见检查。
+  applied_where: 见 environment.arch
+environment:
+  arch:
+    constraints:
+      budget_wan: 60
+      qps_target: 300000
+      sla: 99.9%
+      zones_available: 3
+      extra_rules:
+      - id: p_ratelimit
+        type: pick_not_none
+        decision: ratelimit
+        not:
+        - none
+        - single-tier
+      - id: p_readwrite
+        type: attr_min
+        decision: data
+        key: read_replica
+        min: 2
+    catalog:
+      zone:
+        multi-az-2:
+          cost_wan: 20
+          zones: 2
+          capacity_kqps: 700
+        single-az-failover:
+          cost_wan: 5
+          zones: 1
+          capacity_kqps: 350
+        three-az:
+          cost_wan: 34
+          zones: 3
+          capacity_kqps: 800
+      data:
+        read-write-split:
+          cost_wan: 14
+          zones: 2
+          writers: 1
+          replica: true
+          read_replica: 3
+        single-db:
+          cost_wan: 3
+          zones: 1
+          writers: 1
+          replica: false
+          read_replica: 0
+        sharded-multi-writer:
+          cost_wan: 22
+          zones: 3
+          writers: 3
+          replica: true
+          read_replica: 4
+      ratelimit:
+        tiered:
+          cost_wan: 8
+        single-tier:
+          cost_wan: 3
+        none:
+          cost_wan: 0
+      degradation:
+        cached:
+          cost_wan: 6
+          requires_replica: true
+        queue-async:
+          cost_wan: 7
+          requires_replica: false
+        none:
+          cost_wan: 0
+      conflict:
+        last-write-wins:
+          cost_wan: 4
+        none:
+          cost_wan: 0
+decisions:
+- id: zone
+  title: 洪峰的故障域与容量
+  prompt: 峰值 30 万 QPS，挂一区后剩的容量要扛住。
+  options:
+  - command: arch decide --id zone --pick multi-az-2
+    label: 双可用区（+20 万/年，标称 700k）
+    reference: true
+  - command: arch decide --id zone --pick single-az-failover
+    label: 单区加快切（+5 万/年）
+  - command: arch decide --id zone --pick three-az
+    label: 三可用区（+34 万/年，标称 800k）
+- id: data
+  title: 读容量从哪来
+  prompt: 读多写少：读副本横向扩，副本数决定挂一个后读容量剩多少。
+  options:
+  - command: arch decide --id data --pick read-write-split
+    label: 读写分离三读副本（+14 万/年）
+    reference: true
+  - command: arch decide --id data --pick single-db
+    label: 单库不动（+3 万/年）
+  - command: arch decide --id data --pick sharded-multi-writer
+    label: 分片多写四副本（+22 万/年）
+- id: ratelimit
+  title: 限流放几层
+  prompt: 边缘挡无效流量、服务保自身、依赖保下游；单层只保自己。
+  options:
+  - command: arch decide --id ratelimit --pick tiered
+    label: 边缘/服务/依赖三层（+8 万/年）
+    reference: true
+  - command: arch decide --id ratelimit --pick single-tier
+    label: 服务入口单层（+3 万/年）
+  - command: arch decide --id ratelimit --pick none
+    label: 不限流（0 万）
+- id: degradation
+  title: 洪峰下保什么
+  prompt: 缓存降级依赖读副本；异步降级不依赖但写延迟上升。
+  options:
+  - command: arch decide --id degradation --pick cached
+    label: 读缓存降级（+6 万/年）
+    reference: true
+  - command: arch decide --id degradation --pick queue-async
+    label: 写排队异步（+7 万/年）
+  - command: arch decide --id degradation --pick none
+    label: 不降级（0 万）
+- id: verify
+  title: 提交设计验收
+  prompt: 七条原则：五条基础 + 限流分层 + 读副本。
+  options:
+  - command: arch verify
+    label: 运行设计验收
+    reference: true
+  - command: arch show --design
+    label: 再看当前设计
+checks:
+- id: g02_obs0
+  description: 读峰值 QPS 与预算约束
+  category: diagnosis
+  command: arch show --constraints
+  expect: contains:300000
+- id: g02_obs1
+  description: 读初始验收：限流分层未决策 FAIL
+  category: diagnosis
+  command: arch verify
+  expect: contains:FAIL p_ratelimit
+- id: g02_p_isolation
+  description: 故障域隔离
+  category: p_isolation
+  command: arch verify
+  expect: contains:PASS p_isolation
+- id: g02_p_budget
+  description: 预算纪律
+  category: p_budget
+  command: arch verify
+  expect: contains:PASS p_budget
+- id: g02_p_capacity
+  description: 挂一区容量折扣
+  category: p_capacity
+  command: arch verify
+  expect: contains:PASS p_capacity
+- id: g02_p_degradation
+  description: 降级配套
+  category: p_degradation
+  command: arch verify
+  expect: contains:PASS p_degradation
+- id: g02_p_data
+  description: 数据一致性配套
+  category: p_data
+  command: arch verify
+  expect: contains:PASS p_data
+- id: g02_p_ratelimit
+  description: 限流分层原则
+  category: p_ratelimit
+  command: arch verify
+  expect: contains:PASS p_ratelimit
+- id: g02_p_readwrite
+  description: 读副本容量原则
+  category: p_readwrite
+  command: arch verify
+  expect: contains:PASS p_readwrite
+scoring:
+  observation:
+    label: 约束读对
+    weight: 10
+    description: 诊断检查。
+    from: diagnosis
+  isolation:
+    label: 故障域隔离
+    weight: 15
+    description: 应用与数据跨故障域。
+    from: p_isolation
+  budget:
+    label: 预算纪律
+    weight: 10
+    description: 成本不超预算。
+    from: p_budget
+  capacity:
+    label: 容量匹配
+    weight: 15
+    description: 挂一区后扛住峰值。
+    from: p_capacity
+  degradation:
+    label: 降级路径
+    weight: 10
+    description: 降级与数据配套。
+    from: p_degradation
+  data:
+    label: 数据一致性
+    weight: 10
+    description: 多写配冲突解决。
+    from: p_data
+  ratelimit:
+    label: 限流分层
+    weight: 15
+    description: 边缘/服务/依赖各挡一段。
+    from: p_ratelimit
+  readwrite:
+    label: 读副本容量
+    weight: 15
+    description: 读副本不少于 2。
+    from: p_readwrite
+hints:
+- tier: 1
+  text: 读副本数看 read_replica 属性；限流单层与不限流都 FAIL 分层原则。
+solution:
+  fix_command: arch decide --id zone --pick multi-az-2 && arch decide --id data --pick read-write-split
+    && arch decide --id ratelimit --pick tiered && arch decide --id degradation --pick cached && arch verify
+  explanation: 参考路径之一（48 万）。读写分离加异步降级组合（49 万）也全过；单区单库单层限流只过预算与数据，得部分分。
+  lesson: 洪峰靠分层挡与副本扩；限流单层只保自己那一层。

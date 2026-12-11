@@ -779,3 +779,94 @@ DEP_REPAIR_ALTERNATIVES = {
 }
 DEP_FALLBACK_DISTRACTORS = ["dep set --service checkout --timeout-ms 5000 --retry-max 3",
                             "dep set --service checkout --circuit off"]
+
+
+# --------------------------------------------------------------------------
+# 架构设计与权衡 arch
+# --------------------------------------------------------------------------
+
+ARCH_COMMANDS = ("arch",)
+ARCH_DIAGNOSIS_ORDER = [("show", 10), ("verify", 20), ("other", 90)]
+ARCH_FIX_ORDER = [("decide", 10), ("verify", 20), ("other", 90)]
+ARCH_COMMON_CHOICES = {
+    "show": ["arch show --constraints", "arch show --design", "arch verify"],
+    "verify": ["arch verify", "arch show --design", "arch show --constraints"],
+    "decide": ["arch decide --id zone --pick multi-az-2", "arch show --design", "arch verify"],
+}
+ARCH_FOCUS = {
+    "show": "看 Constraints 的预算/QPS/SLA 与 Catalog 各选项的 cost_wan/zones/capacity_kqps",
+    "verify": "看逐原则结论行：PASS/FAIL p_budget p_isolation p_capacity p_degradation p_data",
+    "decide": "看 TotalCostWan 与预算的差、选项属性带来的原则覆盖",
+    "other": "看约束与决策的差",
+}
+ARCH_TITLES = {"show": "读约束与选项代价", "verify": "逐原则验收设计", "decide": "落设计决策"}
+ARCH_MUTATING = ("arch decide",)
+ARCH_REPAIR_ALTERNATIVES = {
+    "decide": ["arch decide --id zone --pick single-az-failover",
+               "arch decide --id degradation --pick none"],
+}
+ARCH_FALLBACK_DISTRACTORS = ["arch decide --id zone --pick single-az-failover",
+                             "arch decide --id degradation --pick none"]
+
+
+# --------------------------------------------------------------------------
+# 复合故障与止损优先级 chaos
+# --------------------------------------------------------------------------
+
+CHAOS_COMMANDS = ("chaos",)
+CHAOS_DIAGNOSIS_ORDER = [("status", 10), ("report", 20), ("other", 90)]
+CHAOS_FIX_ORDER = [("triage", 10), ("advance", 15), ("report", 20), ("other", 90)]
+CHAOS_COMMON_CHOICES = {
+    "status": ["chaos status", "chaos report", "chaos advance"],
+    "triage": ["chaos triage --incident coupon_loss --action freeze",
+               "chaos status", "chaos advance"],
+    "advance": ["chaos advance", "chaos status", "chaos report"],
+    "report": ["chaos report", "chaos status", "chaos advance"],
+}
+CHAOS_FOCUS = {
+    "status": "看 Turn/各事件 Kind 与 Symptom/CoreLinks 健康/LossAccrued：资损在逐回合累加",
+    "triage": "看 Mitigated 是否 true：freeze/rollback/degrade 止血，fix 只修根因不止血",
+    "advance": "看回合推进后未止血事件的 Stage 与级联是否触发、LossAccrued 增量",
+    "report": "看 TriageOrder 顺序与逐规则 PASS/FAIL：money_first/core_before_root/noise_last",
+    "other": "看止损顺序与规则的差",
+}
+CHAOS_TITLES = {"status": "读复合现场", "triage": "落止损决策", "advance": "推进回合并观察",
+                "report": "读止损判决"}
+CHAOS_MUTATING = ("chaos triage", "chaos advance")
+CHAOS_REPAIR_ALTERNATIVES = {
+    "triage": ["chaos triage --incident search_disk --action fix",
+               "chaos triage --incident payment_cascade --action fix"],
+}
+CHAOS_FALLBACK_DISTRACTORS = ["chaos triage --incident search_disk --action fix",
+                              "chaos triage --incident payment_cascade --action fix"]
+
+
+# --------------------------------------------------------------------------
+# 机制建设与治理 mech
+# --------------------------------------------------------------------------
+
+MECH_COMMANDS = ("mech",)
+MECH_DIAGNOSIS_ORDER = [("show", 10), ("report", 20), ("other", 90)]
+MECH_FIX_ORDER = [("build", 10), ("remove", 15), ("quarter", 20), ("report", 25), ("other", 90)]
+MECH_COMMON_CHOICES = {
+    "show": ["mech show", "mech report", "mech quarter"],
+    "build": ["mech build --mechanism alert-ledger", "mech show", "mech report"],
+    "report": ["mech report", "mech show", "mech quarter"],
+    "quarter": ["mech quarter", "mech report", "mech show"],
+}
+MECH_FOCUS = {
+    "show": "看 Baseline/Targets/Budget/UpkeepBudget 与 Catalog 各机制的 cost/upkeep/axis/effect",
+    "build": "看 Spent 与预算的差：超预算会被拒绝",
+    "report": "看两季度稳态推演：NoisePct/MttrMin/FalsePosPct 与逐目标 PASS/FAIL、mech_balance 单轴≤2",
+    "quarter": "看季度推进后的稳态指标与环比",
+    "other": "看组合与目标的差",
+}
+MECH_TITLES = {"show": "读基线与机制目录", "build": "投治理机制", "remove": "撤机制",
+               "report": "读两季度稳态推演", "quarter": "运行季度"}
+MECH_MUTATING = ("mech build", "mech remove", "mech quarter")
+MECH_REPAIR_ALTERNATIVES = {
+    "build": ["mech build --mechanism pretty-dashboard",
+              "mech build --mechanism static-threshold"],
+}
+MECH_FALLBACK_DISTRACTORS = ["mech build --mechanism pretty-dashboard",
+                             "mech build --mechanism static-threshold"]

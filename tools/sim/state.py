@@ -96,7 +96,7 @@ def build_world(level: Any) -> Dict[str, Any]:
             world["links"].append([str(link[0]), str(link[1])])
 
     # 云栈与 SRE 能力轴栈：整段决策世界原样带入，命令在其上 CRUD。
-    for _k in ("cloud", "obs", "ic", "res", "release", "dep"):
+    for _k in ("cloud", "obs", "ic", "res", "release", "dep", "arch", "chaos", "mech"):
         world[_k] = copy.deepcopy(env.get(_k) or {})
 
     world["fault"] = _make_fault(fault, world)
@@ -246,6 +246,7 @@ def snapshot(world: Dict[str, Any]) -> Dict[str, Any]:
         })
 
     rows.extend(_cloud_rows(world))
+    rows.extend(_decision_rows(world))
 
     unhealthy = [r["name"] for r in rows if r["health"] != "healthy"]
     catalog = []
@@ -258,6 +259,9 @@ def snapshot(world: Dict[str, Any]) -> Dict[str, Any]:
                         "replicas": 1, "depends": _depends_of(world, name),
                         "kind": str(svc.get("kind") or "Service")})
     for r in _cloud_rows(world):
+        catalog.append({"name": r["name"], "role": r["role"], "replicas": 1,
+                        "depends": r["depends"], "kind": r["kind"]})
+    for r in _decision_rows(world):
         catalog.append({"name": r["name"], "role": r["role"], "replicas": 1,
                         "depends": r["depends"], "kind": r["kind"]})
     return {
@@ -331,6 +335,64 @@ def _cloud_fault_target(world: Dict[str, Any]) -> str:
         if p.get(key):
             return str(p[key])
     return ""
+
+
+def _decision_rows(world: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """决策类栈（arch/chaos/mech）的总览行：形状与 host/service 行一致。
+
+    没有 hosts/services 的决策世界不能给玩家一张空表——
+    设计关看决策点落没落、混沌关看事件止没止血、机制关看投没投。
+    """
+    rows: List[Dict[str, Any]] = []
+    arch = world.get("arch") or {}
+    if arch:
+        decided = arch.get("decisions") or {}
+        for did in sorted(arch.get("catalog") or {}):
+            ok = did in decided
+            rows.append({
+                "name": did, "ready": "1/1" if ok else "0/1", "replicas": 1,
+                "ready_count": 1 if ok else 0,
+                "health": "healthy" if ok else "degraded",
+                "statuses": [str(decided.get(did) or "未决策")],
+                "restarts": 0, "role": "decision", "depends": [], "kind": "Design",
+            })
+    chaos = world.get("chaos") or {}
+    if chaos:
+        for name, it in sorted((chaos.get("incidents") or {}).items()):
+            mitigated = bool(it.get("mitigated"))
+            stage = int(it.get("stage") or 0)
+            health = "healthy" if mitigated else ("failed" if stage >= 2 else "degraded")
+            rows.append({
+                "name": name, "ready": "1/1" if mitigated else "0/1", "replicas": 1,
+                "ready_count": 1 if mitigated else 0, "health": health,
+                "statuses": [str(it.get("kind") or "")],
+                "restarts": 0, "role": str(it.get("kind") or ""),
+                "depends": [str(it.get("link"))] if it.get("link") else [],
+                "kind": "Incident",
+            })
+        for name, link in sorted((chaos.get("core_links") or {}).items()):
+            h = int(link.get("health") or 0)
+            rows.append({
+                "name": name, "ready": "1/1" if h >= 60 else "0/1", "replicas": 1,
+                "ready_count": 1 if h >= 60 else 0,
+                "health": "healthy" if h >= 60 else "failed",
+                "statuses": ["health=%d" % h],
+                "restarts": 0, "role": "core-link", "depends": [], "kind": "CoreLink",
+            })
+    mech = world.get("mech") or {}
+    if mech:
+        invested = set(mech.get("investments") or [])
+        for name, spec in sorted((mech.get("catalog") or {}).items()):
+            ok = name in invested
+            rows.append({
+                "name": name, "ready": "1/1" if ok else "0/1", "replicas": 1,
+                "ready_count": 1 if ok else 0,
+                "health": "healthy" if ok else "degraded",
+                "statuses": [str(spec.get("axis") or "")],
+                "restarts": 0, "role": str(spec.get("axis") or ""),
+                "depends": [], "kind": "Mechanism",
+            })
+    return rows
 
 
 def _cloud_rows(world: Dict[str, Any]) -> List[Dict[str, Any]]:
