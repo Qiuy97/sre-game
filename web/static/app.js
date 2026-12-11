@@ -1145,6 +1145,13 @@ function runRecoverySequence() {
   }, 2200);
 }
 
+/* 核心判据字段标红：让提示里说的「看哪里」在输出里一眼可见 */
+const HL_RE = /(Replicas:[^\n]*|Exit Code:\s*\d+|Restart Count:\s*\d+|Ready:\s*(?:True|False)|Reason:\s*[A-Za-z]+|State:\s*[A-Za-z]+|Last State:[^\n]*|ERROR[^\n]*|&lt;none&gt;|\b\d+\/\d+\b|\b(?:CrashLoopBackOff|ContainerCreating|ImagePullBackOff|ErrImagePull|NotReady|Running|Pending|Completed|Terminating|Ready|Warning|BackOff|Failed|Unhealthy|FailedScheduling|OOMKilled|NoEndpoints)\b)/g;
+function hlLine(text) {
+  const esc = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return esc.replace(HL_RE, '<span class="hl">$1</span>');
+}
+
 function appendTerminal(command, out) {
   const pre = $('termOut');
   if (!pre.firstChild) pre.appendChild(el('span', 'empty', '还没有执行任何动作。'));
@@ -1165,7 +1172,7 @@ function appendTerminal(command, out) {
   const lines = body.replace(/\n+$/, '').split('\n');
   const nodes = lines.map((line) => {
     const d = el('div', out.stderr && line === out.stderr.trim() ? 'err-line' : null);
-    d.textContent = line;
+    d.innerHTML = hlLine(line);
     d.style.opacity = '0';
     pre.appendChild(d);
     return d;
