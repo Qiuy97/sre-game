@@ -211,12 +211,22 @@ checks:
     category: diagnosis
     command: "jstat -gcutil 3871 1000 3"
     expect: "contains:29.7"
+    why: |
+      容器被 OOMKilled，重启后内存又一路涨回 7.7G。内存涨有两种方向：堆内泄漏、GC 收不走（O 列与 FGC 应异常，修法查堆内对象）、堆外增长、堆是无辜的（O 列应正常，修法查 native 内存）。jstat 的 O 列与 FGC 差值判别方向在堆内还是堆外，这一步决定后面整条排查路径。
+    read: |
+      O 列 29.7→30.0→30.3，FGC 三次采样停在 37、FGCT 41.80 不变——堆健康、GC 不频繁，堆内泄漏假设裁掉。进程被杀而堆是空的，下一步 GC.heap_info 量化堆的绝对用量。
+    knowledge: [jvm-offheap-leak, jvm-gc-frequency]
 
   - id: diag_heap_used
     description: "诊断依据：堆只用了 427000K / 2097152K，堆不是内存占用的大头"
     category: diagnosis
     command: "jcmd 3871 GC.heap_info"
     expect: "contains:used 427000K"
+    why: |
+      上一步 O 列只有 29.7%、FGC 不涨。堆占用有两种可能：绝对用量其实很高、百分比误导（heap_info 的 used 应大，修法回查堆内）、堆确实不是 RSS 大头（used 应远小于进程驻留内存，差额在堆外）。GC.heap_info 的 used/total 绝对值判别堆在进程内存里的占比。
+    read: |
+      garbage-first heap total 2097152K, used 427000K——堆只用约 417MB；old generation 311296K (29.7%)、Metaspace 184320K 都正常。进程 RES 逼近 8G，差额的大头只能在堆外。下一步 VM.native_memory 按类别拆解进程内存。
+    knowledge: [jvm-offheap-leak]
 
   - id: diag_native_gap
     description: "诊断依据：进程已提交 8.0G 内存，Java Heap 只有 1.0G，差额全在堆外"
@@ -225,24 +235,44 @@ checks:
     expect:
       - "contains:committed=8560574464"
       - "contains:committed=1107296256"
+    why: |
+      上一步堆只用 427000K，RSS 大头不在堆内。堆外有两种方向：线程栈或类元数据膨胀（NMT 的 Thread/Class 类别应大，修法查线程数与类加载）、直接缓冲区或 native 分配（Other 类别应大，修法查 direct buffer）。VM.native_memory summary 的 Total committed 与各类别 committed 判别差额落在哪一类。
+    read: |
+      Total committed=8560574464 约 8.0G，Java Heap committed=1107296256 约 1.0G，Other committed=5905580032 约 5.5G 且是 malloc——差额集中在 Other；Thread 335544320、Class 1073741824 都解释不了它。下一步 dashboard 看直接缓冲区的用量。
+    knowledge: [jvm-offheap-leak]
 
   - id: diag_direct_buffer
     description: "诊断依据：dashboard 显示直接内存占到 5632 MB，这就是 RSS 的大头"
     category: diagnosis
     command: "as.sh 3871 dashboard"
     expect: 'regex:Direct buffer used\s+5632 MB'
+    why: |
+      上一步 NMT 的 Other 类别 committed 5.5G。Other 有两种来源：JNI 或 native 库分配（Direct buffer 应小，修法查 native 调用点）、ByteBuffer.allocateDirect 的直接内存（Direct buffer used 应与 Other 量级吻合，修法释放缓冲区）。dashboard 的 Direct buffer used 行判别堆外大头是不是直接内存。
+    read: |
+      Direct buffer used 5632 MB——与 NMT Other 的 5.5G 量级吻合，直接内存就是 RSS 大头；同屏 JVM heap usage 20.4%、Container memory limit 8192 MB，直接内存加堆已逼近上限。下一步 top 确认进程实际驻留内存。
+    knowledge: [jvm-offheap-leak]
 
   - id: diag_rss_high
     description: "诊断依据：进程 RSS 已经 7704 MB，逼近容器 8G 上限"
     category: diagnosis
     command: "top -bn1"
     expect: 'regex:3871.*7704'
+    why: |
+      上一步 Direct buffer 5632 MB。驻留内存有两种可能：dashboard 统计口径偏大、实际驻留没那么高（top 的 RES 应明显更低，修法回查统计口径）、RES 确实逼近容器上限（OOM 风险真实存在，修法立即释放）。top 的 RES 列判别进程实际占了多少物理内存。
+    read: |
+      进程 3871 的 RES 7704 MB、%MEM 47.0——容器上限 8192 MB，RES 已到 94%；CPU 只有 12%，不是算力问题。下一步 dmesg 确认上一次被杀是不是容器 cgroup 触发。
+    knowledge: [jvm-offheap-leak, linux-oom-killer]
 
   - id: diag_oom_killed
     description: "诊断依据：dmesg 记录了上一次被 cgroup 杀掉的事实，说明被杀的是容器不是主机"
     category: diagnosis
     command: "dmesg"
     expect: "contains:Memory cgroup out of memory"
+    why: |
+      上一步 RES 7704 MB 逼近 8192 MB 上限。杀进程有两种来源：主机 OOM killer 全局挑选（dmesg 应是主机级 Out of memory、无 cgroup 措辞，修法查主机内存）、容器 cgroup 上限触发（应有 Memory cgroup out of memory 措辞、limit 与容器上限一致，修法压进程内存）。dmesg 的 kill 记录措辞与 limit 值判别是谁杀的。
+    read: |
+      Memory cgroup out of memory: Killed process 3871 (java)，limit:8388608kB 恰是 8G——杀的是容器 cgroup 不是主机；anon-rss:8157184kB 与 top 的 RES 吻合。诊断闭合：直接内存泄漏把 cgroup 顶到上限。重启进程释放全部 direct buffer 是立即止血；调大 MaxHeapSize 或容器上限都不触及泄漏本身。
+    knowledge: [linux-oom-killer, lifecycle-oomkilled]
 
   - id: fix_direct_released
     description: "修复依据：直接内存已释放，dashboard 上的 Direct buffer 归零"
@@ -309,6 +339,13 @@ solution:
     DirectByteBuffer 归还，修复跟进单要指向 Netty 连接关闭的回调，
     并加上「容器内存使用率」与「NMT 直接内存」的告警，
     让下一次泄漏在 1G 以内就被发现，而不是等到被杀。
+fix_reasoning:
+  why: |
+    诊断闭合：直接内存 5632 MB 把容器 cgroup 顶到 8G 上限。竞争修法逐个过：扩 MaxHeapSize——堆只用 427000K，扩堆不减直接内存，反而挤占容器余量；调大容器内存上限——8G 改 16G 只是推迟被杀，泄漏速率不变；调 GC 参数——direct buffer 不受堆 GC 管辖，Full GC 收不走它。systemctl restart checkout-service 让进程退出释放全部直接内存，RSS 回到基线，止血立即生效；根因跟进要找 allocateDirect 不释放的调用点，并给 MaxDirectMemorySize 设保险丝。
+  read: |
+    重启后 dashboard 的 Direct buffer used 0 MB、JVM uptime 0 分 47 秒；top 的 RES 从 7704 回落到 717 MB；NMT 的 Total committed=1560281088、Other committed=25165824，那笔 5905580032 已不在；vmoption 的 MaxHeapSize 仍是 2147483648、Container memory limit 仍是 8192 MB。任一读数没回来，说明改的不是直接内存这一层。止血之后必须跟进泄漏点，否则 RSS 会按原速率涨回 7.7G。
+  knowledge: [jvm-offheap-leak, ic-mitigation-first, linux-oom-killer]
+
 hints:
   - tier: 1
     text: "先别看 GC。这一关的现场是「堆很空但容器快满了」——堆内指标全绿恰恰是排除方向。先确认堆确实健康（jstat 与 jcmd 3871 GC.heap_info），再去查堆外。"

@@ -58,11 +58,22 @@ checks:
   category: diagnosis
   command: kubectl get deployments -n ecommerce-prod
   expect: contains:2/2
+  why: |
+    改期望之前先读当前收敛基线。竞争假设：副本已收敛、READY 与期望相等（scale 后只需等新副本）；还在收敛中、三数不等（先等收敛再动）；卡住不动、AVAILABLE 长期滞后（查新 Pod 事件）。get deployments 的 READY/UP-TO-DATE/AVAILABLE 三列判别收敛状态，checkout-service 行是操作对象。
+  read: |
+    checkout-service 行 READY 2/2、UP-TO-DATE 2、AVAILABLE 2：三数相等且等于期望 2，收敛完成的健康基线。scale 把 spec.replicas 改成 3 后，控制器要新建 Pod 并等它就绪，读数会先后追到 3——动手扩容后再读同一张表验证。
+  knowledge: [k8s-spec-status, zero-spec-status]
 - id: k03_c1
   description: scale 后收敛到 3/3
   category: fix
   command: kubectl get deployments -n ecommerce-prod
   expect: contains:3/3
+fix_reasoning:
+  why: |
+    spec 是期望、status 是事实，扩容改的是期望而不是直接造 Pod。竞争操作：set env 加 DEBUG——改模板环境变量，副本数不动；rollout undo——回滚旧模板，与扩容无关；scale --replicas=3——只改 spec.replicas，控制器 reconcile 补建 Pod 直到就绪数追上期望，恰好演示期望驱动事实的收敛。
+  read: |
+    scale 输出 deployment.apps/checkout-service scaled。get deployments 的 checkout-service 行 READY 变 3/3、AVAILABLE 变 3，get pods 多出第三行 b3v8t 1/1 Running。本环境 UP-TO-DATE 列不随 scale 刷新、仍显示 2；真实集群收敛完成后三数应同为 3，验收以 READY 与 AVAILABLE 追上期望 3 为准。
+  knowledge: [k8s-spec-status, zero-spec-status]
 scoring:
   diagnosis_correct:
     label: 原理读对

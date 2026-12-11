@@ -243,36 +243,62 @@ checks:
     category: diagnosis
     command: "redis-cli INFO clients"
     expect: "contains:connected_clients:10000"
+    why: |
+      缓存接口错误率从 0.4% 涨到 19%、报 maxclients reached，而 Redis CPU 只有 2%。两种解释：实例在忙、慢命令或大 key 阻塞处理（修法查慢日志与大 key，CPU 应该高）、连接名额用完、新连接在门口被拒（修法查谁占着连接，CPU 反而低）。INFO clients 的 connected_clients 对 maxclients 的比值判别名额是否用尽。
+    read: |
+      connected_clients:10000 与 maxclients:10000 完全相等——名额用尽坐实，报错是连接被拒而不是处理慢。占满名额的可能是正常业务连接，也可能是泄漏连接，还要看被拒请求的计数与连接的归属。
+    knowledge: [mysql-connection-exhaustion, troubleshooting-metric-vs-symptom]
 
   - id: diag_rejected_connections_rising
     description: "诊断依据：被拒绝的连接请求在涨，后来的请求根本没连上"
     category: diagnosis
     command: "redis-cli INFO stats"
     expect: "contains:rejected_connections:231"
+    why: |
+      上一步 connected_clients:10000 撞满 maxclients、blocked_clients:0。名额占满有两种后果：请求进得来但处理慢（ops 应该高，修法查慢命令）、请求根本进不来（rejected_connections 涨、ops 极低，修法清理占用者）。INFO stats 的 rejected_connections 与 instantaneous_ops_per_sec 判别请求有没有进入实例。
+    read: |
+      rejected_connections:231 且在涨，instantaneous_ops_per_sec 只有 12——请求被拒在连接阶段，根本没进 Redis，不消耗 CPU，CPU 2% 不是反常而是印证。「实例在忙」假设裁掉。下一步 CONFIG GET maxclients 确认上限本身有没有被变更改小。
+    knowledge: [mysql-connection-exhaustion, troubleshooting-metric-vs-symptom]
 
   - id: diag_maxclients_value
     description: "诊断依据：Redis 的连接上限是 10000，与当前连接数相等"
     category: diagnosis
     command: "redis-cli CONFIG GET maxclients"
     expect: "contains:10000"
+    why: |
+      上一步确认被拒连接在涨、吞吐只有 12。名额用完有两种成因：上限被某次变更改小（CONFIG GET 读出的值低于容量基线，修法是恢复配置）、上限正常但被泄漏连接占满（值与基线一致，修法查连接的持有者）。CONFIG GET maxclients 读出生效上限，判别问题在上限侧还是占用侧。
+    read: |
+      输出 maxclients 10000，与容量基线一致——「上限被改小」假设裁掉，问题在占用侧。下一步 CLIENT LIST 看这一万条连接属于哪个账号、闲置了多久，找出占着名额不还的那批。
+    knowledge: [release-config-drift, mysql-connection-exhaustion]
 
   - id: diag_leaked_account
     description: "诊断依据：连接视图里绝大多数连接属于 app-cache 账号"
     category: diagnosis
     command: "redis-cli CLIENT LIST"
     expect: "contains:user=app-cache"
+    why: |
+      上一步确认上限 10000 未被改动。连接占满有两种来源：业务流量上涨、正常连接增多（idle 短、连接在被使用，修法是扩容或复用连接池）、某客户端建了连接不归还（age 与 idle 都很大、连接挂死，修法是按账号精确清理）。CLIENT LIST 的 user、addr、age、idle 四个字段判别连接属于谁、是死是活。
+    read: |
+      列出的前 14 条全是 user=app-cache、addr 集中在同一台客户端主机，其余 user=app 的连接 idle 只有十几秒——八千条连接属于预热服务账号 app-cache，业务侧两千条连接形态正常。清理目标锁定到单个账号，而不是全部连接。
+    knowledge: [linux-fd-leak, mysql-connection-exhaustion]
 
   - id: diag_leaked_age
     description: "诊断依据：这些连接的 age 与 idle 接近 86400，建了一天多一次没用过"
     category: diagnosis
     command: "redis-cli CLIENT LIST"
     expect: "contains:age=86400"
+    read: |
+      app-cache 的连接 age=86400 idle=86400——建了一天多、一次都没被用过，泄漏签名坐实；对照 user=app 的连接 age=300 idle=12，是正常长连接形态。诊断闭合：CLIENT KILL USER app-cache 按账号精确清掉这批泄漏连接；TYPE normal 会连业务两千条一起杀，调大 maxclients 则一条泄漏都不少。
+    knowledge: [linux-fd-leak]
 
   - id: diag_not_blocked
     description: "诊断依据：blocked_clients 是 0，排除「客户端被阻塞」这一类原因"
     category: diagnosis
     command: "redis-cli INFO clients"
     expect: "contains:blocked_clients:0"
+    read: |
+      同一份输出里 blocked_clients:0——没有客户端阻塞在 BLPOP 这类阻塞命令上，「客户端被阻塞」方向裁掉；结合 CPU 2%，实例根本不忙。下一步 INFO stats 看 rejected_connections 是否在涨，确认新请求是被拒在连接阶段而不是进来后处理慢。
+    knowledge: [mysql-connection-exhaustion]
 
   - id: fix_clients_below_limit
     description: "修复依据：连接数回落到 2000，重新低于上限"
@@ -345,6 +371,13 @@ solution:
     修复跟进单要指向那处连接池改造，
     同时补上"Redis connected_clients 占比超过 80%"的告警，
     以及"单账号连接数异常"的巡检。
+fix_reasoning:
+  why: |
+    诊断闭合：app-cache 账号八千条连接建而不还，占满名额。竞争修法逐个过：调大 maxclients 到 20000——报错消失但泄漏连接一条没少，预热服务继续建，32G 主机 Redis 已用 20G，放大上限埋内存雷；重启实例——缓存丢光全站回源，数据库已在承受回源压力，且老逻辑几小时后重演；调小 timeout——空闲连接批量断开触发预热服务同时重连，连接数当场反弹；CLIENT KILL TYPE normal——业务两千条正常连接陪葬，三个实例同时重连。CLIENT KILL USER app-cache 只命中泄漏账号，是精确止血。
+  read: |
+    KILL 返回 (integer) 8000，恰好是泄漏条数。验证读数：INFO clients 的 connected_clients:2000 回到 maxclients:10000 以下；CLIENT LIST 只剩 user=app、total 2000；INFO stats 的 instantaneous_ops_per_sec 从 12 恢复到 8421，rejected_connections 停在 231 不再上涨；CONFIG GET maxclients 仍是 10000。任一读数没回来，说明清错了对象或改错了层。KILL 是止血不是治本：跟进单指向预热服务连接池的复用与归还，并补 connected_clients 占比告警。
+  knowledge: [ic-mitigation-first, linux-fd-leak, release-connection-storm]
+
 hints:
   - tier: 1
     text: "rejected_connections 在涨说明后来的连接请求根本没连上，CPU 只有 2% 不是反常——这是名额用完，不是算力不够。"

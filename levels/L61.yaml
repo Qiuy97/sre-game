@@ -165,21 +165,41 @@ checks:
   category: diagnosis
   command: dig shop.internal
   expect: contains:NOERROR
+  why: |
+    网络排查第一步是解析：域名访问不了有三种局面——解析失败（NXDOMAIN/SERVFAIL）要查 DNS 链路，解析正常但连不上要查端口与进程，连上了但响应慢要查上游。dig 的 status 字段先把解析层排除，Query time 给出解析自身耗时，SERVER 行指认应答的解析器。
+  read: |
+    ->>HEADER<<- 的 status: NOERROR，Query time: 3 msec，SERVER 是 10.96.0.10#53——解析器 3 毫秒内正常应答，解析层健康。若 status 是 NXDOMAIN 为域名不存在或 search 域没拼上，SERVFAIL 为上游 DNS 故障，两者修法不同。下一步 nslookup 交叉印证，排除单工具缓存假象。
+  knowledge: [net-dns-resolution-chain]
 - id: l61_c1
   description: nslookup 交叉印证解析
   category: diagnosis
   command: nslookup shop.internal
   expect: contains:NOERROR
+  why: |
+    单工具的 NOERROR 可能是本地缓存或 hosts 文件的假象：两种局面要分清——真由 DNS 服务器应答（跨工具一致）与本地捷径（hosts/静态缓存，换解析器验证）。nslookup 再问一次同一域名，与 dig 的应答交叉印证，两者一致才排除解析层。
+  read: |
+    nslookup 的应答同样 status: NOERROR、Query time: 3 msec，SERVER 同为 10.96.0.10#53——与 dig 交叉印证一致，不是单工具缓存假象，解析层正式排除。下一步 openssl 读 TLS 握手与证书，验证 443 入口的证书链与有效期。
+  knowledge: [net-dns-resolution-chain, zero-corroboration]
 - id: l61_c2
   description: openssl 读证书链
   category: diagnosis
   command: openssl s_client -connect shop.internal:443
   expect: contains:Server certificate
+  why: |
+    解析与连通正常不代表 HTTPS 可用：证书层有两种故障形态——证书过期或域名不匹配（握手失败，客户端报证书错误）与证书链不完整（部分客户端报错部分正常）。s_client 的 subject/issuer、notBefore/notAfter 与 Verify return code 是证书健康的判别读数。
+  read: |
+    证书链从 depth=2 的 Internal Root CA 到 depth=0 的 CN=shop.internal 完整，subject 与访问域名一致，notAfter 到 2027 年 3 月仍在有效期，Verify return code: 0 (ok)——握手与校验都通过，健康基线。若 Verify return code 非 0（如 10 为过期、62 为域名不匹配），修法是换证书或补链，不是查网络。下一步 ping 读连通与丢包。
+  knowledge: [net-tls-cert-lifecycle]
 - id: l61_c3
   description: ping 读连通与丢包
   category: diagnosis
   command: ping -c 2 shop.internal
   expect: contains:ttl=
+  why: |
+    最后一步读链路质量：ping 通不代表网络健康，两种局面藏在通后面——丢包（loss 大于 0，重传让接口变慢）与延迟抖动（rtt mdev 大，队列或链路不稳）。ping 的 packet loss 百分比与 rtt min/avg/max/mdev 区分这两者，ttl 给出跳数线索。
+  read: |
+    2 packets transmitted, 2 received, 0% packet loss，rtt min/avg/max 都是 0.310 ms、mdev 0.045——零丢包且亚毫秒级稳定延迟，链路健康基线，ttl=64。若 loss 大于 0 查链路与网卡，若 mdev 大查队列与拥塞。四项读数齐了：解析、交叉印证、证书、连通全部正常，巡检结算，这份基线留作网络故障时的对照。
+  knowledge: [net-retransmission]
 scoring:
   diagnosis_correct:
     label: 本栈判据读全

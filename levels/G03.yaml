@@ -134,6 +134,11 @@ decisions:
 - id: zone
   title: 容灾站点怎么放
   prompt: 地域级故障要求另一个地域能接管；冷备单地域不算容灾。
+  why: |
+    地域级故障要求另一个地域能接管，冷备单地域不算容灾。跨地域温备 24 万标称 160k 挂一地域剩 80k 恰好达标；跨地域双活 40 万标称 200k 接管容量更高但吃掉预算四成；单地域冷备 8 万最省但 zones 1，隔离 FAIL 且地域故障时无接管。本决策判别容灾站点是第二个故障域还是同地域的备份仓库。
+  read: |
+    Pick 为 cross-region-warm，CostWan 24，TotalCostWan 24。两地域拆开地域级故障域；温备标称容量挂一地域后恰好等于 80k 目标，容量折扣压线成立。24 万给复制、切换、演练、降级留 76 万。下一步 decide data，站点到位后 RPO 靠复制模式买。
+  knowledge: [cloud-arch-multi-az, obs-capacity-math]
   options:
   - command: arch decide --id zone --pick cross-region-warm
     label: 跨地域温备（+24 万/年，标称 160k）
@@ -145,6 +150,11 @@ decisions:
 - id: data
   title: RPO 买哪种复制
   prompt: 同步 RPO≈0 写延迟高；异步 RPO=复制延迟；备份恢复 RPO=备份间隔。
+  why: |
+    RPO 是最大丢数据窗口，由复制模式决定不是由备份存在决定。异步复制 10 万 rpo_min 5 恰好压线，写延迟不跨地域叠加；同步复制 18 万 rpo_min 0 数据最干净但每次写要等跨地域确认，延迟叠加；备份恢复 4 万 rpo_min 60 是上次备份到故障的间隔，超 5 分钟上限 12 倍。本决策判别 RPO 是靠复制链路买还是靠备份频率买。
+  read: |
+    Pick 为 async-replica，CostWan 10，TotalCostWan 34。rpo_min 5 恰好压线让 p_rpo 转 PASS；跨区副本给缓存降级提供前提，也补齐数据故障域。若选备份恢复，verify 会输出 FAIL p_rpo：rpo_min=60 > 5，省下的 6 万买到小时级丢失窗口。下一步 decide failover，RPO 到位后 RTO 靠切换方式买。
+  knowledge: [res-backup-rpo, mysql-replication-lag]
   options:
   - command: arch decide --id data --pick async-replica
     label: 异步复制 RPO 5 分钟（+10 万/年）
@@ -156,6 +166,11 @@ decisions:
 - id: failover
   title: RTO 买哪种切换
   prompt: 自动切换分钟级敢切；手动切换小时级且真故障时容易不敢切。
+  why: |
+    RTO 是业务停多久，由切换方式决定。自动切换 12 万 rto_min 2 机器触发敢切；手动切换 3 万 rto_min 30 超 10 分钟上限，且真故障时人犹豫，实际停机往往比纸面更长；不做切换 0 万 rto_min 999 等于不恢复。本决策判别 RTO 是靠自动化执行买还是靠人肉响应预案买。
+  read: |
+    Pick 为 auto-switch，CostWan 12，TotalCostWan 46。rto_min 2 远低于 10 让 p_rto 转 PASS；若选手动切换，verify 会输出 FAIL p_rto：rto_min=30 > 10。自动切换只解决敢切，切换脚本是否真跑通是另一笔开销，下一步 decide drill 用季度演练买敢切的底气。
+  knowledge: [res-restore-drill-rto, rel-auto-rollback]
   options:
   - command: arch decide --id failover --pick auto-switch
     label: 自动切换 RTO 2 分钟（+12 万/年）
@@ -167,6 +182,11 @@ decisions:
 - id: drill
   title: 切换脚本跑过吗
   prompt: 容灾不演练等于没有：没跑过的切换真故障时不敢切。
+  why: |
+    容灾方案不演练等于没有：没跑过的切换脚本可能参数错、依赖断、快照损坏，真故障时不敢按。季度演练 6 万每季在隔离副本上跑一遍切换链路，把问题暴露在故障前；不演练 0 万省 6 万但把第一次执行留给真实地域级故障。p_drill 明确禁 none。本决策判别容灾能力是纸面预案还是实测记录。
+  read: |
+    Pick 为 quarterly-drill，CostWan 6，TotalCostWan 52。p_drill 判据是 pick 不为 none，quarterly-drill 转 PASS；若选 none，verify 会输出 FAIL p_drill：选项 none 不满足分层/覆盖要求。6 万买的是切换脚本的实测记录，与自动切换的 2 分钟 RTO 配套。下一步 decide degradation 保切换窗口内的核心读。
+  knowledge: [res-restore-drill-rto, rel-dry-run-gate]
   options:
   - command: arch decide --id drill --pick quarterly-drill
     label: 季度切换演练（+6 万/年）
@@ -176,6 +196,11 @@ decisions:
 - id: degradation
   title: 切换窗口内保什么
   prompt: 切换窗口内读链路靠缓存降级保核心读。
+  why: |
+    切换窗口内主地域已不可用，读链路要有退路。读缓存降级 6 万保核心读但依赖数据层跨区副本；不降级 0 万窗口内读直接打穿。上一步异步复制已带跨区副本，缓存降级前提成立；若数据层是备份恢复无副本，这 6 万买到的仍是 FAIL。本决策判别降级是否与复制方案配套。
+  read: |
+    Pick 为 cached，CostWan 6，TotalCostWan 58。缓存降级依赖数据层副本，上一步异步复制已带跨区副本，p_degradation 转 PASS；58 万在 100 万预算内留 42 万余量。五项决策落齐，下一步 arch verify 验收八条原则：基础五条加 RPO、RTO、演练。
+  knowledge: [res-fallback-degradation, dep-circuit-fallback]
   options:
   - command: arch decide --id degradation --pick cached
     label: 读缓存降级（+6 万/年，依赖副本）
@@ -185,6 +210,11 @@ decisions:
 - id: verify
   title: 提交容灾设计验收
   prompt: 八条原则：五条基础 + RPO + RTO + 演练。
+  why: |
+    五项决策落齐 TotalCostWan 58。两种验收态度：只看总价是否低于 100 万，或逐条核对八条原则。温备加备份恢复加手动切换加不演练的 37 万组合预算过但 RPO/RTO/演练/隔离/降级五条 FAIL；双活加同步复制的 82 万组合同样全过，买的是 RPO 0 与更高接管容量。arch verify 只认原则覆盖面不认路径。
+  read: |
+    CostWan: 58 / BudgetWan: 100，PASS p_budget、p_isolation、p_capacity、p_degradation、p_data、p_rpo、p_rto、p_drill 八行全绿。终态验收就看这八行加代价行：任一 FAIL 带 rpo_min=60 > 5 这类数字原因或选项名，回对应决策改 pick。全 PASS 则结算按八条原则评分项加观察给满分。
+  knowledge: [res-backup-rpo, res-restore-drill-rto]
   options:
   - command: arch verify
     label: 运行设计验收
@@ -197,11 +227,21 @@ checks:
   category: diagnosis
   command: arch show --constraints
   expect: contains:100
+  why: |
+    容灾评审的判据是两个时间数字：丢数据不超过 5 分钟、恢复不超过 10 分钟，预算 100 万/年。两种读法：把 RPO 当成有备份就丢不了，备份恢复 4 万看似够；把 RPO 当成复制延迟窗口，备份间隔小时级直接超标。Constraints 的 extra_rules 把 p_rpo 的 rpo_min 上限 5、p_rto 的 rto_min 上限 10、p_drill 禁 none 钉死，先读约束才知道该买哪种时间窗。
+  read: |
+    Constraints 段 budget_wan 100、qps_target 80000、sla 99.95%、zones_available 2；extra_rules 里 p_rpo 要求 data 的 rpo_min 不超过 5，p_rto 要求 failover 的 rto_min 不超过 10，p_drill 禁 none。RPO 买复制、RTO 买切换、演练买敢切，三者是不同开销。下一步 arch verify 看现状单地域设计在哪些项上 FAIL。
+  knowledge: [res-backup-rpo, res-restore-drill-rto]
 - id: g03_obs1
   description: 读初始验收：RPO 未决策 FAIL
   category: diagnosis
   command: arch verify
   expect: contains:FAIL p_rpo
+  why: |
+    上一步确认三条附加原则的判据。现状单地域无复制无切换设计有两种可能：基础原则勉强过，或 RPO/RTO/演练一起 FAIL。arch verify 的初始结论行把两者分开：FAIL 行带未决策标记，指出三个时间相关决策全是缺口，而不是凭目录猜哪个选项的 rpo_min 满足上限。
+  read: |
+    CostWan: 0 / BudgetWan: 100；FAIL p_isolation 带应用故障域 0 / 数据故障域 0，FAIL p_capacity 带挂一区后剩 0 kqps < 目标 80 kqps，FAIL p_rpo、p_rto、p_drill 都标未决策。六条 FAIL 对应 zone、data、failover、drill、degradation 五个决策，先从 zone 放容灾站点，再分别买复制与切换。
+  knowledge: [cloud-arch-multi-az, res-backup-rpo]
 - id: g03_p_isolation
   description: 故障域隔离
   category: p_isolation

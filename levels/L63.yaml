@@ -146,21 +146,41 @@ checks:
   category: diagnosis
   command: redis-cli INFO memory
   expect: contains:used_memory
+  why: |
+    缓存巡检第一步读内存水位与淘汰策略：Redis 变慢有两种局面——内存触顶触发淘汰（evicted_keys 涨、命中率掉）要查容量与策略，内存没满但单条命令阻塞（大 key 操作）要查慢日志。INFO memory 的 used_memory 对 maxmemory 的比值与 maxmemory_policy 是第一组判别读数。
+  read: |
+    used_memory:1073741824 恰等于 maxmemory:1073741824（used_memory_human:1.00G），maxmemory_policy:allkeys-lru——内存已贴着上限，任何新写入都会触发 LRU 淘汰，这是需要关注的水位；mem_fragmentation_ratio:1.10 仍健康（大于 1.5 才是碎片高）。若 used_memory 远低于 maxmemory，内存方向排除。下一步 INFO clients 读连接水位。
+  knowledge: [redis-eviction-policy]
 - id: l63_c1
   description: INFO 读客户端连接
   category: diagnosis
   command: redis-cli INFO clients
   expect: contains:connected_clients
+  why: |
+    内存触顶不代表服务不可用，连接层要单独判别两种局面：连接数打满（connected_clients 逼近 maxclients，新连接被拒）要查客户端泄漏，阻塞命令占住事件循环（blocked_clients 大于 0）要查 BLPOP 类命令。INFO clients 的三个数是连接层基线。
+  read: |
+    connected_clients:218、maxclients:10000——连接用量仅 2%，远未打满；blocked_clients:0，没有客户端阻塞在阻塞命令上。连接层健康。若 connected_clients 持续逼近 maxclients 查哪个客户端不释放，若 blocked_clients 大于 0 查阻塞命令。下一步 INFO keyspace 读 key 空间构成。
+  knowledge: [middleware-depth]
 - id: l63_c2
   description: INFO 读 key 空间
   category: diagnosis
   command: redis-cli INFO keyspace
   expect: contains:db0
+  why: |
+    key 空间读数区分两种容量形态：key 数量大但都带 TTL（expires 接近 keys，到期自动清理）属正常，大量永久 key 堆积（expires 远小于 keys，内存只涨不降）要查写入方。INFO keyspace 的 db0 keys/expires 给出 key 数与带过期比例，是这一判别的读数。
+  read: |
+    db0:keys=1280000,expires=1200000——128 万 key 里 94% 带过期，到期自动清理，不会永久堆积，构成健康。若 expires 远小于 keys，是永久 key 堆积，要结合内存水位查写入来源。下一步 SLOWLOG 读慢命令，验证有没有大 key 操作在阻塞事件循环。
+  knowledge: [redis-eviction-policy]
 - id: l63_c3
   description: SLOWLOG 读慢命令
   category: diagnosis
   command: redis-cli SLOWLOG GET 5
   expect: contains:(integer)
+  why: |
+    Redis 单线程事件循环，一条慢命令阻塞所有请求：两种形态要分清——大 key 读写（SMEMBERS/HGETALL 百万级成员，单条几百毫秒）与大 key 删除（DEL 同步释放内存，同样阻塞）。SLOWLOG 的耗时字段（微秒）与命令内容是定位这两者的证据，也是把内存水位与接口抖动连起来的最后一环。
+  read: |
+    两条慢命令：DEL bigkey:session:9f2a 耗时 812000 微秒（812ms），SMEMBERS wechat:user:followers:8823 耗时 645000 微秒（645ms）——一条大 key 删除、一条百万 field hash 的全量读，都会阻塞事件循环几百毫秒，期间所有请求排队。这就是大 key 的代价：修法方向是拆分大 key、用 UNLINK 替代 DEL、用 SSCAN 替代 SMEMBERS。四项读数齐了：内存触顶、连接健康、key 带过期、慢日志有大 key 操作，巡检结算，这份基线留作缓存故障时的对照。
+  knowledge: [redis-bigkey]
 scoring:
   diagnosis_correct:
     label: 本栈判据读全

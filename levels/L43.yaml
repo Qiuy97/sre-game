@@ -247,30 +247,51 @@ checks:
     category: diagnosis
     command: "cat /var/log/kafka/kafka-server.log"
     expect: "contains:Preparing rebalance for group order-processor"
+    why: |
+      上一步读出两个存活判据只有 10 秒与 12 秒。重平衡频繁有两种解释：成员正常变更（generation 缓慢递增、没有踢出记录，修法观察即可）、心跳超时把成员判死（Preparing rebalance 反复出现并伴 heartbeat expired 措辞，修法放宽时限）。broker 日志的重平衡记录与 Member removed 措辞判别成员是怎么离开组的。
+    read: |
+      Preparing rebalance 与 Completed rebalance 成对反复出现，generation 从 40 连涨到 43；还有 Member order-processor-1-abc123 was removed from the group because its heartbeat expired——成员是心跳超时被踢，不是主动缩容或正常变更。
+    knowledge: [kafka-consumer-rebalance]
 
   - id: diag_offset_rollback
     description: "诊断依据：提交记录里 offset 从 1020640 回退到 1020000，进度在被撤销"
     category: diagnosis
     command: "cat /var/log/kafka/kafka-server.log"
     expect: "contains:Commit offsets {order-events-0=1020640}"
+    read: |
+      Commit offsets 先 {order-events-0=1020640} 后 {order-events-0=1020000}，已提交的进度被回退 640——锯齿状 LAG 由此解释：每次重平衡都撤销一段进度，积压不降反升。下一步消费端日志看心跳失败现场与单条消息处理耗时，把「被踢」与「处理太慢」对上。
+    knowledge: [kafka-consumer-rebalance, kafka-at-least-once]
 
   - id: diag_heartbeat_failed
     description: "诊断依据：消费端日志显示心跳失败并主动离组，消费者被判定为已死"
     category: diagnosis
     command: "cat /var/log/kafka/consumer-order-processor.log"
     expect: "contains:Heartbeat failed: CoordinatorNotAvailableException"
+    why: |
+      broker 侧已确认心跳超时踢人与 offset 回退。心跳丢失有两种成因：网络或 coordinator 故障、心跳发不出去（修法查连通性与 coordinator 状态）、处理耗时超过存活判据、处理期间顾不上发心跳（修法放宽时限）。消费端日志的 Heartbeat failed 措辞与单条处理耗时判别是链路问题还是时序问题。
+    read: |
+      Heartbeat failed: CoordinatorNotAvailableException，随后 sending LeaveGroup request、Revoking previously assigned partitions {order-events-0}——消费端自证被踢离组、分区被收回，与 broker 侧的 heartbeat expired 记录互相印证。
+    knowledge: [kafka-consumer-rebalance]
 
   - id: diag_processing_too_slow
     description: "诊断依据：单条消息处理耗时 15120ms，超过了两个存活判据"
     category: diagnosis
     command: "cat /var/log/kafka/consumer-order-processor.log"
     expect: "contains:15120 ms"
+    read: |
+      single message took 15120 ms to process (downstream rpc)——15.1 秒同时超过 10 秒的心跳时限与 12 秒的拉取间隔，健康的进程也必然被判死，网络故障假设裁掉。诊断闭合：kafka-configs --alter 把 session.timeout.ms 与 max.poll.interval.ms 放宽到盖住处理耗时；加实例只会让重平衡更密、回退更勤。
+    knowledge: [kafka-consumer-rebalance, res-timeout-budget]
 
   - id: diag_session_timeout
     description: "诊断依据：消费组的 session.timeout.ms 只有 10000ms，小于单条消息处理耗时"
     category: diagnosis
     command: "kafka-configs.sh --bootstrap-server kafka-1:9092 --describe --entity-type groups --entity-name order-processor"
     expect: "contains:session.timeout.ms=10000"
+    why: |
+      LAG 曲线呈锯齿、回落后马上涨回，两小时重平衡 47 次，加两个实例反而让重平衡更密。两个方向：消费能力不足（修法扩容）、成员被反复踢出组、进度被回退（修法查存活判据与处理耗时）。kafka-configs --describe 读组生效的 session.timeout.ms 与 max.poll.interval.ms，两个时限是否盖得住单条处理耗时是判别核心。
+    read: |
+      session.timeout.ms=10000、max.poll.interval.ms=12000——两个存活判据只给 10 秒和 12 秒。它们是否小于实际处理耗时还要日志证实；下一步 broker 日志看重平衡频率与提交方向，确认成员是不是正在被踢出组。
+    knowledge: [kafka-consumer-rebalance, res-timeout-budget]
 
   - id: fix_no_more_rebalance
     description: "修复依据：broker 日志里不再有重平衡记录"
@@ -350,6 +371,13 @@ solution:
     必须按「单条消息最坏处理耗时」来配，并留出余量；
     同时要给「rebalance 频率」和「offset 回退」各配一条告警，
     这两个指标比 LAG 更早暴露问题。
+fix_reasoning:
+  why: |
+    诊断闭合：两个存活判据都小于 15120ms 的单条处理耗时。竞争修法逐个过：加消费实例——现场已验证，加两个之后重平衡周期从 40 秒缩到 12 秒，回退更密、净效果为负；扩分区——踢出判据是心跳与拉取超时，与分区负载无关，分区越多每次回退越大；调高 LAG 告警阈值——改的是监控不是系统，消费者照样被踢，还失去告警入口；催下游扩容——下游慢是触发条件不是根因，下次抖动重演。kafka-configs --alter 把 session.timeout.ms=60000、max.poll.interval.ms=300000，让判据盖住最坏处理耗时并留余量。
+  read: |
+    alter 返回 Dynamic config for group order-processor is: session.timeout.ms=60000,max.poll.interval.ms=300000。验证读数：broker 日志不再有 Preparing rebalance，Commit offsets 只涨不跌、推进到 1399640→1399760；--state 三个分区全 Stable；--describe 各分区 1399760 1400000 240，积压收敛；configs --describe 显示 session.timeout.ms=60000、max.poll.interval.ms=300000；成员表仍是三个实例各领一个分区，PartitionCount: 3，告警规则仍是 > 50000。修好的标志是 offset 不再回退，不是 LAG 瞬间归零。跟进：按单条最坏处理耗时配时限并留余量，补重平衡频率与 offset 回退两条告警。
+  knowledge: [kafka-consumer-rebalance, res-timeout-budget]
+
 hints:
   - tier: 1
     text: "先看 offset 的方向。提交记录如果一会儿 1020640、一会儿又回到 1020000，说明进度在被撤销，这不是慢，是有人被踢出了消费组。"

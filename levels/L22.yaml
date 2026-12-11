@@ -224,36 +224,66 @@ checks:
     category: diagnosis
     command: "df"
     expect: "contains:98%"
+    why: |
+      告警现场是归档任务报 java.io.IOException: No space left on device，值班看根分区只有 72% 就判断磁盘没满，重启服务、删 /var/log 都无效。竞争假设：满在别的挂载点（修法是在那个池子腾空间）、inode 用完（修法是删小文件）、不是容量而是其它 IO 错误（修法是查内核与应用）。df 按挂载点列 Use% 与 Available，先找满的是哪个池子。
+    read: |
+      /dev/sdb1 挂载的 /data 行 Use% 98%，Available 只剩 3145728 个块（3G）；根分区 /dev/sda1 只有 72%——满的是数据盘，「磁盘没满」的误判来自只看了根分区。归档路径 /data/logs 恰在 /data 上，写失败路径与满的挂载点对上。下一步 df -i 判别第二种分岔：block 用完还是 inode 用完，两种满的删法完全不同。
+    knowledge: [linux-disk-inode, troubleshooting-signal-order]
 
   - id: diag_not_inode
     description: "诊断依据：df -i 显示 /data 的 inode 只用了 2%，排除 inode 用完这一类原因"
     category: diagnosis
     command: "df -i"
     expect: 'regex:/dev/sdb1\s+\d+\s+\d+\s+\d+\s+[0-9]%'
+    why: |
+      df 定位到 /data 98%。同一条 ENOSPC 报错有两种成因：block 用完（修法是找大文件删体积）与 inode 用完（修法是批量删小文件，此时 df 的 Use% 可能并不高）。df -i 的 IUse% 列判别方向：/data 的 IUse% 贴近 100 走 inode 方向，很低则坐实 block 方向。
+    read: |
+      /dev/sdb1 行 IUse% 只有 2%，IFree 还有 12796760——一千多万个 inode 没用，inode 用完假设裁掉，这是 block 用完。方向定死：在 /data 上找占体积的大目录，而不是数小文件。下一步 dmesg 看内核怎么记录这次写失败，与应用报错交叉验证。
+    knowledge: [linux-disk-inode]
 
   - id: diag_kernel_error
     description: "诊断依据：内核里是 JBD2 与 EXT4-fs 的 No space left on device，与写失败对得上"
     category: diagnosis
     command: "dmesg"
     expect: "contains:No space left on device"
+    why: |
+      block 用完已确认，还要内核侧的对应证据。竞争假设：文件系统损坏（修法是修复文件系统，报错应是 corruption 类）与纯容量耗尽（修法是腾空间，报错应是 ENOSPC 类）。dmesg 里 JBD2 与 EXT4-fs 记录的措辞判别两者，设备名还要与满的分区对得上。
+    read: |
+      JBD2: sdb1: journal commit: No space left on device，连日志提交都写不下；task_write: write failed: No space left on device 与 EXT4-fs error (device sdb1): ext4_new_block: block 8388607 exceeds size of device——新块请求越过设备容量，同一条 ENOSPC 链，设备名 sdb1 与 df 里满的分区一致，文件系统损坏假设裁掉。下一步 du -sh /data/logs 定位空间被谁吃掉。
+    knowledge: [linux-disk-inode]
 
   - id: diag_app_error
     description: "诊断依据：应用报错原文是 No space left on device，不是别的 IO 错误"
     category: diagnosis
     command: "cat /var/log/app/order-service.log"
     expect: "contains:No space left on device"
+    why: |
+      容量侧证据齐了：/data 98%、IUse% 2%、/data/logs 137G。最后一环是业务侧对应：竞争假设是应用自身 IO bug（报错应是其它异常）与写路径被容量卡死（报错应是 No space left on device，路径指向 /data）。应用日志的异常原文与归档路径判别两者。
+    read: |
+      ERROR java.io.IOException: No space left on device 连续三条，INFO archive segment rotated to /data/logs/order-service/order-service-2026-12-08.log——写失败路径就在满的 /data 上，报错与内核 JBD2 记录吻合，应用 bug 假设裁掉。诊断链闭合：删 /data/logs 下的历史归档分段腾空间，删 /var/log、清 /var/cache、重启服务都不能让 /data 的空间回来。
+    knowledge: [linux-disk-inode]
 
   - id: diag_hog_directory
     description: "诊断依据：du 显示 /data/logs 占了 137G，是这个分区上最大的一块"
     category: diagnosis
     command: "du -sh /data/logs"
     expect: "contains:137G"
+    why: |
+      内核与应用报错都指向 /data 容量耗尽。动手删之前必须回答「谁占的」：竞争目标是归档日志目录（历史分段可删）与 /data 上的其它数据（删了可能伤业务）。du -sh 给目录级占用，先找最大的一块再动手，避免凭目录名猜。
+    read: |
+      137G /data/logs——一个目录吃掉 /data 197G 占用的大头，与「归档按段写入、从不清理」的背景吻合，容量大户锁定。动手前还要确认一件事：最显眼的 /var/log 在哪个分区、占多少，删错池子等于没删。下一步 du -sh /var/log 对照。
+    knowledge: [linux-disk-inode, troubleshooting-signal-order]
 
   - id: diag_root_logs_not_hog
     description: "诊断依据：根分区上的 /var/log 只有 8.1G，它不是问题所在"
     category: diagnosis
     command: "du -sh /var/log"
     expect: "contains:8.1G"
+    why: |
+      /data/logs 137G 已锁定。值班的反射动作是删 /var/log——它是最显眼的日志目录，但空间按挂载点分池。竞争假设：/var/log 也在 /data 上（删它有效）与 /var/log 在根分区（删它 /data 一个字节不回来）。du -sh /var/log 的体积结合 df 的挂载表判别它落在哪个池子。
+    read: |
+      8.1G /var/log——体积只有 8.1G，且它落在根分区 /dev/sda1 上；删光它根分区也只从 72% 降到 56% 左右，/data 的 98% 一点不动，「删显眼日志」方向裁掉。下一步读应用日志原文，确认报错就是 ENOSPC 而不是别的 IO 异常，把证据链闭合。
+    knowledge: [linux-disk-inode]
 
   - id: fix_space_released
     description: "修复依据：/data 的使用率回落到 85% 以下"
@@ -324,6 +354,13 @@ solution:
     其二，这是**止血**，根因是归档日志没有保留策略，
     跟进单要指向日志保留与轮转配置，并加上磁盘使用率的告警
     （按挂载点分别告警，不要只看根分区）。
+fix_reasoning:
+  why: |
+    根因是归档日志没有保留策略，/data 被 137G 历史分段写到 98%。竞争修法：删 /var/log——它在根分区，空间按挂载点分池，/data 一个字节不少；清 /var/cache——只有 3.9G 也在根分区；重启 order-service——重启不释放容量，归档队列重新灌回内存几分钟就复发，现场已验证过；按 inode 方向批量删小文件——IUse% 只有 2%，删的是数量不是体积。rm -rf /data/logs/order-service/order-service-2026-11-30.log 在满的挂载点上删掉 62G 历史分段，是唯一触及根因的动作；被 fd 持有的活跃段要先 rotate 再 truncate，历史分段可以直接删。
+  read: |
+    rm 输出 rm: removed '/data/logs/order-service/order-service-2026-11-30.log'。验收读数：df 的 /dev/sdb1 行 Use% 从 98% 落到 67%，Available 回到 68157440 个块（65G）；根分区仍是 72% 没动——空间还对了池子；应用日志的 ENOSPC 消失，新增 INFO archive segment written, write path recovered；curl 8080 的 health 返回 "status":"ok"。红线：/var/log 仍是 8.1G、/var/cache 仍是 3.9G，没删错分区充数。Use% 没回落，说明删错了挂载点，或删的文件仍被进程 fd 持有。
+  knowledge: [linux-disk-inode, ic-mitigation-first]
+
 hints:
   - tier: 1
     text: "先别急着删日志。df 看的是哪个挂载点满了，df -i 看的是 block 满还是 inode 满——这两个问题看起来一样，解法完全不同。"

@@ -104,16 +104,32 @@ checks:
   category: diagnosis
   command: dep show --service checkout
   expect: contains:5000
+  why: |
+    级联放大排查从调用方配置读起：checkout 是 payment 的直接上游，线程被占多久由它的超时决定。竞争假设：超时过大、下游失败后还在干等（收敛超时）；重试次数过多（收敛重试）；没有熔断（开熔断）。dep show 的 TimeoutMs 与 RetryMax 先给出占用时长的量级，是否倒挂还要与下游对比。
+  read: |
+    TimeoutMs 5000、RetryMax 3：checkout 每次调用最长占线程 5 秒，失败还会再打三次。5000 是否倒挂要以下游为参照——下一步 dep show --service payment 读它的 TimeoutMs，两个数字一比才能定性。
+  knowledge: [dep-timeout-strategy]
 - id: d02_c1
   description: 读下游超时 2000ms
   category: diagnosis
   command: dep show --service payment
   expect: contains:2000
+  why: |
+    上一步读到 checkout 超时 5000ms，倒挂与否取决于下游多久返回。竞争假设：payment 超时比 5000 更大（链路预算合理，问题在别处）；payment 更早失败返回（checkout 多等的秒数纯属占线程，倒挂成立）。dep show --service payment 的 TimeoutMs 是判别字段，顺带看它自身保护是否健全。
+  read: |
+    payment 的 TimeoutMs 是 2000，比 checkout 的 5000 小 3000ms：下游 2 秒就失败返回，上游还要干等 3 秒，倒挂坐实。payment 自身 Circuit on、Fallback cached 是健全对照。修复方向是把 checkout 超时压到 2000 以下，留出快速失败走降级的窗口。
+  knowledge: [dep-timeout-strategy, res-timeout-budget]
 - id: d02_c2
   description: 超时已改为小于下游
   category: fix
   command: dep show --service checkout
   expect: contains:1000
+fix_reasoning:
+  why: |
+    倒挂已坐实：5000 对 2000，多等的 3 秒乘上 RetryMax 3 就是成倍的线程占用。竞争修法：把超时再调大等下游恢复——线程占用更久，池满更快；只开熔断不动超时——熔断打开前的慢调用仍按 5000ms 占线程；把 checkout 超时收敛到 1000ms——小于下游 2000ms，快速失败腾出线程，预算恢复逐层递减。
+  read: |
+    dep set 返回 RequestId sim 后，dep show --service checkout 的 TimeoutMs 应从 5000 变 1000，小于 payment 的 2000，倒挂消除。RetryMax 仍是 3、Circuit 仍是 off：本决策只动超时这一层，重试与熔断留给后续决策；TimeoutMs 没变说明改错了服务或字段。
+  knowledge: [dep-timeout-strategy, res-timeout-budget]
 scoring:
   diagnosis_correct:
     label: 判据读对

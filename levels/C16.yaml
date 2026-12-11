@@ -143,11 +143,22 @@ checks:
   category: diagnosis
   command: aliyun vpc DescribeVSwitches
   expect: not_contains:cn-hangzhou-b
+  why: |
+    任务书说两台应用实例都落在可用区 a，a 区故障时全灭。但「单可用区」有两种不同情形：vSwitch 已覆盖两区、只是实例没分布过去（修法是迁移或新建实例，网络层不动），或只有 a 区有 vSwitch、b 区连子网都没有（实例根本建不进 b 区，必须先补网络层）。DescribeVSwitches 的 ZoneId 列判别这两种情形：一个 vSwitch 只属一个可用区，数一下覆盖了几个区就知道冗余缺口在哪一层。
+  read: |
+    TotalCount 1，唯一的 vsw-bp1a 的 ZoneId 是 cn-hangzhou-a、CidrBlock 10.0.1.0/24——b 区没有任何 vSwitch，「已跨区只是实例没分布」的假设排除，缺口在网络层。VPC 是地域级天然跨区，vSwitch 是可用区级子网，多可用区冗余必须先在每个区建 vSwitch。修复是 CreateVSwitch 在 cn-hangzhou-b 建 app-b，网段取 vpc-bp1prod 的 10.0.0.0/16 内不与现有子网重叠的 10.0.2.0/24。
+  knowledge: [cloud-arch-vpc, cloud-arch-multi-az]
 - id: c16_c1
   description: b 区 vSwitch 已建
   category: fix
   command: aliyun vpc DescribeVSwitches
   expect: contains:cn-hangzhou-b
+fix_reasoning:
+  why: |
+    诊断结论是 b 区没有子网。竞争修法：直接在 b 区新建实例——ECS 必须落在某个 vSwitch 里，b 区无 vSwitch 则创建无处放置；修改 vsw-bp1a 的可用区属性——vSwitch 的 ZoneId 创建后不可变，且搬动子网会带走现有两台实例；CreateVSwitch 在 cn-hangzhou-b 建独立子网——不触碰现有 a 区网络，建成后新实例才能跨区分布，是唯一触及根因的动作。网段取 10.0.2.0/24，在 VPC 网段内且与 vsw-bp1a 不重叠。
+  read: |
+    fix_command 返回 VSwitchId vsw-bp1b，创建成功。验证读数：DescribeVSwitches 的 TotalCount 从 1 变 2，新条目 ZoneId 为 cn-hangzhou-b、CidrBlock 10.0.2.0/24、Status Available，与 vsw-bp1a 同属 VpcId vpc-bp1prod。TotalCount 仍为 1 或新条目 ZoneId 不对，说明创建参数没生效。注意这一步只完成网络层规划，实例尚未分布进 b 区——多可用区冗余要求网络、计算、接入、数据四层各自跨区，后续把实例分布进去才是下一个动作。
+  knowledge: [cloud-arch-vpc, cloud-arch-multi-az, cloud-vpc-lb-dns]
 scoring:
   diagnosis_correct:
     label: 原理读对

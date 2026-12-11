@@ -266,30 +266,55 @@ checks:
     expect:
       - "contains:4444"
       - "contains:2097152"
+    why: |
+      告警现场是支付网关报 too many open files、新分片握手全部失败，而值班查系统级 fd 才用 4444，调大 fs.file-max 到一千万无效。竞争假设：系统级总闸门太低（修法是调 fs.file-max）、进程级 ulimit 撞顶（修法是抬高进程配额）、句柄泄漏（修法是找泄漏点）。/proc/sys/fs/file-nr 的三个数判别前两种：第一个数贴近第三个是系统满，远小于则是进程自己的问题。
+    read: |
+      输出 4444 0 2097152——已分配 4444，系统上限 2097152，差了五百倍，系统级远没满，「调 fs.file-max」方向裁掉，这正是调到一千万也无效的原因。失败只能出在进程级配额上。下一步 ls /proc/6601/fd | wc -l 数网关进程自己持有多少句柄，看它是否贴着自己的线。
+    knowledge: [linux-fd-limits]
 
   - id: diag_process_fd_at_cap
     description: "诊断依据：网关进程自己持有 4092 个句柄，贴着自己的上限"
     category: diagnosis
     command: "ls /proc/6601/fd | wc -l"
     expect: "contains:4092"
+    why: |
+      系统级排除，嫌疑收敛到进程自身。竞争假设：网关句柄泄漏（fd 数应持续增长，修法是找不关闭的 open 调用点）与业务正常需要大量句柄但配额太小（fd 数稳定贴着上限，修法是抬高配额）。ls /proc/6601/fd | wc -l 给出进程实际持有数，与它的上限对照才能判别两种。
+    read: |
+      输出 4092——网关持有 4092 个句柄。这个数单独还判别不了泄漏还是配额：要知道它的上限是多少才知道是否贴线，也要有趋势才知道是否在涨。下一步 ulimit -n 读进程级上限，若 4092 贴着上限，配额问题优先。
+    knowledge: [linux-fd-limits, linux-fd-leak]
 
   - id: diag_process_ulimit
     description: "诊断依据：进程级上限只有 4096，这就是它撞的那道墙"
     category: diagnosis
     command: "ulimit -n"
     expect: "contains:4096"
+    why: |
+      4092 个句柄在手，是否贴线取决于上限值。竞争假设：上限很大（如 65536），4092 远没满，报错另有原因（查泄漏或其它路径）；上限恰是 4096，4092 已经到顶，open() 返回 EMFILE。ulimit -n 输出的 open files 行给出这个进程级上限。
+    read: |
+      open files (-n) 4096——上限只有 4096，4092 已经贴顶，差 4 个就满，新分片握手的 open() 全部返回 EMFILE，配额撞顶坐实；max user processes (-u) 32768 远没满。但这个 4096 从哪来？下一步先看应用日志确认报错路径，再找上限的来源。
+    knowledge: [linux-fd-limits]
 
   - id: diag_hardcoded_in_script
     description: "诊断依据：启动脚本里写死了 ulimit -n 4096，上限是继承来的"
     category: diagnosis
     command: "cat /opt/payment-gateway/start.sh"
     expect: "contains:ulimit -n 4096"
+    why: |
+      配额撞顶坐实，最后一个问题是上限的来源与持久性：竞争假设是上限来自系统默认（修法是改 systemd 单元或系统配置）与写死在启动脚本（修法必须改脚本那一行，否则重启一次就继承回旧值）。cat /opt/payment-gateway/start.sh 看 exec 之前有没有 ulimit 行。
+    read: |
+      脚本里 exec 之前写着 ulimit -n 4096，注释自述「2023 年上线时加的，一直没改过」——上限就继承自这一行，三年前几十个下游够用，如今 --downstream-shards 512 加上重连风暴越了线。诊断链闭合：sed 把脚本里这行改成 65536 再 systemctl restart，两步缺一不可；只在会话里 ulimit 或只重启，下次重启都会回到 4096。
+    knowledge: [linux-fd-limits]
 
   - id: diag_error_message
     description: "诊断依据：应用报错原文是 too many open files，与句柄上限对得上"
     category: diagnosis
     command: "cat /var/log/app/payment-gateway.log"
     expect: "contains:too many open files"
+    why: |
+      进程级上限 4096、fd 4092 贴线。还要业务侧对应：竞争假设是报错来自其它路径（日志应是连接类错误）与恰好是句柄耗尽（日志应是 too many open files，且出现在连接池扩容时）。应用日志的错误原文与它前面的 INFO 记录判别两者。
+    read: |
+      ERROR open shard-512.conn: too many open files 与 accept downstream conn: too many open files——报错正是 EMFILE 原文；前一条 INFO shard pool resizing, target=512 shards 给出诱因：下游分片扩到 512，连接池的句柄需求越过 4096 这条线。不是泄漏的渐进增长，是业务扩容撞上旧配额。下一步 cat 启动脚本，看 4096 是不是写死的。
+    knowledge: [linux-fd-limits, linux-fd-leak]
 
   - id: fix_ulimit_raised
     description: "修复依据：进程现在持有的 fd 上限已经抬高"
@@ -364,6 +389,13 @@ solution:
     只重启是止血。另外要把这个上限做成可配置项，
     不要让它藏在脚本里；同时给"进程 fd 数 / 进程级 ulimit"
     配一条接近上限的告警——这一类故障在撞顶之前是完全静默的。
+fix_reasoning:
+  why: |
+    根因是启动脚本写死 ulimit -n 4096，业务扩容让句柄需求越线。竞争修法：调大 fs.file-max——系统级还有两百多万名额，总闸门没关，调它无效；只在当前会话 ulimit -n 65536——只对本会话及子进程有效，网关被 systemd 拉起就重新继承脚本里的 4096，是看不见的定时炸弹；只重启或 kill——新进程照样继承 4096，连接池涨到同样规模再次撞顶。sed 改脚本那一行为 65536 加 systemctl restart payment-gateway，让新进程真正继承新上限，才是完整修复；上限做成可配置项、加 fd/ulimit 比值告警留给跟进单。
+  read: |
+    sed 与 restart 都无输出、退出码 0。验收读数：ulimit -n 的 open files 行变成 (-n) 65536；cat 启动脚本那一行已是 ulimit -n 65536——重启不会打回原形；/proc/sys/fs/file-nr 变成 364 0 2097152，新进程从零开始，整机用量从 4444 回落；curl 8083 的 health 返回 "status":"ok"。红线：fs.file-max 仍是 2097152，file-nr 第三个数没变，没动系统级。脚本改了而 ulimit 仍是 4096，说明进程没继承到新值，重启这步没生效。
+  knowledge: [linux-fd-limits, ic-mitigation-first]
+
 hints:
   - tier: 1
     text: "先分级：cat /proc/sys/fs/file-nr 看三个数，第一个数远小于第三个数说明系统没满，撞的是进程自己的 ulimit。"

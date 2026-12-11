@@ -215,26 +215,47 @@ checks:
   category: diagnosis
   command: amtool alert list
   expect: 'contains:"Signal": "cause"'
+  why: |
+    上一步 CPU 86 越限是事实但用户健康。page 风暴的根因还有两种竞争解释：检测太灵敏（阈值过低，正常波动频繁越限，要调阈值），或分级设计错误（cause 告警配了 page，内部波动全被升级成事故响应，要改路由）。amtool alert list 的 Signal 与 Severity 组合判别：cause 加 page 是无效升级，symptom 加 page 才是事故响应，看哪种组合占据了叫醒通道。
+  read: |
+    列表里有 CheckoutCPUHigh、CheckoutPodRestarts、OrderQueueDepthHigh 三条 Signal 为 cause 的告警——原因类检测本身在位，CPU、重启、队列深度都被覆盖，这不是缺检测。原因告警的价值在事故定位时提供线索、回答「大概在哪」，不该被删除，问题在它们的响应级别。
+  knowledge: [obs-symptom-vs-cause]
 - id: diag_cause_paging
   description: 诊断依据：cause 告警的 Severity 为 page，原因信号占据了叫醒通道，这是噪音的根源
   category: diagnosis
   command: amtool alert list
   expect: "contains:\"Signal\": \"cause\",\n      \"Severity\": \"page\""
+  read: |
+    三条 cause 告警的 Severity 全是 page、Receiver 全是 noc-oncall——原因信号占据叫醒通道，这是噪音根源。CPU 86、重启计数 7 这类内部波动被逐个升级成事故响应，30 分钟 11 个 page 全是这种升级。调阈值解决不了：阈值提高后响了照样 page，分级错误原封不动。
+  knowledge: [obs-paging-noise]
 - id: diag_symptom_paging
   description: 诊断依据：symptom 告警也是 page，症状与原因混在同一优先级，真假事故无法区分
   category: diagnosis
   command: amtool alert list
   expect: "contains:\"Signal\": \"symptom\",\n      \"Severity\": \"page\""
+  read: |
+    CheckoutErrorRateHigh 与 CheckoutLatencyP99High 两条 symptom 告警也是 page 到 noc-oncall——症状与原因混在同一优先级，值班分不清真假事故，这是 page 疲劳的机制。symptom 加 page 必须保留：错误率越限意味着用户正在下单失败，大促峰值每分钟都是真金白银。修复是 amtool route 把三条 cause 告警降级 ticket，症状告警保持 page。
+  knowledge: [obs-paging-noise, obs-symptom-vs-cause]
 - id: diag_users_healthy
   description: 诊断依据：错误率 0.0008 低于预算 0.001，用户侧无受损，11 个 page 全部是无效升级
   category: diagnosis
   command: promql query 'sum(rate(checkout_errors_total[5m])) / sum(rate(checkout_requests_total[5m]))'
   expect: contains:"0.0008"
+  why: |
+    大促首晚 30 分钟 11 个 page，值班群开始默认忽略告警。page 风暴有两种完全不同的性质：真事故集群（用户确实受损，要立即止血，告警在履职），或无效升级（用户健康，内部波动被错误升级成事故响应，要修告警分级），两种处置方向相反。promql 实测错误率，对照 SLO 预算错误率 0.001 判别用户是否受损——这是 page 的唯一判据。
+  read: |
+    错误率返回 0.0008，低于预算错误率 0.001——用户侧没有受损，11 个 page 全是无效升级，真事故假设排除。但错误率正常不等于内部指标正常：CPU、重启这类原因信号可能确实越限，只是不构成用户事故。下一步 promql 读 node_cpu_usage_percent，确认原因信号越限是否事实，把「检测太灵敏」与「分级错误」分开。
+  knowledge: [obs-symptom-vs-cause, obs-sli-measurement]
 - id: diag_cpu_high_but_cause
   description: 诊断依据：CPU 86 越限是事实，但它是原因信号，高 CPU 与正常错误率并存只是余量消耗
   category: diagnosis
   command: promql query 'node_cpu_usage_percent'
   expect: contains:"86"
+  why: |
+    上一步错误率 0.0008 确认用户健康。但 CPU 告警越限还有两种解释：指标误算（采集或表达式问题，CPU 其实不高，要修测量），或 CPU 确实高但只是余量被消耗（大促流量爬坡的预期形态，原因信号不是事故，不该叫醒人）。promql node_cpu_usage_percent 读实际值，对照阈值 80 判别越限是否事实；再结合错误率正常，就能判定高 CPU 的性质。
+  read: |
+    node_cpu_usage_percent 返回 86，确实高于阈值 80——CPU 越限是事实而不是指标误算。但 86 与错误率 0.0008 并存：大促爬坡期余量在被消耗，服务仍健康，这是预期形态不是事故。原因越限不等于用户受损，这类信号值得白天看一眼而不值得半夜叫醒。问题指向分级：下一步 amtool alert list 读每条告警的 Signal 与 Severity 组合，确认谁占据了 page 通道。
+  knowledge: [obs-symptom-vs-cause, obs-paging-noise]
 - id: fix_cause_ticketed
   description: 修复依据：cause 告警已降级 ticket，原因信号保留检测但不再叫醒人
   category: fix
@@ -250,6 +271,12 @@ checks:
   category: fix
   command: amtool alert list
   expect: "contains:\"Signal\": \"symptom\",\n      \"Severity\": \"page\""
+fix_reasoning:
+  why: |
+    诊断链闭合：用户健康、cause 告警占据 page 通道、症状与原因混级。竞争修法逐个过：amtool silence 一刀切静默——把症状告警一并致盲，峰值期间真实事故无人知晓；删除原因告警——丢掉定位线索，定位从零翻指标；调高 CPU 阈值到 95——让原因告警晚响，响了照样 page，分级错误原封不动；全量 ticket 化——消灭噪音也消灭响应能力，错误率越限等白天等于放弃止血窗口。amtool route 把三条 cause 告警的 severity 改 ticket、receiver 改 noc-tickets，检测表达式与信号属性不动，两条 symptom 告警保持 page 到 noc-oncall。
+  read: |
+    fix_command 的三条 route 命令各返回 RequestId sim。验证读数：amtool alert list 里 CheckoutCPUHigh、CheckoutPodRestarts、OrderQueueDepthHigh 的 Severity 都变 ticket、Receiver 都变 noc-tickets；CheckoutErrorRateHigh 与 CheckoutLatencyP99High 仍 page 到 noc-oncall。双条件同时成立：cause 加 page 组合清零，symptom 加 page 组合完好——只满足前者是过度降噪，只满足后者是没降。任一 cause 告警仍 page 说明那条 route 没生效。
+  knowledge: [obs-paging-noise, obs-symptom-vs-cause]
 score:
   max_points: 100
   breakdown:

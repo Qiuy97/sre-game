@@ -221,21 +221,39 @@ checks:
   category: diagnosis
   command: aliyun ess DescribeScalingConfigurations --ScalingGroupId asg-bp1web
   expect: 'contains:"ImageId": "m-bp1appv2-old"'
+  why: |
+    上一步存量 Running。三种可能：伸缩组数量配置问题（调 Max 或 Desired）、配置镜像旧（ModifyScalingConfiguration）、手动 RunInstances 补几台（绕过弹性）。DescribeScalingConfigurations 的 ImageId 对照当前版本判别。
+  read: |
+    ScalingConfigurationId asc-bp1webcfg，ImageId m-bp1appv2-old，InstanceType ecs.c7.xlarge。规格与磁盘没问题，镜像是上个版本，新实例用旧应用启动因缺新版配置项退出。下一步 DescribeScalingGroups 排除数量与启用状态问题。
+  knowledge: [cloud-fault-ess-iops, release-config-drift]
 - id: diag_group_active
   description: 诊断依据：伸缩组 LifecycleState Active，弹性机制启用中，排除伸缩组停用方向
   category: diagnosis
   command: aliyun ess DescribeScalingGroups
   expect: 'contains:"LifecycleState": "Active"'
+  why: |
+    上一步配置镜像为旧版。伸缩组三种可能：被停用（启用）、数量参数错（调 Max 或 Desired）、组正常纯配置缺陷（只改 ImageId）。DescribeScalingGroups 的 LifecycleState 与 Min、Max、Desired 判别。
+  read: |
+    LifecycleState Active。弹性机制启用中，扩容确实被触发，伸缩组停用方向排除。下一步确认数量参数，把机制正常这一环闭合。
+  knowledge: [cloud-fault-ess-iops]
 - id: diag_group_sizes
   description: 诊断依据：Min 2 Max 8 数量配置正常，扩容被触发，排除数量参数方向
   category: diagnosis
   command: aliyun ess DescribeScalingGroups
   expect: 'contains:"MaxSize": 8'
+  read: |
+    MinSize 2，MaxSize 8，DesiredCapacity 4，VSwitchIds 跨 vsw-bp1a 与 vsw-bp1b。数量配置正常，Desired 4 大于存量数证明扩容动作发生了。诊断闭合：ModifyScalingConfiguration 把 asc-bp1webcfg 的 ImageId 换为 m-bp1appv3，下次扩容即用新镜像；调 MaxSize 或手动 RunInstances 都绕过配置缺陷，下次扩容照样复发。
+  knowledge: [cloud-fault-ess-iops, obs-capacity-math]
 - id: diag_stock_running
   description: 诊断依据：存量实例 Running，差异在创建时刻的配置而不是运行期
   category: diagnosis
   command: aliyun ecs DescribeInstances
   expect: 'contains:"Status": "Running"'
+  why: |
+    促销扩容新实例全部启动失败，存量却正常。三个方向：镜像仓库故障（等恢复）、存量实例也有问题（重启存量）、伸缩配置缺陷（新实例按错误配置创建）。DescribeInstances 的 Status 判别存量健康，故障只发生在创建时刻。
+  read: |
+    存量 i-bp1app01 Status Running，InstanceType ecs.c7.xlarge。存量健康业务正常只是容量不够，仓库故障与存量故障方向排除；失败只出现在新创建实例。下一步 DescribeScalingConfigurations 查扩容用的模板。
+  knowledge: [cloud-fault-ess-iops, troubleshooting-signal-order]
 - id: fix_config_new_image
   description: 修复依据：伸缩配置 ImageId 已换为当前版本 m-bp1appv3
   category: fix
@@ -341,3 +359,9 @@ solution:
 
     '
   lesson: 伸缩组管数量、伸缩配置管形态，配置缺陷只在扩容时刻暴露。存量全绿而新实例失败，查伸缩配置镜像。ModifyScalingConfiguration 换镜像是根因修复，改数量与手动补机都不是；镜像升级必须联动伸缩配置。
+fix_reasoning:
+  why: |
+    竞争修法逐个过：调大 MaxSize 或 DesiredCapacity 再扩，新实例仍用旧镜像启动失败；等镜像仓库恢复，仓库没故障是配置引用了旧版本；手动 RunInstances 用新镜像补几台，绕过弹性下次扩容复发；重启存量实例，存量本就健康。ModifyScalingConfiguration 换 ImageId 才把创建时刻的缺陷修掉。
+  read: |
+    ModifyScalingConfiguration 执行后返回 RequestId。验证读数：DescribeScalingConfigurations 的 ImageId 变为 m-bp1appv3，不再有 m-bp1appv2-old；DescribeScalingGroups 的 MinSize 仍 2、MaxSize 8、DesiredCapacity 4、LifecycleState Active。数量参数没动，改的是形态缺陷，下一次扩容用新镜像启动。
+  knowledge: [cloud-fault-ess-iops, release-config-drift]

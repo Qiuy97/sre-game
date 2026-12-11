@@ -32,14 +32,13 @@ lab:
   namespace: ecommerce-prod
   manifests: []
   injected_faults:
-  - id: sg_port_80_removed
+  - id: sg_port_443_removed
     type: cloud_sg_missing_port
-    description: 安全整改变更重写 sg-bp1web 入方向规则时丢失了 80/80 放行规则，SLB 健康检查包被安全组丢弃，后端全部摘除。
+    description: 安全整改变更重写 sg-bp1web 入方向规则时丢失了 443/443 放行规则，HTTPS 流量被安全组丢弃。
     applied_where: security group sg-bp1web 的入方向规则列表
-    expected_symptom: SLB 健康检查全失败、对外 502，而 ECS Running、应用本机 curl 200，DescribeSecurityGroupAttribute 无
-      80/80 规则。
+    expected_symptom: DescribeSecurityGroupAttribute 有 80/80 与 22/22 而无 443/443，HTTPS 不通而 HTTP 正常。
   initial_state: 地域 cn-hangzhou，vpc-bp1prod 下两个可用区 vSwitch，两台应用实例 i-bp1app01 与 i-bp1app02 均 Running，应用监听
-    80。安全组 sg-bp1web 原有 80、443、22 三条入方向规则，变更后 80 丢失。SLB lb-bp1web 状态 active，监听 80 后端端口 80，两台后端权重 100。RDS
+    80。安全组 sg-bp1web 原有 80、443、22 三条入方向规则，变更后 443 丢失。SLB lb-bp1web 状态 active，监听 80 后端端口 80，两台后端权重 100。RDS
     rm-bp1order 高可用跨区，白名单含应用网段。
 environment:
   cloud:
@@ -155,11 +154,22 @@ checks:
   category: diagnosis
   command: aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web
   expect: not_contains:443/443
+  why: |
+    443 访问超时，TCP 握手没完成。超时三个候选来源：安全组没放行 443（平台侧丢包，guest 内无痕迹，补放行规则）、guest 防火墙拦截或应用没监听 443（guest 层，进 guest 处理）、或 443 服务没部署（部署 TLS 监听）。DescribeSecurityGroupAttribute 的 Permissions 按 PortRange 列 ingress 规则，有没有 443/443 直接判别平台层。
+  read: |
+    Permissions 只有 80/80（源 0.0.0.0/0）与 22/22（源限 10.0.0.0/16）两条 ingress accept，没有 443/443——HTTPS 包在安全组这一层被丢弃，平台侧断点坐实。安全组默认拒绝入方向、每条放行要显式声明，它在实例网卡之前过滤，丢包不在 guest 留痕迹，所以 guest 防火墙与应用监听不必作为主方向。修复是 AuthorizeSecurityGroup 补一条 443/443 的 tcp 放行，源 0.0.0.0/0 面向公网 HTTPS。
+  knowledge: [cloud-deploy-sg, cloud-ecs-platform-vs-guest]
 - id: c18_c1
   description: 443 已放行
   category: fix
   command: aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web
   expect: contains:443/443
+fix_reasoning:
+  why: |
+    断点坐实：安全组缺 443/443 放行。竞争修法：进 guest iptables -F——安全组在实例网卡之前过滤，包根本到不了 guest，guest 防火墙不是断点，flush 改不了平台规则；删除重建全部安全组规则——会动到现有 80/80 与 22/22 放行，重建窗口里 HTTP 业务与运维 SSH 可能中断，变更面远超断点；AuthorizeSecurityGroup 增量补一条 443/443 tcp accept——只补缺失规则，现有规则不动，变更面最小。
+  read: |
+    fix_command 返回 RequestId sim，放行规则已提交。验证读数：DescribeSecurityGroupAttribute 的 Permissions 在 80/80、22/22 之外新增 443/443 条目，Direction ingress、SourceCidrIp 0.0.0.0/0——公网 HTTPS 包能过平台层；原有两条规则不变，变更没有越界。443/443 没出现要查 PortRange 与 IpProtocol 参数；原有规则少了说明误用了 revoke 类命令。
+  knowledge: [cloud-deploy-sg, cloud-fault-sg-slb]
 scoring:
   diagnosis_correct:
     label: 原理读对

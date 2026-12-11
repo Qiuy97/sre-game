@@ -190,26 +190,45 @@ checks:
   category: diagnosis
   command: flag list
   expect: 'contains:"Rollout": 100'
+  why: |
+    部署层健康、Promoted 为 true，资损触发点收敛到功能激活。竞争假设：flag 走的是渐进交付正常放量；或从 0 一步拉到 100 的 big bang，缺陷第一次暴露就是全量暴露。flag list 的逐 flag Rollout 与 Enabled 判别交付节奏，对照同期 flag 看有没有分档。
+  read: |
+    new-pricing-engine 的 Rollout 为 100，功能对全部流量生效，爆炸半径没有遮拦，big bang 坐实。
+  knowledge: [rel-flag-blast-radius]
 - id: diag_flag_enabled
   description: 诊断依据：new-pricing-engine 的 Enabled 为 true，新定价路径正在承接全部流量
   category: diagnosis
   command: flag list
   expect: 'contains:"Enabled": true'
+  read: |
+    Enabled 为 true，新定价路径正在承接全部流量，叠加券订单约 8% 算错，资损按每分钟约 307 元累积。
+  knowledge: [rel-flag-blast-radius]
 - id: diag_contrast_gradual
   description: 诊断依据：对照 flag search-rerank 的 Rollout 为 5，同期变更走渐进交付，节奏差异成立
   category: diagnosis
   command: flag list
   expect: 'contains:"Rollout": 5'
+  read: |
+    对照 flag search-rerank 的 Rollout 为 5，同期变更走渐进交付，节奏差异成立——渐进放量本可让缺陷在 5% 流量上暴露。诊断链闭合：flag set --enabled false --rollout 0 秒级收回爆炸半径，不回滚健康的部署，也不降到 50 让一半流量继续漏钱。
+  knowledge: [rel-progressive-delivery]
 - id: diag_deploy_promoted_earlier
   description: 诊断依据：Promoted 为 true，r61 上周已转全量，部署不是这次资损的触发点
   category: diagnosis
   command: deployctl canary --analysis
   expect: 'contains:"Promoted": true'
+  why: |
+    财务对账发现叠加券订单让利超出活动规则，HTTP 错误率却维持正常水位，症状告警全程未响。竞争假设：上周部署的 r61 有缺陷需要回滚部署；或代码健康而功能激活方式出问题，触发点在 flag；或对账口径错了系统没问题。canary --analysis 的 Promoted 与逐 revision ErrorRate 判别部署层是不是这次资损的触发点。
+  read: |
+    Promoted 为 true，r61 上周已转全量，部署不是这次资损的触发点——触发点是凌晨 flag 激活这个动作。回滚部署方向开始被排除。
+  knowledge: [rel-deploy-vs-release]
 - id: diag_http_layer_healthy
   description: 诊断依据：revision 错误率 0.0009 处于正常水位，业务错误不产生 5xx，排除部署层故障
   category: diagnosis
   command: deployctl canary --analysis
   expect: 'contains:"ErrorRate": 0.0009'
+  read: |
+    r60 与 r61 的 ErrorRate 均为 0.0009、Burn 均为 0.9，HTTP 层完全健康。价格算错是业务错误，请求返回 200 不产生 5xx，错误率指标度量请求失败不是结果正确，「对账口径错了」被裁掉。下一步 flag list 看功能激活的爆炸半径。
+  knowledge: [obs-symptom-vs-cause, rel-deploy-vs-release]
 - id: fix_flag_disabled
   description: 修复依据：new-pricing-engine 的 Enabled 为 false，新定价路径停止承接流量
   category: fix
@@ -326,3 +345,9 @@ solution:
     '
   lesson: 部署是代码在场，发布是功能生效，rollout 是爆炸半径旋钮。big bang 让缺陷第一次暴露就是全量暴露；业务错误不产生 5xx，资损按业务口径计量。止血用 kill switch
     秒级收回，不回滚健康的部署，修复后分档重放。
+fix_reasoning:
+  why: |
+    诊断链闭合：部署健康而 flag 一步全量激活了有缺陷的新定价路径。竞争修法：回滚部署到 r60——撤掉已验证健康的代码，重新调度实例分钟级才完成，还引入新发布风险；降到 50 观察——确定性缺陷不会因流量减半消失，只是资损速度减半；先热修复——小时级修复周期串在止血路径上，期间资损继续累积。kill switch 关闭 flag 秒级生效，是唯一最快收回爆炸半径的动作，代码缺陷走跟进单修复后分档重放。
+  read: |
+    fix_command 输出 Flag 为 new-pricing-engine、Enabled 为 false、Rollout 为 0。验证回到 flag list：new-pricing-engine 关闭且 rollout 归零，对照 search-rerank 仍是 Enabled true、Rollout 5 不受影响；canary --analysis 的 Promoted 仍为 true，部署没有被无谓回滚。全部流量回到旧定价路径，资损停止累积，修复验证后按 5、25、50、100 重新渐进放量。
+  knowledge: [rel-flag-blast-radius, rel-deploy-vs-release, rel-progressive-delivery]

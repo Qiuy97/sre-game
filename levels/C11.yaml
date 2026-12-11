@@ -195,21 +195,39 @@ checks:
   category: diagnosis
   command: aliyun cs DescribeClusters
   expect: 'contains:"InstanceType": "ecs.c7.large"'
+  why: |
+    上一步目标规格 642.0 对比小规格 321.0。三种可能：集群规模不够（加节点）、节点池规格不够（ModifyClusterNodePool 换规格）、删池重建（驱逐存量负载）。DescribeClusters 的 NodePools 里 InstanceType 与 DesiredSize 判别。
+  read: |
+    NodePools 的 InstanceType ecs.c7.large，NodepoolId np-bp1app。单节点 2 核 4G 装不下 3 核 6G 的 Pod，调度按单节点可分配资源判断，节点再多也没用。下一步确认 DesiredSize，排除数量缺口。
+  knowledge: [cloud-fault-cdn-ack, sched-resource-requests]
 - id: diag_desired_size
   description: 诊断依据：期望节点数 3，节点数量不缺，缺口在单节点容量不在集群规模
   category: diagnosis
   command: aliyun cs DescribeClusters
   expect: 'contains:"DesiredSize": 3'
+  read: |
+    DesiredSize 3，集群 State running，Version 1.28.9。数量不缺，缺口在单节点容量。诊断闭合：ModifyClusterNodePool 把 np-bp1app 规格换为 ecs.c7.xlarge 并保持 DesiredSize 3，滚动替换；删池重建会驱逐存量负载且规格不改问题复现，降 requests 是砍峰值容量迁就错误采购。
+  knowledge: [cloud-fault-cdn-ack, sched-pending-quota]
 - id: diag_price_small
   description: 诊断依据：拿到当前小规格月价，作为换规格成本对比的基线
   category: diagnosis
   command: aliyun ecs DescribePrice --InstanceType ecs.c7.large --PriceUnit Month
   expect: contains:"TradePrice"
+  why: |
+    新版本单 Pod requests 3 核 6G 全 Pending，事件报 Insufficient cpu，节点加到 5 仍无效。三个方向：节点数量不够（继续加 DesiredSize）、单节点容量不足（换规格）、requests 写大了（降 requests 迁就）。DescribePrice 拿当前小规格月价作换规格的成本基线。
+  read: |
+    TradePrice 321.0，Currency CNY。ecs.c7.large 月价基线到手；加节点已被验证无效，数量补偿方向排除。下一步拿目标规格 c7.xlarge 报价，量化容量翻倍的成本增量。
+  knowledge: [cloud-fault-cdn-ack, sched-resource-requests]
 - id: diag_price_target
   description: 诊断依据：拿到目标规格 ecs.c7.xlarge 月价，容量差一倍的成本增量可量化
   category: diagnosis
   command: aliyun ecs DescribePrice --InstanceType ecs.c7.xlarge --PriceUnit Month
   expect: 'contains:"Currency": "CNY"'
+  why: |
+    上一步小规格月价 321.0。两种修法：降 requests 迁就节点（牺牲促销峰值容量）、换节点规格（容量翻倍，成本可量化）。DescribePrice 的 TradePrice 对比判别哪条路既保容量又算得清账。
+  read: |
+    TradePrice 642.0，恰为 c7.large 的两倍。单节点容量从 2 核 4G 翻到 4 核 8G，每节点每月成本增量 321；降 requests 会砍掉峰值容量，与发布目标相悖。下一步 DescribeClusters 确认节点池当前规格与数量。
+  knowledge: [cloud-proc-family, obs-capacity-math]
 - id: fix_nodepool_family
   description: 修复依据：节点池规格已换为 ecs.c7.xlarge，4 核 8G 覆盖单 Pod requests
   category: fix
@@ -314,3 +332,9 @@ solution:
     '
   lesson: 调度按单节点放置，小节点加数量拼不出大节点。Pending 加节点充足查单节点容量，ModifyClusterNodePool 换规格。降 requests 是把调度问题转嫁成运行期故障，节点池规格要按单
     Pod 最大 requests 选。
+fix_reasoning:
+  why: |
+    竞争修法逐个过：继续加 DesiredSize，新节点同规格照样装不下，数量补偿已验证无效；把 requests 降回 1 核 2G，砍掉促销峰值容量与发布目标相悖；删除节点池重建，驱逐存量负载且规格不改问题复现；查镜像仓库，Pending 是调度失败不是拉取失败。ModifyClusterNodePool 换规格才触及单节点容量这一层。
+  read: |
+    ModifyClusterNodePool 执行后返回 RequestId。验证读数：DescribeClusters 的 NodePools InstanceType 变为 ecs.c7.xlarge，不再有 ecs.c7.large，NodepoolId 仍是 np-bp1app、DesiredSize 3。原池保留滚动替换完成，单节点 4 核 8G 覆盖 3 核 6G requests，Pod 恢复调度。
+  knowledge: [cloud-fault-cdn-ack, sched-resource-requests]

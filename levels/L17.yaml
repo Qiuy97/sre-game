@@ -35,7 +35,7 @@ incident:
     - "kubectl describe deployment order-api -n ecommerce-prod 的 Pod Template 段落末尾有一行 Affinity: nodeAffinity，说明这份模板上挂了节点亲和性。"
     - "kubectl get deployment order-api -n ecommerce-prod -o yaml 能看到完整的亲和性表达式，requiredDuringSchedulingIgnoredDuringExecution 下面的 matchExpressions 要求 key 为 disk、operator 为 In、values 只有一个 ssd。"
     - "kubectl get nodes 显示三台节点 node-1、node-2、node-3 全部是 Ready 状态，没有任何一台处于 NotReady，集群里也没有第四台带 ssd 标签的节点。"
-    - "kubectl get pods -n ecommerce-prod -l app=order-api 的表格里三个副本确实在运行，但同一批 Pod 上挂着 FailedScheduling 事件——容器进程起来了不等于这个副本被真正调度到了合适的节点上，副本能不能稳定承接流量要靠事件来判断。"
+    - "kubectl get pods -n ecommerce-prod -l app=order-api 的表格里三个副本全是 Pending、READY 0/1、RESTARTS 0，事件里挂着 FailedScheduling——副本根本没被调度到任何节点上，容器从未启动；Pending 加 FailedScheduling 的组合指向调度层约束而不是容器层故障。"
     - "kubectl describe deployment order-api -n ecommerce-prod 的 Events 段落里只有 ScalingReplicaSet 这一条正常事件，没有任何 Failed、BackOff、ErrImagePull 或 Unhealthy，容器层面完全没问题。"
     - "kubectl get endpoints order-api -n ecommerce-prod 的 ENDPOINTS 列是 <none>，因为没有任何一个副本被成功调度，Service 拿不到后端地址。"
   red_herrings:
@@ -139,61 +139,116 @@ fault:
   expected_symptom: "三个副本无法调度，事件里持续出现 FailedScheduling 且 message 为 node(s) didn't match Pod's node affinity，Deployment 模板上有 Affinity: nodeAffinity，Service 端点为空。"
   applied_where: "deployment order-api 的 spec.template.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms"
 checks:
+
   - id: "diag_scheduling_failed_event"
     description: "诊断依据：事件流里有 FailedScheduling，这是副本没能被调度的直接证据，说明问题发生在调度阶段而不是容器阶段"
     category: "diagnosis"
     command: "kubectl get events -n ecommerce-prod"
     expect: "contains:FailedScheduling"
+    why: |
+      上一步三个副本 Pending、RESTARTS 0，确定卡在调度。竞争假设各有修法：资源不足（Insufficient cpu，扩容或降 requests）、污点未容忍（untolerated taint，补 toleration）、亲和性无解（didn't match node affinity，改亲和性或节点标签）。get events 的 FailedScheduling Message 按约束类别给出淘汰措辞，判别这三者。
+    read: |
+      三条 Warning 的 REASON 是 FailedScheduling，OBJECT 分别挂在三个 order-api 副本上——调度器试过了但没找到可放置的节点，确认故障在调度阶段。下一步读同一条 Message 的具体措辞，分清是哪一类约束淘汰了节点。
+    knowledge: [zero-events-reading, sched-pending-quota]
+
   - id: "diag_affinity_mismatch_message"
     description: "诊断依据：FailedScheduling 的 message 明确写着 node(s) didn't match Pod's node affinity，直接排除了资源不足、配额超限与污点未容忍这三条方向，把根因锁定在节点亲和性上"
     category: "diagnosis"
     command: "kubectl get events -n ecommerce-prod"
     expect: "contains:node(s) didn't match Pod's node affinity"
+    read: |
+      Message 写 0/3 nodes are available: node(s) didn't match Pod's node affinity——淘汰理由是亲和性不匹配，不是资源也不是污点。这把根因锁定在节点亲和性这一类硬约束，资源不足与污点两条方向初步排除。
+    knowledge: [k8s-scheduler-internals, sched-pending-quota]
+
   - id: "diag_no_insufficient_resource"
     description: "诊断依据：事件里没有 Insufficient cpu 或 Insufficient memory，调度失败不是节点资源不够导致的，不需要扩容或调低 requests"
     category: "diagnosis"
     command: "kubectl get events -n ecommerce-prod"
     expect: "not_contains:Insufficient"
+    read: |
+      同一份事件里没有 Insufficient cpu 或 Insufficient memory 字样——资源不足假设正式排除，淘汰节点的不是容量账本，扩容或调低 requests 都不会让副本排上。
+    knowledge: [sched-resource-requests, sched-pending-quota]
+
   - id: "diag_no_untolerated_taint"
     description: "诊断依据：事件里没有 untolerated taint，说明问题不在污点与容忍这一侧，加 toleration 解决不了这个故障"
     category: "diagnosis"
     command: "kubectl get events -n ecommerce-prod"
     expect: "not_contains:untolerated taint"
+    read: |
+      事件里也没有 untolerated taint——污点与容忍这一侧排除，给 Pod 补 toleration 解决不了这个故障。亲和性是我只能去哪的要求，toleration 是我能忍受什么的许可，两者方向相反，措辞不同修法就不同。
+    knowledge: [zero-scheduling-basics, sched-pending-quota]
+
   - id: "diag_no_image_pull_error"
     description: "诊断依据：事件里没有 ErrImagePull，容器根本没进入拉镜像阶段，与镜像版本无关，回滚解决不了问题"
     category: "diagnosis"
     command: "kubectl get events -n ecommerce-prod"
     expect: "not_contains:ErrImagePull"
+    read: |
+      事件里没有 ErrImagePull 或 ImagePullBackOff——容器根本没进入拉镜像阶段，镜像方向排除，回滚到旧版本不会让副本排上，因为旧模板带着同一条亲和性。
+    knowledge: [lifecycle-image-pull, release-rollback-boundary]
+
   - id: "diag_no_container_runtime_error"
     description: "诊断依据：事件里没有 BackOff、Unhealthy、OOMKilling 这类容器层错误，容器本身完全健康，进一步确认故障在调度层"
     category: "diagnosis"
     command: "kubectl get events -n ecommerce-prod"
     expect: "not_contains:Unhealthy"
+    read: |
+      事件里也没有 Unhealthy、BackOff、OOMKilling 这类容器层错误——容器本身完全健康，进一步确认故障在调度层而不是运行期。下一步 describe deployment 看模板上挂了什么调度约束。
+    knowledge: [troubleshoot-state-branching, zero-scheduling-basics]
+
   - id: "diag_pods_not_running"
     description: "诊断依据：order-api 的副本虽然容器进程起来了，但事件里同时挂着 FailedScheduling，说明调度这一环并没有真正完成——容器层全绿不等于服务可用，这一关正是训练不要被 Pod 表面的 Running 骗过去"
     category: "diagnosis"
     command: "kubectl get pods -n ecommerce-prod -l app=order-api"
     expect: "contains:order-api"
+    why: |
+      现象是订单查询接口大面积超时、副本排不上。竞争假设：容器运行期故障（CrashLoopBackOff 或 OOM，修应用或资源），或调度阶段失败（Pending，修调度约束）。get pods 的 STATUS 与 READY 列先分清卡在哪一段：Pending 是调度没成功，CrashLoopBackOff 才是容器起来又挂。
+    read: |
+      三个副本 STATUS 都是 Pending、READY 0/1、RESTARTS 0——容器一次都没创建过，不存在起来又挂，故障在调度阶段而不是容器内部。调探针、看容器日志都没有作用对象，下一步 get events 读 FailedScheduling 的措辞定位是哪类约束。
+    knowledge: [troubleshoot-state-branching, zero-scheduling-basics]
+
   - id: "diag_deployment_has_affinity"
     description: "诊断依据：Deployment 的 Pod Template 段落里有 Affinity: nodeAffinity，确认这条硬约束就写在 order-api 的模板上"
     category: "diagnosis"
     command: "kubectl describe deployment order-api -n ecommerce-prod"
     expect: "contains:Affinity"
+    why: |
+      事件措辞锁定亲和性不匹配，但约束具体写在模板哪里还没看到。竞争假设：模板挂了 nodeAffinity 硬约束（改亲和性），或只是 nodeSelector 单值匹配（改 nodeSelector）。describe deployment 的 Pod Template 段有没有 Affinity 行判别约束类型与位置。
+    read: |
+      Pod Template 段末尾有一行 Affinity: nodeAffinity，确认硬约束写在 order-api 模板上；Replicas 行是 3 desired | 3 updated | 3 total | 0 ready | 0 available，与 Pending 一致；Events 只有 ScalingReplicaSet，容器层无异常。下一步 get nodes 看集群节点是否满足这条亲和性。
+    knowledge: [zero-describe-reading, zero-scheduling-basics]
+
   - id: "diag_nodes_all_ready"
     description: "诊断依据：三台节点全部是 Ready，集群没有节点掉线，调度失败不是因为没有可用节点"
     category: "diagnosis"
     command: "kubectl get nodes"
     expect: "contains:Ready"
+    why: |
+      模板挂了 nodeAffinity，事件说节点不匹配。竞争假设：节点掉线导致无可用节点（修节点），或节点都 Ready 但标签不满足要求（改亲和性或补标签）。get nodes 的 STATUS 列先判别节点是否在线。
+    read: |
+      node-1、node-2、node-3 三台 STATUS 都是 Ready，没有 NotReady——集群没有节点掉线，调度失败不是因为没有可用节点。下一步看 LABELS 列里磁盘标签的实际值。
+    knowledge: [troubleshoot-node-conditions, sched-pending-quota]
+
   - id: "diag_nodes_no_ssd_pool"
     description: "诊断依据：集群里只有 node-1、node-2、node-3 三台节点，没有任何一台被标记为 ssd 磁盘池，说明这条 disk=ssd 的要求在当前集群里没有对应的节点群"
     category: "diagnosis"
     command: "kubectl get nodes"
     expect: "not_contains:ssd"
+    read: |
+      三台节点的 LABELS 列磁盘标签都是 disk=hdd（zone 分别 zone-a、zone-b、zone-c），没有任何一台带 disk=ssd——模板要求的 ssd 节点群在当前集群里不存在，硬约束无解。下一步 get deployment -o yaml 读出亲和性的完整表达式。
+    knowledge: [k8s-scheduler-internals, zero-scheduling-basics]
+
   - id: "diag_template_requires_ssd"
     description: "诊断依据：模板的 affinity 字段里写着 requiredDuringSchedulingIgnoredDuringExecution，也就是一条强制约束；配合事件里 didn't match node affinity 的措辞，就能锁定'要求与集群现状冲突'这一类根因"
     category: "diagnosis"
     command: "kubectl get deployment order-api -n ecommerce-prod -o yaml"
     expect: "contains:requiredDuringSchedulingIgnoredDuringExecution"
+    why: |
+      节点全是 disk=hdd、没有 ssd，事件说亲和性不匹配。竞争假设：亲和性是 preferred 软约束（调度器会尽量满足但仍调度，无需修），或 required 硬约束（无解就永远 Pending，必须改）。get deployment -o yaml 的 affinity 段判别是 required 还是 preferred，以及 matchExpressions 的具体 key、operator、values。
+    read: |
+      yaml 里 affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution 的 matchExpressions 要求 key disk、operator In、values 只有 ssd——是 required 硬约束，对每台 hdd 节点都返回 false，三副本一起 Pending。诊断闭合：清空 nodeSelectorTerms 或移除整段 required 亲和性让副本能调度到现有节点，而不是加 toleration、回滚镜像或改 Service selector。
+    knowledge: [zero-yaml-reading, k8s-scheduler-internals]
+
   - id: "fix_pods_scheduled_and_running"
     description: "修复依据：三个副本都完成了调度并进入 Running，说明强制亲和性不再把调度器卡住"
     category: "fix"
@@ -247,6 +302,13 @@ checks:
 solution:
   fix_command: 'kubectl patch deployment/order-api -n ecommerce-prod -p ''{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[]}}}}}}}'''
   explanation: "根因是 order-api 模板上的强制节点亲和性在当前集群拓扑下无解，不是资源不足、不是配额超限、不是污点未容忍、也不是镜像问题。故障链是这样的：集群扩容前那批节点确实是 SSD，模板里'订单服务只跑在 disk=ssd 上'是正当的业务要求；扩容时新加的三台 worker 是普通 HDD 机型，磁盘标签填的是 hdd，集群里从此没有任何节点带 disk=ssd 标签；发布 v2.1.0 把这条约束带进生产，调度器对每一台节点执行亲和性过滤时全部返回 false，三个副本一起 Pending，Service 端点随之为空，订单查询接口 5xx。事件里的措辞已经把根因交出来了：node(s) didn't match Pod's node affinity，说明失败发生在亲和性过滤这一步，而不是资源过滤或污点过滤那一步。修复要落在 Deployment 模板上，而不是 Pod 上——Pod 是 ReplicaSet 按模板派生的，手动 patch 一个副本，ReplicaSet 下一次巡检就会删掉它并按旧模板重建一个同样排不上的 Pod。判定修好的落点也在这里：requiredDuringSchedulingIgnoredDuringExecution 里的 nodeSelectorTerms 被清空（也就是把那段硬约束整个移除）之后，调度器不再有需要过滤节点的准入条件，三个副本依次完成调度、进入 Running、READY 变成 1/1，Service 端点重新填充，订单查询接口恢复。本关给的修复命令走的是直接移除强制亲和性这条路，这是 SLA 30 分钟内能落地的止血动作；另一条路是给某台节点补上 disk=ssd 标签或者真的调度一台 SSD 机型进来，它保留了性能假设但见效太慢。至于为什么不加 toleration：亲和性表达的是'我只能去哪'，是准入要求；toleration 表达的是'我能忍受什么'，是许可。调度器在亲和性这一步就把所有节点过滤掉了，后面的污点检查根本没机会起作用，两者方向相反、互不替代，这正是事故里第三次尝试失败的原因。也不要去改 Service 的 selector：端点为空是副本排不上的结果，改 selector 只会让 Service 去选一个根本不存在的后端。至于回滚镜像，v2.0.0 的模板带着同一条 disk=ssd 的亲和性，回滚之后三个副本依然调度不上。最后留一条运维纪律：任何写死在 workload 模板里的调度约束，都必须在节点池扩容、缩容、机型变更时显式复核一次，因为约束的可满足性一半写在模板里、一半写在集群当前拓扑里，模板那一半不会自动跟着拓扑一起变；本关的根因正是扩容与发布这两件事之间漏掉的一次复核。"
+fix_reasoning:
+  why: |
+    诊断闭合在 required 亲和性要求 disk In [ssd]，而三台节点全是 disk=hdd，硬约束无解。竞争修法：加 toleration——亲和性是准入要求、toleration 是污点许可，方向相反，调度器在亲和性这一步就把节点全过滤了，加容忍毫无作用；回滚镜像到 v2.0.0——旧模板带同一条 disk=ssd 亲和性，回滚后照样排不上；改 Service selector——端点为空是副本排不上的结果不是原因；给节点补 disk=ssd 标签——保留性能假设但 SLA 内来不及。清空 required 的 nodeSelectorTerms 是 30 分钟内能落地的止血，修复必须落在 Deployment 模板上而不是 Pod。
+  read: |
+    patch 输出 deployment.apps/order-api patched。验证读数：get pods 三个副本变成 Running、READY 1/1、不再 Pending；get deployment -o yaml 的 nodeSelectorTerms 变成 []，ssd 从约束里消失；events 回到 No resources found，FailedScheduling 消失；endpoints 从 <none> 变成三个 8080 地址；describe deployment 的 Replicas 变 3 ready | 3 available；镜像仍 v2.1.0、Service selector 仍 app=order-api、模板没有多出 Tolerations。哪个读数没回来，就说明改的不是模板这一层。
+  knowledge: [zero-scheduling-basics, k8s-scheduler-internals, obj-deployment-replicaset]
+
 hints:
   - tier: 1
     text: "副本调度不上说明问题发生在调度阶段，容器本身没有任何报错。先去 kubectl get events -n ecommerce-prod 看 FailedScheduling 的 message 具体写了什么，措辞会直接告诉你失败属于哪一类。不要急着想怎么改，先把失败原因读准。"

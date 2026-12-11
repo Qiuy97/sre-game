@@ -144,7 +144,7 @@ lab:
       description: "用户中心把粉丝列表整体存成一个 Redis hash，带货达人 8823 的这个 key 有 120 万个 field、占 50MB；缓存预热到期触发自动删除，DEL 同步释放内存把事件循环卡住 812 毫秒。"
       applied_where: "service redis-cache-01 / key wechat:user:followers:8823"
       expected_symptom: "instantaneous_ops_per_sec 掉到 0，SLOWLOG 里有一条耗时 812000 微秒的 DEL，--bigkeys 与 MEMORY USAGE 都指向同一个 50MB 的 hash。"
-  initial_state: "缓存实例 redis-cache-01 跑在 cache-node-01 上，CPU 使用率 3%，内存 1G 主机。key wechat:user:followers:8823 是一个 hash，120 万个 field，占 52428800 字节。缓存预热任务到期，这个 key 刚被自动过期删除，删除动作同步释放内存，事件循环被卡住 812 毫秒——慢日志里留有那条 DEL 的记录。当前 instantaneous_ops_per_sec 是 0，used_memory 1073741824，maxmemory 1073741824，maxmemory-policy 是 allkeys-lru。"
+  initial_state: "缓存实例 redis-cache-01 跑在 cache-node-01 上，CPU 使用率 3%，内存 1G 主机。key wechat:user:followers:8823 是一个 hash，120 万个 field，占 52428800 字节。这个 key 没有 TTL、仍然在内存里（--bigkeys/MEMORY USAGE 都测得到）；此前一次同步 DEL 尝试释放 50MB 时把事件循环卡住 812 毫秒——慢日志里留有那条 DEL 的记录，key 本身并未消失。当前 instantaneous_ops_per_sec 是 0，used_memory 1073741824，maxmemory 1073741824，maxmemory-policy 是 allkeys-lru。"
 
 environment:
   hosts:
@@ -252,30 +252,55 @@ checks:
     category: diagnosis
     command: "redis-cli INFO stats"
     expect: "contains:instantaneous_ops_per_sec:0"
+    why: |
+      Redis 接口 P99 从 3ms 涨到 900ms、错误率 12%，但主机 CPU 只有 3%。竞争假设：负载太高（扩容）、连接名额打满（调 maxclients）、事件循环被一条命令占住（找慢命令）。Redis 单线程串行执行命令，「吞吐为零 + CPU 空闲」只能是卡住——INFO stats 的 instantaneous_ops_per_sec 与 rejected_connections 判别这三种形态。
+    read: |
+      instantaneous_ops_per_sec:0——实例没在处理任何命令；rejected_connections:0 排除连接拒绝，evicted_keys:0 排除淘汰。CPU 3% 却吞吐为零，事件循环被占住坐实。下一步 SLOWLOG GET 找出占住它的那条命令。
+    knowledge: [redis-bigkey, troubleshooting-metric-vs-symptom]
 
   - id: diag_slowlog_entry
     description: "诊断依据：慢日志里有一条耗时 812000 微秒（812 毫秒）的命令"
     category: diagnosis
     command: "redis-cli SLOWLOG GET"
     expect: "contains:812000"
+    why: |
+      事件循环被占住已确认。竞争假设：某条读命令一次性拉回大数据（优化读法），或删除/过期同步释放大块内存（改删除方式）——两者都慢但修法不同。SLOWLOG 的 duration（单位微秒）与 command 两列直接给出慢命令的身份与耗时，不用猜。
+    read: |
+      第一条 duration 812000 微秒即 812 毫秒，命令是 DEL wechat:user:followers:8823；第二条 645000 微秒是 SMEMBERS 同一个 key——删除同步释放内存卡住实例 812ms，读全量粉丝也慢。下一步 --bigkeys 看这个 key 到底有多大。
+    knowledge: [redis-bigkey]
 
   - id: diag_bigkeys_scan
     description: "诊断依据：--bigkeys 扫出最大的 key 就是它，长度 120 万"
     category: diagnosis
     command: "redis-cli --bigkeys"
     expect: "contains:wechat:user:followers:8823"
+    why: |
+      慢日志指向 wechat:user:followers:8823。竞争假设：key 数量太多导致扫描慢（问题在总量），或单个 key 太大（问题在这一个）。--bigkeys 给出最大 key 的 type、length、bytes——长度大不等于占用大，bytes 才是内存成本，三列一起读判别「多」与「大」。
+    read: |
+      最大的 key 就是 wechat:user:followers:8823，type: hash、length: 1200000、bytes: 52428800——120 万个 field、50MB，粉丝列表被整体存进了一个 hash。下一步 MEMORY USAGE 精确量单个 key 的占用，与扫描结果互证。
+    knowledge: [redis-bigkey]
 
   - id: diag_memory_usage
     description: "诊断依据：这个 key 占了 52428800 字节"
     category: diagnosis
     command: "redis-cli MEMORY USAGE wechat:user:followers:8823"
     expect: "contains:52428800"
+    why: |
+      --bigkeys 报出 50MB，但扫描是抽样估算，动手前要精确测量确认——若实际占用很小，慢日志里那 812ms 就得另找解释。MEMORY USAGE 返回单个 key 的实际字节数，判别扫描估算是否可靠，也决定删除它的代价有多大。
+    read: |
+      返回 (integer) 52428800——与 --bigkeys 的 bytes 一致，50MB 坐实。DEL 同步释放这块内存就是 812ms 卡顿的来源。下一步 TYPE 确认数据结构，决定处置方式与后续拆分方案。
+    knowledge: [redis-bigkey, zero-corroboration]
 
   - id: diag_key_type
     description: "诊断依据：它是一个 hash，粉丝列表被整体存成了一个 key"
     category: diagnosis
     command: "redis-cli TYPE wechat:user:followers:8823"
     expect: "contains:hash"
+    why: |
+      体积已精确确认。结构决定代价形态：hash 的 HGETALL 与 DEL 都按全量 field 操作，list/set 的大 key 形态又不同——TYPE 的返回判别数据结构，验证「粉丝列表整体存成一个 hash」的设计问题，也决定跟进单里拆分方案的写法。
+    read: |
+      TYPE 返回 hash——120 万个 field 装在一个 key 里，读要全量拉回、删要全量释放，过期触发删除时同样会卡。诊断闭合：redis-cli UNLINK wechat:user:followers:8823 异步删除，内存释放交给后台线程；DEL 会再卡 812ms，FLUSHALL 把热数据一起清掉。
+    knowledge: [redis-bigkey]
 
   - id: fix_bigkey_gone
     description: "修复依据：那个大 key 已经不存在了"
@@ -342,6 +367,13 @@ solution:
     拆成多个分片 key，或者只缓存前 N 个、把完整列表放到别的存储。
     另外要加"单 key 超过 10MB"的巡检告警，
     以及"慢日志里出现 DEL 大 key"的监控。
+fix_reasoning:
+  why: |
+    诊断链闭合在 50MB 的粉丝 hash 让 DEL 同步释放卡住事件循环 812ms。竞争修法：DEL——删得掉但同步释放 50MB，实例再实打实卡一次；FLUSHALL——大 key 没了但热数据全没，全站回源把故障搬到数据库；调大 maxmemory——key 还是 50MB，删除照样慢；调大 timeout——管的是空闲连接断开，与命令执行时长无关；UNLINK——命令立即返回，释放在后台线程，事件循环不被占住。
+  read: |
+    UNLINK 命令返回 (integer) 1，异步删除已受理。验证读数：EXISTS 该 key 返回 0；INFO memory 的 used_memory 从 1073741824 回落到 1021313024；INFO stats 的 instantaneous_ops_per_sec 回到 8421；CONFIG GET maxmemory 仍是 1073741824——key 没了、内存回落、吞吐恢复三件事同时成立，且没有靠加内存掩盖。根因跟进指向用户中心的存法：拆分片或只缓存前 N 个。
+  knowledge: [redis-bigkey, dep-graph-blast, ic-mitigation-first]
+
 hints:
   - tier: 1
     text: "命令执行速率是 0，CPU 却只有 3%——这不是负载低，是事件循环被某条命令占住了。"

@@ -33,14 +33,13 @@ lab:
   namespace: ecommerce-prod
   manifests: []
   injected_faults:
-  - id: sg_port_80_removed
-    type: cloud_sg_missing_port
-    description: 安全整改变更重写 sg-bp1web 入方向规则时丢失了 80/80 放行规则，SLB 健康检查包被安全组丢弃，后端全部摘除。
-    applied_where: security group sg-bp1web 的入方向规则列表
-    expected_symptom: SLB 健康检查全失败、对外 502，而 ECS Running、应用本机 curl 200，DescribeSecurityGroupAttribute 无
-      80/80 规则。
+  - id: snat_entry_missing
+    type: cloud_nat_snat_missing
+    description: NAT 网关 ngw-bp1out 的 SNAT 表为空，vSwitch 网段没有出网路径，实例访问公网全部超时。
+    applied_where: NAT 网关 ngw-bp1out 的 SNAT 表
+    expected_symptom: DescribeSnatTableEntries TotalCount 0，vsw-bp1a 网段无 SNAT 条目，实例出网超时而入向正常。
   initial_state: 地域 cn-hangzhou，vpc-bp1prod 下两个可用区 vSwitch，两台应用实例 i-bp1app01 与 i-bp1app02 均 Running，应用监听
-    80。安全组 sg-bp1web 原有 80、443、22 三条入方向规则，变更后 80 丢失。SLB lb-bp1web 状态 active，监听 80 后端端口 80，两台后端权重 100。RDS
+    80。安全组 sg-bp1web 有 80、443、22 三条入方向规则。SLB lb-bp1web 状态 active，监听 80 后端端口 80，两台后端权重 100。NAT 网关 ngw-bp1out 的 SNAT 表为空。RDS
     rm-bp1order 高可用跨区，白名单含应用网段。
 environment:
   cloud:
@@ -156,11 +155,22 @@ checks:
   category: diagnosis
   command: aliyun vpc DescribeSnatTableEntries --NatGatewayId ngw-bp1out
   expect: not_contains:vsw-bp1a
+  why: |
+    vsw-bp1a 内实例出公网失败：拉镜像、yum、外部 API 超时，而实例 Running。VPC 实例默认无公网 IP，出网靠 NAT SNAT 条目。假设：NAT 网关缺失或异常（建修网关）、网关在但 SNAT 条目没覆盖该 vSwitch（按 vSwitch 粒度补条目）、或 guest 配置问题（进 guest 查）。DescribeSnatTableEntries 的 SourceVSwitchId 列表判别出网覆盖范围。
+  read: |
+    TotalCount 0，SnatTableEntry 是空列表——ngw-bp1out 下没有任何 SNAT 条目，vsw-bp1a 没有出网映射。SNAT 按 vSwitch 粒度把私网源地址转换到 EIP，缺条目时实例出网包没有回程路径，表现为超时而不是拒绝。修复是 CreateSnatEntry 给 vsw-bp1a 建条目，SnatIp 取网关绑定的 EIP 47.98.56.78，一条条目覆盖该子网全部实例。
+  knowledge: [cloud-fault-nat-oss, cloud-arch-vpc]
 - id: c19_c1
   description: a 区 SNAT 已建
   category: fix
   command: aliyun vpc DescribeSnatTableEntries --NatGatewayId ngw-bp1out
   expect: contains:vsw-bp1a
+fix_reasoning:
+  why: |
+    断点坐实：ngw-bp1out 的 SNAT 表为空，vsw-bp1a 实例没有出网映射。竞争修法：给每台实例绑 EIP——实例从私网变成公网暴露形态，攻击面与逐台成本都上升，新增实例还要重复绑定；改 guest 默认路由——出网瓶颈在平台 NAT 层，没有 SNAT 映射包仍回不来，改 guest 不触及平台状态；CreateSnatEntry 按 vSwitch 粒度建条目——一条覆盖 vsw-bp1a 全部实例，实例保持私网形态，是标准出网路径。
+  read: |
+    fix_command 返回 SnatEntryId，条目已创建。验证读数：DescribeSnatTableEntries 的 TotalCount 从 0 变 1，条目 SourceVSwitchId 为 vsw-bp1a、SourceCIDR 10.0.1.0/24、SnatIp 47.98.56.78、Status Available——该子网出网映射建立，实例出网包将被源地址转换到这个 EIP。TotalCount 仍为 0 或 SourceVSwitchId 不对说明创建参数没落到目标子网；Status 非 Available 要查网关与 EIP 的绑定状态。
+  knowledge: [cloud-fault-nat-oss, cloud-vpc-lb-dns]
 scoring:
   diagnosis_correct:
     label: 原理读对

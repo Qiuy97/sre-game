@@ -161,21 +161,39 @@ checks:
   category: diagnosis
   command: aliyun oss GetAcl oss://prod-assets
   expect: 'contains:"ACL": "public-read"'
+  why: |
+    上一步 oss 费用异常。三种可能：RAM 策略错误（收紧 RAM）、桶 ACL 公开读（SetAcl 改回）、CDN 配置泄露（查 CDN）。GetAcl 的 ACL 字段判别访问控制开在哪一层。
+  read: |
+    ACL public-read，Bucket prod-assets。桶级 ACL 让全网匿名可读，RAM 与 CDN 方向排除：收紧 RAM 挡不住匿名读，这是桶 ACL 问题。下一步 Stat 确认桶元信息与存储类型，定止血边界（不能删桶）。
+  knowledge: [cloud-fault-nat-oss, troubleshoot-layered-method]
 - id: diag_bucket_exists
   description: 诊断依据：桶元信息正常，桶存在且存储类型 Standard，问题只在 ACL 档位
   category: diagnosis
   command: aliyun oss Stat oss://prod-assets
   expect: 'contains:"Bucket": "prod-assets"'
+  why: |
+    上一步 ACL 为 public-read。止血两种选法：删桶（资产下线，前端引用断裂）、改 ACL 回 private（资产保留，匿名被拒）。Stat 的 Bucket 与 StorageClass 确认资产是在线业务资产，删桶代价不可接受。
+  read: |
+    Bucket prod-assets，Region cn-hangzhou。桶存在且元信息正常，问题只在 ACL 档位，桶对象本身不需要动。下一步确认存储类型，判断资产用途与删桶后果。
+  knowledge: [cloud-fault-nat-oss]
 - id: diag_storage_class
   description: 诊断依据：存储类型 Standard，资产为在线业务资产，删桶会直接打断前端引用
   category: diagnosis
   command: aliyun oss Stat oss://prod-assets
   expect: 'contains:"StorageClass": "Standard"'
+  read: |
+    StorageClass Standard。标准存储的在线业务资产，商品图与合同扫描件被前端经 CDN 引用，删桶会把安全事件升级成业务事故。诊断闭合：SetAcl 改回 private，桶与资产完整保留、匿名读被拒，再追查三天前调试后未改回的变更流程。
+  knowledge: [cloud-fault-nat-oss, ic-mitigation-first]
 - id: diag_bill_oss_spike
   description: 诊断依据：账单存在 oss 条目，外网下行流量费异常是暴露的量化证据
   category: diagnosis
   command: aliyun bssopenapi DescribeInstanceBill --BillingCycle 2026-12
   expect: 'contains:"ProductCode": "oss"'
+  why: |
+    账单巡检发现 OSS 费用异常，安全侧确认资产可被匿名下载。三个方向：爬虫攻击（上 WAF）、CDN 回源泄露（查 CDN）、桶 ACL 被打开（改 ACL）。DescribeInstanceBill 的 ProductCode 与 PretaxAmount 把费用来源锁定到 OSS 本身。
+  read: |
+    Items 里一条 ProductCode oss、InstanceID prod-assets、PretaxAmount 60.0、SubscriptionType PostPaid。费用集中在按量付费的 OSS 桶，与匿名下载被利用的时间线吻合。下一步 GetAcl 直接读桶的访问档位。
+  knowledge: [cloud-fault-nat-oss, cloud-proc-cost-traps]
 - id: fix_acl_private
   description: 修复依据：GetAcl 确认桶 ACL 已改回 private，匿名访问被拒绝
   category: fix
@@ -276,3 +294,9 @@ solution:
     '
   lesson: 桶 ACL 是匿名访问的控制层，public-read 的爆炸半径是全桶资产。止血判据是暴露终止且业务无损：SetAcl 改回 private，桶与资产保留。删桶、收紧 RAM、先上
     WAF 都是错误处置。
+fix_reasoning:
+  why: |
+    竞争止血逐个过：删桶止血，资产下线前端引用全断，安全事件升级成业务事故；收紧 RAM 策略，匿名读不走 RAM 挡不住；上 WAF 防爬，公开读是桶自己开的不是爬虫绕过；查 CDN 回源，泄露点在桶 ACL 不在 CDN。SetAcl 改回 private 才切断匿名访问且保住资产。
+  read: |
+    fix_command 输出 ACL private。验证读数：GetAcl 的 ACL private，Stat 的 ACL private 且 Bucket prod-assets、StorageClass Standard 不变。两个读取路径一致，桶完整保留；匿名请求被拒，外网下行流量费止涨，持凭证的正常读写链路不受影响。
+  knowledge: [cloud-fault-nat-oss, ic-mitigation-first]

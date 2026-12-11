@@ -37,11 +37,23 @@ class IcSystem:
         while i < len(argv):
             t = argv[i]
             if t.startswith("--"):
+                key = t[2:]
+                # reason/postmortem 是自由文本：吞到下一个 --flag 为止，
+                # 否则含空格的理由会被截成第一个词（I05 实测踩坑）
+                if key in ("reason", "postmortem"):
+                    vals = []
+                    j = i + 1
+                    while j < len(argv) and not argv[j].startswith("--"):
+                        vals.append(argv[j])
+                        j += 1
+                    f[key] = " ".join(vals)
+                    i = j
+                    continue
                 if i + 1 < len(argv) and not argv[i + 1].startswith("--"):
-                    f[t[2:]] = argv[i + 1]
+                    f[key] = argv[i + 1]
                     i += 2
                     continue
-                f[t[2:]] = "true"
+                f[key] = "true"
             i += 1
         act = rest[0] if rest else ""
         out = None

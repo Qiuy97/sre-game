@@ -118,6 +118,11 @@ decisions:
 - id: b0
   title: 第一笔：MTTR 主路线
   prompt: MTTR 60 是主矛盾之一；runbook 与自愈与培训三选一打底。
+  why: |
+    MTTR 60 是主矛盾之一，三条打底路线：runbook 自动化 12 万 mttr -25、upkeep 3，判断前移到编写、执行不依赖值班注意力；自愈 14 万 mttr -18 加 falsepos -3、upkeep 4，自动化更强但维护最贵、同轴再投打折；大盘美化 12 万 noise -2、upkeep 3，effect 近乎零纯花钱。本决策判别打底是靠可执行 runbook 还是靠最贵的自动化。
+  read: |
+    Built runbook-auto，Cost 12，Spent 12。mttr 轴第一笔效果全额 -25，60 减 25 等于 35，距目标 25 还差 10 分钟；upkeep 3 计入 12 容量。下一步第二笔：mttr 补强或换轴，同轴第二笔效果乘 100/140。
+  knowledge: [rel-runbook-automation, rel-auto-rollback]
   options:
   - command: mech build --mechanism runbook-auto
     label: runbook 自动化（12 万，维护 3）
@@ -129,6 +134,11 @@ decisions:
 - id: b1
   title: 第二笔：MTTR 补强还是换轴
   prompt: 同轴第二笔打折；自愈补强或培训慢变量或换轴。
+  why: |
+    第一笔 runbook 已占 mttr 轴第一序号，MTTR 距目标还差 10 分钟。第二笔三条路：自愈 14 万 mttr 第二笔，-18 乘 100/140 打折，加 falsepos -3 也打折，upkeep 4 维护最贵；培训 8 万 mttr 第二笔，-14 打折，upkeep 2 慢变量但维护便宜，给噪音轴留预算；静态阈值 5 万 noise 轴第一笔 -25 看似诱人但陷阱误报 +10。本决策判别快变量买效果还是慢变量买维护余量。
+  read: |
+    Built self-healing，Cost 14，Spent 26。mttr 轴第二笔效果按 100/140 折扣；与第一笔合计稳态 MttrMin 落到 22 低于目标 25；upkeep 累计 7。若投培训，Spent 20、upkeep 5，培训路线加规则治理也六条全过，差别在预算与维护余量。下一步第三笔投 falsepos 轴。
+  knowledge: [rel-auto-rollback, rel-dry-run-gate]
   options:
   - command: mech build --mechanism self-healing
     label: 自愈补强（14 万，mttr 第二笔）
@@ -140,6 +150,11 @@ decisions:
 - id: b2
   title: 第三笔：误报轴
   prompt: 误报 40% 侵蚀值班信任；分级路由独立一轴且便宜。
+  why: |
+    误报 40 侵蚀值班信任，分级路由 6 万 falsepos -12、upkeep 1，独立一轴全额生效，是最便宜的误报削减；培训 8 万 mttr 轴第三笔，效果乘 100/180 近乎零，单轴三笔又触发 balance FAIL；重看目录不投浪费决策位。本决策判别第三笔是补独立轴的缺口还是继续砸 mttr 触发平衡与折扣双重惩罚。
+  read: |
+    Built tier-routing，Cost 6，Spent 32。falsepos 轴第一笔效果全额 -12；upkeep 累计 8 在 12 容量内。下一步第四笔投 noise 轴：噪音 70 到目标 55 还有 15 点缺口。
+  knowledge: [obs-paging-noise, ic-severity]
   options:
   - command: mech build --mechanism tier-routing
     label: 分级路由（6 万，falsepos 轴）
@@ -151,6 +166,11 @@ decisions:
 - id: b3
   title: 第四笔：噪音轴
   prompt: 噪音 70%：账本带基线，是噪音轴第一笔的最优解。
+  why: |
+    噪音 70 到目标 55，噪音账本 10 万 noise -25 加 falsepos -5、upkeep 2，带基线区分症状与原因，noise 轴第一笔全额生效；静态阈值 5 万 noise -25 看似等价但陷阱误报 +10，稳态误报反弹；重看目录不投。本决策判别降噪是靠带基线的账本还是靠静态阈值的延迟债。
+  read: |
+    Built alert-ledger，Cost 10，Spent 42。noise 轴第一笔效果全额 -25，70 减 25 等于 45 低于目标 55；falsepos -5 与分级路由 -12、自愈打折削减叠加，稳态 FalsePosPct 20 恰好达标；upkeep 累计 10 在 12 内。四笔落齐 Spent 42，预算 45 只剩 3。下一步第五笔：留余量还是补治理。
+  knowledge: [obs-symptom-vs-cause, obs-paging-noise]
   options:
   - command: mech build --mechanism alert-ledger
     label: 噪音账本（10 万，noise 轴）
@@ -162,6 +182,11 @@ decisions:
 - id: b4
   title: 第五笔：留余量还是补治理
   prompt: 预算还剩：留余量（不投）或补规则治理（noise 第二笔）。
+  why: |
+    四笔 Spent 42，预算 45 只剩 3 万。三条路：留余量不投，mech show 确认当前组合，六条目标已全 PASS；规则治理 8 万 noise 第二笔，42 加 8 超 45，build 拒绝 error: 超预算：42 + 8 > 45；大盘美化 12 万，42 加 12 超 45 同样被拒。本决策判别第五笔是必要补充还是会被拒绝的超预算动作。
+  read: |
+    mech show 输出 Spent 42、Budget 45、UpkeepBudget 12，Investments 四项 runbook-auto、self-healing、tier-routing、alert-ledger；Baseline 与 Targets 不变，Catalog 仍列全部机制。3 万余量装不下任何 8 万起的机制，留余量是唯一可执行选项。下一步 mech report 读两季度稳态推演，验证六条目标全 PASS。
+  knowledge: [obs-capacity-math, obs-slo-error-budget]
   options:
   - command: mech show
     label: 留预算余量不投（确认当前组合）
@@ -173,6 +198,11 @@ decisions:
 - id: verdict
   title: 读两季度稳态推演
   prompt: 六条目标一起验收。
+  why: |
+    四笔落齐 Spent 42、upkeep 10。两种验收态度：只看预算与维护是否超界，或逐条核对六条目标。前者会漏掉预算过但 MTTR 或误报 FAIL 的情况——全押 mttr 轴会挤掉 falsepos 与 noise 预算。mech report 是纯函数两季度稳态推演，与点没点过 quarter 无关，自愈路线与培训路线都六条全过。
+  read: |
+    NoisePct 45、MttrMin 22、FalsePosPct 20、Upkeep 10、Spent 42，AxisCount mttr 2 / falsepos 1 / noise 1；逐目标 PASS mech_noise：45 / 目标 55、PASS mech_mttr：22 / 目标 25、PASS mech_falsepos：20 / 目标 20、PASS mech_budget：42 / 预算 45、PASS mech_upkeep：10 / 维护容量 12、PASS mech_balance：单轴最多 2 笔六行全绿。终态验收看这六行加代价与维护数字：任一 FAIL 带数字原因，回对应投资改机制。全 PASS 则结算给满分。
+  knowledge: [obs-sli-measurement, obs-slo-error-budget]
   options:
   - command: mech report
     label: 读稳态推演
@@ -185,11 +215,19 @@ checks:
   category: diagnosis
   command: mech show
   expect: contains:60
+  why: |
+    季度评审：MTTR 60 分钟、误报 40%、噪音 70% 三缺口并发。两种投资态度：抓降 MTTR 最猛的机制全押自愈，或先读基线与目标算清轴分配。前者容易挤掉误报与噪音预算，且自愈 upkeep 4 最贵、同轴再投边际递减。mech show 的 Baseline 与 Targets 段把三个缺口钉成数字，Catalog 的 cost/upkeep/axis/effect 是五笔分配的输入。
+  read: |
+    Baseline noise_pct 70、mttr_min 60、false_pos_pct 40；Targets noise_pct 55、mttr_min 25、false_pos_pct 20。三个缺口分别是 15、35、20，MTTR 缺口最大。Catalog 给 runbook-auto mttr -25 cost 12 upkeep 3、self-healing mttr -18 加 falsepos -3 cost 14 upkeep 4、training mttr -14 cost 8 upkeep 2、tier-routing falsepos -12 cost 6 upkeep 1、alert-ledger noise -25 加 falsepos -5 cost 10 upkeep 2。下一步按轴投，先 MTTR 主路线。
+  knowledge: [rel-runbook-automation, ic-mitigation-first]
 - id: m02_obs1
   description: 读维护容量 12
   category: diagnosis
   command: mech show
   expect: contains:12
+  read: |
+    Budget 45、UpkeepBudget 12、Spent 0。45 是投资硬闸，build 超预算报 error: 超预算；12 是维护容量，Σupkeep 超容量稳态误报 +8。五笔要在三个轴间分配且单轴不超过两笔，否则 balance FAIL。这两个边界条件加轴数约束是组合的可行域，Quarter 0、Investments 空。
+  knowledge: [obs-capacity-math]
 - id: m02_noise
   description: 噪音率达标
   category: mech_noise

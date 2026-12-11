@@ -164,61 +164,116 @@ fault:
   expected_symptom: "事件里出现 Unhealthy 且 message 为 Readiness probe failed: connection refused during termination；模板的 terminationGracePeriodSeconds 是 30 且没有 lifecycle 字段；Pod 全部 Running、READY 1/1、RESTARTS 0。"
   applied_where: "deployment checkout-service 的 spec.template.spec.terminationGracePeriodSeconds 与 containers[0].lifecycle.preStop"
 checks:
+
   - id: "diag_unhealthy_event"
     description: "诊断依据：事件流里有 Unhealthy 记录，这是本关唯一的集群层异常信号，指向的是停机过程本身"
     category: "diagnosis"
     command: "kubectl get events -n ecommerce-prod"
     expect: "contains:Unhealthy"
+    why: |
+      Pod 全绿、RESTARTS 0，但发布时 502。竞争假设：探针配置写错（上线起就一直失败，修探针），或停机过程中探针失联（只在终止时失败，修优雅停机），或镜像与调度问题（修代码或节点）。get events 的 REASON 与 MESSAGE 限定词判别探针失败发生在什么阶段。
+    read: |
+      三条 Warning 的 REASON 是 Unhealthy，分别挂在三个 checkout-service 副本上——这是本关唯一的集群层异常信号，指向停机过程本身而不是运行期。下一步读 MESSAGE 的具体措辞。
+    knowledge: [zero-events-reading, probe-liveness-readiness]
+
   - id: "diag_readiness_failed_during_termination"
     description: "诊断依据：事件的 message 是 Readiness probe failed: connection refused during termination，during termination 这个限定词直接说明探针失败发生在停机过程中，而不是探针配置写错"
     category: "diagnosis"
     command: "kubectl get events -n ecommerce-prod"
     expect: "contains:connection refused during termination"
+    read: |
+      MESSAGE 写 Readiness probe failed: connection refused during termination——关键限定词是 during termination，说明探针失败发生在停机过程中，不是探针路径配错，那会从上线起一直失败。探针配置方向裁掉，问题在终止时序。
+    knowledge: [probe-liveness-readiness, release-rollout]
+
   - id: "diag_pod_event_confirms"
     description: "诊断依据：单个 Pod 的 describe 输出里同样挂着这条 Unhealthy 事件，说明故障是每个副本在退出时都会重现的，而不是某个副本的偶发问题"
     category: "diagnosis"
     command: "kubectl describe pod checkout-service-7c9d4f6b8-x2k4p -n ecommerce-prod"
     expect: "contains:during termination"
+    why: |
+      事件流里三个副本都挂 Unhealthy during termination。竞争假设：某个副本偶发问题（修单 Pod），或每个副本退出时都重现（修模板级停机配置）。describe pod 的 Events 段与 Conditions、Last State 判别这是普遍性还是偶发。
+    read: |
+      describe pod x2k4p 的 Events 段同样是一条 Warning Unhealthy、Readiness probe failed: connection refused during termination；Status Running、Ready True、Restart Count 0、Last State <none>，Conditions 全 True——当前实例健康，异常只发生在退出阶段，且三个副本都一样，是模板级停机配置问题而不是单 Pod 偶发。下一步 describe deployment 看副本状态与发布是否成功。
+    knowledge: [zero-describe-reading, probe-liveness-readiness]
+
   - id: "diag_no_image_pull_error"
     description: "诊断依据：事件里没有 ErrImagePull，容器拉镜像阶段完全正常，与镜像版本无关，回滚解决不了问题"
     category: "diagnosis"
     command: "kubectl get events -n ecommerce-prod"
     expect: "not_contains:ErrImagePull"
+    read: |
+      事件里没有 ErrImagePull——拉镜像阶段完全正常，与镜像版本无关。回滚到 v1.2.4 那次发布同样出现 502 尖峰，同一症状在两个版本上出现，说明根因不在代码里。
+    knowledge: [lifecycle-image-pull, release-rollback-boundary]
+
   - id: "diag_no_oom_killing"
     description: "诊断依据：事件里没有 OOMKilling，容器从来没有被内存限制杀掉过，发布时的 502 不是资源问题"
     category: "diagnosis"
     command: "kubectl get events -n ecommerce-prod"
     expect: "not_contains:OOMKilling"
+    read: |
+      事件里没有 OOMKilling——容器从来没被内存限制杀掉过，发布时的 502 不是资源问题，调大 limits 不会有效。
+    knowledge: [lifecycle-oomkilled, zero-resources]
+
   - id: "diag_no_failed_scheduling"
     description: "诊断依据：事件里没有 FailedScheduling，发布时副本被替换后立刻有新的副本顶上，调度层没有问题"
     category: "diagnosis"
     command: "kubectl get events -n ecommerce-prod"
     expect: "not_contains:FailedScheduling"
+    read: |
+      事件里没有 FailedScheduling——发布时旧副本被替换后立刻有新副本顶上，调度层没有问题。异常只集中在终止阶段，下一步 describe pod 确认单个副本的事件与健康状态。
+    knowledge: [zero-scheduling-basics, release-rollout]
+
   - id: "diag_pods_healthy"
     description: "诊断依据：三个副本全部 READY 1/1、STATUS Running，容器层始终健康——这一关的现象是发布时才有，必须从集群层往发布流程去想"
     category: "diagnosis"
     command: "kubectl get pods -n ecommerce-prod -l app=checkout-service"
     expect: "contains:1/1"
+    why: |
+      现象是每次发布窗口网关 502 尖峰、平时正常，回滚也切。竞争假设：新版本代码故障（运行期崩溃，修代码或回滚），或资源不足（OOMKilled，修 limits），或停机方式问题（终止期切请求，修优雅停机配置）。get pods 的 READY、STATUS、RESTARTS 先判别运行期是否健康。
+    read: |
+      三个副本全是 READY 1/1、STATUS Running——运行期完全健康，没有崩溃。502 只在发布窗口出现、平时没有，这个时间分布把范围缩到发布替换副本的那一刻，而不是运行期。
+    knowledge: [troubleshoot-state-branching, release-rollout]
+
   - id: "diag_no_restarts"
     description: "诊断依据：副本的 RESTARTS 全是 0，容器从来没有崩溃重启过，说明故障不是运行期的问题而是终止期的问题"
     category: "diagnosis"
     command: "kubectl get pods -n ecommerce-prod -l app=checkout-service"
     expect: "contains:0"
+    read: |
+      RESTARTS 列全是 0，容器从来没崩溃重启过——内存泄漏或处理不过来这类运行期故障排除，那会留下 OOMKilled 与重启计数。故障在终止期不在运行期，下一步 get events 看发布时留下了什么异常信号。
+    knowledge: [lifecycle-oomkilled, release-rollout]
+
   - id: "diag_grace_period_is_thirty"
     description: "诊断依据：模板里 terminationGracePeriodSeconds 是 30，也就是 Kubernetes 的默认值，比订单链路最慢的 12 秒请求只多一点点余量，高峰期不够用"
     category: "diagnosis"
     command: "kubectl get deployment checkout-service -n ecommerce-prod -o yaml"
     expect: "contains:terminationGracePeriodSeconds: 30"
+    why: |
+      发布集群层成功但发布时 502，根因在停机配置。竞争假设：宽限期太短（terminationGracePeriodSeconds 不够覆盖慢请求，调大），或缺 preStop 钩子（SIGTERM 发出时流量还没摘净，补钩子），或两者都缺。get deployment -o yaml 的 template.spec 段给出 terminationGracePeriodSeconds 与 lifecycle 字段，判别缺哪一段。
+    read: |
+      yaml 里 terminationGracePeriodSeconds: 30，是 Kubernetes 默认值——订单链路最慢的支付网关对账要 12 秒，高峰期在途请求翻倍，30 秒宽限期一到就 SIGKILL，余量不够。下一步确认有没有 preStop 钩子。
+    knowledge: [zero-yaml-reading, release-rollout]
+
   - id: "diag_no_prestop_hook"
     description: "诊断依据：模板里查不到 lifecycle 字段，说明容器没有配置任何 preStop 钩子，SIGTERM 发出时流量还没有被摘干净"
     category: "diagnosis"
     command: "kubectl get deployment checkout-service -n ecommerce-prod -o yaml"
     expect: "not_contains:preStop"
+    read: |
+      同一份 yaml 里容器的 lifecycle 字段完全不存在，查不到 preStop——没有钩子意味着 kubelet 跳过缓冲直接发 SIGTERM，此时负载均衡还没把这个后端摘掉，新流量继续打进正在退出的进程。诊断闭合：preStop 钩子与 terminationGracePeriodSeconds 不低于 60 必须一起补到模板上，只改一个都会丢请求。
+    knowledge: [release-rollout, troubleshoot-exit-code-table]
+
   - id: "diag_deployment_healthy"
     description: "诊断依据：Deployment 的副本状态是 3 desired | 3 updated | 3 total | 3 ready | 3 available，发布在集群层看起来完全成功，进一步确认 502 出现在集群层看不到的地方"
     category: "diagnosis"
     command: "kubectl describe deployment checkout-service -n ecommerce-prod"
     expect: "contains:3 desired | 3 updated | 3 total | 3 ready | 3 available"
+    why: |
+      单 Pod 确认终止期探针失联、运行期健康。竞争假设：发布本身失败（副本不齐，修发布），或发布在集群层成功但停机切请求（修优雅停机）。describe deployment 的 Replicas 行与镜像判别发布是否在集群层完成。
+    read: |
+      Replicas 行是 3 desired | 3 updated | 3 total | 3 ready | 3 available，镜像已是 v1.3.0，Events 只有 Normal 的 ScalingReplicaSet——发布在集群层完全成功，副本齐全。502 出现在集群层看不到的地方即终止时序，下一步 get deployment -o yaml 读模板的停机配置。
+    knowledge: [obj-deployment-replicaset, release-rollout]
+
   - id: "fix_prestop_hook_added"
     description: "修复依据之一：容器上现在有 lifecycle.preStop 钩子了，kubelet 会在发 SIGTERM 之前先执行它，给负载均衡留出摘除这个后端的时间"
     category: "fix"
@@ -264,6 +319,13 @@ checks:
 solution:
   fix_command: 'kubectl patch deployment/checkout-service -n ecommerce-prod -p ''{"spec":{"template":{"spec":{"terminationGracePeriodSeconds":90,"containers":[{"name":"checkout-service","lifecycle":{"preStop":{"exec":{"command":["sh","-c","sleep","15"]}}}}]}}}}'''
   explanation: "根因是 Pod 的终止流程缺了一整段缓冲，不是应用有问题、不是资源不够、也不是网关或 Service 的问题。完整的因果链是这样的：checkout-service 的模板既没有配 preStop 钩子，terminationGracePeriodSeconds 又只有 Kubernetes 默认的 30 秒。kubelet 终止一个 Pod 的时序是固定的——先执行 preStop 钩子，再发 SIGTERM，最后等宽限期耗尽再 SIGKILL。第一步被跳过了，于是 SIGTERM 在 Pod 还完全就绪的时候就直接发了出去，而负载均衡器从得知这个后端要消失到真正把它从后端列表里摘掉，有一个传播周期；这段时间内新流量继续打进这个正在退出的进程，事件里那条 Unhealthy 的 Readiness probe failed: connection refused during termination 说的正是这件事——探针是在停机过程中失联的，不是探针配置写错了。第二步的 30 秒也不够：订单链路上最慢的支付网关对账要 12 秒，高峰期在途请求数翻倍，30 秒宽限期一到 kubelet 直接 SIGKILL，正在处理中的请求被硬切断，网关那边就是 502。所以只调大宽限期没用——这个应用的停机路径是收到 SIGTERM 就不管在途请求了，多给它时间它也不会用；只加钩子也没用——钩子本身占用宽限期，钩子里 sleep 15 秒而宽限期只有 30 秒的话，真正留给应用清理在途请求的时间只剩一半，遇到慢请求照样会被 SIGKILL。正确修法是两样一起上：terminationGracePeriodSeconds 提到 90 秒，容器的 lifecycle.preStop 加一个 exec 的 sleep 15。这样终止时的顺序变成：kubelet 先跑 preStop，这 15 秒里 SIGTERM 还没发，容器还正常处理请求，但负载均衡已经把它的地址摘掉、新流量不再进来；15 秒过去才发 SIGTERM，此刻在途请求的峰值已经过去，剩下的一点点用 90 秒宽限期绰绰有余地处理完。补丁命令里的 sleep 参数要写成 [sh -c sleep 15] 这样逐个参数分开的形式：模拟集群的命令行按空白切分参数，sleep 15 这个写法里的空格会把补丁 JSON 切成两段，命令会直接报“补丁不是合法 JSON”。判据就是这两条同时成立：容器的 lifecycle.preStop 存在，且 terminationGracePeriodSeconds >= 60 秒；只满足一条判据不通过，这不是刁难，而是因为只满足其中一条在真实生产里就是会丢请求。至于为什么不走别的路：改滚动更新策略（maxUnavailable 调 0、maxSurge 调大）只降低同时不可用的副本数，治不了单个副本被 SIGKILL 时请求被切断这件事；调大 limits 没有效果，因为故障发生在 Pod 被删除的那一刻而不是运行期间，且 Pod 的 RESTARTS 全是 0、从来没有 OOMKilled；回滚也无效，v1.2.4 那次发布出现了同样的 502 尖峰，同一个症状在两个版本上出现就说明原因不在代码里；改网关的 keep-alive 与超时更不相关，502 严格集中在发布窗口内，平时一个都没有。最后留一条现场可以直接用的判据：看被替换掉的旧副本的 lastState.terminated.exitCode，143 表示进程响应了 SIGTERM 并自己退出了（停机是优雅的），137 表示被 SIGKILL 强杀（请求就是在被硬切时丢的）。本关模拟集群没有渲染退出码，但这个数字在现场非常值得看。另外还要提醒一句：preStop 里的命令必须是有界的，sleep 要写确定的时长、httpGet 要写确定的 timeout；钩子本身卡死的话，kubelet 会在宽限期耗尽后照样 SIGKILL，容器还是被硬杀。最后补一条应用侧的硬要求：Kubernetes 只提供钩子和时间，具体怎么退是应用自己的事。任何会被优雅停机的服务都必须自己实现 SIGTERM 处理——收到信号后立刻让 readiness 探针失败、关闭 listener、等在途请求完成、超时再退出。如果应用不做这件事，钩子只能保证'新流量不再进来'，保证不了'手上的请求能做完'。"
+fix_reasoning:
+  why: |
+    诊断闭合在模板既无 preStop 钩子、terminationGracePeriodSeconds 又只有 30。竞争修法：只调大宽限期——应用收到 SIGTERM 就不管在途请求，多给时间它也不用，且流量还没摘净；只加 preStop 钩子——钩子本身占用宽限期，sleep 15 而宽限期 30 只剩一半清理时间，慢请求照样被 SIGKILL；改滚动更新策略——只降低同时不可用副本数，治不了单副本被硬杀切请求；调大 limits 或回滚——故障在终止期不在运行期，RESTARTS 0 且回滚同样 502。两样一起上（preStop sleep 15 加宽限期 90）是唯一覆盖完整终止时序的修法。
+  read: |
+    patch 输出 deployment.apps/checkout-service patched。验证读数：get deployment -o yaml 里 terminationGracePeriodSeconds 变成 90，容器出现 lifecycle.preStop.exec.command [sh, -c, sleep, 15]，两项同时成立；events 回到 No resources found，during termination 的 Unhealthy 消失；Pod 仍全 1/1 Running，Replicas 仍 3 ready | 3 available；镜像仍 v1.3.0、Service selector 仍 app=checkout-service。哪个读数没回来，就说明改的不是模板的停机配置这一层。
+  knowledge: [release-rollout, probe-liveness-readiness, troubleshoot-exit-code-table]
+
 hints:
   - tier: 1
     text: "先确认故障发生在什么阶段。跑 kubectl get events -n ecommerce-prod 看那条 Unhealthy 事件，注意 message 里的措辞：during termination——探针失败发生在停机过程中，而不是探针配置写错了。再跑 kubectl get pods -n ecommerce-prod -l app=checkout-service，如果三个副本全是 READY 1/1、RESTARTS 0，说明容器运行期完全正常，问题在发布替换副本的那一刻。"

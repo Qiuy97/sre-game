@@ -214,6 +214,11 @@ checks:
     expect:
       - "contains:com.ecommerce.order.cache.CacheClient.get(CacheClient.java:64)"
       - "contains:Total time: 296 ms"
+    why: |
+      上一步 jstat 证明 GC 没参与，且值班本机 curl 也要 800ms，时间没出网络链路。剩下两个方向修法不同：本进程计算慢要抓热点或扩容；等某个下游返回要查那个依赖。trace 把 submit 的总耗时拆成调用树，每层方法自带 Total time，时间落在哪个调用上一目了然。
+    read: |
+      调用树里 CacheClient.get 单次 Total time: 296 ms，而 OrderDao.select 只有 6 ms——数据库方向裁掉，806ms 的大头落在缓存调用上。但一次 296ms 凑不满 806ms，树里还藏着一个乘数，接着读同一份输出里这个调用出现了几次。
+    knowledge: [jvm-slow-dependency, res-retry-amplification]
 
   - id: diag_retry_amplified
     description: "诊断依据：同一个缓存调用被重试了 3 次，300ms 被放大成 806ms"
@@ -222,6 +227,9 @@ checks:
     expect:
       - "contains:第 2 次重试"
       - "contains:第 3 次重试"
+    read: |
+      同一个 CacheClient.get 在树里出现三次，第二、三次标注 (第 2 次重试) 与 (第 3 次重试)——296ms 乘 3 约 888ms，加上 6ms 数据库正好凑出 806ms 的总耗时，重试放大坐实。下游慢是根因，重试是放大器。下一步 dashboard 确认本进程指标确实全绿，把等待不是计算钉死。
+    knowledge: [res-retry-amplification, dep-retry-budget]
 
   - id: diag_process_all_green
     description: "诊断依据：本进程 CPU 12%、线程 128、连接池 8/2/0，所有指标都正常——时间不在本进程里"
@@ -230,12 +238,22 @@ checks:
     expect:
       - 'regex:Process CPU usage\s+12\.0%'
       - 'regex:JVM thread count\s+128'
+    why: |
+      trace 已把 806ms 拆到缓存调用乘 3，但下等待结论前要排除本进程自身异常：线程池打满排队要扩线程池，连接池耗尽等连接要扩池，CPU 高计算慢要扩容，三种修法各不相同。dashboard 的 CPU、线程数、队列长度与连接池 active/idle/pending 是这一组假设的判别面板。
+    read: |
+      Process CPU usage 12.0%，JVM thread count 128 而 active 只有 12，HTTP 线程池 queue length 0、rejected 0，连接池 active/idle/pending 8/2/0——不排队不拒绝，本进程指标全绿。计算侧彻底排除，800ms 全在等缓存返回。下一步 sysprop 找重试开关，确认放大器是谁配的。
+    knowledge: [jvm-slow-dependency, jvm-thread-pool, jvm-connection-pool]
 
   - id: diag_gc_not_involved
     description: "诊断依据：三次采样 FGC 都不增长，GC 没有参与"
     category: diagnosis
     command: "jstat -gcutil 3871 1000 3"
     expect: 'regex:37\s+41\.80.*37\s+41\.80.*37\s+41\.80'
+    why: |
+      下单接口 P99 从 20ms 涨到 800ms、错误率 0%，值班加线程、调大超时都无效。慢有三个来源：GC 停顿吃掉时间要调 GC 或堆，本进程计算量变大要扩容，等下游返回要查依赖。jstat 采两次算 FGC/FGCT 差值，先把 GC 这一类排除，避免继续往错误方向调参数。
+    read: |
+      三次采样 FGC 都是 37、FGCT 停在 41.80，YGC 每秒加 1 而 YGCT 每次只涨 0.01 秒——GC 没有参与这 800ms。本进程资源指标回答不了在等吗，下一步换工具：用 trace 把接口耗时拆成调用树，看时间落在哪个调用上。
+    knowledge: [jvm-gc-frequency, jvm-slow-dependency]
 
   - id: diag_retry_config
     description: "诊断依据：重试开着而且配了 3 次，这就是放大器"
@@ -244,6 +262,11 @@ checks:
     expect:
       - 'regex:order\.cache\.retry\.enabled\s+true'
       - 'regex:order\.cache\.retry\.count\s+3'
+    why: |
+      时间落在缓存调用且本进程全绿，最后一环是确认放大器的来源与处置层：重试是客户端配置就能关开关止血，下游真慢则要缓存组介入修根因，两个动作不同层。sysprop 的 order.cache.retry.enabled/count 与 timeout.ms 给出重试开关、次数和超时的现值，也解释值班调大超时为什么反而更慢。
+    read: |
+      order.cache.retry.enabled=true、order.cache.retry.count=3——与 trace 里三次 CacheClient.get 一一对应；order.cache.timeout.ms 仍是 1000，值班调到 5000 只会让每次调用等更久。诊断链闭合：下游慢是根因、重试是放大器，fix 选关掉 order.cache.retry.enabled 先止血，缓存组跟进单查响应从 2ms 到 300ms 的劣化。
+    knowledge: [res-retry-amplification, res-timeout-budget]
 
   - id: fix_retry_off
     description: "修复依据：重试被关掉，trace 里不再有重复的缓存调用"
@@ -317,6 +340,12 @@ solution:
     重复发券），这是关掉重试之后仍然存在的影响面。
     同时要把「下游调用 P99」和「重试次数」做成告警，
     因为错误率是 0，只看错误率永远发现不了这一类故障。
+fix_reasoning:
+  why: |
+    诊断链闭合在缓存服务变慢加 3 次重试放大成 806ms。竞争修法：调大超时——下游本来就慢，超时越大每次调用等得越久，现场 P99 反而涨到 2.4 秒；重启——重建的是本地连接不是下游的慢，好两分钟又复发；加线程——active 12、队列 0，根本不缺线程。关掉重试让缓存只被调一次，摘掉放大器，也给下游把三倍压力降回一倍。
+  read: |
+    fix_command 输出 name: order.cache.retry.enabled、value: false、oldValue: true。验证读数：trace 调用树里 CacheClient.get 只出现一次、Total time: 2 ms，不再有次重试标注，`--- Total time: 20 ms；curl 端到端返回 cost_ms":20；sysprop 里 enabled=false 而 timeout.ms 仍是 1000；dashboard 的 JVM uptime 仍是 6 小时 41 分——没调超时没重启。总耗时没回到 20ms 量级，说明放大器没摘掉。根因跟进单给缓存组，另核对重试期间的非幂等副作用。
+  knowledge: [res-retry-amplification, coord-idempotency-backstop, ic-mitigation-first]
 hints:
   - tier: 1
     text: "指标全绿而接口变慢，说明时间不在本进程里，而在等待上。本进程的指标只回答「在算吗」，不回答「在等吗」——所以要换工具：as.sh 3871 trace com.ecommerce.order.OrderService.submit 看时间花在哪个调用上。"

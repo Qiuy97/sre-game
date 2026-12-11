@@ -108,11 +108,21 @@ checks:
   category: diagnosis
   command: dep simulate --kill payment
   expect: contains:checkout
+  why: |
+    综合止血先圈波及面再定配置组合。竞争假设：payment 挂只伤自身（修 payment）；checkout 受同步冲击且重试放大（收敛 checkout 韧性配置）；波及沿依赖图继续外扩（降级范围要更大）。dep simulate --kill payment 的 AffectedUpstream 与 RetryAmplification 判别冲击落在谁身上、放大几倍。
+  read: |
+    AffectedUpstream 只有 checkout，RetryAmplification 4，Symptom 提示无熔断则线程池占满级联：冲击集中在 checkout 一跳，放大与级联风险都藏在它的配置里。下一步 dep show --service checkout 把超时、重试、熔断、降级四项现状一次读全。
+  knowledge: [dep-graph-blast, res-retry-amplification]
 - id: d07_c1
   description: 读超时倒挂
   category: diagnosis
   command: dep show --service checkout
   expect: contains:5000
+  why: |
+    4 倍放大与级联警告要在配置里逐项对号。竞争假设：只是超时倒挂（单项收敛即可）；只是重试过多（单项收敛即可）；多项缺口叠加、单改一项止不住血（组合决策）。dep show 的 TimeoutMs/RetryMax/Circuit/Fallback 四字段同屏读出，缺口清单决定组合的宽度。
+  read: |
+    四项读数一起看：超时 5000ms 干等、重试 3 次放大、熔断 off、降级空串——缺口是叠加态，单项收敛止不住血。决策要一次把四项组合落齐：超时收敛不放大、重试收敛不压垮、熔断快速失败、降级保核心。
+  knowledge: [dep-timeout-strategy, dep-circuit-fallback]
 - id: d07_c2
   description: 超时已收敛
   category: fix
@@ -128,6 +138,12 @@ checks:
   category: fix
   command: dep show --service checkout
   expect: contains:cached
+fix_reasoning:
+  why: |
+    四项缺口叠加：超时干等占线程、重试 3 次放大压力、无熔断不停手、无降级无退路。竞争修法：只收敛超时——重试仍把压力打向坏节点；只开熔断——打开前的慢调用仍按旧超时占线程；四项一次落齐——超时 1000 快速失败、重试 1 收敛放大、熔断 on 停手、cached 降级保核心，各堵一个放大环节。
+  read: |
+    dep show --service checkout 四项同时变：TimeoutMs 1000、RetryMax 1、Circuit on、Fallback cached；dep simulate --kill payment 的 RetryAmplification 从 4 降到 2。任一字段没变就是组合里漏了那一项；Symptom 文案不随熔断状态改写，验收以四字段与放大倍数为准。
+  knowledge: [dep-circuit-fallback, res-timeout-budget, res-retry-amplification]
 scoring:
   diagnosis_correct:
     label: 判据读对

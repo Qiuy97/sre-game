@@ -224,21 +224,41 @@ checks:
   category: diagnosis
   command: aliyun ecs DescribeInstances
   expect: 'contains:"InstanceType": "ecs.t6-c1m1.large"'
+  why: |
+    上一步 c7 报价 642.0 就绪。两种可能：监控误读（实例其实是 c 系）、规格确为 t6（形态限速坐实）。DescribeInstances 的 InstanceType 判别。
+  read: |
+    InstanceType ecs.t6-c1m1.large，Status Running，Cpu 2。实例活着但规格是突发性能族，平台侧形态限速坐实，guest 重启不改规格。下一步 DescribeInstanceAttribute 读积分余额，把证据链闭合。
+  knowledge: [cloud-fault-credit, cloud-ecs-platform-vs-guest]
 - id: diag_attribute_t6
   description: 诊断依据：实例详情确认 t6 规格，积分机制存在
   category: diagnosis
   command: aliyun ecs DescribeInstanceAttribute --InstanceId i-bp1app01
   expect: 'contains:"InstanceType": "ecs.t6-c1m1.large"'
+  why: |
+    上一步规格为 t6。两种可能：积分还有余额（慢另有原因）、余额归零（锁基线机制触发）。DescribeInstanceAttribute 的 CreditBalance 与 CreditSpecification 判别。
+  read: |
+    CreditBalance 0，CreditSpecification Standard。积分耗尽，Standard 模式不允许无限制突发，CPU 锁在基线 20% 是平台行为。诊断闭合：ModifyInstanceSpec 换 ecs.c7.xlarge；再加 t6 或升配 t6 规格都复制形态错误，重启只是重演积分耗尽。
+  knowledge: [cloud-fault-credit, cloud-proc-family]
 - id: diag_price_t6
   description: 诊断依据：t6 月价约为 c7 一半，差价对应积分机制让渡的持续算力
   category: diagnosis
   command: aliyun ecs DescribePrice --InstanceType ecs.t6-c1m1.large --PriceUnit Month
   expect: contains:"TradePrice"
+  why: |
+    促销期 CPU 贴 20% 水平线，负载涨它不动，重启短暂恢复又锁死。三个方向：应用代码缺陷（guest 侧查代码）、容量不够（加机器）、平台形态限速（t 系积分耗尽，换形态）。DescribePrice 拿 t6 报价确认当前规格的便宜对应什么形态。
+  read: |
+    t6 报价返回 TradePrice 82.0（Currency CNY），月价约为 c7 一半，差价对应积分机制让渡的持续算力；CPU 是被锁在基线而非打满，代码缺陷方向不成立。下一步拿 c7 报价量化换形态的成本。
+  knowledge: [cloud-fault-credit, cloud-proc-family]
 - id: diag_price_c7
   description: 诊断依据：c7 计算型月价拿到，换形态的成本增量可量化
   category: diagnosis
   command: aliyun ecs DescribePrice --InstanceType ecs.c7.xlarge --PriceUnit Month
   expect: 'contains:"Currency": "CNY"'
+  why: |
+    上一步拿到 t6 的最低月价 82.0。两种修法：升配更大 t6 规格（基线更高但仍是积分形态）、换 c 系持续性能（无积分机制）。DescribePrice 的 TradePrice 差价把换形态成本量化，判别加钱在同族内能不能救。
+  read: |
+    TradePrice 642.0，比 t6 每月贵 560，买的是不会被锁的 CPU。升配 t6 规格仍逃不开积分耗尽，形态错误不能靠同族加钱解决。下一步 DescribeInstances 确认当前规格确实是 t6。
+  knowledge: [cloud-proc-family, cloud-proc-cost-traps]
 - id: fix_family_c7
   description: 修复依据：实例规格已变更为 ecs.c7.xlarge，持续性能形态，积分机制不再存在
   category: fix
@@ -342,3 +362,9 @@ solution:
     '
   lesson: t 系突发性能实例积分耗尽后 CPU 锁回基线，指纹是 CPU 贴水平线不动。这是形态问题不是容量问题，重启、加同族、升配同族都无效，只能换 c 系持续性能形态。核心链路采购时就不应进
     t 系。
+fix_reasoning:
+  why: |
+    竞争修法逐个过：重启实例释放资源，积分攒回后再次耗尽重新锁死；再加两台 t6 分摊，每台都会积分耗尽，形态错误被复制；升配更大 t6 规格，基线抬高但积分机制仍在；查代码死循环，CPU 是被锁低不是打满。ModifyInstanceSpec 换 c 系才把限速这一层整个拿掉。
+  read: |
+    ModifyInstanceSpec 执行后返回 RequestId。验证读数：DescribeInstances 的 InstanceType 变为 ecs.c7.xlarge；DescribeInstanceAttribute 里 CreditSpecification 与 CreditBalance 字段消失，c 系没有积分机制；实例列表不再有任何 ecs.t6。CPU 不再被锁基线，吞吐随负载回升。
+  knowledge: [cloud-fault-credit, cloud-proc-family, cloud-ecs-lifecycle]

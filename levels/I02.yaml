@@ -160,21 +160,35 @@ checks:
   category: diagnosis
   command: ic status
   expect: not_contains:"周正"
+  why: |
+    开抢后 checkout 与 payment 同时告警，三名值班各自贴日志排查同一个下单错误率大盘，业务方与客服的询问刷过去无人回应。竞争解释：排查能力不足，需要加人或换更懂系统的人；或责任扩散，指挥、执行、通报三个角色没有归属，协调动作必然空缺。ic status 的 Roles 三个人选字段与 Decisions 记录直接判别组织是否在位，而不是看谁查得快。
+  read: |
+    Roles 里 commander 为空字符串，P0 事故没有指挥官，没有人维护全局态势与分配方向。「让最懂系统的王强边查边指挥」会发生注意力隧道，深度排查与广度指挥互斥，这条被裁掉。
+  knowledge: [ic-ics-roles]
 - id: diag_comms_vacant
   description: 诊断依据：通报角色空缺，李娜未被指派，业务与客服的询问没有信息出口承接
   category: diagnosis
   command: ic status
   expect: not_contains:"李娜"
+  read: |
+    comms 同样为空，对外信息出口不存在，客服问口径、业务问影响面都没有人承接，两条询问无人回应正是这个空缺的后果。名义节奏再存在也没有执行人。
+  knowledge: [ic-ics-roles, ic-comms-cadence]
 - id: diag_ops_vacant
   description: 诊断依据：执行角色空缺，王强未被指派，重启动作游离在决策流程之外
   category: diagnosis
   command: ic status
   expect: not_contains:"王强"
+  read: |
+    ops 为空，王强准备手动重启实例、周正同时在查发布记录，两个变更动作游离在决策流程之外，随时可能互相覆盖。单一执行入口缺位，不是人不够而是动作没有归属。
+  knowledge: [ic-ics-roles]
 - id: diag_sev_p0_no_org
   description: 诊断依据：Sev 已为 P0 但角色全空，定级只是没有组织承接的标签
   category: diagnosis
   command: ic status
   expect: 'contains:"Sev": "P0"'
+  read: |
+    Sev 已为 P0 但 Roles 三个人选全空、Decisions 为空列表——定级只是没有组织承接的标签，档位与组织脱节坐实。修复是三次 ic assign 把互斥角色钉死到人：commander 给有全局视野的值班长周正，comms 给李娜，最懂系统的王强做 ops，而不是等技术总监到场再从零组建。
+  knowledge: [ic-severity, ic-ics-roles]
 - id: fix_commander_assigned
   description: 修复依据：commander 已指派周正，全局态势与决策有人负责
   category: fix
@@ -279,3 +293,9 @@ solution:
     '
   lesson: ICS 三角色互斥且钉死到人：commander 决策不动手，ops 单入口执行，comms 单出口通报。多人扑同一个告警是责任扩散，角色空缺时先指派再排查；判据是 ic status
     的 Roles 三个人选非空。
+fix_reasoning:
+  why: |
+    诊断链闭合：P0 定级存在而三角色全空，12 分钟里无人决策、无人通报、无人记录。竞争修法：让王强边查边指挥——注意力隧道，扎进日志就失去全局；都负责不分工——正是现场的责任扩散形态，重复排查与协调空缺并存；等技术总监到场——分钟级烧录的错误预算花在等待上，标准动作是当班值班长立即接管。三次 ic assign 显式指派是唯一让定级有组织承接的动作。
+  read: |
+    fix_command 三段输出里 Roles 逐步填充：先 commander 周正，再 comms 李娜，最后 ops 王强。验证回到 ic status：Roles 三个人选非空，CadenceMin 为 10 的节奏从此有人执行，后续决策进入 Decisions 记录。任一角色仍为空，说明指派没有落全，责任扩散还会继续。
+  knowledge: [ic-ics-roles]

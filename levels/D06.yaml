@@ -104,6 +104,11 @@ checks:
   category: diagnosis
   command: dep obs --show
   expect: not_contains:payment_timeout
+  why: |
+    监控装了不等于可观测：要按故障模式逐条核对告警覆盖。checkout 依赖 payment 的故障模式至少有依赖超时与线程池饱和两类。竞争假设：现有 error_rate_high 已够（无需补）；缺 payment 超时专项告警（补 payment_timeout）；缺池满告警（补 pool_saturation）。dep obs --show 的 Alerts 列表与故障模式清单一比对，缺口即出。
+  read: |
+    Metrics 只有 error_rate 与 latency_p99，Alerts 只有 error_rate_high 一条：payment_timeout 与 pool_saturation 都不在列表，依赖超时与线程池饱和两类故障坏了没人知道。缺口按故障模式清单逐条坐实，决策是补齐对应告警而不是调宽现有阈值。
+  knowledge: [dep-obs-coverage]
 - id: d06_c1
   description: payment 超时告警已补
   category: fix
@@ -114,6 +119,12 @@ checks:
   category: fix
   command: dep obs --show
   expect: contains:pool_saturation
+fix_reasoning:
+  why: |
+    告警清单对不上故障模式清单：依赖超时与池满两类故障都没有专项告警。竞争修法：只补 payment_timeout——池满仍是盲区；调宽 error_rate_high 阈值想一网打尽——通用错误率定位不到具体故障模式，还引入漏报；按缺口逐条补 payment_timeout 与 pool_saturation——每个故障模式一条对应告警，坏了立刻知道坏在哪。
+  read: |
+    两条 dep obs --add 各返回 Added 与 Kind alert。dep obs --show 的 Alerts 从一条变三条：error_rate_high、payment_timeout、pool_saturation 并列；Metrics 仍是 error_rate 与 latency_p99，本决策补的是告警覆盖不是新指标。少任何一条说明对应那条 add 没执行。
+  knowledge: [dep-obs-coverage, obs-symptom-vs-cause]
 scoring:
   diagnosis_correct:
     label: 判据读对

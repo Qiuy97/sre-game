@@ -209,30 +209,51 @@ checks:
     category: diagnosis
     command: "jstack 3871"
     expect: "contains:Found one Java-level deadlock"
+    why: |
+      下单接口全部挂起、一个请求都不返回，而 CPU 6%、内存 25%、GC 正常、数据库无慢查询。全挂有两种方向：下游慢、线程被占住（栈顶应是下游调用、状态 WAITING，修法熔断）、锁环、线程互相等待（状态应是 BLOCKED on monitor、jstack 应报死锁段，修法解环）。jstack 的线程状态与死锁段判别是哪一种。
+    read: |
+      jstack 末尾出现 Found one Java-level deadlock: 与 Found 1 deadlock.——JVM 自己确认了死锁，不是下游慢。
+    knowledge: [jvm-deadlock]
 
   - id: diag_lock_cycle
     description: "诊断依据：两个线程互相持有对方的锁，闭环读得出来"
     category: diagnosis
     command: "jstack 3871"
     expect: 'regex:waiting to lock monitor.*which is held by "http-nio-8080-exec-8".*waiting to lock monitor.*which is held by "http-nio-8080-exec-7"'
+    read: |
+      死锁段把环读出来：exec-7 waiting to lock 的 monitor 0x00000000e4a1b2c3 which is held by exec-8，exec-8 waiting to lock 的 0x00000000e4a1b2c9 which is held by exec-7——两个线程各持一把 LockRegistry 锁、互等对方那把，环闭合。
+    knowledge: [jvm-deadlock]
 
   - id: diag_blocked_state
     description: "诊断依据：两个线程都是 BLOCKED（在等 monitor），不是 WAITING"
     category: diagnosis
     command: "jstack 3871"
     expect: "contains:java.lang.Thread.State: BLOCKED (on object monitor)"
+    read: |
+      两个线程都是 java.lang.Thread.State: BLOCKED (on object monitor)，一个 waiting to lock 另一个 locked 的 monitor——BLOCKED 而非 WAITING，下游等待方向裁掉；栈里 acquireOrder 与 acquireStock 两个入口加锁顺序相反，这就是环的成因。下一步 thread -b 量化阻塞面。
+    knowledge: [jvm-deadlock, jvm-thread-pool]
 
   - id: diag_blocking_thread
     description: "诊断依据：thread -b 指出阻塞面最大的那个线程"
     category: diagnosis
     command: "as.sh 3871 thread -b"
     expect: "contains:http-nio-8080-exec-8"
+    why: |
+      上一步 jstack 确认 exec-7 与 exec-8 互锁成环。影响面有两种可能：只有两个线程死锁、影响有限（其它线程应正常运行，修法从容解环）、环上线程阻塞大批后续请求（thread -b 的阻塞计数应很大，修法立即止血）。thread -b 输出判别阻塞面有多大。
+    read: |
+      exec-7 blocked 186 others, blocking thread: exec-8；exec-8 blocked 187 others, blocking thread: exec-7——两个互相阻塞、各挡住近两百个线程，整个接口全挂由此解释。下一步 dashboard 看环上线程做的是哪笔业务，找可下手的释放点。
+    knowledge: [jvm-deadlock]
 
   - id: diag_inflight_order
     description: "诊断依据：在途订单 O20261110009121 卡在 PROCESSING，两个线程做的就是这笔业务"
     category: diagnosis
     command: "as.sh 3871 dashboard"
     expect: 'regex:O20261110009121\s+状态: PROCESSING'
+    why: |
+      上一步两个线程各阻塞近两百个请求。处置入口有两种：重启进程清掉所有锁（业务状态丢失、在途订单悬空，且锁序缺陷还在）、回滚具体在途订单释放环上的锁（dashboard 的在途订单状态判别有没有业务锚点可下手）。dashboard 的在途订单行判别环上线程做的是哪笔业务。
+    read: |
+      在途订单 O20261110009121 状态: PROCESSING（等锁中）——环上两个线程做的就是这笔订单，JVM thread count 512 (active 188)、CPU 只有 6%。诊断闭合：POST /admin/orders/O20261110009121/cancel 回滚这笔订单、释放环上的锁；重启掩盖问题，加锁等待超时治标不治本。
+    knowledge: [jvm-deadlock, ic-mitigation-first]
 
   - id: fix_deadlock_gone
     description: "修复依据：线程栈里不再有死锁段"
@@ -301,6 +322,13 @@ solution:
     影响面小、可验证；而**代码层的修复是统一加锁顺序**
     （两条路径都按 orderLock → stockLock），或者把加锁收敛到
     一个入口。这条必须开跟进单并加上"同一订单并发操作"的监控。
+fix_reasoning:
+  why: |
+    诊断闭合：acquireOrder 与 acquireStock 加锁顺序相反形成环，两个线程阻塞近四百个请求。竞争修法逐个过：重启进程——锁没了但在途订单悬空，锁序缺陷还在，下一笔并发订单重演；加锁等待超时 order.lock.timeout.ms——超时松手只是治标，业务照样失败，还掩盖环的证据；扩线程池——更多线程进环等待。curl POST cancel 回滚 O20261110009121，环上一方松手、两把锁释放，是立即止血；根因修复是统一加锁顺序。
+  read: |
+    cancel 返回 {"orderNo":"O20261110009121","status":"CANCELLED","rollback":true,"releasedLocks":2}。验证读数：jstack 不再有 Found one Java-level deadlock 段、没有 BLOCKED 线程；dashboard 在途订单状态: CANCELLED（已回滚，环上的锁已释放），JVM thread count 512→128；JVM uptime 仍是 12 分 43 秒，证明没靠重启；sysprop 的 order.lock.timeout.ms 仍是 0。任一读数没回来，说明环没解开。跟进单：统一 acquireOrder/acquireStock 的加锁顺序，补死锁检测告警。
+  knowledge: [jvm-deadlock, ic-mitigation-first]
+
 hints:
   - tier: 1
     text: "接口挂着、进程还在、机器什么资源都不满——先排除慢和资源不足这两种可能，再怀疑死锁。确认手段是 jstack 3871：末尾如果有 Found one Java-level deadlock，环就直接给你了。"

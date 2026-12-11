@@ -125,6 +125,11 @@ decisions:
 - id: zone
   title: 洪峰的故障域与容量
   prompt: 峰值 30 万 QPS，挂一区后剩的容量要扛住。
+  why: |
+    峰值 30 万是洪峰不是日常，容量判据是挂一区后的底线。单区加快切 5 万标称 350k 但切换窗口内全损；双区 20 万标称 700k 挂一区剩 350k 压过 300k；三区 34 万冗余最足，但加读写分离 14、分层 8、缓存 6 后总价 62 万超 60 万预算 2 万。本决策判别预算是花在故障域上还是花在看似宽裕的标称容量上。
+  read: |
+    Pick 为 multi-az-2，CostWan 20，TotalCostWan 20。双区标称容量挂一区后仍高于 300k 目标，容量折扣成立；20 万给数据、限流、降级留 40 万。若选三区，这一步 TotalCostWan 34，后续总价 62 万会触发 FAIL p_budget：超出 2 万。下一步 decide data 解决读容量从哪来。
+  knowledge: [cloud-arch-multi-az, obs-capacity-math]
   options:
   - command: arch decide --id zone --pick multi-az-2
     label: 双可用区（+20 万/年，标称 700k）
@@ -136,6 +141,11 @@ decisions:
 - id: data
   title: 读容量从哪来
   prompt: 读多写少：读副本横向扩，副本数决定挂一个后读容量剩多少。
+  why: |
+    秒杀读多写少，读容量靠副本横向扩。读写分离三读副本 14 万满足 p_readwrite 的 >= 2 下限，挂一个还剩两个；单库 3 万 read_replica 0，附加原则直接 FAIL；分片多写四副本 22 万读容量最大但 writers 3，本关没有冲突决策步可补，p_data 会 FAIL 多写无冲突解决。本决策判别读容量是靠副本买还是靠写分片买。
+  read: |
+    Pick 为 read-write-split，CostWan 14，TotalCostWan 34。三个读副本满足 p_readwrite 的不低于 2 下限，转 PASS；单写无需冲突决策，p_data 按单写通过；跨区副本给缓存降级提供前提。下一步 decide ratelimit，读容量到位后洪峰还要分层闸挡，否则副本被无效流量压垮。
+  knowledge: [mysql-replication-lag, obs-capacity-math]
   options:
   - command: arch decide --id data --pick read-write-split
     label: 读写分离三读副本（+14 万/年）
@@ -147,6 +157,11 @@ decisions:
 - id: ratelimit
   title: 限流放几层
   prompt: 边缘挡无效流量、服务保自身、依赖保下游；单层只保自己。
+  why: |
+    洪峰有三段：边缘无效流量、服务自身容量、依赖被重试打穿。服务入口单层闸 3 万只保自己，边缘洪峰照样打到服务、服务重试照样打到依赖；不限流 0 万三段全放行；分层 8 万每层各挡一段。p_ratelimit 明确禁 none 与 single-tier。本决策判别限流是一道闸还是逐层爆炸半径控制。
+  read: |
+    Pick 为 tiered，CostWan 8，TotalCostWan 42。p_ratelimit 判据是 pick 不在 none 与 single-tier 之列，tiered 转 PASS；若选单层，verify 会输出 FAIL p_ratelimit：选项 single-tier 不满足分层/覆盖要求，省下的 5 万买到一条 FAIL。下一步 decide degradation 选洪峰下保什么。
+  knowledge: [res-rate-limiting, dep-rate-bulkhead, res-retry-amplification]
   options:
   - command: arch decide --id ratelimit --pick tiered
     label: 边缘/服务/依赖三层（+8 万/年）
@@ -158,6 +173,11 @@ decisions:
 - id: degradation
   title: 洪峰下保什么
   prompt: 缓存降级依赖读副本；异步降级不依赖但写延迟上升。
+  why: |
+    洪峰下依赖会坏，降级路决定核心读链路退到哪。读缓存 6 万保读但依赖读副本；写排队异步 7 万不依赖副本但写延迟上升，适合多写组合；不降级 0 万链路直接打穿。上一步读写分离已带跨区副本，缓存降级前提成立。本决策判别降级是否与数据方案配套而不是孤立买一条路。
+  read: |
+    Pick 为 cached，CostWan 6，TotalCostWan 48。缓存降级依赖读副本，上一步读写分离已带跨区副本，p_degradation 转 PASS；48 万在 60 万预算内留 12 万余量。四项决策落齐，下一步 arch verify 验收七条原则：基础五条加限流分层与读副本。
+  knowledge: [res-fallback-degradation, dep-circuit-fallback]
   options:
   - command: arch decide --id degradation --pick cached
     label: 读缓存降级（+6 万/年）
@@ -169,6 +189,11 @@ decisions:
 - id: verify
   title: 提交设计验收
   prompt: 七条原则：五条基础 + 限流分层 + 读副本。
+  why: |
+    四项决策落齐 TotalCostWan 48。两种验收态度：只看总价是否低于 60 万，或逐条核对七条原则。单区单库单层的廉价组合只过预算与数据；三区组合 62 万其余全过却 FAIL 预算。arch verify 把每条原则算成结论行，验收只认覆盖面不认路径，读写分离加异步降级的 49 万组合同样全过。
+  read: |
+    CostWan: 48 / BudgetWan: 60，PASS p_budget、p_isolation、p_capacity、p_degradation、p_data、p_ratelimit、p_readwrite 七行全绿。终态验收就看这七行加代价行：任一 FAIL 带数字原因或选项名，回对应决策改 pick。全 PASS 则结算按七条原则评分项加观察给满分。
+  knowledge: [dep-rate-bulkhead, obs-capacity-math]
   options:
   - command: arch verify
     label: 运行设计验收
@@ -181,11 +206,21 @@ checks:
   category: diagnosis
   command: arch show --constraints
   expect: contains:300000
+  why: |
+    秒杀评审给的是峰值 30 万 QPS 与预算 60 万，还有两条附加原则。两种读法：把 30 万当标称目标，单区 350k 看似够；把它当挂一区后的底线，标称要 2 倍起。Constraints 段的 extra_rules 列出 p_ratelimit 的禁用选项与 p_readwrite 的 read_replica 下限，先读约束才知道哪些看似宽裕的方案会在验收时 FAIL。
+  read: |
+    Constraints 段 budget_wan 60、qps_target 300000、sla 99.9%；extra_rules 里 p_ratelimit 禁 none 与 single-tier，p_readwrite 要求 data 的 read_replica 不低于 2。这两条是秒杀特有：一道闸挡不住洪峰，副本少于 2 挂一个读容量腰斩。下一步 arch verify 看初始 FAIL 分布。
+  knowledge: [obs-capacity-math, res-rate-limiting]
 - id: g02_obs1
   description: 读初始验收：限流分层未决策 FAIL
   category: diagnosis
   command: arch verify
   expect: contains:FAIL p_ratelimit
+  why: |
+    上一步确认两条附加原则的判据。现状单库单区设计有两种可能：基础五条勉强过，或附加原则一起 FAIL。arch verify 的初始结论行把两者分开：FAIL 行带具体数字或未决策标记，直接指出哪些决策是缺口，而不是凭目录猜哪个选项满足哪条原则。
+  read: |
+    CostWan: 0 / BudgetWan: 60；FAIL p_isolation 带应用故障域 0 / 数据故障域 0，FAIL p_capacity 带挂一区后剩 0 kqps < 目标 300 kqps，FAIL p_ratelimit 与 FAIL p_readwrite 都标未决策。五条 FAIL 对应 zone、data、ratelimit、degradation 四个决策，先从 zone 拆故障域，再补读容量与分层闸。
+  knowledge: [dep-rate-bulkhead, cloud-arch-multi-az]
 - id: g02_p_isolation
   description: 故障域隔离
   category: p_isolation

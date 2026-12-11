@@ -166,21 +166,35 @@ checks:
   category: diagnosis
   command: ic status
   expect: contains:"scale"
+  why: |
+    错误率从 0.4% 升到 5.8%，上升曲线与 T-30m 发布时间吻合而与 QPS 爬升不吻合，新副本就绪后错误率不回落。三条证据下竞争假设：峰值容量不足，扩容顶住；或变更引入坏版本，回滚切断错误源；或先定位根因再动手。ic status 的 Decisions 日志给出 war-room 实际选了哪个止血动作，Sev 与 Closed 给出烧录是否还在继续。
+  read: |
+    Decisions 里唯一一条是 action 为 scale，理由写着判断容量不足先扩容顶住峰值——war-room 把变更问题误判成容量问题，扩容在把坏版本复制到更多实例，爆炸半径随副本数线性扩大。
+  knowledge: [ic-mitigation-first, ic-decision-log]
 - id: diag_no_rollback
   description: 诊断依据：决策日志里没有任何回滚止血决策，错误源新版本仍在全部副本上运行
   category: diagnosis
   command: ic status
   expect: not_contains:"rollback"
+  read: |
+    日志里没有任何 rollback 类决策，错误源新版本仍在全部副本上运行，正确的止血动作缺位。新副本就绪后错误率维持 5.8% 不回落，容量假设被第三条证据否定。
+  knowledge: [ic-mitigation-first, release-rollback-boundary]
 - id: diag_sev_p0
   description: 诊断依据：Sev 为 P0，错误预算按分钟烧录，止血窗口正在流失
   category: diagnosis
   command: ic status
   expect: 'contains:"Sev": "P0"'
+  read: |
+    Sev 为 P0，错误预算按分钟烧录，每分钟约 696 单失败，止血窗口正在流失。等根因结论是把按小时计价的定位任务压到按分钟计价的止血窗口上。
+  knowledge: [ic-hold-cost]
 - id: diag_incident_open
   description: 诊断依据：Closed 为 false，事故进行中，决策纠正必须发生在关闭之前
   category: diagnosis
   command: ic status
   expect: 'contains:"Closed": false'
+  read: |
+    Closed 为 false，事故进行中，决策纠正必须发生在关闭之前。诊断链闭合：用 ic decide 追加 rollback 决策写明纠正理由，而不是删除那条 scale 记录——追加式审计日志的价值恰恰在于保留误判与纠正的完整链条；止血序列里也不得插入 hold 等待。
+  knowledge: [ic-decision-log]
 - id: fix_rollback_decided
   description: 修复依据：回滚止血决策已追加进日志，错误源被切断，纠正理由随决策留痕
   category: fix
@@ -282,3 +296,9 @@ solution:
 
     '
   lesson: 止血按分钟计价，根因按小时计价，回滚是可逆动作不需要等根因结论。错误率与发布相关时扩容是复制坏版本；决策日志追加纠错不抹历史，判据是 Decisions 含 rollback 且无 hold。
+fix_reasoning:
+  why: |
+    诊断链闭合：错误率与发布相关、扩容后不回落，scale 是误判，回滚才是可逆止血。竞争修法：继续扩容——三条证据已否定容量假设，爆炸半径随副本数扩大；等根因结论再回滚——回滚目标版本已知、动作可逆，不需要知道代码哪行错了，等待的代价是确定的分钟级损失；删除 scale 记录——抹掉误判证据让复盘失去依据；回滚后直接关闭——跳过观察窗与复盘。追加 rollback 决策是唯一既止血又留痕的动作。
+  read: |
+    fix_command 输出 Decisions 列表：scale 记录原样保留，其后追加 action 为 rollback、理由写明错误率随发布上升与扩容复制坏版本。验证回到 ic status：Decisions 含 rollback 且整个决策链没有 hold，Closed 仍为 false——止血生效不等于事故关闭，观察窗确认恢复后再走挂复盘编号的关闭流程。
+  knowledge: [ic-mitigation-first, ic-decision-log, release-rollback-boundary]

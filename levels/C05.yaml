@@ -257,21 +257,39 @@ checks:
   category: diagnosis
   command: aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web
   expect: 'contains:"BackendServerPort": 1080'
+  why: |
+    上一步安全组 80/80 存在。SLB 三种可能：实例故障（重建）、后端端口没跟着应用迁移（SetBackendServers 对齐）、应用监听真变了（把应用改回 1080）。DescribeLoadBalancerAttribute 的 ListenerPortsAndProtocol 里 BackendServerPort 判别。
+  read: |
+    ListenerPort 80，BackendServerPort 1080。对外监听正确，转发目标端口错，探测打到 1080 这个没有进程监听的端口被拒绝。下一步确认后端列表端口是否同样错，判断是单点笔误还是迁移漏同步。
+  knowledge: [cloud-fault-sg-slb, net-port-mismatch]
 - id: diag_backends_port_1080
   description: 诊断依据：后端列表里两台机器的 Port 也是 1080，两处一致地错
   category: diagnosis
   command: aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web
   expect: 'contains:"Port": "1080"'
+  read: |
+    BackendServers 里两台后端 Port 都是 1080，与监听 BackendServerPort 一致地错。两处一致说明是迁移时配置没同步而非单点笔误。诊断闭合：SetBackendServers 把两台后端对齐到 80，监听后端端口随之对齐；重建 SLB 会换公网地址连带 CDN 与 DNS 改动，把应用改回 1080 是让错误配置绑架发布。
+  knowledge: [cloud-fault-sg-slb, release-config-drift]
 - id: diag_instances_running
   description: 诊断依据：实例均 Running，计算层健康，排除应用故障
   category: diagnosis
   command: aliyun ecs DescribeInstances
   expect: 'contains:"Status": "Running"'
+  why: |
+    应用监听从 8080 迁到 80 后全站 502。三个方向：新版本没起来（guest 侧回滚）、平台实例异常（平台侧）、SLB 转发配置没跟着迁移（改后端端口）。DescribeInstances 的 Status 与本机 curl 判别应用是否真的起来了。
+  read: |
+    两台实例 Status 均 Running，本机 curl 127.0.0.1:80 返回 200。新版本起来了，回滚方向排除。下一步 DescribeSecurityGroupAttribute 查安全组，先排除访问控制层再看 SLB 配置。
+  knowledge: [cloud-ecs-platform-vs-guest, troubleshooting-signal-order]
 - id: diag_sg_80_present
   description: 诊断依据：安全组 80/80 规则存在，排除访问控制层，失败形态是端口拒绝而非规则丢弃
   category: diagnosis
   command: aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web
   expect: 'contains:"PortRange": "80/80"'
+  why: |
+    上一步实例 Running 且本机 200。安全组两种可能：没放行新端口 80（补规则）、安全组无误（问题在 SLB 端口）。DescribeSecurityGroupAttribute 的 Permissions 里有没有 80/80 判别，同时区分失败形态是规则丢弃还是端口拒绝。
+  read: |
+    Permissions 有 80/80 入方向 Accept，443/443 也在。访问控制层无缺口，安全组方向排除。两层都绿而业务全挂，方向收敛到 SLB 自身转发配置。下一步 DescribeLoadBalancerAttribute 对照后端端口与应用监听。
+  knowledge: [cloud-deploy-sg, cloud-fault-sg-slb]
 - id: fix_listener_backend_80
   description: 修复依据：监听后端端口已对齐到 80
   category: fix
@@ -371,3 +389,9 @@ solution:
     '
   lesson: SLB 监听端口与后端端口是两个配置，后端端口必须等于应用实际监听。ECS 全绿加安全组全对加 502，查接入层端口对齐。SetBackendServers 是整体替换，全部后端一次写对；端口变更必须
     ECS 与 SLB 同步。
+fix_reasoning:
+  why: |
+    竞争修法逐个过：回滚应用版本，新版本本身没坏；补安全组规则，80/80 已经在；重建 SLB，引入地址变更连带 CDN 与 DNS；把应用监听改回 1080 迁就 SLB，让错误配置绑架发布。SetBackendServers 把后端端口对齐到应用实际监听 80 才触及根因。
+  read: |
+    fix_command 输出 BackendServers 两台 Port 80 Weight 100。验证读数：DescribeLoadBalancerAttribute 的 BackendServerPort 80、后端 Port 80；DescribeLoadBalancers 仍是 LoadBalancerId lb-bp1web Address 47.98.12.34，原实例还在没有地址迁移。健康检查探测目标与应用监听一致后后端重新挂载。
+  knowledge: [cloud-fault-sg-slb, release-config-drift]

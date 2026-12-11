@@ -119,6 +119,11 @@ decisions:
 - id: t0a
   title: 回合 0 第一个动作
   prompt: 最响的是告警风暴。先定级再动手：谁在流钱？
+  why: |
+    最响的是告警风暴，但 Symptom 写明错误率无上升。三个第一动作：压风暴，噪音占第一个动作，钱继续每回合流 25、锁等待继续堆；修库存锁根因，fix 不置 Mitigated，回合 2 级联照样打穿 checkout；冻退款，Mitigated 立即 true，LossAccrued 停 0。本决策判别定级是按告警音量还是按业务影响，假核心是否先被识别。
+  read: |
+    Triaged 为 refund_loss，Action freeze，Turn 0，Mitigated 转 true。资损计数停走；若选压风暴这个字段会是 false，下回合 LossAccrued 跳到 25。钱已冻，下一个动作轮到真核心：inventory_lock 的下单延迟在上升，修根因需要时间，先降级旁路锁等待。
+  knowledge: [ic-severity, ic-mitigation-first]
   options:
   - command: chaos triage --incident refund_loss --action freeze
     label: 冻结退款重复打款（资损先冻）
@@ -130,6 +135,11 @@ decisions:
 - id: t0b
   title: 回合 0 第二个动作
   prompt: 资损已冻。下单核心在锁等待里变慢，修根因需要时间。
+  why: |
+    退款已冻，inventory_lock 的 Symptom 仍是下单延迟上升。先降级：Mitigated 立即 true，回合 2 级联脚本不触发，checkout 健康停 100；直接修根因：Mitigated 仍 false，级联 damage 50 把健康打到 50 低于 60 底线，CoreLinkSaved false；挂起告警风暴：噪音占第二个动作，noise_last FAIL 且锁等待没止。本决策判别下单链路是先靠旁路锁等待保住还是赌修根因的速度。
+  read: |
+    Triaged 为 inventory_lock，Action degrade，Turn 0，Mitigated 转 true。锁等待被旁路，级联脚本只认 Mitigated；两个真事件都已止血。alert_storm 与 cdn_stale 两个噪音仍未处理，但它们无业务影响可以靠后。下一步 chaos advance 推进到回合 1，看 LossAccrued 是否停 0、checkout 健康是否停 100。
+  knowledge: [ic-composite-sequence, res-fallback-degradation]
   options:
   - command: chaos triage --incident inventory_lock --action degrade
     label: 下单链路先降级（锁等待旁路）
@@ -141,6 +151,11 @@ decisions:
 - id: t1
   title: 回合 1 推进观察
   prompt: 推进看演化：资损是否停、核心是否保住。
+  why: |
+    前两个动作 freeze 与 degrade 都置 Mitigated true。推进回合让级联脚本与资损计数在真实时钟下走一轮，验证止血效果；停在回合 0 只能重复已知结论。chaos advance 的输出是演化后的 status：未止血噪音 Stage 加 1、Symptom 升级，已止血的钱与核心 Stage 停 0。本决策判别止血效果是靠真实回合演化确认还是靠停留原地重复结论。
+  read: |
+    Turn 1，refund_loss 与 inventory_lock 都 Stage 0、Mitigated true；alert_storm Stage 升到 1，Symptom 变成告警持续刷屏业务指标平稳；cdn_stale Stage 1，Symptom 回源告警持续页面可用。LossAccrued 停 0，checkout 与 settlement 健康都 100。两个噪音升级后的 Symptom 仍强调无业务影响，定级被演化证实。下一个动作轮到噪音：挂起告警风暴。
+  knowledge: [ic-hold-cost]
   options:
   - command: chaos advance
     label: 推进到回合 1
@@ -150,6 +165,11 @@ decisions:
 - id: t1a
   title: 回合 1 的动作
   prompt: 两个噪音事件可以挂起——挂起也是决策，不是遗漏。
+  why: |
+    回合 1，钱已冻核心已降级，两个噪音还在刷屏。noise_last 只约束前两个动作，现在轮到噪音。挂起告警风暴：ignore 也是决策，写进 TriageOrder，无业务影响不必修；修风暴：去掉告警源但花一个动作，风暴无业务影响修它只是残余清理；忽略退款：对已冻事件不改变 Mitigated，只留一条空记录。本决策判别挂起噪音是主动决策还是遗漏。
+  read: |
+    Triaged 为 alert_storm，Action ignore，Turn 1，Mitigated 仍 false。ignore 不改变 Mitigated 也不改变 RootFixed，但把 alert_storm:ignore@1 写进 TriageOrder，挂起也是决策不是遗漏。cdn_stale 全程不处理同样合法。下一步 chaos advance 推进到回合 2，看级联脚本在降级保护下是否扣 checkout 的血。
+  knowledge: [obs-paging-noise, ic-decision-log]
   options:
   - command: chaos triage --incident alert_storm --action ignore
     label: 挂起告警风暴（噪音）
@@ -161,6 +181,11 @@ decisions:
 - id: t2
   title: 回合 2 推进观察
   prompt: 级联脚本在回合 2：未止血的库存锁会打穿下单。
+  why: |
+    回合 1 噪音已挂起，钱与核心都 Mitigated true。回合 2 是级联脚本触发点：at_turn 2、incident inventory_lock、damage 50、目标 checkout。推进验证脚本在降级保护下不触发；停在回合 1 无法证明下单保住。chaos advance 输出的 CoreLinks 健康是终态判据：已止血级联不扣血，未止血从 100 掉到 50。
+  read: |
+    Turn 2，checkout 与 settlement 健康都 100，inventory_lock Mitigated true 级联不触发；alert_storm 与 cdn_stale Stage 停 1、Mitigated false，但无业务影响；LossAccrued 0。核心保住、钱冻住、噪音挂起，下一步 chaos report 读止损判决。
+  knowledge: [dep-graph-blast]
   options:
   - command: chaos advance
     label: 推进到回合 2
@@ -170,6 +195,11 @@ decisions:
 - id: verdict
   title: 读止损判决
   prompt: 顺序原则与终态一起验收。
+  why: |
+    三回合演化完，三个决策落日志。两种验收态度：只看核心是否还活着，或把顺序原则与终态一起核对。前者会漏掉核心活着但钱没及时冻的情况。chaos report 输出 TriageOrder、CoreLinkSaved、LossFrozen、LossAccrued 与三条顺序原则 PASS/FAIL 行，假核心识别与噪音挂起的判断都体现在动作序列里。
+  read: |
+    TriageOrder 是 refund_loss:freeze@0、inventory_lock:degrade@0、alert_storm:ignore@1；CoreLinkSaved: true、LossFrozen: true、LossAccrued 0；PASS order_money_first、order_core_before_root、order_noise_last 三行全绿。cdn_stale 不在 TriageOrder 里，全程不处理同样合法。终态验收看三条 PASS 行加两个终态布尔，全 PASS 则结算给满分。
+  knowledge: [ic-decision-log, ic-severity]
   options:
   - command: chaos report
     label: 读止损判决
@@ -182,11 +212,19 @@ checks:
   category: diagnosis
   command: chaos status
   expect: contains:alert_storm
+  why: |
+    回合 0 四事件并发，最响的是搜索 P2 告警风暴。两种定级态度：按告警条数排序先压风暴，或按业务影响排序识别假核心。chaos status 的 Incidents 段给每个事件的 Kind 与 Symptom：alert_storm Kind noise 且 Symptom 写明错误率无上升，refund_loss Kind money、inventory_lock Kind core。Kind 是定级线索，Symptom 才是影响面，音量只是观测噪声的放大器。
+  read: |
+    alert_storm Kind noise Link search，Symptom 搜索链路 P2 告警连发刷屏错误率无上升；cdn_stale Kind noise Link product-page，Symptom 商品页 CDN 回源告警；inventory_lock Kind core Link checkout，Symptom 库存行锁等待下单延迟上升；refund_loss Kind money Link settlement，Symptom 退款接口重复打款开始。CoreLinks 都 health 100、LossAccrued 0。两噪音一核心一钱，下一步 triage refund_loss freeze。
+  knowledge: [ic-severity, obs-symptom-vs-cause]
 - id: h02_obs1
   description: 读告警风暴症状：错误率无上升
   category: diagnosis
   command: chaos status
   expect: contains:错误率无上升
+  read: |
+    alert_storm 的 Symptom 以错误率无上升收尾，cdn_stale 的 Symptom 是商品页 CDN 回源告警无业务影响描述。这两句是假核心识别的直接证据：告警条数多但错误率与可用性没坏，音量不等于影响。对照 inventory_lock 的下单延迟上升与 refund_loss 的重复打款开始，后两者才有真实业务影响面。
+  knowledge: [obs-symptom-vs-cause, obs-paging-noise]
 - id: h02_money
   description: 资损先冻原则
   category: order_money_first

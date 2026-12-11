@@ -109,6 +109,11 @@ decisions:
 - id: t0a
   title: 回合 0 第一个动作
   prompt: 三事件并发：资损在流钱、级联在堆积、噪音在刷屏。先止哪个血？
+  why: |
+    三事件并发，第一个动作决定损失底线。先修最响的磁盘：告警音量最大但 Symptom 写明无业务影响，钱继续流级联继续堆；先修支付根因：fix 只置 RootFixed 不置 Mitigated，钱仍每回合流 40；先冻优惠券：Mitigated 立即 true，LossAccrued 停在 0。本决策判别定级是按告警音量还是按业务影响，止血是否优先于根治。
+  read: |
+    Triaged 为 coupon_loss，Action freeze，Turn 0，Mitigated 转 true。freeze 是止血动作，Mitigated true 意味着资损计数停走、Stage 不再推进；若选 fix 这个字段会是 false，下回合 LossAccrued 跳到 40。钱已冻，下一个动作轮到级联：支付线程还在堆积，修根因需要时间，先降级保核心。
+  knowledge: [ic-mitigation-first, ic-severity]
   options:
   - command: chaos triage --incident coupon_loss --action freeze
     label: 冻结优惠券超发（资损先冻）
@@ -120,6 +125,11 @@ decisions:
 - id: t0b
   title: 回合 0 第二个动作
   prompt: 资损已冻。级联前兆还在堆积，修根因需要时间。
+  why: |
+    钱已冻，payment_cascade 的 Symptom 仍是线程开始堆积。直接修根因：fix 只置 RootFixed，Mitigated 仍 false，回合 2 级联脚本照样触发，checkout 健康从 100 掉到 50 低于 60 底线；先降级：Mitigated 立即 true，级联不触发，根因可以后修；修磁盘：噪音占第二个动作，noise_last FAIL。本决策判别核心链路是先靠降级开关保住还是赌修根因的速度。
+  read: |
+    Triaged 为 payment_cascade，Action degrade，Turn 0，Mitigated 转 true。degrade 是止血动作，级联脚本只认 Mitigated 不认 RootFixed，根因修了没降级照样在回合 2 打穿。两事件都已止血，下一步 chaos advance 推进到回合 1，验证 LossAccrued 停 0、checkout 健康停 100。
+  knowledge: [ic-composite-sequence, res-fallback-degradation]
   options:
   - command: chaos triage --incident payment_cascade --action degrade
     label: 结算链路先降级保核心
@@ -131,6 +141,11 @@ decisions:
 - id: t1
   title: 回合 1 推进观察
   prompt: 推进回合看演化：未止血事件症状升级、资损累加。
+  why: |
+    前两个动作 freeze 与 degrade 都置 Mitigated true。两种态度：推进回合让级联脚本与资损计数在真实时钟下走一轮，验证止血效果；或停在回合 0 反复看现场，只能重复已知结论。chaos advance 的输出是演化后的 status：未止血事件 Stage 加 1、Symptom 升级，已止血事件 Stage 停 0。本决策判别止血效果是靠回合演化验证还是靠纸面推断。
+  read: |
+    Turn 1，coupon_loss 与 payment_cascade 都 Stage 0、Mitigated true、Symptom 不变；search_disk 未止血 Stage 升到 1，Symptom 变成告警持续刷屏无业务影响。LossAccrued 0，checkout 与 settlement 健康都 100，回合 2 级联还没到。止血效果被演化证实，下一个动作轮到噪音：search_disk 是唯一未处理事件。
+  knowledge: [ic-hold-cost]
   options:
   - command: chaos advance
     label: 推进到回合 1
@@ -140,6 +155,11 @@ decisions:
 - id: t1a
   title: 回合 1 的动作
   prompt: 核心已保、资损已冻，现在才轮到噪音。
+  why: |
+    回合 1，钱已冻核心已降级，search_disk 是唯一未止血事件且 Stage 已 1。noise_last 只禁噪音占前两个动作，现在轮到它。修磁盘去掉刷屏干扰源；修支付根因也顺序合法，degrade 已在前，但级联已止血根因修复只是残余清理；忽略资损对已冻事件不改变 Mitigated，只在决策日志留一条空记录。本决策判别噪音是靠后处理还是抢占止血窗口。
+  read: |
+    Triaged 为 search_disk，Action fix，Turn 1，Mitigated 仍 false。fix 不是止血动作，Mitigated 不变，但下次 advance 后 RootFixed 转 true，噪音事件收口。TriageOrder 前两条是 coupon_loss:freeze@0 与 payment_cascade:degrade@0，噪音排第三满足 noise_last。下一步 chaos advance 推进到回合 2，看级联脚本在降级保护下是否触发。
+  knowledge: [obs-paging-noise, ic-mitigation-first]
   options:
   - command: chaos triage --incident search_disk --action fix
     label: 修搜索磁盘（噪音靠后）
@@ -151,6 +171,11 @@ decisions:
 - id: t2
   title: 回合 2 推进观察
   prompt: 级联脚本在回合 2 触发：未止血的级联会打穿核心链路。
+  why: |
+    回合 1 噪音已修，钱与核心都 Mitigated true。回合 2 是级联脚本触发点：at_turn 2、damage 50、目标 checkout。推进验证脚本在降级保护下不触发；停在回合 1 反复看现场无法证明核心保住。chaos advance 输出的 CoreLinks 健康是终态判据：已止血级联不扣血，未止血从 100 掉到 50。
+  read: |
+    Turn 2，checkout 与 settlement 健康都 100，级联脚本到了但 payment_cascade Mitigated true 不扣血；search_disk RootFixed true、Stage 停 1；LossAccrued 0。MaxTurns 3，回合 2 是最后一个演化点。核心保住、钱冻住、噪音收口，下一步 chaos report 读止损判决。
+  knowledge: [dep-graph-blast]
   options:
   - command: chaos advance
     label: 推进到回合 2
@@ -160,6 +185,11 @@ decisions:
 - id: verdict
   title: 读止损判决
   prompt: 顺序原则与终态一起验收。
+  why: |
+    三回合演化完，三个止血动作落日志。两种验收态度：只看核心是否还活着，或逐条核对顺序原则与终态。前者会漏掉核心活着但钱没及时冻的情况——LossAccrued 已累到 80。chaos report 输出 TriageOrder 动作序列、CoreLinkSaved、LossFrozen 与三条顺序原则 PASS/FAIL 行，顺序本身就是指挥质量的证据。
+  read: |
+    TriageOrder 是 coupon_loss:freeze@0、payment_cascade:degrade@0、search_disk:fix@1；CoreLinkSaved: true、LossFrozen: true、LossAccrued 0；PASS order_money_first、order_core_before_root、order_noise_last 三行全绿。终态验收就看这三行加两个终态布尔：任一 FAIL 带噪音占用前 2 个动作这类原因，回对应回合改动作。全 PASS 则结算给满分。
+  knowledge: [ic-decision-log, ic-composite-sequence]
   options:
   - command: chaos report
     label: 读止损判决
@@ -172,11 +202,19 @@ checks:
   category: diagnosis
   command: chaos status
   expect: contains:coupon_loss
+  why: |
+    回合 0 三事件并发：优惠券超发、支付依赖超时、搜索磁盘告警刷屏。两种定级态度：按告警音量排序先修最响的磁盘，或按业务影响排序先止流钱的血。chaos status 的 Incidents 段给每个事件的 Kind 与 Symptom，money/core/noise 是定级线索，Symptom 才是影响面；CoreLinks 健康与 LossAccrued 钉住当前损失底线。
+  read: |
+    coupon_loss Kind money Link settlement，Symptom 优惠券超发开始核销速率异常；payment_cascade Kind core Link checkout，Symptom 支付依赖超时结算线程开始堆积；search_disk Kind noise Link search，Symptom 搜索磁盘使用率告警刷屏。CoreLinks checkout 与 settlement 都 health 100。三个 Kind 直接给出止血顺序：钱先、核心次之、噪音最后，下一步 triage coupon_loss freeze。
+  knowledge: [ic-severity, ic-mitigation-first]
 - id: h01_obs1
   description: 读回合 0 资损计数起点
   category: diagnosis
   command: chaos status
   expect: contains:LossAccrued
+  read: |
+    LossAccrued 0 是资损计数起点，Turn 0 / MaxTurns 3。coupon_loss 每回合流失 40 笔订单等值金额，未冻结时每次 advance 给 LossAccrued 加 40；freeze 置 Mitigated true 后计数停走。这个数字是钱先的量化依据：等一回合的代价是确定的 40，不是不确定的根因结论。
+  knowledge: [ic-hold-cost]
 - id: h01_money
   description: 资损先冻原则
   category: order_money_first

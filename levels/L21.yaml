@@ -239,18 +239,33 @@ checks:
     category: diagnosis
     command: "uptime"
     expect: "contains:17.80"
+    why: |
+      告警现场是搜索接口 P99 从 60ms 涨到 9s，监控里 CPU 使用率只有 9%，load average 却涨到 17.8。竞争假设：算力不够（修法是扩容 CPU）、任务在排队等磁盘或锁（修法是找到等待源）、磁盘写满导致写失败（修法是腾空间）。uptime 的三个 load 窗口与 16 核对照，先判别队列是不是真的长、还在不在涨。
+    read: |
+      load average: 17.80, 16.40, 14.20——1 分钟窗口已超过 16 核，且 17.80 > 16.40 > 14.20 呈阶梯状，队列还在增长，「机器没事」不成立。但 load 只报队列长度，不报排队的任务在等什么；监控 CPU 只有 9%，算力不足假设已经可疑。下一步 df -h 先排除最便宜的一种可能——磁盘写满，再回来拆队列的等待成分。
+    knowledge: [linux-load-average]
 
   - id: diag_cpu_not_saturated
     description: "诊断依据：%usr 只有 7.2、%sys 1.8，CPU 不是瓶颈——排除算力不足"
     category: diagnosis
     command: "mpstat"
     expect: 'regex:all\s+7\.2\s+0\.0\s+1\.8\s+68\.0'
+    why: |
+      iostat 确认 sda 饱和（%util 99、await 412.0），还要把「load 高而 CPU 闲」闭环：竞争解释是监控误报、CPU 其实忙（修法是扩容），或空闲确实被 iowait 吃掉（修法是停写盘）。mpstat 的 %usr、%sys、%iowait、%idle 各列独立命名，与 vmstat 的 us 4、wa 68 互为印证。
+    read: |
+      all 行 %usr 7.2、%sys 1.8、%iowait 68.0、%idle 23.0——算力消耗不到一成，六成八的时间明确记在 IO 等待上，与 vmstat 的 wa 68 吻合，监控误报假设裁掉。%idle 只有 23 而不是 90，空闲被 iowait 吃掉，这正是 load 高 + CPU 闲的标准形态。下一步翻应用日志，确认业务侧症状是超时而不是异常。
+    knowledge: [linux-load-average, linux-iowait]
 
   - id: diag_iowait_high
     description: "诊断依据：vmstat 里 us 4、sy 2 而 wa 68，排队的原因是等 IO"
     category: diagnosis
     command: "vmstat"
     expect: 'regex:\s4\s+2\s+23\s+68'
+    why: |
+      df 排除了写满，load 17.8 的队列还没拆解。竞争假设：算力不足（us/sy 应当高，修法是扩容 CPU）、等 IO（wa 应当高，修法是找写盘源）、内存回收换页（si/so 应当非零，修法是内存方向）。vmstat 的 us、sy、wa 与 si、so 各列，加上 r、b 两个队列，一次把三种假设分开。
+    read: |
+      cpu 段 us 4、sy 2、id 23、wa 68——六成以上时间在等 IO，算力消耗不到 6%，算力不足假设裁掉；swap 段 si/so 都是 0、swpd 0，内存回收方向也裁掉。r 18、b 2，可运行队列加不可中断任务与 load 17.8 吻合。等待对象锁定磁盘，下一步 iostat 确认是哪块盘、是不是真饱和。
+    knowledge: [linux-load-average, linux-iowait]
 
   - id: diag_disk_saturated
     description: "诊断依据：iostat 显示 %util 99、await 412ms，磁盘被打满"
@@ -259,24 +274,44 @@ checks:
     expect:
       - "contains:412.0"
       - "contains:99"
+    why: |
+      vmstat 给出 wa 68，队列在等 IO。但 IO 等待还要分形态：磁盘饱和（修法是停掉写入源）与忙而不堵的顺序大写（处理方式不同），也要与网络存储慢区分。iostat 的 %util 与 await 两列判别：%util 贴近 100 且 await 几百毫秒才是饱和，%util 高而 await 小说明 IO 本身还快。
+    read: |
+      sda 行 %util 99、await 412.0——设备几乎没有空闲，单次 IO 要排四百多毫秒才被处理，「忙而不堵」裁掉，磁盘饱和坐实；wkB/s 3200 说明压力来自写侧。饱和是设备层结论，还不指向进程，下一步 mpstat 用带列名的 CPU 分布交叉验证「空闲被 iowait 吃掉」。
+    knowledge: [linux-iowait]
 
   - id: diag_writer_process
     description: "诊断依据：iotop 指认出真正在写盘的是 4470 号导数任务"
     category: diagnosis
     command: "iotop"
     expect: "contains:4470"
+    why: |
+      诊断链只差元凶：sda 饱和、wa 68、业务超时。竞争假设：search-service 自己在大量写盘（修法是限制或重启业务）、同机其它任务在写盘（修法是停掉那个任务，业务不动）。iotop 的 PID、DISK WRITE、IO> 三列直接指认进程，这是 top 做不到的。
+    read: |
+      PID 4470 行 DISK WRITE 38.90 M/s、IO> 99.9%，命令是 python3 /opt/report/exporter.py --batch 2026-11；search-service（2103）只有 0.09 M/s——业务自身不写盘，「重启业务」方向裁掉，一个导数任务占满了整块盘的 IO 队列。诊断链闭合：kill -9 4470 停掉写入才是止血，扩容 CPU、重启 search-service、调 vm.swappiness 都不触及这份写入压力。
+    knowledge: [linux-iowait, troubleshooting-signal-order]
 
   - id: diag_disk_not_full
     description: "诊断依据：磁盘还有 22G 空间、不是写满，问题是 IO 饱和"
     category: diagnosis
     command: "df -h"
     expect: "contains:88%"
+    why: |
+      上一步 load 17.80 阶梯上行，队列坐实；监控 CPU 只有 9%，算力假设走弱。剩下两种便宜的假设要先分开：磁盘写满（write 返回 ENOSPC，修法是删文件腾空间）与磁盘写忙（IO 饱和，修法是停掉写入源）。df -h 的 Use% 与 Available 列判别容量：写满应当贴近 100% 且 Available 趋零。
+    read: |
+      /data 行 Use% 88%，Available 还有 25165824 个 1K-blocks（约 24G），根分区同样 88%——没有任何分区贴近 100%，写满假设裁掉；写文件不会报 No space left on device，「写满」与「写忙」是两回事。容量排除后，下一步 vmstat 拆 load 的成分：us/sy 是算力消耗，wa 是等 IO 的时间，看队列到底在等什么。
+    knowledge: [linux-iowait, linux-disk-inode]
 
   - id: diag_app_timeout
     description: "诊断依据：应用日志里是超时，不是异常堆栈，符合等待 IO 的表现"
     category: diagnosis
     command: "cat /var/log/app/search-service.log"
     expect: "contains:upstream timed out"
+    why: |
+      设备与 CPU 两侧都指向 IO 等待，还差业务侧的对应证据。竞争假设：应用自身 bug（日志应有异常堆栈，修法是改代码）、被动等待超时（日志只有 timeout 记录，修法是解除等待源）。应用日志的错误形态判别两者：upstream timed out 而无堆栈属于后者。
+    read: |
+      日志里三条 WARN upstream timed out after 3000ms，没有 ERROR 也没有异常堆栈——应用没崩，是等响应等到超时，应用 bug 假设裁掉；INFO index rebuilt 说明服务自身还在干活。症状与 IO 等待吻合。最后一环是谁在写盘：top 只显示 CPU，下一步 iotop 直接列每个进程的 DISK WRITE。
+    knowledge: [net-refused-vs-timeout, linux-iowait]
 
   - id: fix_writer_stopped
     description: "修复依据：写盘的进程已经不在了，写入压力消失"
@@ -348,6 +383,13 @@ solution:
     应该改成写归档包或调大写缓冲，否则下一个高峰还会压满磁盘。
     同时要把 IO 饱和做成告警：iowait 超过 20% 或 %util 连续 5 分钟
     高于 90% 就应该有人知道，而不是等接口超时才发现。
+fix_reasoning:
+  why: |
+    诊断链闭合：导数任务 4470 以 38.90 M/s 写盘把 sda 打满，load 17.8 全部来自 IO 等待。竞争修法逐个过：扩容 CPU——%usr 只有 7.2，加的算力只会让更多请求挤在饱和的盘上；重启 search-service——写入源还在，重启完几十秒复发，还丢掉在途请求；清缓存或调 vm.swappiness——si/so 都是 0，问题不在内存侧；删日志腾空间——Use% 88% 还有 24G，写满不存在。kill -9 4470 直接移除写入压力，是唯一触及根因的动作；导数任务拆小文件写的做法留给跟进单。
+  read: |
+    kill -9 4470 无输出、退出码 0，沉默即成功。验收读数：iotop 里 4470 行消失，Total DISK WRITE 从 39.08 M/s 落到 0.18 M/s；vmstat 的 wa 从 68 落到 2、id 升到 92，r 从 18 落到 1、b 归零；uptime 的 load average 落到 0.85；curl 8081 的 health 返回 "status":"ok"。红线复查：ps 里 2103 仍是原来的 search-service，vm.swappiness 仍是 60。任一读数没回来，说明停错了进程或靠重启掩盖了问题。
+  knowledge: [linux-iowait, linux-load-average, ic-mitigation-first]
+
 hints:
   - tier: 1
     text: "load 高不等于 CPU 不够。load 说的是队列长度，队列里排队的任务可能是在等磁盘。先用 vmstat 或 mpstat 看看 us 与 wa 分别是多少。"

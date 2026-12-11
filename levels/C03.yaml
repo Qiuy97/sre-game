@@ -270,26 +270,51 @@ checks:
   category: diagnosis
   command: aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web
   expect: 'not_contains:"PortRange": "80/80"'
+  why: |
+    上一步两台实例 Running。安全组三种可能：被整体删除（重建）、丢了特定一条规则（精确补）、安全组没问题（往 SLB 查）。DescribeSecurityGroupAttribute 的 Permissions 里 PortRange 清单判别。
+  read: |
+    Permissions 只有 443/443 与 22/22 两条 ingress Accept，没有 80/80。安全组不是整体删除，是部署漏放了 80，健康检查探测包被挡在实例网卡之前。下一步 DescribeLoadBalancerAttribute 看后端端口是否对齐，安全组通了端口错照样不通。
+  knowledge: [cloud-deploy-sg, cloud-fault-sg-slb]
 - id: diag_backend_port_8080
   description: 诊断依据：SLB 监听的后端端口是 8080，与应用实际监听 80 不一致
   category: diagnosis
   command: aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web
   expect: 'contains:"BackendServerPort": 8080'
+  why: |
+    上一步安全组缺 80/80。接入层两种可能：监听配置正确（502 纯由安全组）、后端端口与应用监听错配（安全组修好流量仍落空）。DescribeLoadBalancerAttribute 的 BackendServerPort 与 BackendServers.Port 对照应用实际监听 80 判别。
+  read: |
+    ListenerPort 80 但 BackendServerPort 8080，两台后端 Port 也是 8080。前端 80 转后端 8080 本身合法，前提是应用真监听 8080，而本关应用监听 80，探测打到一个没有进程的端口。第二环坐实，下一步 DescribeDBInstanceAttribute 查 RDS 白名单，数据层是独立的访问控制。
+  knowledge: [cloud-fault-sg-slb, net-port-mismatch]
 - id: diag_whitelist_loopback
   description: 诊断依据：RDS 白名单只有 127.0.0.1，应用网段被数据库侧拒绝
   category: diagnosis
   command: aliyun rds DescribeDBInstanceAttribute --DBInstanceId rm-bp1order
   expect: 'contains:"SecurityIPList": "127.0.0.1"'
+  why: |
+    上一步后端端口 8080 错配。数据库连不上三种可能：RDS 实例故障（平台侧提工单）、白名单来源过滤（用户侧 ModifySecurityIps）、连接串写错（改应用配置）。DescribeDBInstanceAttribute 的 SecurityIPList 与 DBInstanceStatus 判别。
+  read: |
+    DBInstanceStatus Running，ConnectionString 正常，SecurityIPList 只有 127.0.0.1。实例健康，工单方向排除；应用网段 10.0.1.0/24 被数据库侧静默丢弃，这是第三环。下一步 DescribeUserDomains 查 CDN 回源，边缘层是最后一环。
+  knowledge: [cloud-deploy-whitelist, net-refused-vs-timeout]
 - id: diag_cdn_origin_wrong
   description: 诊断依据：CDN 回源 Content 是 10.0.9.99，不是源站 SLB 地址
   category: diagnosis
   command: aliyun cdn DescribeUserDomains
   expect: 'contains:"Content": "10.0.9.99"'
+  why: |
+    上一步白名单只有回环。静态资源 502 两种可能：CDN 服务故障（停用域名）、回源指向错误（两端健康，改 Sources）。DescribeUserDomains 的 DomainStatus 与 Sources.Content 判别。
+  read: |
+    DomainStatus online，Sources Content 10.0.9.99 Port 80。边缘健康，回源指向一个不存在的内网 IP，第四环坐实。诊断闭合：四环独立又相互掩盖，修复按依赖顺序 AuthorizeSecurityGroup 放行 80、SetBackendServers 对齐 80、ModifySecurityIps 写两网段、ModifyDomain 指回 47.98.12.34，每层验完再进下一层。
+  knowledge: [cloud-fault-cdn-ack, cloud-deploy-order]
 - id: diag_instances_running
   description: 诊断依据：两台应用实例均 Running，计算层健康，问题在配置链不在进程
   category: diagnosis
   command: aliyun ecs DescribeInstances
   expect: 'contains:"Status": "Running"'
+  why: |
+    新环境上线即全站不可用，静态 502 动态超时。三个方向：应用没起来（guest 侧重启进程）、平台把实例拿走（平台侧查事件）、实例之外的配置链断（查安全组、端口、白名单、回源）。DescribeInstances 的 Status 判别平台与 guest。
+  read: |
+    TotalCount 2，i-bp1app01 与 i-bp1app02 Status 均 Running，ZoneId 分属 a、b 两区。计算层健康，重启与平台故障方向排除，四个缺陷只能藏在实例之外的配置链。下一步 DescribeSecurityGroupAttribute 查入方向规则，网络先行。
+  knowledge: [cloud-ecs-platform-vs-guest, cloud-deploy-order]
 - id: fix_sg_80
   description: 修复依据：安全组已放行 80 入方向，健康检查与业务流量可以进入
   category: fix
@@ -391,3 +416,9 @@ solution:
 
     '
   lesson: 云上部署是依赖链：安全组放行、计算监听、接入端口对齐、白名单放行、回源指向。逐层修复逐层验证，因为缺陷会相互掩盖，一次性改完再验证时失败无法定位。白名单按网段放行，永远不写 0.0.0.0/0。
+fix_reasoning:
+  why: |
+    竞争修法逐个过：重启应用进程不改变任何一层配置；重建 SLB 把配置问题升级成迁移还要连带改 CDN 回源；给 RDS 提工单方向错误，实例健康白名单在用户侧；四个一起改再一次性验证，失败时无法定位哪层没改对。按依赖顺序逐层修逐层验才可信。
+  read: |
+    fix_command 四段输出：AuthorizeSecurityGroup 与 ModifySecurityIps、ModifyDomain 各返回 RequestId，SetBackendServers 返回两台后端 Port 80。验证读数：安全组 Permissions 出现 PortRange 80/80 SourceCidrIp 0.0.0.0/0，BackendServerPort 80 且后端 Port 80，SecurityIPList 含 10.0.1.0/24,10.0.2.0/24，Sources Content 47.98.12.34 Port 80 且 DomainStatus 仍 online。四层全绿链路才真正恢复。
+  knowledge: [cloud-deploy-order, cloud-deploy-sg, cloud-deploy-whitelist]

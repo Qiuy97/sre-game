@@ -92,16 +92,31 @@ checks:
   category: diagnosis
   command: deployctl history
   expect: contains:REVISION
+  why: |
+    变更层巡检第一步读变更历史：故障多数来自变更，两种局面要分清——有近期发布记录（报错时间与发布时间吻合）要查那次变更内容，历史为空（无变更记录）则故障源在配置、数据或流量。history 的 REVISION/TIME/CHANGED-BY/MESSAGE 四列是变更归因的入口。
+  read: |
+    输出只有 REVISION TIME CHANGED-BY MESSAGE 表头，下面没有记录——这个环境没有发布历史，健康基线就是无近期变更。真实故障里若报错突增时间与某条记录的 TIME 吻合，先查那条 MESSAGE 的变更内容；若 CHANGED-BY 是手工账号而非 ci-bot，还要追问是否绕过了流水线。下一步 canary 读灰度状态。
+  knowledge: [release-rollout, cicd-pipeline-design]
 - id: l66_c1
   description: canary 读灰度状态
   category: diagnosis
   command: deployctl canary
   expect: contains:canary
+  why: |
+    灰度状态区分两种发布形态：无灰度在跑（weight 0%，全部流量在基线）出错查基线版本，有灰度在跑（weight 大于 0）必须分开对比 canary 与 baseline 错误率，整体率会稀释灰度上的问题。canary 的 weight、replicas 与两个错误率是灰度排查的判别读数。
+  read: |
+    weight: 0%、replicas: 0，baseline-revision 与 canary-revision 都是 -，metrics 段空——没有灰度在跑，全部流量在基线，健康基线。若 weight 20% 且 canary-error-rate 远高于 baseline-error-rate，是灰度批次问题，要按 revision 归因而不是盯整体率。下一步 flag list 读运行时开关。
+  knowledge: [release-canary-compatibility, rel-canary-criteria]
 - id: l66_c2
   description: flag 读开关与 rollout
   category: diagnosis
   command: flag list
   expect: contains:Flags
+  why: |
+    最后一步读功能开关：代码在场不等于功能生效，两种局面要分清——功能受 flag 控制（rollout 百分比决定爆炸半径）出错先查 flag 状态，无开关则功能随发布全量生效。flag list 的 Flags 字典给出每个开关的状态与 rollout 比例，是把发布与生效连起来的最后一环。
+  read: |
+    输出 {"Flags": {}}——Flags 是空字典，这个环境没有注册任何运行时开关，所有功能随发布生效，健康基线。若 Flags 里有开关且 rollout 50%，出错只在一半流量上应先查那个开关的爆炸半径；kill switch 类 flag 是故障时最快的止血旋钮。三项读数齐了：无变更历史、无灰度、无开关，变更层基线读全，巡检结算；真实故障里先问最近改了什么，history、canary、flag 三份读数就是答案入口。
+  knowledge: [rel-flag-blast-radius, rel-deploy-vs-release]
 scoring:
   diagnosis_correct:
     label: 本栈判据读全

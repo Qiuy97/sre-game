@@ -133,31 +133,61 @@ checks:
   category: diagnosis
   command: top -bn1
   expect: contains:%Cpu
+  why: |
+    巡检第一步读整机算力基线。CPU 高有三种来源，修法各异：用户态计算满（us 高）要查进程，内核态或 IO 等待（sy/wa 高）要查系统调用与磁盘，被虚拟化偷走（st 高）要查宿主机。top 的 %Cpu(s) 各段加 load average 区分这三者，进程表再指认谁在吃 CPU。
+  read: |
+    %Cpu(s) 的 us 3.2、sy 0.8、id 95.0、wa 1.0——空闲 95% 是健康基线，IO 等待只有 1%；load average 0.60/0.70/0.80 远低于 8 核，运行队列无积压。进程表里 3207 号 java 的 %CPU 3.0 已是最高的，没有进程独占算力。若 id 趋近 0 且 wa 高，方向转磁盘；若 us 高，按 %CPU 列找那个进程。下一步 free 读内存。
+  knowledge: [linux-load-average, linux-iowait]
 - id: l60_c1
   description: free 读内存 available
   category: diagnosis
   command: free -m
   expect: contains:Mem
+  why: |
+    内存水位不能只看 used：Linux 会把空闲内存拿去做 buff/cache，两种局面容易误判成内存满——缓存占用（available 仍充足，属正常）与真实内存泄漏（available 趋近 0，可能触发 OOM killer）。free 的 available 列才是还能分配多少的判别读数，Swap 行的 used 区分是否已开始换页。
+  read: |
+    Mem: total 16384、used 4096、buff/cache 4096、available 12288——四分之三仍可分配，健康；Swap: total 2048、used 0，没有换页。若 available 只剩几百且 Swap used 持续上涨，才是真实内存压力，要按进程 RSS 找占用者。下一步 df 读磁盘水位。
+  knowledge: [linux-oom-killer]
 - id: l60_c2
   description: df 读文件系统水位
   category: diagnosis
   command: df -h
   expect: contains:/
+  why: |
+    磁盘告警先分清哪个挂载点满：根分区满影响系统日志与临时文件，数据分区满影响业务写入，清理与扩容对象完全不同。df -h 的 Use% 与 Mounted on 列给出每个挂载点的块水位；若 Use% 不高却仍写不进文件，是 inode 满，要另用 df -i 判别。
+  read: |
+    /dev/sda1 挂 / 与 /dev/sda2 挂 /data 的 Use% 都是 61%，Available 约 40894464 个 1K 块——两个挂载点同水位，离满还远，健康基线。若某行 Use% 到 100%，先看 Mounted on 定哪个分区再决定清日志还是扩容；若 Use% 不高却报 No space left on device，去 df -i 查 inode。下一步 vmstat 读运行队列与 IO 等待。
+  knowledge: [linux-disk-inode]
 - id: l60_c3
   description: vmstat 读运行队列与 IO 等待
   category: diagnosis
   command: vmstat 1 2
   expect: contains:procs
+  why: |
+    CPU 空闲不代表系统健康：两种局面都会让接口慢但 top 看着正常——运行队列积压（r 列持续大于核数，CPU 调度不过来）与 IO 等待（wa 高、b 列有进程阻塞在磁盘）。vmstat 的 procs r/b 列与 cpu wa 列区分算不过来与等磁盘，si/so 列暴露换页。
+  read: |
+    r=1、b=0——运行队列只有 1，没有进程阻塞在 IO；si/so 都是 0，无换页；us 2、sy 1、id 95、wa 1，与 top 的读数一致。这是健康基线：若 r 持续大于 8（核数）是 CPU 积压，若 b 大于 0 且 wa 高是磁盘拖累。下一步 iostat 读磁盘自身的饱和度。
+  knowledge: [linux-load-average, linux-iowait]
 - id: l60_c4
   description: iostat 读磁盘饱和
   category: diagnosis
   command: iostat -x 1 2
   expect: contains:util
+  why: |
+    vmstat 的 wa 只说明有人在等磁盘，不说明磁盘忙不忙：两种局面修法不同——磁盘真饱和（%util 趋近 100、await 上涨）要降 IO 或换盘；IO 形态问题（tps 不高但 await 高）要查随机小 IO 或队列深度。iostat -x 的 %util 与 await 列是磁盘饱和度的判别读数。
+  read: |
+    sda 与 dm-0 的 %util 都是 8、await 1.0ms、tps 30——磁盘很闲，请求毫秒级返回，健康基线。若 %util 贴着 100 且 await 到几十毫秒，是磁盘饱和；若 %util 不高但 await 异常，查 IO 形态。下一步 ss 读监听与连接，收齐主机层最后一项。
+  knowledge: [linux-iowait]
 - id: l60_c5
   description: ss 读监听与连接
   category: diagnosis
   command: ss -lntp
   expect: contains:LISTEN
+  why: |
+    最后一步读网络入口基线：服务不可达有两种局面——进程根本没监听（无 LISTEN 行，连接被拒）与监听但积压满（Recv-Q 逼近 Send-Q，新连接被丢）。ss -lntp 的 State、Local Address:Port 与 Recv-Q/Send-Q 列区分这两者，进程列再指认监听者。
+  read: |
+    tcp LISTEN 0.0.0.0:8080，Recv-Q 0、Send-Q 128——order-service 端口在全地址监听，accept 队列为空，backlog 上限 128，健康基线。若 8080 没有 LISTEN 行，连接会被拒绝，去查进程；若 Recv-Q 持续贴着 Send-Q，是 accept 队列溢出。六项读数齐了：算力、内存、磁盘、队列、IO、监听都在健康水位，巡检结算，这份基线留作故障时的对照。
+  knowledge: [net-refused-vs-timeout]
 scoring:
   diagnosis_correct:
     label: 本栈判据读全

@@ -195,26 +195,47 @@ checks:
   category: diagnosis
   command: slo show
   expect: 'contains:"Target": 0,'
+  why: |
+    上一步实测错误率 0.0004，测量链路正常。「说不清多少算坏」在承诺层有两种来源：SLO 已定义但目标或政策配得不当（调参数），或三要素完全未定义（从头定义）。slo show 的 Target、Policy、Windows 判别：Target 是承诺，1 减它是错误预算；Policy 是预算烧穿时的强制动作；Windows 是烧录率观察窗口。Target 为 0 时 1 减 target 等于 1，烧录率失去真实分母。
+  read: |
+    Target 字段为 0——目标承诺完全未定义，不是配错。错误预算是 1 减 target，Target 为 0 时预算被算成 1，烧录率 0.0004 除以 1 趋近 0，监控数字营造出虚假太平：数据越全，参照系缺失越危险。修复必须先把目标承诺立起来，再谈政策与窗口。
+  knowledge: [obs-slo-error-budget]
 - id: diag_policy_empty
   description: 诊断依据：Policy 为空字符串，预算耗尽时没有任何强制动作
   category: diagnosis
   command: slo show
   expect: 'contains:"Policy": ""'
+  read: |
+    Policy 是空字符串——预算烧穿时没有任何强制动作被定义。即使错误率越限，发布门禁也不会落闸，是否回滚仍靠现场争论，上次大促 40 分钟争执会重演。政策必须事先定义并自动执行，checkout 在大促关键路径上，需要有强制力的政策而不是备忘。
+  knowledge: [obs-budget-policy]
 - id: diag_windows_empty
   description: 诊断依据：Windows 为空列表，没有任何观察窗口，burn-rate 告警无从建立
   category: diagnosis
   command: slo show
   expect: 'contains:"Windows": []'
+  read: |
+    Windows 是空列表——没有任何观察窗口，烧录率告警无从挂接时间尺度。单一长窗口对快烧迟钝，单一短窗口对尖峰误报，需要长短双窗口联合约束。三要素全空白，修复是一次 slo set 把目标、政策、窗口一并写入，先有账再有告警。
+  knowledge: [obs-burn-rate-multiwindow]
 - id: diag_sli_measurable
   description: 诊断依据：错误率 SLI 实测 0.0004，测量链路正常，缺的是承诺而不是数据
   category: diagnosis
   command: promql query 'sum(rate(checkout_errors_total[5m])) / sum(rate(checkout_requests_total[5m]))'
   expect: contains:"0.0004"
+  why: |
+    大促 T-7 天评审，没人能回答「错误率多少算坏」，上次大促 0.5% 错误率争执回滚 40 分钟。判据缺失有两种不同情形：测量链路断了（错误率根本测不出来，要先修采集与表达式），或数据在但承诺缺失（SLI 可测，缺目标与预算定义，要定义 SLO），两种修法完全不同。promql 用错误请求速率除以总请求速率实测一次，有没有值直接判别测量链路是否通。
+  read: |
+    表达式返回 0.0004——万分之四的请求失败，SLI 测量链路正常，采集断链的假设排除。注意这是比例不是绝对数：同样的错误数在不同 QPS 下严重度完全不同，比例才是 SLI 的正确形态。数据在但参照系缺失，0.0004 算好算坏没人能答。下一步 slo show 读 Target、Policy、Windows 三要素，确认承诺层是否空白。
+  knowledge: [obs-sli-measurement, obs-slo-error-budget]
 - id: diag_no_symptom_alert
   description: 诊断依据：告警列表里没有任何 symptom 信号，用户体验完全没有被告警覆盖
   category: diagnosis
   command: amtool alert list
   expect: 'not_contains:"Signal": "symptom"'
+  why: |
+    上一步 SLO 三要素全空白。但承诺缺失不等于检测缺失：告警体系可能已有 symptom 告警覆盖用户体验（错误率、延迟越限会 page，只是阈值缺 SLO 参照），或只有 CPU 与重启这类 cause 告警（用户受损完全没被覆盖，下游超时错误率飙升而 CPU 低时这类事故完全失明）。amtool alert list 的 Signal 列判别每条告警的信号类型，symptom 是用户受损证据，cause 是内部前兆。
+  read: |
+    列表只有 CheckoutCPUHigh 与 CheckoutPodRestarts，Signal 都是 cause，没有任何 symptom——用户体验完全没被告警覆盖，「已有症状告警」的假设排除。CPU 是原因信号，回答不了「用户还能不能下单」：CPU 高而错误率正常不该半夜叫醒人，CPU 低而错误率飙升才是真事故。症状告警必须建立在错误率 SLI 上，而阈值来自 SLO。诊断链闭合：用 slo set 定义 target 0.999、policy freeze、windows 1h,6h，先立账再谈告警。
+  knowledge: [obs-symptom-vs-cause, obs-paging-noise]
 - id: fix_target_defined
   description: 修复依据：Target 已定义为 0.999，错误预算 0.001 成立
   category: fix
@@ -230,6 +251,12 @@ checks:
   category: fix
   command: slo show
   expect: "contains:\"1h\",\n    \"6h\""
+fix_reasoning:
+  why: |
+    诊断链闭合：SLI 可测、三要素全空白、无症状告警。竞争定义逐个过：target 1.0——预算 1 减 target 等于 0，任何 5xx 都烧穿，freeze 常年触发等于没有政策，100% 可用性分布式下不可达；target 0.99——允许 1% 错误，实测 0.0004 烧录率仅 0.04，预算永远烧不完，政策永不触发也等于没有政策；policy ticket——没有强制力，工单排到第二天预算早已烧穿；沿用 CPU 告警——回答不了用户体验。target 0.999 立预算 0.001，峰值每秒允许 12 次失败，policy freeze 让门禁烧穿时自动落闸，windows 1h,6h 覆盖长短尺度。
+  read: |
+    fix_command 返回 RequestId sim，三要素写入。验证读数：slo show 的 Target 为 0.999、Policy 为 freeze、Windows 含 1h 与 6h 双窗口；ErrorRate 仍 0.0004，烧录率等于 0.0004 除以预算 0.001 得 0.4，30 天预算按当前错误率只消耗 40%，余量一目了然。任一字段仍为空或 0 说明对应参数没写进去。这套定义是后续告警分级、容量决策、变更门禁的共同判据，预防轴的所有动作都挂在这笔错误预算账上。
+  knowledge: [obs-slo-error-budget, obs-budget-policy, obs-burn-rate-multiwindow]
 score:
   max_points: 100
   breakdown:

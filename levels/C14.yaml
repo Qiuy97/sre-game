@@ -130,21 +130,41 @@ checks:
     category: "diagnosis"
     command: "ss -lntp"
     expect: "contains::22"
+    why: |
+      上一步 eip-bp1ssh 状态 Available 且未绑定，平台侧两环断点已坐实。动手前还要排除第三种可能：guest 内 sshd 挂了或 guest 防火墙拦截（只修平台仍连不上，要进 guest 处理），或 guest 最后一环健康（修复完全收敛到平台侧两条命令）。ss -lntp 的 LISTEN 行判别：0.0.0.0:22 在监听说明 sshd 活着，guest 健康与平台丢包可以并存。
+    read: |
+      输出里 tcp LISTEN 0.0.0.0:22 一行说明 sshd 在全接口监听，guest 最后一环健康，重启 sshd 或 flush iptables 的假设都排除。三环判据齐了：guest 监听正常、安全组缺 22/22、EIP 未绑定。修复因此是两条平台侧命令：AuthorizeSecurityGroup 放行 22/22，再 AssociateEipAddress 把 eip-bp1ssh 绑回 i-bp1ops01，任何 guest 内操作都改不了平台状态。
+    knowledge: [cloud-ecs-platform-vs-guest, cloud-ecs-ssh-chain]
   - id: "c14_sg_no_22"
     description: "安全组没有 22/22 放行：平台侧第一断点"
     category: "diagnosis"
     command: "aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1ops"
     expect: "not_contains:22/22"
+    why: |
+      上一步 EipAddress 为空、Status 为 Running：入口环断了，实例本身活着。但超时未必只有一个断点——安全组可能也没放行 22（平台侧丢包，修法是补放行规则），也可能安全组已放行 22、问题只在入口缺失（修法只绑 EIP），两种修法范围不同。DescribeSecurityGroupAttribute 的 Permissions 逐条列 ingress 规则，有没有 22/22 直接判别这一环。
+    read: |
+      Permissions 只有 80/80 与 443/443 两条 ingress accept，没有 22/22——SSH 包在安全组这一层被丢弃，第二环也断了。至此平台侧两个断点坐实：入口缺失加放行缺失。上一步 EipAddress 为空还有两种解释：EIP 资源已释放（要重新购买）或只是解绑（可直接绑回），下一步 DescribeEipAddresses 读资源的 Status 与 InstanceId 判别。
+    knowledge: [cloud-deploy-sg, cloud-ecs-ssh-chain]
   - id: "c14_eip_empty"
     description: "实例 EipAddress 为空：公网入口缺失，第二断点"
     category: "diagnosis"
     command: "aliyun ecs DescribeInstanceAttribute --InstanceId i-bp1ops01"
     expect: 'contains:"IpAddress": ""'
+    why: |
+      SSH 连接超时，云助手已确认 sshd 监听 22。超时即 TCP 握手未完成，断点三个候选：实例被平台动作停掉（Status 非 Running，查平台事件）、实例没有公网入口（EipAddress 与 PublicIpAddress 都空，补入口）、或安全组在 22 上丢包（读规则列表）。DescribeInstanceAttribute 的 Status 与 EipAddress、PublicIpAddress 判别前两种。
+    read: |
+      EipAddress.IpAddress 与 AllocationId 都是空字符串，PublicIpAddress.IpAddress 是空列表——实例当前没有任何公网入口，互联网客户端连目标地址都没有；Status 为 Running，平台动作停机的假设排除。入口缺失是一个断点，但安全组是否也丢 22 还不知道，下一步 DescribeSecurityGroupAttribute 读 Permissions 规则列表查第二环。
+    knowledge: [cloud-ecs-ssh-chain, cloud-ecs-lifecycle]
   - id: "c14_eip_available"
     description: "EIP 状态 Available 未绑定：入口资源在但没接上"
     category: "diagnosis"
     command: "aliyun vpc DescribeEipAddresses"
     expect: "contains:Available"
+    why: |
+      上一步安全组没有 22/22 放行，加上 EipAddress 为空，平台侧两环已断。入口缺失还有两种竞争解释：EIP 已释放不存在（要重新申请，成本与时间都变），或 EIP 还在账户里只是解绑（只需一条 AssociateEipAddress）。DescribeEipAddresses 的 Status 与 InstanceId 判别：Available 且 InstanceId 空说明资源在但没接上，InUse 说明绑在别的实例上。
+    read: |
+      eip-bp1ssh 的 Status 为 Available、InstanceId 为空字符串，IpAddress 仍是 47.98.77.12——EIP 资源没被释放，只是从跳板机解绑，重新购买的假设排除，修复收敛为把它绑回 i-bp1ops01。平台侧两环断点都已定位，最后一步进 guest 跑 ss -lntp 确认第三环健康，把修复范围钉死在平台侧。
+    knowledge: [cloud-ecs-ssh-chain, cloud-vpc-lb-dns]
   - id: "c14_sg_fixed"
     description: "安全组已含 22/22 放行"
     category: "fix"
@@ -155,6 +175,12 @@ checks:
     category: "fix"
     command: "aliyun ecs DescribeInstanceAttribute --InstanceId i-bp1ops01"
     expect: "contains:47.98.77.12"
+fix_reasoning:
+  why: |
+    诊断链闭合：guest 22 监听正常，断点是安全组缺 22/22 与 EIP 解绑。竞争修法逐个过：restart sshd 或 iptables -F——guest 本来就健康，平台状态一个字节不变；StopInstance 再 StartInstance 或换盘——重启不重建安全组规则也不绑 EIP，换盘丢现场；重置实例密码——密码错误是 Permission denied 认证失败而非连接超时，查错了层。AuthorizeSecurityGroup 补回 22/22 ingress accept、AssociateEipAddress 把 eip-bp1ssh 绑回 i-bp1ops01，两条命令各修一环才是治本。
+  read: |
+    fix_command 输出两个 RequestId sim 响应，对应放行与绑定两条命令各自生效。验证读数：DescribeSecurityGroupAttribute 的 Permissions 在 80/80、443/443 之外新增 22/22 ingress accept 条目；DescribeInstanceAttribute 的 EipAddress.IpAddress 回到 47.98.77.12、AllocationId 为 eip-bp1ssh，PublicIpAddress 同步填充。任一读数没回来就说明对应那一环没修到：缺 22/22 查放行参数，IpAddress 仍空查绑定的 AllocationId 与 InstanceId。
+  knowledge: [cloud-ecs-ssh-chain, cloud-deploy-sg, cloud-ecs-platform-vs-guest]
 scoring:
   diagnosis_correct:
     label: "连接链断点定位正确"

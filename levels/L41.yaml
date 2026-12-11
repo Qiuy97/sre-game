@@ -301,30 +301,55 @@ checks:
     category: diagnosis
     command: "redis-cli EXISTS product:1001:detail"
     expect: "contains:0"
+    why: |
+      上一步 evicted_keys:0、keyspace_misses 猛涨，key 是过期消失而非被淘汰。过期有两种形态：一批 key 同时到期（雪崩，回源查询应该五花八门）、单个热点 key 到期而并发请求一起回源（击穿，回源查询应该完全相同）。EXISTS 先确认热点 key 本身是否已不存在，这是击穿假设的前提。
+    read: |
+      EXISTS 返回 0——product:1001:detail 已不存在，热点 key 过期坐实。单凭 key 消失还分不出击穿与雪崩，要看数据库侧查询的形态；下一步 SHOW GLOBAL STATUS 先量化连接压力，确认回源是否已把连接池占满。
+    knowledge: [redis-eviction-policy]
 
   - id: diag_misses_spiking
     description: "诊断依据：未命中次数猛涨，回源请求正在涌向数据库"
     category: diagnosis
     command: "redis-cli INFO stats"
     expect: "contains:keyspace_misses:982331"
+    why: |
+      详情接口 P99 从 45ms 涨到 4.2s，数据库连接从 62 涨到 148。Redis 侧有两种解释：内存到顶触发淘汰、key 被动丢失（evicted_keys 应涨，修法查 maxmemory 与大 key）、key 主动过期、请求回源（evicted_keys 为 0 而 misses 涨，修法查失效时序）。INFO stats 的 evicted_keys 与 keyspace_misses 判别 key 是怎么没的。
+    read: |
+      evicted_keys:0、rejected_connections:0——淘汰与连接拒绝方向都裁掉；keyspace_misses:982331 且在涨，expired_keys:1200000，key 是过期消失的，请求正在回源。下一步 EXISTS 确认热点 key product:1001:detail 本身还在不在。
+    knowledge: [redis-eviction-policy, troubleshooting-metric-vs-symptom]
 
   - id: diag_db_connections
     description: "诊断依据：数据库连接数撞到上限附近，回源把连接池占满了"
     category: diagnosis
     command: "mysql -e 'SHOW GLOBAL STATUS'"
     expect: "contains:Threads_connected:148"
+    why: |
+      上一步确认热点 key 已过期。数据库承压有两种方向：数据库自身故障——锁或慢查询拖住执行（Threads_running 高但连接未必满，修法查锁与慢查询）、外部回源洪峰把连接占满（Threads_connected 贴上限、Aborted_connects 涨，修法减少回源）。SHOW GLOBAL STATUS 的连接数与活跃线程数判别压力来自哪里。
+    read: |
+      Threads_connected:148、Threads_running:96、Max_used_connections:150——连接贴着上限，新连接开始被拒；Aborted_connects:321 印证连接阶段就在失败。下一步 SHOW FULL PROCESSLIST 看这些连接在执行什么，查询内容的分布是击穿与雪崩的分水岭。
+    knowledge: [mysql-connection-exhaustion, obs-symptom-vs-cause]
 
   - id: diag_db_duplicate_queries
     description: "诊断依据：Processlist 里几十条一模一样的回源查询，这是击穿的指纹"
     category: diagnosis
     command: "mysql -e 'SHOW FULL PROCESSLIST'"
     expect: "contains:SELECT * FROM products WHERE id = 1001"
+    why: |
+      上一步 Threads_connected:148 贴上限。连接占满有两种成因：业务流量整体上涨（processlist 的 SQL 应该多样，修法是扩容）、同一热点 key 被反复回源（几十条 SQL 完全相同，修法是重建缓存并补互斥）。SHOW FULL PROCESSLIST 的 Info 列内容分布判别是流量涨了还是同一个 key 被读穿。
+    read: |
+      三十条 Query 的 Info 完全相同，都是 SELECT * FROM products WHERE id = 1001，State 全是 Sending data，来自三台应用主机——同一份数据被读几十遍，流量上涨假设裁掉，击穿实锤：热点 key 过期那一刻没有互斥，N 个请求变成 N 次回源。下一步 SHOW VARIABLES 确认数据库上限，评估拒绝边界。
+    knowledge: [redis-eviction-policy, mysql-connection-exhaustion]
 
   - id: diag_db_ceiling
     description: "诊断依据：数据库的连接上限是 150，回源请求进来就会被拒"
     category: diagnosis
     command: "mysql -e 'SHOW VARIABLES'"
     expect: "contains:max_connections:150"
+    why: |
+      上一步确认几十条相同的回源查询。处置有两个方向：数据库上限太小（max_connections 低于正常水位，调大即可恢复）、上限正常但回源数量异常（调大只是让重复查询都进来，负载不降反升）。SHOW VARIABLES 的 max_connections 对照正常水位 62，判别该改容量还是该改回源行为。
+    read: |
+      max_connections:150，正常水位 62 远低于上限——上限不小，问题在回源数量，调大 max_connections 方向裁掉。诊断闭合：SET product:1001:detail 带 EX 600 重建热点 key，后到请求重新命中缓存，回源随之散去；给 Redis 加内存不触及过期时序，FLUSHALL 会把影响面放大到全站。
+    knowledge: [mysql-connection-exhaustion, redis-eviction-policy]
 
   - id: fix_hot_key_rebuilt
     description: "修复依据：热点 key 已经用带 TTL 的新值重建"
@@ -395,6 +420,13 @@ solution:
     两者缺一，下一个过期点会重演同样的事。
     修复跟进单要指向缓存读写的那一层，
     同时补上"同一 key 的并发回源数超过 5 个"的告警。
+fix_reasoning:
+  why: |
+    诊断闭合：热点 key 过期且无互斥无预热，几十个并发请求同时回源。竞争修法逐个过：延长 TTL 到 3600——治的是下一次不是这一波，且没有互斥重建，下一个过期点那一波更大；给 Redis 加内存——evicted_keys:0、used_memory 没到顶，瓶颈不在内存；调大 max_connections 到 500——回源数量不变，同一份数据被读几十遍，争锁更甚；FLUSHALL 重新预热——所有 key 同时失效，回源从几十个变成全站。SET 带 EX 600 重建热点 key 是立即止血，根因修复是 SET NX 单飞重建加写入即预热。
+  read: |
+    SET 返回 OK。验证读数：TTL product:1001:detail 返回 600，key 带着 TTL 重新存在；SHOW GLOBAL STATUS 的 Threads_connected 从 148 回落到 62、Threads_running 从 96 回落到 8；PROCESSLIST 里那批相同的 SELECT 散去，只剩 Sleep 连接；SHOW VARIABLES 的 max_connections 仍是 150。任一读数没回来，说明重建没生效或改错了层。跟进单指向缓存读写层：重建走 SET NX 抢锁、热点数据写入即预热，并补同一 key 并发回源数告警。
+  knowledge: [redis-eviction-policy, ic-mitigation-first]
+
 hints:
   - tier: 1
     text: "Redis 侧一切正常、命中率却在掉，而数据库侧是一屏一模一样的 SQL——这是缓存击穿，不是内存淘汰，也不是雪崩。"

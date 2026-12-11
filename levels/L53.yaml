@@ -211,6 +211,11 @@ checks:
     category: diagnosis
     command: "top -bn1"
     expect: 'regex:3871.*\s99\.0\s'
+    why: |
+      jstack 已看到六个重建线程停在正则栈顶，但瞬时快照还要进程级水位佐证。两种局面修法不同：多个进程各自偏高是机器级资源争抢，要查整机负载分布；单个 java 进程吃满则是进程内任务问题，要停掉或修那段代码。top 的 %CPU 列指认进程，%Cpu(s) 的 id 与 wa 列分清算力是被计算吃掉还是在等 IO。
+    read: |
+      3871 号 java -jar search-service.jar 的 %CPU 是 99.0，%Cpu(s) 的 id 只剩 0.0、wa 只有 1.0——整机算力被这一个进程吃掉，不是 IO 等待；load average 7.80/8.10/7.90 贴着 8 核跑。进程水位与线程快照对上了，下一步用 profiler 定量：到底是哪个方法烧掉最多 self CPU。
+    knowledge: [linux-load-average, jvm-cpu-hotspot]
 
   - id: diag_runnable_hot_loop
     description: "诊断依据：多个 RUNNABLE 线程的栈顶都停在同一个正则匹配方法上"
@@ -219,12 +224,22 @@ checks:
     expect:
       - "contains:com.ecommerce.order.sku.SkuMatcher.match(SkuMatcher.java:88)"
       - "contains:java.util.regex.Pattern$Loop.match(Pattern.java:4893)"
+    why: |
+      上一步 jstat 三次采样 FGC 都是 37，GC 没参与，CPU 是应用线程自己烧的。两个方向修法不同：业务线程随流量算不完要扩容或限流；后台任务在死循环或回溯里空转要停任务改代码。锁竞争也会拖慢接口，但线程该停在 BLOCKED/WAITING。jstack 的线程状态加栈顶方法把这三者分开。
+    read: |
+      sku-index-rebuild-1 到 -6 六个线程全是 RUNNABLE，栈顶清一色 Pattern$Loop.match，往下是 SkuMatcher.match 与 SkuIndexRebuilder.rebuild；http-nio 业务线程的栈顶不在正则上，dump 里也没有 deadlock 段。六个线程在反复执行同一段正则代码，锁竞争与流量算不完两个假设裁掉。下一步 top 确认整机算力确实被这一个进程占满。
+    knowledge: [jvm-cpu-hotspot, jvm-deadlock]
 
   - id: diag_flame_graph_top
     description: "诊断依据：火焰图热点第一行是 SkuMatcher.match，自占 42.6% CPU"
     category: diagnosis
     command: "as.sh 3871 profiler stop --file /tmp/cpu-flame.html"
     expect: 'regex:42\.6%\s+com\.ecommerce\.order\.sku\.SkuMatcher\.match'
+    why: |
+      top 已确认 3871 进程 %CPU 99.0、整机 id 只剩 0.0，jstack 快照指向正则，但快照可能恰好采到瞬时状态，也回答不了占比。两种性质修法不同：合法的重计算分散在多个方法上，扩容有效；单一热点方法自占大头，是算错了，要停任务改代码。profiler 的 Top frames 按 self CPU 排序，第一名占比就是判别读数。
+    read: |
+      第一行 42.6% SkuMatcher.match，第二行 17.9% Pattern$Loop.match，第三行 9.4% Pattern$GroupCurly——近七成 self CPU 集中在正则匹配调用链上，不是分散计算。SkuMatcher.match 在用嵌套量词正则做促销匹配，长 SKU 串触发指数级回溯，算错了坐实。下一步 sysprop 问这段活儿是谁的，找到能停掉它的开关。
+    knowledge: [jvm-cpu-hotspot]
 
   - id: diag_rebuild_task_on
     description: "诊断依据：SKU 索引重建任务是开着的，用 6 个线程在跑"
@@ -233,12 +248,22 @@ checks:
     expect:
       - 'regex:order\.sku\.rebuild\.enabled\s+true'
       - 'regex:order\.sku\.rebuild\.threads\s+6'
+    why: |
+      火焰图已把近七成 self CPU 钉在 SkuMatcher.match 的正则链上，但修法取决于这段活儿是谁的：在请求业务路径上只能改代码走发布，不能直接停；是有独立开关的后台定时任务就能现场停掉止血。sysprop 的 order.sku.rebuild.enabled 与 threads 两个键给出任务开关和并发度，把活儿归属到具体开关。
+    read: |
+      order.sku.rebuild.enabled=true、order.sku.rebuild.threads=6——与 jstack 里六个 RUNNABLE 重建线程一一对应，这是整点跑的 SKU 索引重建任务，不在业务请求路径上。诊断链闭合：停掉它 CPU 就还给业务，fix 选把 order.sku.rebuild.enabled 置 false；正则根因走代码发布跟进单，线上不改代码。
+    knowledge: [jvm-cpu-hotspot, ic-mitigation-first]
 
   - id: diag_gc_not_involved
     description: "诊断依据：三次采样 FGC 都不增长，GC 没有参与，排除 GC 停顿这一类原因"
     category: diagnosis
     command: "jstat -gcutil 3871 1000 3"
     expect: 'regex:37\s+41\.80.*37\s+41\.80.*37\s+41\.80'
+    why: |
+      告警现场是机器 CPU 99%、搜索 P99 从 60ms 涨到 900ms、错误率还是 0%。慢有三个来源：GC 停顿吃掉时间要调 GC 或堆，业务计算量真变大要扩容，某段代码在空转要停任务改代码。值班已调过 MaxGCPauseMillis 无效，先用 jstat 的 FGC/FGCT 差值证明 GC 到底有没有参与，避免继续往错误方向调参数。
+    read: |
+      三次采样 FGC 都是 37、FGCT 停在 41.80，YGC 每秒加 1 而 YGCT 每次只涨 0.01 秒——Full GC 一次没发生，Young GC 停顿远小于 900ms，GC 方向裁掉。CPU 是应用代码自己烧的，下一步 jstack 看哪些线程的栈顶在算什么。
+    knowledge: [jvm-gc-frequency, troubleshooting-signal-order]
 
   - id: fix_cpu_back
     description: "修复依据：CPU 回落到 12%，机器算力还给业务"
@@ -319,6 +344,12 @@ solution:
     把嵌套量词改掉（或者在做匹配前先按长度和字符集剪枝），
     并给重建任务加上单次匹配的耗时上限与整体超时；
     同时补上"机器 CPU 使用率"和"定时任务耗时"两个告警。
+fix_reasoning:
+  why: |
+    诊断链闭合在重建任务的嵌套量词正则灾难性回溯。竞争修法逐个过：调 MaxGCPauseMillis——FGC 恒 37，GC 根本没参与；扩容——计算量被指数放大，更多核只是一起烧；线程 6 加到 32——更多线程压在同一段回溯上，接口线程被挤得更少；重启——任务下一个整点照跑，现场已经复发过一次。把 rebuild.enabled 置 false 直接停掉这段算错的活儿，是唯一切断因果链的现场动作。
+  read: |
+    fix_command 输出 name: order.sku.rebuild.enabled、value: false、oldValue: true。验证读数：top 里 3871 的 %CPU 回到 12.0、id 列回到 87.0；profiler stop 的 Top frames 显示 (no samples)，SkuMatcher.match 不再出现；sysprop 里 enabled=false 而 threads 仍是 6；vmoption 的 MaxGCPauseMillis 仍是 200，dashboard 的 JVM uptime 仍是 12 分 43 秒——没调 GC、没加线程、没重启。任一读数没回来，说明停错了开关。
+  knowledge: [jvm-cpu-hotspot, ic-mitigation-first]
 hints:
   - tier: 1
     text: "CPU 100% 要先分清算不完还是算错了：算不完是工作量真大，算错了是同一段代码在反复做无用功。jstack 3871 看 RUNNABLE 线程的栈顶——如果好几个线程都停在同一个方法上，那就是算错了。"

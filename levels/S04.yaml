@@ -197,26 +197,45 @@ checks:
   category: diagnosis
   command: cap show --service checkout-service
   expect: 'contains:"PeakQPS": 12000'
+  why: |
+    上一步当前 QPS 6000 全绿，但当前态不能代表峰值。容量判据公式：RequiredReplicas 等于 ceil(峰值乘 1 加余量除以单实例实测容量)。竞争结论：副本已满足 Required（无需扩容），或副本低于 Required（有缺口，峰值前必须扩容）。cap show 的 PeakQPS、PerInstanceQPS、HeadroomPct、Replicas、RequiredReplicas 摆出公式输入与判据值。
+  read: |
+    PeakQPS 12000——分子取流量预估评审口径，较去年 8000 增长 50%。用当前 6000 或去年 8000 当输入都会系统性偏少：缺口恰好落在今年增长的那部分流量上。峰值不是当前值，这是容量公式的第一个口径陷阱。
+  knowledge: [obs-capacity-math]
 - id: diag_per_instance
   description: 诊断依据：单实例实测容量 800 QPS，是压测确认的物理量而非目录标称
   category: diagnosis
   command: cap show --service checkout-service
   expect: 'contains:"PerInstanceQPS": 800'
+  read: |
+    PerInstanceQPS 800——分母是压测实测的物理量，不是目录标称。改这个参数改不了物理：峰值时每个实例依然会在 800 QPS 以上开始排队超时，调大分母让公式通过是自欺，虚假的 MeetsPeak true 比 false 更危险，因为它给了评审一个通过假象。
+  knowledge: [obs-loadtest-criteria, obs-capacity-math]
 - id: diag_replicas_ten
   description: 诊断依据：现有副本 10，只有 Required 的一半
   category: diagnosis
   command: cap show --service checkout-service
   expect: 'contains:"Replicas": 10,'
+  read: |
+    Replicas 10——现有副本只有 Required 的一半。峰值 12000 QPS 下 10 副本单实例分摊 1200，超出实测容量 50%，超出部分约 4000 QPS 表现为排队与超时。扩容有分钟级前置时间：调度、镜像拉取、应用预热、连接池建立，峰值到来时再扩已经晚了。
+  knowledge: [obs-capacity-math]
 - id: diag_required_twenty
   description: 诊断依据：RequiredReplicas 20，ceil(12000 × 1.3 / 800) 的判据值，缺口 10 副本
   category: diagnosis
   command: cap show --service checkout-service
   expect: 'contains:"RequiredReplicas": 20'
+  read: |
+    RequiredReplicas 20——ceil(12000 乘 1.3 除以 800) 等于 ceil(19.5) 等于 20，判据值就位，缺口 10 副本。HeadroomPct 30 覆盖突发抖动、单实例故障、滚动更新减员；ceil 向上取整是硬约束，副本是整数，向下取整成 19 意味着容量 15200 低于需求 15600。修复是 cap plan 定稿 20 副本，MeetsPeak 是验收门。
+  knowledge: [obs-capacity-math, capacity-loadtest]
 - id: diag_current_healthy_misleads
   description: 诊断依据：当前 QPS 6000 单实例分摊 600 低于容量，监控全绿只是当前态，不是峰值充足的证据
   category: diagnosis
   command: promql query 'sum(rate(checkout_requests_total[1m]))'
   expect: contains:"6000"
+  why: |
+    大促 T-3 天容量评审，当前监控全绿，有评审成员据此认为 10 副本够用。「全绿」有两种读法：容量确实充足（当前负载能外推到峰值态），或当前态误导（峰值预估是当前的两倍，全绿只证明现在不证明峰值），两种结论的动作相反。promql sum(rate(checkout_requests_total[1m])) 读当前 QPS，对照流量预估评审的峰值口径，判别当前负载能不能代表峰值。
+  read: |
+    当前 QPS 返回 6000，10 副本单实例分摊 600，低于实测容量 800——当前态确实健康，但这只是当前态证据。峰值预估 12000 是当前的两倍，峰值时单实例分摊 1200、超出容量 50%，过载是排队雪崩而不是线性劣化。「现在没告警」推不出「峰值撑得住」。下一步 cap show 读峰值、单实例容量、副本、余量、Required 五个数，把容量数学做全。
+  knowledge: [obs-capacity-math, troubleshooting-metric-vs-symptom]
 - id: fix_plan_twenty
   description: 修复依据：扩容计划定稿 20 副本，等于 Required，缺口清零
   category: fix
@@ -227,6 +246,12 @@ checks:
   category: fix
   command: cap check --service checkout-service --replicas 20
   expect: 'contains:"MeetsPeak": true'
+fix_reasoning:
+  why: |
+    诊断链闭合：Required 20、现有 10、缺口一倍。竞争方案逐个过：按当前 6000 QPS 决策——峰值单实例分摊 1200 超容量 50%，排队雪崩每分钟约 24 万次失败；扩到 15——15 乘 800 恰好 12000，零余量，任何实例故障或滚动减员即击穿容量，MeetsPeak 为 false，刚好够等于不够；把 per_instance_qps 改成 1200——分母是物理量改参数不改物理，虚假 true 给评审通过假象；按去年峰值 8000 算——Required 仅 13，缺口落在今年增长的 50% 流量上。cap plan 定稿 20 副本，总容量 16000 覆盖需求 15600，是唯一过判据的方案。
+  read: |
+    fix_command 返回 PlanReplicas 20、MeetsPeak true，计划定稿。验证读数：cap check --replicas 20 返回 PlanReplicas 20、RequiredReplicas 20、MeetsPeak true；回 cap show 核对 PeakQPS 12000、PerInstanceQPS 800、HeadroomPct 30 三个输入口径未被改动——判据的 true 建立在真实输入上。MeetsPeak 仍 false 要查副本是否低于 Required 或输入被篡改。计划通过不等于容量就位，还要在峰值前完成实际扩容与就绪验证。
+  knowledge: [obs-capacity-math, capacity-loadtest]
 score:
   max_points: 100
   breakdown:

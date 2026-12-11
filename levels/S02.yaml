@@ -184,26 +184,47 @@ checks:
   category: diagnosis
   command: slo show
   expect: 'contains:"Target": 0.999'
+  why: |
+    上一步 BurnRate 5.0 坐实快烧，但 page 全程沉默。两种竞争根因：SLO 本身缺失（Target 未定义让烧录率失去分母、数字失真，先定义 SLO），或 SLO 在但窗口结构缺陷（Target 正常、Windows 只有单一长窗口，快烧等不到累计越限，重建双窗口）。slo show 的 Target、Policy、Windows 判别：Target 0.999 说明承诺在，Windows 的时间尺度决定检测速度。
+  read: |
+    Target 0.999、Policy page——SLO 已定义，预算错误率 0.001 有参照系，BurnRate 5.0 是真实超速而不是失真数字，「缺 SLO」的假设排除。ErrorRate 0.005 与上一步 promql 实测互证。问题收敛到窗口结构：看 Windows 里有几个时间尺度，长窗口独木难支。
+  knowledge: [obs-slo-error-budget]
 - id: diag_single_3d_window
   description: 诊断依据：Windows 里有 3d，长窗口存在但独木难支
   category: diagnosis
   command: slo show
   expect: contains:"3d"
+  read: |
+    Windows 里有 3d——长窗口存在，它观察三天累计消耗，烧录率 5.0 要 360 小时才烧掉一半预算才可能越限。长窗口对慢烧有价值，但对快烧天生迟钝：头两小时已造成数十万次失败，三天累计占比还很低，告警沉默是窗口语义的必然结果而不是配置失误。
+  knowledge: [obs-burn-rate-multiwindow]
 - id: diag_no_short_window
   description: 诊断依据：Windows 里没有 1h，快烧缺少小时级检测尺度
   category: diagnosis
   command: slo show
   expect: not_contains:"1h"
+  read: |
+    Windows 里没有 1h——短窗口缺失，快烧缺少小时级检测尺度。但不能只换成单一 1h：大促尖峰能推高短窗口烧录率，单短窗口分不清持续快烧与瞬时尖峰，误报制造 page 疲劳。需要 1h 与 6h 双窗口同时越限才 page，短窗口保速度、长窗口保持续性。修复是 slo set 重建 windows，target 与 policy 保持原值。
+  knowledge: [obs-burn-rate-multiwindow, obs-paging-noise]
 - id: diag_burn_rate_5
   description: 诊断依据：短窗口烧录率 5.0，错误率是预算的 5 倍，属于必须小时级介入的快烧
   category: diagnosis
   command: slo burn --window 1h
   expect: 'contains:"BurnRate": 5.0'
+  why: |
+    上一步实测错误率 0.005，快烧是事实。但告警沉默还有两种解释：烧录率其实不高（0.005 在预算允许范围内，告警不响属正常，无需动作），或烧录率已超速但观察窗口太长（累计消耗还没越限，告警结构性响不了，要重建窗口）。slo burn --window 1h 的 BurnRate 与 BudgetConsumedPct 判别：BurnRate 大于 1 就是超速消耗，大于 5 意味着必须小时级介入而不是天级。
+  read: |
+    BurnRate 5.0——实际错误率是预算错误率 0.001 的 5 倍，每过 1 小时花掉 5 小时预算，30 天 720 小时预算 144 小时即 6 天烧完；BudgetConsumedPct 0.7，1h 窗口已消耗 0.7% 预算。快烧坐实，「烧录率不高」的假设排除。但这么高的烧录率 page 却沉默，问题指向窗口结构。下一步 slo show 读 Target 与 Windows，确认 SLO 是否定义、窗口覆盖哪些时间尺度。
+  knowledge: [obs-burn-rate-multiwindow, rel-burn-rate-gate]
 - id: diag_error_rate_measured
   description: 诊断依据：错误率实测 0.005，与烧录率互相印证，快烧是事实而非误算
   category: diagnosis
   command: promql query 'sum(rate(checkout_errors_total[5m])) / sum(rate(checkout_requests_total[5m]))'
   expect: contains:"0.005"
+  why: |
+    错误率告警沉默两小时，值班 T+90m 靠人工巡检才发现异常。告警不响有三种竞争解释：真快烧但检测能力缺失（错误率确实超预算，要修告警结构）、指标误算（采集或表达式问题，错误率本身不实，要修测量）、或阈值过严把正常波动当事故（要调阈值）。promql 用错误请求速率除以总请求速率独立实测一次，数值是否印证巡检发现判别第一步。
+  read: |
+    表达式返回 0.005——错误率千分之五，是日常 0.0004 的十倍多，快烧是事实而不是测量误算。但 0.005 算不算严重还要参照系：除以预算错误率得到烧录率，才能把「错误率偏高」翻译成「预算还能撑多久」。下一步 slo burn --window 1h 读短窗口烧录率，确认消耗速度。
+  knowledge: [obs-sli-measurement, obs-burn-rate-multiwindow]
 - id: fix_windows_multi
   description: 修复依据：Windows 重建为 1h 与 6h 双窗口，速度与持续性两个尺度齐备
   category: fix
@@ -219,6 +240,12 @@ checks:
   category: fix
   command: slo show
   expect: 'contains:"Policy": "page"'
+fix_reasoning:
+  why: |
+    诊断链闭合：Target 0.999 在、BurnRate 5.0 快烧、Windows 只有 3d 单一长窗口。竞争修法逐个过：调低 3d 阈值——阈值解决灵敏度不解决时间尺度，正常慢消耗也会越限，噪音暴涨而快烧依旧迟钝；换成单一 1h——大促尖峰频繁触发，page 疲劳让告警体系失去可信度；提高 target 到 0.9999——缩小分母让烧录率变 50，窗口结构没变检测照样慢；amtool silence——不产生检测能力，把缺陷掩盖到下次快烧。slo set 重建 windows 为 1h,6h，target 0.999 与 policy page 保持原值，承诺与响应级别不为灵敏度让路。
+  read: |
+    fix_command 返回 RequestId sim，窗口重建。验证读数：slo show 的 Windows 同时含 1h 与 6h，Target 仍 0.999、Policy 仍 page——承诺与响应级别没变，只补了检测结构。烧录率 5.0 下 1h 窗口消耗约 0.7% 预算在第一小时给出快烧信号，6h 窗口确认持续性，双窗口同时越限才 page；瞬时尖峰推得高短窗口但推不高长窗口，被否决。Windows 仍只有 3d 说明 windows 参数没写进去。
+  knowledge: [obs-burn-rate-multiwindow, obs-budget-policy]
 score:
   max_points: 100
   breakdown:

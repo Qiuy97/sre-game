@@ -103,16 +103,31 @@ checks:
   category: diagnosis
   command: dep graph
   expect: contains:BlastRadius
+  why: |
+    止血前先圈波及面：payment 是下单链路的依赖，它挂掉只伤自己还是拖垮上游，决定配置改在哪一侧。竞争假设：只影响 payment 自身（修 payment 即可）、同步上游 checkout 直接失败（要在 checkout 侧加韧性）、更远的 gateway 与 mysql 也被波及（降级范围要扩大）。dep graph 的 Depends 邻接表与 BlastRadius 反向索引判别波及边界。
+  read: |
+    checkout 的 Depends 是 payment 与 inventory，payment 的 BlastRadius 恰好只有 checkout——波及面锁定在下单这一跳，gateway 挂才会同时波及 checkout 与 payment。checkout 自身 BlastRadius 为空，没有别的服务依赖它。下一步 dep simulate --kill payment 把静态邻接变成动态症状，量化重试放大。
+  knowledge: [dep-graph-blast]
 - id: d01_c1
   description: 推演 payment 挂掉的上游症状
   category: diagnosis
   command: dep simulate --kill payment
   expect: contains:checkout
+  why: |
+    上一步图里 payment 的 BlastRadius 只有 checkout，但静态邻接看不出挂掉时的压力形态。竞争假设：checkout 只是少量报错（失败直接返回，无需动配置）、重试把压力放大数倍打向坏节点（要收敛重试预算）、无熔断线程池被占满级联到 inventory（要开熔断加降级）。simulate 的 RetryAmplification 与 Symptom 判别放大形态。
+  read: |
+    Killed payment 后 AffectedUpstream 只有 checkout，RetryAmplification 是 4：一次失败变四次请求，Symptom 明说无熔断则线程池被占满级联。少量报错的假设出局——放大来自 checkout 的重试配置。下一步 dep show --service checkout 把 RetryMax 与 Circuit 的具体值读出来，定位放大源头。
+  knowledge: [dep-graph-blast, res-retry-amplification]
 - id: d01_c2
   description: 读 checkout 的依赖与配置
   category: diagnosis
   command: dep show --service checkout
   expect: contains:payment
+  why: |
+    推演给出 4 倍放大，源头要在 checkout 的配置里坐实。竞争假设：重试次数过高（RetryMax 大，收敛重试）、超时倒挂干等（TimeoutMs 大于下游，收敛超时）、没有熔断与降级（Circuit off 且 Fallback 空，开熔断配降级）。dep show 的 TimeoutMs/RetryMax/Circuit/Fallback 逐字段对号，决定后续各决策关改哪一项。
+  read: |
+    TimeoutMs 5000、RetryMax 3、Circuit off、Fallback 空、RateLimit 0、Bulkhead off：4 倍放大正是 RetryMax 3 加一次首发，且无任何熔断与隔离兜底。配置缺陷清单齐了，本关到此结算，复盘看 diagnosis 3/3；逐项收敛是 D02 起各决策关的任务。
+  knowledge: [dep-retry-budget, dep-circuit-fallback, dep-timeout-strategy]
 scoring:
   diagnosis_correct:
     label: 判据读对

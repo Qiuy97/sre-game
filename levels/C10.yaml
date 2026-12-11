@@ -224,21 +224,39 @@ checks:
   category: diagnosis
   command: aliyun cdn DescribeUserDomains
   expect: 'contains:"Content": "10.0.9.99"'
+  why: |
+    上一步源站地址 47.98.12.34 且 active。CDN 两种可能：服务故障（停用域名止血）、回源指向陈旧（ModifyDomain）。DescribeUserDomains 的 Sources.Content 对照当前地址，DomainStatus 判别边缘健康。
+  read: |
+    Sources Content 10.0.9.99，Port 80，Type ipaddr。回源仍指向旧地址，边缘回源连不上，未命中请求全 502。下一步确认域名状态，排除 CDN 服务自身故障。
+  knowledge: [cloud-fault-cdn-ack, release-config-drift]
 - id: diag_domain_online
   description: 诊断依据：域名状态 online，边缘服务本身健康，排除 CDN 服务故障
   category: diagnosis
   command: aliyun cdn DescribeUserDomains
   expect: 'contains:"DomainStatus": "online"'
+  read: |
+    DomainStatus online，DomainName static.example.com。边缘服务健康，502 出在指向关系而非 CDN 故障。诊断闭合：ModifyDomain 把 Sources 指回 47.98.12.34 端口 80；停用域名会把静态流量全压到源站引发二次故障，等 DNS TTL 也没用因为问题在回源配置不在解析。
+  knowledge: [cloud-fault-cdn-ack]
 - id: diag_slb_real_address
   description: 诊断依据：源站 SLB 当前公网地址为 47.98.12.34，拿到回源应该指向的正确值
   category: diagnosis
   command: aliyun slb DescribeLoadBalancers
   expect: 'contains:"Address": "47.98.12.34"'
+  why: |
+    上一步源站实例 Running。两种可能：SLB 地址又变了（地址不稳定）、地址稳定而 CDN 配置陈旧（拿当前地址对照）。DescribeLoadBalancers 的 Address 与 LoadBalancerStatus 判别。
+  read: |
+    Address 47.98.12.34，LoadBalancerStatus active。源站当前地址确认且 SLB 健康，这就是回源该指向的值。下一步 DescribeUserDomains 对照 Sources.Content 与这个地址。
+  knowledge: [cloud-fault-cdn-ack, cloud-vpc-lb-dns]
 - id: diag_origin_running
   description: 诊断依据：源站后端实例 Running，源站健康，排除源站故障方向
   category: diagnosis
   command: aliyun ecs DescribeInstances
   expect: 'contains:"Status": "Running"'
+  why: |
+    源站 SLB 换公网 IP 后经 CDN 全 502，直连新地址却 200。三个方向：源站故障（重启或重建）、HTTPS 证书过期（续证书）、回源指向没同步（改 Sources）。DescribeInstances 的 Status 排除源站计算层故障。
+  read: |
+    i-bp1app01 Status Running。源站计算层健康，直连新地址 200 也证明源站服务正常，重启与证书方向排除。下一步 DescribeLoadBalancers 拿源站当前真实公网地址，作为回源应指向的正确值。
+  knowledge: [cloud-fault-cdn-ack, troubleshooting-signal-order]
 - id: fix_cdn_content
   description: 修复依据：回源 Content 已指回源站当前地址 47.98.12.34
   category: fix
@@ -341,3 +359,9 @@ solution:
 
     '
   lesson: CDN 回源是配置出来的指向关系，不自动跟随源站变化。边缘 502 而直连 200，查 Sources 的 Content 与 Port。源站迁移的变更清单必须带 CDN 回源同步项；停用域名不是止血是扩大故障。
+fix_reasoning:
+  why: |
+    竞争修法逐个过：重启源站应用或重建 SLB，源站健康直连 200；续 HTTPS 证书，证书没过期问题在回源地址；停用域名切直连止血，静态流量全压源站引发二次故障；等 DNS TTL 过期，问题在回源配置不在解析。ModifyDomain 把回源指回当前地址才治本。
+  read: |
+    ModifyDomain 执行后返回 RequestId。验证读数：DescribeUserDomains 的 Sources Content 47.98.12.34、Port 80，DomainStatus 仍 online。边缘回源恢复，经 CDN 的 502 消失，直连链路不受影响，域名没有停用。
+  knowledge: [cloud-fault-cdn-ack, release-config-drift]

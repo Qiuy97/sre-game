@@ -235,30 +235,55 @@ checks:
     category: diagnosis
     command: "free -m"
     expect: "contains:15120"
+    why: |
+      top 定位到 5512 占 11G。高占用有两种性质：正常大进程稳定在这个量（修法是评估扩容）与泄漏还在涨（修法是重启止血并修代码）；还要区分可回收的缓存与进程占用。free -m 的 used、buff/cache、available 与 Swap 行判别内存压力在哪一侧、还剩多少缓冲。
+    read: |
+      Mem 行 used 15120、free 0、available 只剩 1264，buff/cache 也只有 1264——可回收缓存极少，清缓存最多腾出 1.2G，动不了 5512 的 11G；Swap 行 4096 总量用了 3100——swap 已经被压上，机器在靠磁盘顶。压力坐实，下一步 vmstat 看 si/so，判断换页是不是正在进行。
+    knowledge: [linux-oom-killer]
 
   - id: diag_swapping
     description: "诊断依据：vmstat 的 si/so 非零，机器已经在持续换页"
     category: diagnosis
     command: "vmstat"
     expect: 'regex:\s+1200\s+900\b'
+    why: |
+      free 显示 swap 已用 3100M。swap 占用有两种状态：历史换出后静止（压力曾缓解）与正在持续换页（内存还在恶化）；机器慢也要与 IO 等待区分。vmstat 的 si/so 两列判别换页是否活跃，swpd 与 wa 列佐证压力来源。
+    read: |
+      si 1200、so 900 持续非零，swpd 3100——页在内存与磁盘之间持续搬运，机器处在内存压力的第一级应对（换页），还没到尽头；us 11、sy 5、wa 3，CPU 与磁盘等待都正常，慢纯粹来自内存压力。换页是缓冲不是解决方案，下一步 dmesg 确认内核是否已经动了第二级手段——OOM killer。
+    knowledge: [linux-oom-killer]
 
   - id: diag_oom_killer
     description: "诊断依据：dmesg 里内核确实动过手，杀了 5512 号进程"
     category: diagnosis
     command: "dmesg"
     expect: "contains:Out of memory: Killed process 5512"
+    why: |
+      换页坐实，「每半小时被杀一次」还差内核侧证据。竞争假设：进程自己崩溃退出（应用日志应有异常堆栈，修法是修 bug）与 OOM killer 出手（dmesg 应有 Killed process 记录，方向是谁占了内存）。dmesg 的 Out of memory 记录判别两者，并写明被杀的 pid 与它的占用量。
+    read: |
+      Out of memory: Killed process 5512 (java)，anon-rss:11468800kB——内核杀的正是 top 里那个 11G 的 payment-service，占用量对得上；另有 Memory cgroup out of memory 记录与 usage 15859712kB, limit 16384000kB，内存确实被顶到限额。「进程自己崩溃」裁掉，但被杀是结果不是原因，下一步翻应用日志，看占用是趋势上涨还是稳定高位。
+    knowledge: [linux-oom-killer]
 
   - id: diag_leaking_process
     description: "诊断依据：top 显示 5512 号进程的 RES 是 11200M，是同机最大的那个"
     category: diagnosis
     command: "top -bn1"
     expect: "contains:11200"
+    why: |
+      告警现场是 app-node-09 内存使用率 92% 持续 15 分钟，支付服务每半小时被杀一次又被 systemd 拉起。竞争假设：机器规格太小、正常业务吃满内存（修法是扩容）、单个进程泄漏（修法是重启止血并修代码）、其它进程抢内存（修法是找那个进程）。top -bn1 的 RES 与内存占比列加 MiB Mem 行，判别内存到底在谁手里。
+    read: |
+      5512 号 java -jar payment-service.jar 的 RES 是 11200、占整机内存 68.4%——一个进程占掉 11G；nginx 只有 96M、node_exporter 48M，同机其它进程加起来不到 200M，「别的进程抢内存」裁掉。MiB Mem 行 15120 used、0 free、1264 buff/cache——空间在进程手里不在内核缓存，清缓存方向也裁掉。但单点高占用还不等于泄漏，下一步 free -m 看 available 与 swap，判断压力程度。
+    knowledge: [linux-oom-killer]
 
   - id: diag_monotonic_growth
     description: "诊断依据：应用日志里 heap used 一路上涨，这是泄漏的趋势证据"
     category: diagnosis
     command: "cat /var/log/app/payment-service.log"
     expect: "contains:heap used=5968M"
+    why: |
+      OOM killer 杀了 5512，最后一个问题是泄漏还是正常用量。竞争假设：正常大进程（占用应稳定，修法是评估扩容）与泄漏（同一进程多次采样单调上涨，扩容只是推迟爆炸，修法是重启止血并修代码）。应用日志里多次 heap used 采样是趋势证据，单次 free 或 top 给不出。
+    read: |
+      三次采样 heap used=1184M → 2416M → 5968M，同一个 5512 进程 40 分钟涨了 5 倍，而 direct buffer=96M 不变、gc pause 稳定在几十毫秒——增长不在堆外也不是 GC 失效，是堆内引用不释放，泄漏趋势坐实；末尾 ERROR java.lang.OutOfMemoryError: Java heap space 与 dmesg 的击杀记录对上。诊断链闭合：systemctl restart payment-service 释放 11G 止血，扩容只是推迟爆炸，跟进单指向那段没有淘汰策略的结果缓存。
+    knowledge: [linux-oom-killer, troubleshooting-signal-order]
 
   - id: fix_mem_back_to_baseline
     description: "修复依据：泄漏的进程重启后，内存占用回落到基线 5200M"
@@ -333,6 +358,13 @@ solution:
     单进程 RSS 的趋势告警（而不是整机内存使用率）、
     swap 换页速率告警、以及 OOM killer 触发时的告警。
     只有趋势告警能在内存打满之前抓到它。
+fix_reasoning:
+  why: |
+    泄漏坐实：5512 的堆从 1184M 涨到 5968M，OOM 杀了它、systemd 拉起后再涨。竞争修法：扩容到 32G——泄漏速率不变，爆炸只是晚一点；清缓存——buff/cache 只有 1264M，11G 在进程堆里内核回收不了；调大 swappiness——si/so 已经 1200/900，再多换页只添磁盘 IO 压力；杀 nginx——同机其它进程不到 200M，腾不出 11G 的零头还打断流量入口；重启整机——同机服务全被打断。systemctl restart payment-service 只打断泄漏进程，立刻释放 11G，是止血动作；缓存的淘汰策略与容量上限留给跟进单。
+  read: |
+    restart 无输出、退出码 0。验收读数：free -m 的 used 从 15120 回落到基线 5200，available 回到 11184；Swap 行变成 4096 0 4096——换页停止；curl 8082 的 health 返回 "status":"ok"；ps 里 5512 消失、payment-service 以新 pid 出现，nginx 的 3295 仍是原进程，vm.swappiness 仍是 60。内存没回基线说明重启错了对象；只有接口恢复而 used 仍高，说明只是被 swap 顶住，泄漏还在。止血之后要补单进程 RSS 趋势、换页速率与 OOM 事件三类告警，并修那段缓存代码。
+  knowledge: [linux-oom-killer, ic-mitigation-first]
+
 hints:
   - tier: 1
     text: "内存高本身不是故障，趋势才是。同一进程占用一路上涨才叫泄漏——先翻应用日志里的内存采样，再看 top 里哪个进程的 RES 最大。"

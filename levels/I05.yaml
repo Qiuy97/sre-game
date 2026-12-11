@@ -188,26 +188,43 @@ checks:
   category: diagnosis
   command: ic status
   expect: contains:"hold"
+  why: |
+    下单错误率随 checkout 新版本上升，支付主通道超时率 30%，两条曲线独立互不解释，综合失败率 9% 每分钟约 1,080 单失败。竞争假设：复合故障必须先分清主根因否则动作互相干扰，继续 hold；或故障源独立止血就独立，按见效速度排序动作；或发布永远是主因先回滚。ic status 的 Decisions 序列给出 war-room 实际决策，Sev、CadenceMin、Escalations 判别指挥体系是否在位。
+  read: |
+    Decisions 里唯一一条是 action 为 hold，理由为等根因定位结论再动手，12 分钟没有任何止血动作。hold 的代价是烧录率乘等待时长，约 13,000 单失败，而主根因结论对三个止血动作都没有增益。
+  knowledge: [ic-hold-cost]
 - id: diag_no_mitigation
   description: 诊断依据：没有任何降级类止血决策，两个故障源都在持续产生损失
   category: diagnosis
   command: ic status
   expect: not_contains:"degrade"
+  read: |
+    日志里没有 degrade、failover、rollback 任何一类止血决策，两个故障源都在持续产生损失。「先分清主根因」被裁掉：降级不需要知道代码哪行错，切通道不需要知道第三方为什么超时。
+  knowledge: [ic-composite-sequence]
 - id: diag_sev_p0
   description: 诊断依据：Sev 为 P0，错误预算按分钟烧录，hold 的代价随峰值基数放大
   category: diagnosis
   command: ic status
   expect: 'contains:"Sev": "P0"'
+  read: |
+    Sev 为 P0，错误预算按分钟烧录，hold 的代价随峰值基数放大，每分钟约 1,080 单失败是确定损失，等待换来的确定性是不确定的。
+  knowledge: [ic-hold-cost, obs-slo-error-budget]
 - id: diag_cadence_running
   description: 诊断依据：CadenceMin 为 5，指挥体系在位、通报在跑，缺的只是止血决策
   category: diagnosis
   command: ic status
   expect: 'contains:"CadenceMin": 5'
+  read: |
+    CadenceMin 为 5、Escalations 已含技术总监，指挥体系在位、通报在跑、高层已知情——档位正确而决策空转，缺的只是止血序列，不是组织。
+  knowledge: [ic-ics-roles]
 - id: diag_incident_open
   description: 诊断依据：Closed 为 false，事故进行中，止血序列必须在关闭之前完成
   category: diagnosis
   command: ic status
   expect: 'contains:"Closed": false'
+  read: |
+    Closed 为 false，事故进行中，止血序列必须在关闭之前完成。诊断链闭合：按见效速度与依赖确认排序追加三条 ic decide——degrade 秒级开关保主链路余量先做，failover 切备用支付通道恢复成交次之，rollback 消除错误源最后；那条 hold 保留不删，序列里不再插入 hold。
+  knowledge: [ic-decision-log]
 - id: fix_degrade_decided
   description: 修复依据：降级决策已记录，非核心功能关闭，主链路余量先保住
   category: fix
@@ -322,3 +339,9 @@ solution:
     '
   lesson: 复合故障止血不等主根因结论，动作按见效速度、可逆性、依赖确认排序：降级保余量、切换恢复成交、回滚消除错误源。hold 的代价是烧录率乘等待时长；决策日志追加纠错，判据是三动作齐备有序且
     hold 不超过一次。
+fix_reasoning:
+  why: |
+    诊断链闭合：两个独立故障源叠加，hold 冻结止血窗口 12 分钟。竞争修法：继续 hold 等主根因——用确定的分钟级损失换不确定的确定性；先回滚——准备窗口最长的动作挡住秒级止血，且回滚解决不了第三方通道超时；给 payment 扩容——给已超时的下游加压，重试与排队放大故障；三动作做完立刻关闭——跳过观察窗，备用通道过载时指挥体系已解散。degrade、failover、rollback 依序追加是唯一按见效速度排序的止血序列。
+  read: |
+    fix_command 三段输出里 Decisions 逐步追加：hold 之后先 degrade，再 failover，最后 rollback，起始那条 hold 原样保留。验证回到 ic status：Decisions 含 degrade、failover、rollback 三动作且顺序正确，hold 全程只出现一次，Closed 仍为 false——观察窗确认两条曲线回落、备用通道容量稳定后再挂复盘编号关闭。
+  knowledge: [ic-composite-sequence, ic-decision-log, ic-hold-cost]

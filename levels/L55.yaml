@@ -173,24 +173,42 @@ checks:
     category: diagnosis
     command: "deployctl status"
     expect: "contains:d4e5f6"
+    why: |
+      客服反馈约 1/3 请求返回默认地址，错误率只有 0.9% 且比例稳定，清缓存无效。稳定的部分出错有两种解释：数据相关，某些 key 脏了要清缓存修数据；实例相关，某台配置不一样要统一配置。deployctl status 逐实例列 revision 与 config_hash，hash 是否一致直接判别这两者。
+    read: |
+      三个实例 revision 都是 12，但 -0 与 -1 的 config_hash=a1b2c3，-2 的 config_hash=d4e5f6——同一份代码跑着两份配置，漂移坐实，脏数据假设裁掉。出错比例 1/3 恰好对应三台里的一台。下一步 history 问这份差异是哪来的。
+    knowledge: [release-config-drift, core-declarative-vs-imperative]
 
   - id: diag_config_diff
     description: "诊断依据：diff 显示 timeout-ms 这一项一个是 3000、一个是 30000"
     category: diagnosis
     command: "diff /opt/app/config/application.yml /etc/app/config/application.yml"
     expect: "contains:30000"
+    why: |
+      history 指向一次调超时的手工变更，但还要把差异落到具体配置项：差在 timeout-ms 影响的是对慢下游的等待与重试分支，要统一超时；差在地址或重试次数等其它项修法完全不同。diff 逐行比对两个实例的配置文件，-/+ 行就是漂移项本身。
+    read: |
+      diff 只有一对差异行：-timeout-ms: 3000 与 +timeout-ms: 30000，文件头分别指向实例 -0 与 -2。漂移项锁定为下游超时，十倍差距让 -2 对慢下游不再走重试分支，直接把默认地址返回给用户。诊断链闭合：fix 走发布系统 deployctl rollback 11 把三个实例拉回同一份期望配置，而不是再手工改单机。
+    knowledge: [release-config-drift]
 
   - id: diag_recent_change
     description: "诊断依据：发布历史显示最近一次变更正是把下游超时调大"
     category: diagnosis
     command: "deployctl history"
     expect: "contains:raise downstream timeout"
+    why: |
+      config_hash 已坐实实例 -2 漂移，但漂移来源有两种修法：发布系统本身推错了要修发布期望值；有人绕过发布系统手工改了单机要堵流程旁路。deployctl history 的 CHANGED-BY 与 MESSAGE 列给出最近谁做了什么变更，是这两种来源的判别证据。
+    read: |
+      最近一条 revision 12 的 CHANGED-BY 是 ops-team，MESSAGE 是 feat: raise downstream timeout to 30000；上一条 revision 11 是 ci-bot 的 chore: bump timeout to 3000。运维手工变更而非 ci 流水线，且只在一个实例上生效——旁路坐实。下一步 diff 两份配置，看差异具体落在哪一项。
+    knowledge: [release-config-drift, rel-deploy-vs-release]
 
   - id: diag_same_revision
     description: "诊断依据：所有实例的 revision 都是 12，说明代码版本一致，问题不在代码"
     category: diagnosis
     command: "deployctl status"
     expect: "contains:revision=12"
+    read: |
+      同一份输出里三个实例 revision=12、READY 3/3、restarts: 0——代码版本一致且全部就绪，回滚应用版本或重启都没有作用对象，问题不在代码在配置。这条读数把修复方向锁在统一配置而不是换版本，也解释了为什么值班清缓存无效。差异的来源要去 history 里找。
+    knowledge: [release-config-drift]
 
   - id: fix_hash_unified
     description: "修复依据：所有实例的 config_hash 统一了"
@@ -240,6 +258,12 @@ solution:
 
     需要写进事故记录的是：这次变更**绕过了发布系统**，
     根因是变更流程有旁路，修复跟进单要指向流程而不是这一次配置。
+fix_reasoning:
+  why: |
+    漂移来源是运维手工改灰度实例绕过了发布系统。竞争修法：手工把 -2 的超时改回 3000——一致是恢复了，但旁路还在，下次手工改一台照样漂；重启三个实例——配置从配置中心挂载，重启后仍读同一份被改过的值；把发布期望值改成 30000——那是承认漂移，三个实例一致地错。deployctl rollback 11 走发布系统把三个实例统一拉回 revision 11 的期望配置，是消除漂移并留下审计记录的动作。
+  read: |
+    fix_command 输出 deployctl: order-service switched to revision 11 (was 12)。验证读数：deployctl status 三个实例 revision=11、config_hash 全部 a1b2c3，d4e5f6 消失，输出里不再有 30000；instances: 3、restarts: 0。config_hash 没统一，说明变更没走发布系统覆盖到全部实例。跟进单指向变更流程的旁路，只统一这一次配置还不够。
+  knowledge: [release-config-drift, release-rollback-boundary, core-declarative-vs-imperative]
 hints:
   - tier: 1
     text: "只有一部分请求出错、比例还稳定，说明问题不在请求上，在「请求被分发到了哪里」。先看实例之间是不是一致。"

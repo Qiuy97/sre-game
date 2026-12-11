@@ -223,6 +223,11 @@ checks:
     expect:
       - "contains:com.ecommerce.order.http.InventoryClient.fetch(InventoryClient.java:88)"
       - "contains:java.lang.Thread.State: WAITING (parking)"
+    why: |
+      上一步线程数 512 撞上限。线程被占住有两种解释：锁争抢或死锁（栈顶应是 monitor 等待、状态 BLOCKED，修法解锁）、慢下游占住线程（栈顶应是同一个下游调用、状态 WAITING，修法熔断或超时）。jstack 的线程状态与栈顶帧判别线程在等什么。
+    read: |
+      http-nio-8080-exec-131 到 exec-136 全是 WAITING (parking)，栈顶都是 com.ecommerce.order.http.InventoryClient.fetch(InventoryClient.java:88)，下面是 SocketChannelImpl.read——线程在等库存下游的响应，不是锁争抢。下一步 dashboard 看线程池队列与拒绝水位。
+    knowledge: [jvm-thread-pool, jvm-slow-dependency]
 
   - id: diag_pool_saturated
     description: "诊断依据：HTTP 线程池 active 200、队列 4096 已满、拒绝数 18432，堆积已经发生"
@@ -231,18 +236,33 @@ checks:
     expect:
       - 'regex:active\s+200'
       - 'regex:queue length\s+4096'
+    why: |
+      上一步确认大批线程 WAITING 在 InventoryClient.fetch。线程池有两种状态：偶发慢请求、池还有余量（active 应低于 max、队列不满，修法观察下游）、池已饱和、请求排队被拒（active 撞 max、队列满、rejected 涨，修法切断占用源）。dashboard 的 HTTP 池 active/queue length/rejected 判别堆积程度。
+    read: |
+      core/max 200/200、active 200、queue length 4096 已满、rejected 18432——池饱和，新请求要么排队要么被拒，这就是接口超时的机制；JVM thread count 512 (active 200)。数据库连接池 active 8/idle 2/pending 0 正常，数据库方向进一步排除。下一步 thread -b 找阻塞别人最多的线程。
+    knowledge: [jvm-thread-pool, troubleshooting-metric-vs-symptom]
 
   - id: diag_thread_count
     description: "诊断依据：JVM 线程数 512，撞到容器线程上限"
     category: diagnosis
     command: "jcmd 3871 PerfCounter.print"
     expect: "contains:threadCount = 512"
+    why: |
+      下单接口大面积超时、错误率 12.4%，而 CPU 18%、内存 25%、GC 正常、数据库慢查询日志为空。变慢有两种方向：资源或 GC 问题（线程数与 GC 计数应异常，修法查资源）、线程被慢下游占住、池耗尽（线程数应撞上限，修法查线程栈）。PerfCounter.print 的 threadCount 与 GC 计数判别线程规模与资源方向。
+    read: |
+      threadCount = 512、peakThreadCount = 512——线程数撞到容器上限；collector invocations 1842/37 是正常水位，direct buffer 0，HikariPool pending 0——GC、堆外、数据库池方向都裁掉。下一步 jstack 看这些线程都在干什么。
+    knowledge: [jvm-thread-pool, linux-pids-limit]
 
   - id: diag_blocking_thread
     description: "诊断依据：thread -b 指出阻塞别人最多的线程，锁定了争抢点"
     category: diagnosis
     command: "as.sh 3871 thread -b"
     expect: "contains:http-nio-8080-exec-137"
+    why: |
+      上一步池 active 200、队列 4096 满。阻塞有两种形态：大量线程各自等各自的下游（没有单一争抢点，修法整体降级）、某个线程持有资源不放、阻塞一大批（thread -b 应指出阻塞源，修法切断该调用）。thread -b 的阻塞计数判别争抢是否集中在单点。
+    read: |
+      thread "http-nio-8080-exec-137" blocked 187 others——一个线程阻塞 187 个，争抢高度集中，这个线程的下游调用就是链路瓶颈。下一步 sysprop 看下游超时与熔断配置，确认为什么线程会一直等下去。
+    knowledge: [jvm-thread-pool, jvm-slow-dependency]
 
   - id: diag_breaker_off
     description: "诊断依据：熔断没开、下游超时 3 秒，线程每次都要空等这么久"
@@ -251,6 +271,11 @@ checks:
     expect:
       - 'regex:order\.inventory\.circuit\-breaker\.enabled\s+false'
       - 'regex:order\.inventory\.timeout\.ms\s+3000'
+    why: |
+      上一步 exec-137 阻塞 187 个线程。线程一直等有两种解释：超时已配但下游只是慢（等超时释放即可，修法调超时）、熔断关闭、失败不跳闸、请求持续打向慢下游（修法开熔断）。sysprop 的 order.inventory.circuit-breaker.enabled 与 timeout.ms 判别保护机制有没有在岗。
+    read: |
+      order.inventory.circuit-breaker.enabled=false、order.inventory.timeout.ms=3000——熔断关闭，下游失败不跳闸，请求持续打向慢下游；超时 3 秒而下游 RT 已到 60 秒，线程被反复占住。诊断闭合：as.sh sysprop order.inventory.circuit-breaker.enabled true，熔断跳闸快速失败，线程不再被慢下游占住；加线程或扩队列只是推迟失败。
+    knowledge: [res-circuit-breaker, res-timeout-budget, jvm-slow-dependency]
 
   - id: fix_pool_recovered
     description: "修复依据：线程池队列被消化掉，active 回落到正常水位"
@@ -319,6 +344,13 @@ solution:
     根因是 inventory-service 慢了 60 倍，跟进单要落到下游，
     同时补上「下游 P99」与「线程池队列长度」两个告警——
     队列长度是这类故障最早出现的信号。
+fix_reasoning:
+  why: |
+    诊断闭合：库存下游慢、熔断关闭，200 个线程全被占住、队列 4096 满。竞争修法逐个过：扩线程池 max-size——更多线程被慢下游占住，容器线程上限 512 已撞满；扩队列容量——请求排更久的队才失败，用户等得更长；重启进程——起来后请求仍打向慢下游，几分钟重新占满。as.sh sysprop order.inventory.circuit-breaker.enabled true 让熔断跳闸快速失败，线程不再被慢下游占住，核心链路保住。
+  read: |
+    sysprop 返回 name: order.inventory.circuit-breaker.enabled value: true oldValue: false。验证读数：dashboard 的 queue length 0、active 从 200 回落到 12、rejected 不再涨，JVM thread count 512→128；jstack 不再有大批线程卡在 InventoryClient.fetch；curl 下单接口返回 {"status":"ok","cost_ms":20}；sysprop 的 order.http.pool.max-size 仍是 200、queue.capacity 仍是 4096。任一读数没回来，说明熔断没生效。跟进：标定熔断阈值与下游超时预算，按依赖拆线程池做舱壁隔离。
+  knowledge: [res-circuit-breaker, jvm-thread-pool, res-bulkhead-isolation]
+
 hints:
   - tier: 1
     text: "先别急着加资源。线程池打满的第一判据是 jstack 3871：看线程的栈顶是不是都停在同一个下游调用上。停在同一个方法上，说明线程是被占住的，不是够不够的问题。"

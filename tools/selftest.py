@@ -1664,15 +1664,14 @@ def test_reasoning_schema(t: TestRunner) -> None:
     try:
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web"))
         import levels_api
-        first = ["Z0%d" % i for i in range(1, 10)] + ["L01"] + \
-                ["L0%d" % i for i in range(2, 10)] + ["L10", "L11", "L12", "L13"]
         bad = []
-        for lid in first:
+        for path in engine.list_level_files():
+            lid = os.path.splitext(os.path.basename(path))[0]
             lv = engine.load_level(lid)
             steps = levels_api.build_steps(lv, "selftest")
             if any(not s.get("authored") for s in steps):
                 bad.append(lid)
-        t.check("首批 22 关推理链全作者化", not bad, "未作者化：%s" % ",".join(bad))
+        t.check("全量关卡推理链全作者化", not bad, "未作者化：%s" % ",".join(bad[:10]))
     finally:
         engine.LEVELS_DIR = saved
         engine._LEVEL_CACHE.clear()

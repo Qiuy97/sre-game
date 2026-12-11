@@ -240,30 +240,51 @@ checks:
     category: diagnosis
     command: "kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor"
     expect: "contains:3200000"
+    why: |
+      订单事件积压告警，但现场不是整体慢：0 号分区 LAG 3200000，1 到 5 号分区 LAG 全是 0。两种解释：消费端整体出了问题（所有分区都该有积压，修法查消费者存活与能力）、消息只写进了一个分区（数据倾斜，修法查生产端分区键）。--describe 按分区的 LAG 分布判别积压是普遍的还是集中的。
+    read: |
+      0 号分区 CURRENT-OFFSET 1000000、LOG-END-OFFSET 4200000、LAG 3200000——积压全部集中在单个分区，消费端整体慢的假设不成立。
+    knowledge: [kafka-partition-skew, kafka-lag]
 
   - id: diag_other_partitions_empty
     description: "诊断依据：1 号分区没有任何积压，说明不是消费端整体慢"
     category: diagnosis
     command: "kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor"
     expect: "contains:40000 40000 0"
+    read: |
+      同一份输出里 1 到 5 号分区 CURRENT-OFFSET 与 LOG-END-OFFSET 都是 40000、LAG 为 0，三个消费实例各领两个分区却无活可干——消费端整体慢假设裁掉。下一步 GetOffsetShell 读各分区 log end offset，确认消息本身是不是只写进了一个分区。
+    knowledge: [kafka-partition-skew]
 
   - id: diag_end_offset_skew
     description: "诊断依据：各分区 log end offset 差距悬殊，消息本身就只写进了一个分区"
     category: diagnosis
     command: "kafka-run-class.sh kafka.tools.GetOffsetShell --broker-list kafka-1:9092 --topic order-events --time -1"
     expect: "contains:order-events:0:4200000"
+    why: |
+      上一步确认积压只在 0 号分区、其它分区空闲。倾斜有两种成因：消费分配异常、0 号分区没人消费（CONSUMER-ID 应为空或滞后应分散，修法查 rebalance）、生产端写入本身就偏（0 号分区 log end 应远超其它分区，修法查分区键）。GetOffsetShell --time -1 读各分区日志末端，判别写入侧的分布。
+    read: |
+      order-events:0:4200000，其余五个分区都是 40000——写入量相差百倍，消息本身就只进 0 号分区，消费端无辜。下一步生产端日志看发送用的分区键，找出写入偏斜的源头。
+    knowledge: [kafka-partition-skew]
 
   - id: diag_constant_key
     description: "诊断依据：生产端发送时用的分区键是一个常量"
     category: diagnosis
     command: "cat /var/log/kafka/producer-order-producer.log"
     expect: "contains:key=CONSTANT"
+    why: |
+      上一步确认写入侧倾斜。生产偏斜有两种成因：分区器故障或客户端异常（随机分布也应均匀，修法查客户端版本与配置）、分区键是常量（哈希结果固定，全部消息落同一分区，修法改业务键）。生产端日志 Sending 行的 key 字段与 partition distribution 统计判别消息是怎么选分区的。
+    read: |
+      Sending to order-events-0 key=CONSTANT partition=0——分区键是字面常量，哈希永远是同一个结果，全部消息钉死在 0 号分区。
+    knowledge: [kafka-partition-skew, release-config-drift]
 
   - id: diag_distribution_single_partition
     description: "诊断依据：生产端的分区分布统计只有一个分片有量"
     category: diagnosis
     command: "cat /var/log/kafka/producer-order-producer.log"
     expect: "contains:partition distribution: order-events-0=12600"
+    read: |
+      partition distribution: order-events-0=12600，其它分区没有量——60 秒内 12600 条消息全进一个分区，倾斜在写入源头坐实。诊断闭合：把 message-key 从 CONSTANT 改成业务键 order_id 并重启生产端，消息按订单哈希散开；加消费实例或扩分区都改变不了写入分布。
+    knowledge: [kafka-partition-skew]
 
   - id: fix_distribution_even
     description: "修复依据：改完分区键之后写入重新均匀分布到 6 个分区"
@@ -328,6 +349,13 @@ solution:
     320 万条还在那里，要靠消费端慢慢消化。所以这一关的判据是
     「写入重新均匀」，不是「LAG 归零」；追平进度要作为跟进项排期，
     同时给「分区 LAG 分布不均」配一条告警——它比总 LAG 更早发现倾斜。
+fix_reasoning:
+  why: |
+    诊断闭合：分区键是常量，全部消息钉在 0 号分区。竞争修法逐个过：加消费实例——现场已从三个加到五个，其它分区依旧是 0，实例领不到不存在的消息；扩分区——新分区同样收不到常量键的消息，倾斜照旧；重置 0 号分区 offset——跳过的是 320 万条积压订单。sed 把 message-key: CONSTANT 改成 order_id 并重启 order-producer，让分区键回到业务维度，是唯一触及写入分布的动作。
+  read: |
+    重启后生产端日志 partition distribution 变成 order-events-0=2100 到 order-events-5=2100，12600 条均匀落到六个分区；Sending 行 key=order_id；application.yml 的 message-key: order_id；GetOffsetShell 空分区 log end 从 40000 涨到 103000，消息真的散开了。成员表仍是三个实例各领两个分区，PartitionCount: 6 未变。积压消化需要时间，看 0 号分区 CURRENT-OFFSET 的推进速度。跟进单指向生产端分区键评审，补分区写入分布巡检。
+  knowledge: [kafka-partition-skew, release-config-drift]
+
 hints:
   - tier: 1
     text: "先分清是消费端还是生产端的问题。kafka-run-class.sh kafka.tools.GetOffsetShell 拿到的 log end offset 只跟写入有关：它能告诉你消息到底去了哪几个分区。"

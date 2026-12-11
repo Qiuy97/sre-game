@@ -106,11 +106,21 @@ checks:
   category: diagnosis
   command: dep show --service checkout
   expect: contains:off
+  why: |
+    推演警告线程池级联，配置侧要确认保护是否真的缺位。竞争假设：Circuit off 且 Fallback 空（既无快速失败也无退路，两者都补）；Circuit on 但 Fallback 空（熔断后全失败，只补降级）；两者齐全只是阈值问题（调阈值）。dep show 的 Circuit 与 Fallback 组合判别缺的是哪一半。
+  read: |
+    Circuit 是 off、Fallback 是空串：快速失败与降级退路两半都缺，payment 坏时 checkout 只能干等加反复重试。单开熔断不配降级，只是把线程池级联换成全量失败——决策要把两半一起补齐。
+  knowledge: [dep-circuit-fallback, res-circuit-breaker]
 - id: d04_c1
   description: 推演无熔断的级联后果
   category: diagnosis
   command: dep simulate --kill payment
   expect: contains:级联
+  why: |
+    依赖已坏时上游是快速失败还是干等，决定线程池的命运。竞争假设：有熔断、失败立即走降级（无需改动）；没有熔断、请求持续耗在坏依赖上直到池满级联（开熔断）；有熔断但无降级、熔断后全量报错（配降级路径）。simulate 的 Symptom 与 RetryAmplification 先给出无保护时的后果形态。
+  read: |
+    AffectedUpstream 是 checkout，RetryAmplification 4，Symptom 直言无熔断则线程池被占满级联：后果形态指向缺保护而非缺容量。推演看不出配置现状，下一步 dep show --service checkout 读 Circuit 与 Fallback，确认缺的是哪一半。
+  knowledge: [dep-circuit-fallback]
 - id: d04_c2
   description: 熔断已开启
   category: fix
@@ -121,6 +131,12 @@ checks:
   category: fix
   command: dep show --service checkout
   expect: contains:cached
+fix_reasoning:
+  why: |
+    Circuit off 加 Fallback 空，意味着 payment 坏时 checkout 既不停手也无退路。竞争修法：只开熔断——快速失败但请求全报错，级联变全灭；只配降级不开熔断——慢调用仍占线程，降级被拖死；熔断加 cached 降级一起上——错误率超阈值即快速失败转读缓存，核心下单链路有损但保得住。熔断与降级缺一不可。
+  read: |
+    dep show --service checkout 应读出 Circuit on 与 Fallback cached 同时到位，缺任一条判据都不过。RetryMax 仍是 3、simulate 的 RetryAmplification 仍是 4：熔断改变的是打向坏依赖的行为，不改重试计数，预算收敛是另一层决策。
+  knowledge: [res-circuit-breaker, res-fallback-degradation, dep-circuit-fallback]
 scoring:
   diagnosis_correct:
     label: 判据读对

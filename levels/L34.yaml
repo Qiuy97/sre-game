@@ -33,7 +33,7 @@ incident:
     - "SHOW GLOBAL STATUS 里 Innodb_row_lock_waits 与 Innodb_row_lock_time 都在涨"
     - "SHOW VARIABLES 里 autocommit 是 ON，说明这些事务是**显式**开启的"
     - "SHOW FULL PROCESSLIST 里大部分连接是 Sleep，只有少数是 Query"
-    - "数据库主机 CPU 只有 6%，慢查询日志为空"
+    - "数据库主机 CPU 只有 6%，Slow_queries 是累计历史值（1284）而非当前瓶颈——判别锁等待要看 row_lock_waits 而不是累计慢查询计数"
   red_herrings:
     - what: "数据库 CPU 打满了，要加机器或者加并发"
       why_wrong: "锁等待的线程状态是 WAITING（等锁），不是 RUNNABLE（等 CPU）。CPU 只有 6% 恰恰证明瓶颈不是算力——加机器只会让更多线程一起排队等同一把锁。"
@@ -132,7 +132,7 @@ lab:
       description: "凌晨的批量结算任务用显式事务更新一批订单后没有提交，事务一直开着，行锁被持有二十分钟，后续所有改同一批订单的查询全部排队等锁。"
       applied_where: "service mysql-order-01 / connection 4188"
       expected_symptom: "Processlist 里有一条 Time 超过 1200 秒的事务，InnoDB Status 显示 LOCK WAIT，等锁的查询变慢但数据库 CPU 依然很低。"
-  initial_state: "订单库 mysql-order-01 是一台 8 核 32G 的主机，CPU 使用率 6%。凌晨的批量结算任务用连接 4188 开启了一个显式事务，正在更新一批订单（batch_no = B20261110）且尚未提交。应用侧的查询连接（连接 4189 等）已经在这批行上排队等锁，Time 显示 287 秒。慢查询日志为空，最近一小时的慢查询数为 0。"
+  initial_state: "订单库 mysql-order-01 是一台 8 核 32G 的主机，CPU 使用率 6%。凌晨的批量结算任务用连接 4188 开启了一个显式事务，正在更新一批订单（batch_no = B20261110）且尚未提交。应用侧的查询连接（连接 4189 等）已经在这批行上排队等锁，Time 显示 287 秒。Slow_queries 累计 1284 是历史值；当前判别依据是 INNODB 的 row_lock_waits 与持锁事务，而不是慢查询计数。"
 
 environment:
   hosts:
@@ -231,30 +231,52 @@ checks:
     category: diagnosis
     command: "mysql -e 'SHOW FULL PROCESSLIST'"
     expect: "contains:1204"
+    why: |
+      订单查询 P99 从 40ms 涨到 12s、错误率只有 0.3%，数据库 CPU 只有 6%。竞争假设：算力不足（加机器）、语句自己跑得久（优化 SQL）、锁等待排队（找持锁者）。「CPU 空闲 + 接口很慢」是锁等待的典型信号——等锁的线程不占 CPU。SHOW FULL PROCESSLIST 的 Time 与 Info 列先找出跑了很久的那条语句。
+    read: |
+      Id 4188 的 Time 是 1204，Info 为 UPDATE orders SET settle_status = 'SETTLED' WHERE batch_no = 'B20261110'；Id 4189 的订单 SELECT 已跑 287 秒——一条批量 UPDATE 二十分钟没结束，查询在它后面排队。Threads_running 只有 3，与 CPU 6% 吻合：在排队不在算。下一步 SHOW GLOBAL STATUS 看锁等待累计指标，确认排的是锁。
+    knowledge: [mysql-innodb-row-lock, troubleshooting-metric-vs-symptom]
 
   - id: diag_lock_wait
     description: "诊断依据：InnoDB Status 显示有事务持着行锁、另一批在 LOCK WAIT"
     category: diagnosis
     command: "mysql -e 'SHOW ENGINE INNODB STATUS'"
     expect: "contains:lock_mode X"
+    why: |
+      显式长事务已确认，动手前必须分清持锁者与等锁者——KILL 错对象要么无效要么误伤正常查询。INNODB STATUS 的 TRANSACTION 段列出每个事务的活动时长与锁状态，LOCKS 段的 lock_mode X 标记排它锁的持有者，「held but not waiting」与「LOCK WAIT」是两种完全不同的处境。
+    read: |
+      TRANSACTION 4188, ACTIVE 1204 sec，LOCKS 段里 trx id 4188 lock_mode X locks held but not waiting——它持着排它锁、自己不等任何人；另一个 TRANSACTION 4213 处于 LOCK WAIT，是被堵住的等锁者。持锁者钉死在连接 4188。诊断闭合：mysql -e 'KILL 4188' 断开连接让未提交事务回滚、行锁释放；KILL QUERY 只取消语句，事务还开着锁不会放。
+    knowledge: [mysql-innodb-row-lock, mysql-lock-wait-vs-slow-query]
 
   - id: diag_lock_waits_metric
     description: "诊断依据：Innodb_row_lock_waits 计数不为零，证明此刻确实有事务在等行锁"
     category: diagnosis
     command: "mysql -e 'SHOW GLOBAL STATUS'"
     expect: "contains:Innodb_row_lock_waits"
-
+    why: |
+      Processlist 找到 1204 秒的 UPDATE 与 287 秒的 SELECT。竞争假设：语句本身慢（Slow_queries 会涨）、在等行锁（row_lock 指标会涨）——两者的修法一个在 SQL 与索引层、一个在事务层。SHOW GLOBAL STATUS 的 Innodb_row_lock_waits 与 Innodb_row_lock_time 是锁等待的专属累计计数器，与慢查询计数分开判别。
+    read: |
+      Innodb_row_lock_waits:37、Innodb_row_lock_time:91204——发生过 37 次行锁等待、累计等了 91 秒，Active_transactions:2 与 Processlist 的两条语句对上：此刻确有事务在等行锁，「纯慢查询」解释不了这组计数器。同一份输出里的 Slow_queries 接着读，把「语句自己慢」的方向也过一遍。
+    knowledge: [mysql-lock-wait-vs-slow-query, mysql-innodb-row-lock]
   - id: diag_not_slow_query
     description: "诊断依据：慢查询计数为 0，排除「语句自己跑得久」这一类原因"
     category: diagnosis
     command: "mysql -e 'SHOW GLOBAL STATUS'"
     expect: "contains:Slow_queries"
+    read: |
+      Slow_queries:1284 是自启动（Uptime:86400）以来的累计值，单凭它定不了此刻的瓶颈——等锁的时间不计入语句执行时间，慢查询日志记不到排队。真正的判别在 row_lock_waits:37：就算把那条 SELECT 调得再快，它照样要等 4188 未提交的行锁，「优化 SQL/加索引」方向裁掉。下一步 SHOW VARIABLES 看 autocommit，判断长事务是怎么开起来的。
+    knowledge: [mysql-lock-wait-vs-slow-query]
 
   - id: diag_autocommit_on
     description: "诊断依据：autocommit 是 ON，说明这个长事务是显式开启的，不是配置漏了"
     category: diagnosis
     command: "mysql -e 'SHOW VARIABLES'"
     expect: "contains:autocommit"
+    why: |
+      锁等待已坐实。长事务的来历有两种：autocommit 被关掉、每条语句都隐式开事务（改配置就能收敛），或业务代码显式 BEGIN 后忘了提交（要修代码，值班先止血）。SHOW VARIABLES 的 autocommit 值判别事务的开启方式，决定跟进单指向配置还是代码。
+    read: |
+      autocommit:ON——默认每条语句自动提交，那条 1204 秒的事务只能是显式开启的：批量结算代码 BEGIN 之后没有提交。「配置漏了」排除，问题在业务代码的事务管理。下一步 SHOW ENGINE INNODB STATUS 看谁持锁、谁在等，把持锁者钉到具体连接再动手。
+    knowledge: [mysql-innodb-row-lock]
 
   - id: fix_lock_released
     description: "修复依据：持锁的那条连接已被断开，锁真正释放了"
@@ -309,6 +331,13 @@ solution:
     需要写进事故记录的是：KILL 只是**止血**。
     根因是批量任务的代码没有在 finally 里提交或回滚事务，
     修复跟进单要指向那段代码，并加上长事务的监控告警。
+fix_reasoning:
+  why: |
+    诊断链闭合在连接 4188 的显式事务 1204 秒未提交、行锁一直被持有。竞争修法：KILL QUERY 4188——语句取消了但事务还开着，锁不释放，十几分钟后二次告警；FLUSH TABLES——刷的是表缓存不释放行锁，还打断其它会话；重启实例——锁全放但把局部锁问题升级成全站故障；KILL 4188——断开连接、事务回滚、行锁真正释放，排队者随即拿到锁。
+  read: |
+    KILL 4188 执行成功但没有回显。验证读数：Processlist 里 4188 消失；Innodb_row_lock_waits:0、Innodb_row_lock_time:0、Active_transactions:1；Com_kill:1 而 Com_kill_query:0、Com_flush:0——计数证明用的是断开连接而不是取消语句或刷表。锁释放的判据是这组读数，不是「现在不卡了」。KILL 只是止血，批量代码缺提交才是根因跟进。
+  knowledge: [mysql-innodb-row-lock, ic-mitigation-first]
+
 hints:
   - tier: 1
     text: "接口很慢但数据库 CPU 几乎为 0，这不是算力问题。等锁的线程不占 CPU——先看是不是锁在排队。"

@@ -114,6 +114,11 @@ decisions:
 - id: b0
   title: 第一笔投哪
   prompt: 噪音率 95% 是主矛盾，但别忘边际递减与维护容量。
+  why: |
+    噪音 95 是主矛盾，第一笔三个选择：带基线的噪音账本 10 万 noise -25 加 falsepos -5、upkeep 2，区分症状与原因；静态阈值 5 万 noise -25 看似最便宜，但目录不标陷阱，稳态推演误报 +10，短期降噪买的是延迟到账的债；大盘美化 12 万 noise 仅 -2、upkeep 3，effect 近乎零纯花钱。本决策判别投资是按稳态效果还是按目录标价。
+  read: |
+    Built alert-ledger，Cost 10，Spent 10。noise 轴第一笔效果全额 -25 加 falsepos -5；upkeep 2 计入 10 容量。若投静态阈值，Spent 会是 5，但两季度后 FalsePosPct 带 +10 延迟债。下一步第二笔：同轴打折还是换轴。
+  knowledge: [obs-paging-noise, obs-symptom-vs-cause]
   options:
   - command: mech build --mechanism alert-ledger
     label: 带基线的噪音账本（10 万，noise 轴）
@@ -125,6 +130,11 @@ decisions:
 - id: b1
   title: 第二笔投哪
   prompt: 同轴第二笔效果打折；换轴还是继续砸 noise？
+  why: |
+    第一笔账本已占 noise 轴第一序号。第二笔三条路：规则治理 8 万 noise 轴第二笔，效果乘 100/140 打折，-15 与 -8 都缩水但仍是最便宜的噪音补充；大盘美化 12 万 noise -2 打折后近乎零，upkeep 3 纯花钱；重看目录不投，浪费一个决策位。本决策判别同轴边际递减是否被接受、第二笔打折后的效果是否仍值得投。
+  read: |
+    Built rule-governance，Cost 8，Spent 18。noise 轴第二笔，effect 按 100/140 向下取整折扣；upkeep 累计 4，在 10 容量内。两笔合计把噪音缺口 35 基本覆盖，稳态 NoisePct 落到 59。下一步第三笔换 mttr 轴：MTTR 45 到 30 还有 15 分钟缺口。
+  knowledge: [obs-symptom-vs-cause, obs-paging-noise]
   options:
   - command: mech build --mechanism rule-governance
     label: 规则治理（8 万，noise 轴第二笔）
@@ -136,6 +146,11 @@ decisions:
 - id: b2
   title: 第三笔投哪
   prompt: MTTR 45 分钟也要治：runbook 与自愈两条路线。
+  why: |
+    MTTR 45 到目标 30 缺口 15 分钟，两条路线：runbook 自动化 12 万 mttr -15、upkeep 3，恰好覆盖缺口，判断前移到编写阶段；自愈 14 万 mttr -18 加 falsepos -3、upkeep 4，效果更强但贵 2 万、维护多 1，预算余量从 4 缩到 2。两条路线六条目标都全过，差别在余量与维护成本。本决策判别 mttr 路线是靠恰好覆盖的 runbook 还是更强但更贵的自愈。
+  read: |
+    Built runbook-auto，Cost 12，Spent 30。mttr 轴第一笔效果全额 -15，45 减 15 等于 30 恰好达标；upkeep 累计 7。若投自愈，Spent 32、upkeep 8，稳态 MttrMin 27、FalsePosPct 6 也全 PASS，但预算只剩 8、维护只剩 2。下一步第四笔投 falsepos 轴。
+  knowledge: [rel-runbook-automation, ic-mitigation-first]
   options:
   - command: mech build --mechanism runbook-auto
     label: runbook 自动化（12 万，mttr 轴）
@@ -147,6 +162,11 @@ decisions:
 - id: b3
   title: 第四笔投哪
   prompt: 误报率 30%：分级路由便宜且独立一轴。
+  why: |
+    误报 30 到目标 15，分级路由 6 万 falsepos -10、upkeep 1，独立一轴全额生效，与账本和规则治理的误报削减叠加覆盖缺口；静态阈值 5 万 noise 轴第三笔，效果乘 100/180 近乎零，还带陷阱误报 +10，单轴三笔又触发 balance FAIL。本决策判别第四笔是补独立轴的缺口还是继续砸同轴并踩陷阱。
+  read: |
+    Built tier-routing，Cost 6，Spent 36。falsepos 轴第一笔效果全额 -10；upkeep 累计 8 在 10 内。四笔落齐 Spent 36 在 40 内，稳态推演 FalsePosPct 落到 9 低于目标 15。下一步 mech report 读两季度稳态判决。
+  knowledge: [obs-paging-noise, ic-severity]
   options:
   - command: mech build --mechanism tier-routing
     label: 告警分级路由（6 万，falsepos 轴）
@@ -158,6 +178,11 @@ decisions:
 - id: verdict
   title: 读两季度稳态推演
   prompt: 推演只看组合，不看点没点过季度。
+  why: |
+    四笔落齐 Spent 36、upkeep 8。两种验收态度：只看预算与维护是否超界，或逐条核对六条目标。前者会漏掉预算过但噪音或误报 FAIL 的情况——陷阱组合 35 万预算过但噪音 68、误报 30 双 FAIL。mech report 是纯函数两季度稳态推演，与点没点过 quarter 无关，同一组合任何时候算都一样。
+  read: |
+    NoisePct 59、MttrMin 30、FalsePosPct 9、Upkeep 8、Spent 36，AxisCount noise 2 / mttr 1 / falsepos 1；逐目标 PASS mech_noise：59 / 目标 60、PASS mech_mttr：30 / 目标 30、PASS mech_falsepos：9 / 目标 15、PASS mech_budget：36 / 预算 40、PASS mech_upkeep：8 / 维护容量 10、PASS mech_balance：单轴最多 2 笔六行全绿。终态验收就看这六行：任一 FAIL 带数字原因，回对应投资改机制。全 PASS 则结算给满分。
+  knowledge: [obs-sli-measurement, obs-paging-noise]
   options:
   - command: mech report
     label: 读稳态推演
@@ -170,11 +195,19 @@ checks:
   category: diagnosis
   command: mech show
   expect: contains:95
+  why: |
+    季度治理评审：噪音率 95% 值班人被淹。两种投资态度：抓目录里最便宜的降噪机制先投，或先读基线与目标算清缺口。前者容易踩静态阈值陷阱——目录显示 noise_pct -25、cost 5 看似最划算，但稳态推演里误报 +10。mech show 的 Baseline 与 Targets 段把三个缺口钉成数字，Catalog 的 axis/effect/upkeep 是组合计算的输入。
+  read: |
+    Baseline noise_pct 95、mttr_min 45、false_pos_pct 30；Targets noise_pct 60、mttr_min 30、false_pos_pct 15。三个缺口分别是 35、15、15，没有单一机制能全覆盖。Catalog 给每个机制的 axis 与 effect：账本 noise -25 加 falsepos -5，规则治理 noise -15 加 falsepos -8，runbook mttr -15，分级路由 falsepos -10。下一步按轴投，先噪音主矛盾。
+  knowledge: [obs-symptom-vs-cause, obs-paging-noise]
 - id: m01_obs1
   description: 读预算 40
   category: diagnosis
   command: mech show
   expect: contains:40
+  read: |
+    Budget 40、UpkeepBudget 10、Spent 0。40 是投资硬闸，build 超预算会被拒并报 error: 超预算；10 是维护容量，Σupkeep 超容量稳态误报 +8。这两个数字是组合的边界条件：每笔机制的 cost 与 upkeep 都要对着它们求和，不能只看 effect。Quarter 0、Investments 空，全部预算可用。
+  knowledge: [obs-capacity-math]
 - id: m01_noise
   description: 噪音率达标
   category: mech_noise

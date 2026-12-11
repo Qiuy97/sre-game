@@ -32,14 +32,13 @@ lab:
   namespace: ecommerce-prod
   manifests: []
   injected_faults:
-  - id: sg_port_80_removed
-    type: cloud_sg_missing_port
-    description: 安全整改变更重写 sg-bp1web 入方向规则时丢失了 80/80 放行规则，SLB 健康检查包被安全组丢弃，后端全部摘除。
-    applied_where: security group sg-bp1web 的入方向规则列表
-    expected_symptom: SLB 健康检查全失败、对外 502，而 ECS Running、应用本机 curl 200，DescribeSecurityGroupAttribute 无
-      80/80 规则。
+  - id: slb_backend_port_mismatch
+    type: cloud_slb_backend_port
+    description: 变更把 SLB lb-bp1web 监听 80 的后端端口错配成 1080，而实例实际监听 80，健康检查失败后端被摘除。
+    applied_where: SLB lb-bp1web 监听 80 的 BackendServerPort
+    expected_symptom: DescribeLoadBalancerAttribute 的 BackendServerPort 为 1080 与实例监听 80 错配，对外 502 而 ECS Running、应用本机 curl 200。
   initial_state: 地域 cn-hangzhou，vpc-bp1prod 下两个可用区 vSwitch，两台应用实例 i-bp1app01 与 i-bp1app02 均 Running，应用监听
-    80。安全组 sg-bp1web 原有 80、443、22 三条入方向规则，变更后 80 丢失。SLB lb-bp1web 状态 active，监听 80 后端端口 80，两台后端权重 100。RDS
+    80。安全组 sg-bp1web 有 80、443、22 三条入方向规则。SLB lb-bp1web 状态 active，监听 80 但后端端口错配 1080，两台后端权重 100。RDS
     rm-bp1order 高可用跨区，白名单含应用网段。
 environment:
   cloud:
@@ -155,11 +154,22 @@ checks:
   category: diagnosis
   command: aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web
   expect: contains:1080
+  why: |
+    SLB 对外异常而 ECS Running、应用监听 80。端口链三段：监听端口、后端端口、实例监听端口，任一段错配即无流量。竞争假设各指不同修法：监听端口配错修监听，后端端口错配（目标端口无进程、健康检查摘后端）修后端端口，应用没监听修 guest。DescribeLoadBalancerAttribute 的 ListenerPort、BackendServerPort、BackendServer Port 对照 80 定位断点。
+  read: |
+    ListenerPort 80 与对外服务端口一致，监听自身 Status running、LoadBalancerStatus active——监听段正常；但 BackendServerPort 是 1080，两台后端的 Port 也是 1080，而应用实际监听 80。转发目标端口无进程监听，健康检查探测被拒绝、后端被摘除，这就是无流量的根因。修复是 SetBackendServers 把后端端口改回 80，让三段对齐，监听与 guest 应用都不需要动。
+  knowledge: [cloud-fault-sg-slb, cloud-vpc-lb-dns]
 - id: c17_c1
   description: 后端端口已对齐 80
   category: fix
   command: aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web
   expect: contains:80
+fix_reasoning:
+  why: |
+    断点定位在后端端口：BackendServerPort 1080，应用监听 80。竞争修法：把监听端口改成 1080——对外服务端口跟着变，客户端按 80 访问全部失败，且应用仍听 80，错配只是换了一段；把应用改成监听 1080——动 guest 业务进程，让正确的一方迁就错误配置，发布与回滚成本都更高；SetBackendServers 把后端端口重写为 80——只改错配的那一段，监听与应用都不动，三段端口对齐流量恢复。
+  read: |
+    fix_command 返回 BackendServer 列表，Port 已是 80、Weight 100。验证读数：DescribeLoadBalancerAttribute 的 BackendServerPort 从 1080 回到 80，与 ListenerPort 80 相等，BackendServer 的 Port 字段也是 80——三段端口对齐，健康检查探测能到达应用监听端口。BackendServerPort 仍是 1080 说明改动没落到后端配置层。对齐后后端通过健康检查重新挂载，对外流量恢复。
+  knowledge: [cloud-fault-sg-slb, cloud-vpc-lb-dns]
 scoring:
   diagnosis_correct:
     label: 原理读对

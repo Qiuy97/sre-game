@@ -218,36 +218,63 @@ checks:
     category: diagnosis
     command: "dig shop.internal"
     expect: "contains:status: SERVFAIL"
-
+    why: |
+      凌晨清理任务跑完后所有内部域名解析失败，重启 CoreDNS 无效。竞争假设：本机 resolv.conf 配错（改本机配置）、某台解析器进程坏了（重启或换解析器）、zone 数据坏了（恢复数据）。dig 的 status 字段先给失败分型：SERVFAIL 是「服务器承认答不了」，与 NXDOMAIN 的「域名不存在」、NOERROR 但慢是三个完全不同的方向。
+    read: |
+      status: SERVFAIL，AUTHORITY 段却给出 internal.ecommerce-prod 的 SOA（ns1.internal.ecommerce-prod.）——服务器知道这个 zone 存在，只是拿不出里面的记录，这是数据层故障的典型形态，「域名不存在」与「本机指错解析器」都不符合。下一步 dig @10.96.0.53 直接问权威，判别坏在本机解析器还是权威数据。
+    knowledge: [net-dns-negative-cache, troubleshooting-signal-order]
   - id: diag_no_answer
     description: "诊断依据：ANSWER 计数为 0，服务器一条记录都没给出"
     category: diagnosis
     command: "dig shop.internal"
     expect: "contains:ANSWER: 0"
+    read: |
+      flags 行 QUERY: 1, ANSWER: 0——问了一条记录、一条都没答出来，且 Query time: 3 msec：不是慢，是彻底答不了。「解析慢」方向排除，与「答案正确、只有延迟高」的形态划清界限。AUTHORITY: 1 进一步说明 zone 本身还在服务器的管辖里，坏的是 zone 里的记录。
+    knowledge: [net-dns-negative-cache]
 
   - id: diag_authoritative_servfail
     description: "诊断依据：直接问权威服务器也是 SERVFAIL，问题在 zone 数据而不在本机解析器"
     category: diagnosis
     command: "dig @10.96.0.53 shop.internal"
     expect: "contains:status: SERVFAIL"
+    why: |
+      本机解析器返回 SERVFAIL 且 ANSWER 为 0。竞争假设：本机 CoreDNS 进程或配置坏了（重启/改本机），或权威服务器的 zone 数据坏了（恢复数据）。dig @10.96.0.53 绕开本机解析器直接问权威——权威若正常，问题在中间的递归层；权威若同样 SERVFAIL，坏的就是它手里的数据。
+    read: |
+      权威的应答同样 status: SERVFAIL、ANSWER: 0，AUTHORITY 段是同一条 SOA——权威自己也答不了，「本机解析器坏了」裁掉，重启 CoreDNS 无效这条事实也有了着落。问题锁定在 zone 数据。下一步换另一台递归解析器 10.96.0.11 交叉验证，排除两台服务器恰好各自独立坏掉的巧合。
+    knowledge: [net-dns-negative-cache, zero-corroboration]
 
   - id: diag_other_resolver_servfail
     description: "诊断依据：另一台递归解析器结果相同，说明不是某一台解析器的故障"
     category: diagnosis
     command: "dig @10.96.0.11 shop.internal"
     expect: "contains:status: SERVFAIL"
+    why: |
+      权威已确认 SERVFAIL。还剩一个巧合要排除：也许权威与本机解析器各自独立坏了，而另一台递归解析器手里有缓存能正常应答——那故障面就小得多。dig @10.96.0.11 换一台独立递归器再问一次，三台结果一致才能把结论钉在「共同依赖的 zone 数据」上，而不是某一台的配置。
+    read: |
+      10.96.0.11 同样 status: SERVFAIL、ANSWER: 0——本机、权威、另一台递归器三台一致，各自独立故障的巧合排除，坏的是它们共同依赖的 zone 数据。下一步 cat /var/log/coredns/error.log，从解析器自己的日志里找数据被破坏的直接证据。
+    knowledge: [zero-corroboration, net-dns-negative-cache]
 
   - id: diag_zone_disabled
     description: "诊断依据：解析器日志写明 zone 因缺少 SOA 记录被禁用"
     category: diagnosis
     command: "cat /var/log/coredns/error.log"
     expect: "contains:no SOA record"
+    why: |
+      三台服务器一致 SERVFAIL，方向锁定 zone 数据。竞争假设：zone 文件被删（要从备份恢复）、文件还在但记录被截坏（同样恢复，但要找到破坏者）、CoreDNS 加载配置错误（改 Corefile）。error.log 的 plugin/file 行记录 zone 加载结果，「no SOA record found, zone disabled」与「配置错误」的措辞完全不同，直接判别。
+    read: |
+      WARNING 行 zone internal.ecommerce-prod: no SOA record found, zone disabled，ERROR 行 SERVFAIL: no SOA record for zone internal.ecommerce-prod, refusing to answer——CoreDNS 读不到 SOA 就把整个 zone 禁用，对该 zone 所有查询拒绝应答，这正是三台一致 SERVFAIL 的来源。下一步 cat zone 文件本身，看里面还剩什么、被谁动过。
+    knowledge: [net-dns-negative-cache, troubleshoot-layered-method]
 
   - id: diag_zone_truncated
     description: "诊断依据：zone 文件被清理任务截断，只剩两行注释"
     category: diagnosis
     command: "cat /var/lib/coredns/zones/internal.ecommerce-prod.zone"
     expect: "contains:truncated by cleanup-job"
+    why: |
+      日志已写明 zone 因缺 SOA 被禁用。最后要落到文件本身：里面还剩什么、破坏者是谁——这决定恢复方式与跟进单指向。竞争假设：文件被整体删除（cat 会报不存在）、记录被某个任务截断（文件在、内容空）。zone 文件的注释行与记录数直接判别，清理任务通常会在文件里留下自己的痕迹。
+    read: |
+      文件只剩两行注释，第二行写着 truncated by cleanup-job——全部记录被凌晨的清理任务截掉，没有 SOA 也没有 NS，与日志的 zone disabled 完全对上。诊断闭合：cp /var/backups/dns/internal.ecommerce-prod.zone 回 /var/lib/coredns/zones/，file 插件下个周期比对 SOA serial 自动生效；重启 CoreDNS 读到的还是同一份空文件，hosts 只挡得住本机一个域名。
+    knowledge: [net-dns-negative-cache, res-backup-rpo]
 
   - id: fix_dns_ok
     description: "修复依据：zone 恢复之后解析重新变成 NOERROR"
@@ -318,6 +345,13 @@ solution:
     zone 目录，它应当只清理自己的临时文件；同时要给 zone 文件加
     「非空校验 + 备份保留 + 变更后自动比对 serial」的巡检，
     避免同类截断再次发生。
+fix_reasoning:
+  why: |
+    诊断链闭合在 cleanup-job 截断 zone 文件、CoreDNS 因缺 SOA 禁用整个 zone。竞争修法：hosts 写记录——zone 下 37 条记录、8 个服务在用，只挡得住本机一个域名；重启 CoreDNS——启动时读的还是同一份空文件；改 resolv.conf——三台服务器结果一致，本机配置没坏；cp 备份 zone 回原位——数据恢复，file 插件按 SOA serial 自动重载，是唯一触及根因的动作。
+  read: |
+    cp 成功无回显。验证读数：dig 的 status 回到 NOERROR、ANSWER: 1，A 记录 10.20.3.44（TTL 300）；+short 输出 10.20.3.44；/etc/hosts 无 shop.internal、coredns 的 Main PID: 4180 保持原样——进程没重启解析却恢复了，证明 file 插件自动重载了恢复的文件。任一读数没回来，说明恢复的不是 CoreDNS 正在加载的那份 zone。
+  knowledge: [net-dns-negative-cache, res-backup-rpo]
+
 hints:
   - tier: 1
     text: "先看 dig 的 status：SERVFAIL 的意思是「服务器答不了」，跟 NXDOMAIN（域名不存在）是两回事，排查方向完全不同。"

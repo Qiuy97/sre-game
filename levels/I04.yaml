@@ -167,21 +167,35 @@ checks:
   category: diagnosis
   command: ic status
   expect: 'contains:"CadenceMin": 0'
+  why: |
+    优惠券下游超时已执行降级，下单主链路保住，但客服无口径只能答不清楚，业务方收到三个不一致说法，管理层从社交媒体截图获知事故。竞争解释：止血失败需要继续排查；或技术战场已赢而信息战场失守，通报机制缺位；或等彻底恢复再一次性通报。ic status 的 CadenceMin 与 Channel 对照 Decisions 里的 degrade，直接判别两个战场是否脱节。
+  read: |
+    CadenceMin 为 0，通报节奏从未建立，21 分钟里没有一次定期通报。信息真空不会保持真空，猜测与截图替指挥体系定义了事故，「等恢复再通报」被裁掉。
+  knowledge: [ic-comms-cadence]
 - id: diag_channel_empty
   description: 诊断依据：统一渠道为空字符串，没有单一事实源，值班在多个群各自回复
   category: diagnosis
   command: ic status
   expect: 'contains:"Channel": ""'
+  read: |
+    Channel 为空字符串，没有单一事实源，值班在三个群各自回复，多头出口必然口径冲突——业务方收到三个不一致说法就是证据。
+  knowledge: [ic-comms-cadence, ic-ics-roles]
 - id: diag_degrade_done
   description: 诊断依据：降级止血决策已在日志里，技术侧有进展而对外零通报，两个战场脱节
   category: diagnosis
   command: ic status
   expect: contains:"degrade"
+  read: |
+    Decisions 里已有 action 为 degrade，理由是关闭优惠券实时校验改异步补发——技术侧止血完成，对外信息出口却没有承接进展，两个战场脱节坐实，问题不在排查。
+  knowledge: [ic-mitigation-first]
 - id: diag_sev_p1
   description: 诊断依据：Sev 为 P1，按口径应 10 到 15 分钟通报一次，实际节奏缺位
   category: diagnosis
   command: ic status
   expect: 'contains:"Sev": "P1"'
+  read: |
+    Sev 为 P1，按口径应 10 到 15 分钟通报一次，实际节奏缺位。诊断链闭合：ic comms --cadence 10 --channel war-room-双12 一次把节奏与渠道都建起来，节奏与定级匹配，渠道是单一事实源落点；没有进展也要按时报影响面、当前动作与下次通报时间。
+  knowledge: [ic-severity, ic-comms-cadence]
 - id: fix_cadence_10
   description: 修复依据：通报节奏建立为 10 分钟，与 P1 定级匹配，可预期性开始供给
   category: fix
@@ -278,3 +292,9 @@ solution:
 
     '
   lesson: 通报是第二战场，真空会被猜测填满。节奏与定级匹配、渠道单一事实源、没有进展也按时报；判据是 ic status 的 CadenceMin 与 Channel，而不是「发过一条消息」。
+fix_reasoning:
+  why: |
+    诊断链闭合：降级已执行而 CadenceMin 为 0、Channel 为空，信息战场失守。竞争修法：等恢复再一次性通报——真空期拱手让给猜测，事后夺回叙事成本数倍；每 2 分钟一报——值班时间耗在文书上，重复信息制造噪音淹没重要更新；三个群各派一人回复——正是口径冲突的来源；没有结论就不报——混淆结论与事实，影响面与已做决策不需要等恢复。ic comms 建立与 P1 匹配的 10 分钟节奏加统一渠道是唯一补齐信息出口的动作。
+  read: |
+    fix_command 输出 CadenceMin 为 10、Channel 为 war-room-双12。验证回到 ic status：两个字段同时落位，Decisions 里的 degrade 记录不变，Sev 仍为 P1——节奏与定级匹配而不是加密到制造噪音。此后即使没有进展也按节奏通报，受众获得可预期性，猜测失去燃料。
+  knowledge: [ic-comms-cadence]

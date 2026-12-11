@@ -247,26 +247,49 @@ checks:
   category: diagnosis
   command: aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web
   expect: 'not_contains:"PortRange": "80/80"'
+  why: |
+    上一步实例 Running 且本机 200 外部 502。安全组三种可能：整体被删（重建）、丢特定一条（精确补）、安全组没问题（往 SLB 查）。DescribeSecurityGroupAttribute 的 Permissions 里有没有 80/80 入方向 Accept 判别。
+  read: |
+    Permissions 只有 443/443 与 22/22，没有 80/80 入方向规则。探测包与业务包都被安全组丢弃，这是健康检查全失败、后端被摘除的根因。443 还在，下一步确认这不是整体删除而是丢了特定一条。
+  knowledge: [cloud-deploy-sg, cloud-fault-sg-slb]
 - id: diag_sg_443_present
   description: 诊断依据：443/443 规则还在，说明不是安全组被整体删除，而是丢了特定一条
   category: diagnosis
   command: aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web
   expect: 'contains:"PortRange": "443/443"'
+  read: |
+    443/443 的 Accept 规则仍在列表里，SourceCidrIp 0.0.0.0/0。安全组对象完好，只是变更重写时丢了 80 那一条，与安全整改时间线吻合，修复只需补一条规则而非重建。下一步 DescribeLoadBalancers 排除 SLB 自身故障。
+  knowledge: [cloud-deploy-sg]
 - id: diag_instances_running
   description: 诊断依据：两台实例均 Running，计算层健康，排除应用故障方向
   category: diagnosis
   command: aliyun ecs DescribeInstances
   expect: 'contains:"Status": "Running"'
+  why: |
+    安全整改变更后全站 502，本机 curl 却返回 200。三个方向：应用进程挂（guest 侧重启）、平台实例异常（平台侧）、实例级访问控制挡包（本机通外部不通）。DescribeInstances 的 Status 判别计算层是否健康。
+  read: |
+    两台实例 Status 均 Running，InstanceType ecs.c7.xlarge。计算层全绿，应用故障方向排除；本机 curl 200 说明进程与监听正常，包在到达实例之前被丢。下一步 DescribeSecurityGroupAttribute 查入方向规则。
+  knowledge: [cloud-ecs-platform-vs-guest, troubleshoot-layered-method]
 - id: diag_slb_active
   description: 诊断依据：SLB 实例状态 active，排除负载均衡自身故障方向
   category: diagnosis
   command: aliyun slb DescribeLoadBalancers
   expect: 'contains:"LoadBalancerStatus": "active"'
+  why: |
+    上一步缺 80/80 而 443 仍在。SLB 两种可能：实例故障（重建）、健康检查失败摘除后端是保护行为（修安全组）。DescribeLoadBalancers 的 LoadBalancerStatus 判别。
+  read: |
+    LoadBalancerStatus active，Address 47.98.12.34。SLB 自身健康，摘除后端是保护不是故障，重建方向排除。下一步 DescribeLoadBalancerAttribute 确认监听与后端端口配置无误，把配置正确这一环闭合。
+  knowledge: [cloud-fault-sg-slb, net-502-vs-504]
 - id: diag_listener_correct
   description: 诊断依据：监听 80 存在且后端端口 80，接入层配置无误，问题在安全组
   category: diagnosis
   command: aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web
   expect: 'contains:"BackendServerPort": 80,'
+  why: |
+    上一步 SLB active。接入层两种可能：监听或后端端口错配（改端口）、配置无误（问题只在安全组）。DescribeLoadBalancerAttribute 的 BackendServerPort 与后端 Port 对照应用监听判别。
+  read: |
+    ListenerPort 80，BackendServerPort 80，两台后端 Port 80 Weight 100。接入配置与应用监听一致，端口错配排除。诊断闭合：唯一根因是安全组缺 80/80。修复用 AuthorizeSecurityGroup 精确放行 tcp 80/80 源 0.0.0.0/0；开 1/65535 会把管理与数据库端口全暴露，止血变成更大的事故。
+  knowledge: [cloud-deploy-sg, cloud-fault-sg-slb]
 - id: fix_sg_80_present
   description: 修复依据：80/80 入方向规则已写入安全组
   category: fix
@@ -365,3 +388,9 @@ solution:
 
     '
   lesson: 安全组是实例级防火墙，入方向默认拒绝。本机通而外部不通先查安全组；SLB 健康检查全失败而 ECS 全绿，是安全组挡掉探测包的典型形态。放行精确到业务端口，全端口放行是制造更大的事故。
+fix_reasoning:
+  why: |
+    竞争修法逐个过：重启应用不改变安全组规则；重建 SLB 把配置问题升级成迁移；关健康检查拆掉保护机制且业务包照样进不去；放行 1/65535 全端口虽能恢复但把管理与数据库端口暴露给公网。精确放行 80/80 同样恢复业务且暴露面不扩大。
+  read: |
+    AuthorizeSecurityGroup 执行后返回 RequestId。验证读数：DescribeSecurityGroupAttribute 的 Permissions 出现 PortRange 80/80、SourceCidrIp 0.0.0.0/0，且没有 1/65535。健康检查需几个探测周期恢复，后端重新挂载后 502 才消失，这段延迟是机制自带，不要误判修复无效而重复操作。
+  knowledge: [cloud-deploy-sg, ic-mitigation-first]

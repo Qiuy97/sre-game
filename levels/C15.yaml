@@ -155,21 +155,41 @@ checks:
   category: diagnosis
   command: aliyun ecs DescribeInstances
   expect: contains:InstanceId
+  why: |
+    全链路巡检没有注入故障，任务是把健康基线读全。实例层的「看起来正常」有两层：平台状态 Running（生死簿正常），与 guest 内进程健康（云监控默认看不到这一层，两者可以背离）。DescribeInstances 的 Status、ZoneId、VSwitchId 字段读出平台侧基线：两台实例各落哪个可用区、状态是否 Running。故障时这些读数就是对照参照，现在读的是它们健康时的样子。
+  read: |
+    TotalCount 2，i-bp1app01 落 cn-hangzhou-a 的 vsw-bp1a，i-bp1app02 落 cn-hangzhou-b 的 vsw-bp1b，Status 都是 Running——计算层跨可用区分布，平台状态基线健康。两台实例 EipAddress 都为空是正常形态：公网流量走 SLB 进入，实例不需要自带公网入口。下一步 DescribeLoadBalancers 读接入层，确认入口的状态与地址类型。
+  knowledge: [cloud-ecs-lifecycle, cloud-ecs-platform-vs-guest]
 - id: c15_c1
   description: VPC 读网络
   category: diagnosis
   command: aliyun vpc DescribeVpcs
   expect: contains:VpcId
+  why: |
+    上一步 RDS 主备跨区、数据层基线健康。网络层是前三层的容器：VPC 可能正常（Available、网段规划就位，记录基线即可），也可能状态异常或网段规划冲突（vSwitch 建不出来、实例落不进去，要重新规划）。DescribeVpcs 的 VpcId、CidrBlock、RegionId、Status 字段判别容器健康；VPC 是地域级天然跨可用区，vSwitch 才是可用区级，两层故障域不同。
+  read: |
+    vpc-bp1prod 的 Status 为 Available，CidrBlock 10.0.0.0/16，RegionId cn-hangzhou——网络容器健康，前三层的实例、SLB、RDS 都跑在这张私网里。四层基线读全：计算跨区 Running、接入 active 公网入口、数据主备跨区、网络容器 Available，本巡检关可以结算复盘。故障发生时拿读数逐层对照这份基线，就能把断点收敛到具体某一层。
+  knowledge: [cloud-arch-vpc, cloud-arch-multi-az]
 - id: c15_c2
   description: SLB 读负载
   category: diagnosis
   command: aliyun slb DescribeLoadBalancers
   expect: contains:LoadBalancerId
+  why: |
+    上一步两台实例 Running 且跨可用区分布，计算层基线健康。但实例健康不等于流量进得来：接入层可能正常（SLB active、公网地址就位，记录基线），也可能 SLB 非 active 或地址类型不对（流量根本没有入口，要查监听与后端配置）。DescribeLoadBalancers 的 LoadBalancerStatus 与 AddressType 字段判别接入层的可用性与暴露形态，列表视图读不到后端端口细节。
+  read: |
+    lb-bp1web 的 LoadBalancerStatus 为 active，AddressType 为 internet，Address 是 47.98.12.34——接入层活跃且提供公网入口，SLB 异常的假设排除；paybytraffic 加 Bandwidth 200 是计费与带宽基线。监听与后端端口对齐要 DescribeLoadBalancerAttribute 读详情，列表只给实例级状态。下一步 DescribeDBInstances 读数据层的形态与主备可用区。
+  knowledge: [cloud-arch-three-tier, cloud-vpc-lb-dns]
 - id: c15_c3
   description: RDS 读数据库
   category: diagnosis
   command: aliyun rds DescribeDBInstances
   expect: contains:DBInstanceId
+  why: |
+    上一步 SLB active、接入层基线健康。数据层有两类独立风险：形态缺陷（Category 是 Basic 单节点、主备不跨区，可用区故障带走数据库，要改高可用形态），或状态异常（DBInstanceStatus 非 Running，查平台事件）。DescribeDBInstances 的 Category、ZoneId 与 ZoneIdSlave1、DBInstanceStatus 字段一次读出形态与主备分布。
+  read: |
+    rm-bp1order 的 Category 为 HighAvailability，ZoneId cn-hangzhou-a 与 ZoneIdSlave1 cn-hangzhou-b——主备跨可用区，单区形态缺陷的假设排除；DBInstanceStatus Running，引擎 MySQL 8.0。数据层基线健康，主备分布与计算层的两个可用区对齐。最后一步 DescribeVpcs 读网络层容器，把四层基线补全。
+  knowledge: [cloud-arch-multi-az, cloud-deploy-whitelist]
 scoring:
   diagnosis_correct:
     label: 本栈判据读全

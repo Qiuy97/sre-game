@@ -226,21 +226,39 @@ checks:
   category: diagnosis
   command: aliyun vpc DescribeNatGateways
   expect: 'contains:"Status": "Available"'
+  why: |
+    上一步两个 vSwitch 都 Available。网关两种可能：故障或 EIP 欠费（重建或换 EIP）、网关健康但条目表缺网段（补条目）。DescribeNatGateways 的 Status 判别。
+  read: |
+    NatGatewayId ngw-bp1out，Status Available，Spec Middle。网关自身健康，且 b 区走同一网关出网正常，网关故障与外部服务故障方向都排除。下一步 DescribeSnatTableEntries 逐网段查条目覆盖。
+  knowledge: [cloud-fault-nat-oss, cloud-vpc-lb-dns]
 - id: diag_snat_missing_a
   description: 诊断依据：SNAT 条目表里没有 vsw-bp1a 的条目，a 区网段没有出网路径
   category: diagnosis
   command: aliyun vpc DescribeSnatTableEntries --NatGatewayId ngw-bp1out
   expect: 'not_contains:"SourceVSwitchId": "vsw-bp1a"'
+  why: |
+    上一步网关 Available。出网失败三种可能：安全组出方向没放行（补出方向规则）、SNAT 条目缺失（CreateSnatEntry）、给实例单独绑 EIP 绕过 NAT。DescribeSnatTableEntries 的 SourceVSwitchId 覆盖判别。
+  read: |
+    SnatTableEntries TotalCount 1，没有 SourceVSwitchId 为 vsw-bp1a 的条目。a 区网段没有出网路径，包到 NAT 却没有 SNAT 规则匹配，根因坐实。下一步确认 b 区条目存在，验证边界精确落在条目级。
+  knowledge: [cloud-fault-nat-oss, cloud-vpc-lb-dns]
 - id: diag_snat_b_present
   description: 诊断依据：vsw-bp1b 的条目存在，b 区出网正常，故障按交换机划分边界
   category: diagnosis
   command: aliyun vpc DescribeSnatTableEntries --NatGatewayId ngw-bp1out
   expect: 'contains:"SourceVSwitchId": "vsw-bp1b"'
+  read: |
+    唯一条目 SourceVSwitchId vsw-bp1b，SourceCIDR 10.0.2.0/24，SnatIp 47.98.56.78，Status Available。b 区出网正常正是因为这条条目存在，故障边界与条目表精确吻合。诊断闭合：CreateSnatEntry 补 vsw-bp1a 条目并复用 SnatIp 47.98.56.78，外部白名单无需变更；重建网关会中断正常的 b 区，逐实例绑 EIP 扩大暴露面与成本。
+  knowledge: [cloud-fault-nat-oss]
 - id: diag_vswitch_a_exists
   description: 诊断依据：vsw-bp1a 交换机本身存在且网段正确，缺的是出网条目不是网络底座
   category: diagnosis
   command: aliyun vpc DescribeVSwitches
   expect: 'contains:"VSwitchId": "vsw-bp1a"'
+  why: |
+    a 区出网全超时，b 区正常，内网正常。三个方向：NAT 网关故障（平台侧重建）、外部支付网关故障（等对方恢复）、a 区网络底座缺失（查 vSwitch）。DescribeVSwitches 确认底座存在，把范围收窄到出网路径配置。
+  read: |
+    vsw-bp1a 与 vsw-bp1b 都存在，CidrBlock 10.0.1.0/24 与 10.0.2.0/24，Status Available。网络底座没问题，故障边界按交换机划分而非按实例。下一步 DescribeNatGateways 排除网关自身故障。
+  knowledge: [cloud-arch-vpc, cloud-fault-nat-oss]
 - id: fix_snat_a_present
   description: 修复依据：vsw-bp1a 的 SNAT 条目已创建，a 区网段恢复出网路径
   category: fix
@@ -348,3 +366,9 @@ solution:
     '
   lesson: NAT 网关的出网能力按 SNAT 条目逐网段生效，网关健康不等于网段能出网。故障按交换机划分边界时查条目表；内网正常而出网失败，缺的是源地址转换。补条目共享 EIP，不重建网关不逐台绑
     EIP。
+fix_reasoning:
+  why: |
+    竞争修法逐个过：重建 NAT 网关或换 EIP，网关健康且会中断正常的 b 区出网；补安全组出方向规则，出方向本就放行问题在 SNAT 表；等外部支付网关恢复，b 区调同一服务正常；给 a 区每台实例绑 EIP 绕过 NAT，扩大暴露面与成本。CreateSnatEntry 补一条网段级条目才治本。
+  read: |
+    fix_command 返回新条目 ID。验证读数：DescribeSnatTableEntries TotalCount 2，新条目 SourceVSwitchId vsw-bp1a、SourceCIDR 10.0.1.0/24、SnatIp 47.98.56.78、Status Available；DescribeNatGateways 仍是 ngw-bp1out Available。两网段共享同一公网身份，外部白名单不用改，a 区出网恢复。
+  knowledge: [cloud-fault-nat-oss, cloud-vpc-lb-dns]

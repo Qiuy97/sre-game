@@ -61,16 +61,32 @@ checks:
   category: diagnosis
   command: kubectl get rs -n ecommerce-prod
   expect: contains:checkout-service
+  why: |
+    上一步确认 Pod 有控制器，重建会补到几个由期望副本数决定。竞争假设：期望 1、删一个少一个（删除即缩容）；期望 2、删一个补一个（副本数守恒）；期望与实际不等、控制器正在收敛（先等收敛再操作）。get rs 的 DESIRED/CURRENT/READY 三列判别期望值与收敛状态。
+  read: |
+    checkout-service-7c9d4f6b8 一行 DESIRED 2、CURRENT 2、READY 2：期望两副本且已收敛。删掉一个 Pod 后实际变 1、小于期望 2，reconcile 下一轮就会补建——删除改的是实际，期望纹丝不动。动手删 Pod 验证重建，再数一遍副本。
+  knowledge: [k8s-reconcile-loop]
 - id: k01_c1
   description: 读 Pod 的控制器归属
   category: diagnosis
   command: kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod
   expect: contains:Controlled By
+  why: |
+    删 Pod 会不会被重建，取决于它头上有没有控制器。竞争假设：Pod 是裸建的、删了就没了（直接删除即下线）；Pod 由控制器持有、删了会被补回（删除只是触发重建）；归属不明（先查所有权再动手）。describe pod 的 Controlled By 字段判别归属，Labels 的 pod-template-hash 佐证它出自哪个模板。
+  read: |
+    Controlled By 一行写着 checkout-service，Labels 带 pod-template-hash=7c9d4f6b8：Pod 有控制器持有，不是裸 Pod，删掉必然触发重建。Status Running、Ready True 说明它当前健康，删除是验证原理的操作。下一步 kubectl get rs 读期望副本数，重建的目标值在那里。
+  knowledge: [k8s-reconcile-loop, obj-deployment-replicaset]
 - id: k01_c2
   description: 删 Pod 后控制器重建回 2 副本
   category: fix
   command: kubectl get pods -n ecommerce-prod -l app=checkout-service
   expect: count_gte:2
+fix_reasoning:
+  why: |
+    「重启服务」在 k8s 里的正确形态是删 Pod 让控制器重建，而不是登录机器重启进程。竞争操作：scale 到 5——改的是期望副本数，验证不了重建还多出副本；rollout undo——回滚模板版本，与删除重建无关；删单个 Pod——实际短暂变 1，控制器按期望 2 补回，恰好验证 reconcile 循环的存在。
+  read: |
+    delete 输出 pod "checkout-service-7c9d4f6b8-m9z7q" deleted。get pods -l app=checkout-service 重新数出两行 1/1 Running，被删的 m9z7q 回到列表——真实集群重建会生成新随机名，本环境按序号补回原名，原理一致；get rs 的 DESIRED/CURRENT/READY 仍是 2/2/2，期望从未被改动。副本数没回 2 就回看 Controlled By。
+  knowledge: [k8s-reconcile-loop, obj-deployment-replicaset]
 scoring:
   diagnosis_correct:
     label: 原理读对

@@ -210,36 +210,63 @@ checks:
     category: diagnosis
     command: "curl -sS https://shop.internal/pay/api"
     expect: "contains:certificate has expired"
+    why: |
+      支付网关接口全量失败，浏览器提示「连接不安全」，值班加 -k 能通但其它客户端照旧报错。竞争假设：网关进程挂了（重启）、网络不通（查链路）、TLS 证书校验失败（换证书）。curl 的错误码分层判别：(7) 是连接被拒、(28) 是超时、(60) 是证书校验——失败发生在 TCP 之上、HTTP 之前，连状态码都拿不到。
+    read: |
+      报错原文 curl: (60) SSL certificate problem: certificate has expired——失败钉在证书校验层，「网络不通」与「进程挂了」都不会产生 (60)。-k 能通恰好反证服务端活着、只是证书有问题。下一步 openssl s_client 看这张证书的有效期与校验错误码，确认是谁过期了。
+    knowledge: [net-tls-cert-lifecycle, troubleshooting-signal-order]
 
   - id: diag_openssl_notafter
     description: "诊断依据：openssl 显示证书的有效期终点在 11 月 19 日"
     category: diagnosis
     command: "openssl s_client -connect shop.internal:443 -servername shop.internal"
     expect: "contains:notAfter=Nov 19 03:14:07 2026 GMT"
-
+    why: |
+      curl 已给出 (60) 证书校验失败。竞争假设：证书过期（续期换文件）、证书链不受信（补中间链）、域名不匹配（改 SAN 或访问名）。openssl s_client 把服务端证书现场摊开：notBefore/notAfter 给有效期、verify error 给校验失败分类、subjectAltName 给覆盖域名——三个字段分别判别这三种证书故障。
+    read: |
+      notBefore=Nov 19 03:14:07 2025 GMT、notAfter=Nov 19 03:14:07 2026 GMT——这是一张去年 11 月签发、有效期一年的证书，终点落在今年 11 月 19 日。是否已过期要与当前时间对照才能定论，先记下这个日期；校验错误码在同一份输出里，接着读它给失败定性。
+    knowledge: [net-tls-cert-lifecycle]
   - id: diag_openssl_verify_error
     description: "诊断依据：openssl 的校验错误码 num=10 表示证书已过期"
     category: diagnosis
     command: "openssl s_client -connect shop.internal:443 -servername shop.internal"
     expect: "contains:verify error:num=10"
+    read: |
+      verify error:num=10:certificate has expired——OpenSSL 校验错误码 10 就是「证书已过期」，不是链不受信、也不是域名不匹配（subjectAltName 里 DNS:shop.internal 覆盖着访问名），「补链」与「改 SAN」两个方向裁掉。下一步 nc 打 443 确认 TCP 层活着，把网络因素彻底排除。
+    knowledge: [net-tls-cert-lifecycle]
 
   - id: diag_cert_file_expired
     description: "诊断依据：磁盘上那张 pem 就是过期证书——过期的是文件，重启进程没用"
     category: diagnosis
     command: "cat /etc/nginx/ssl/shop.internal.pem"
     expect: "contains:notAfter=Nov 19 03:14:07 2026 GMT"
+    why: |
+      握手发出去的证书已确认过期。竞争假设：磁盘上其实已换新证书、只是进程缓存着旧的（重启即可加载），或磁盘文件本身就是过期的（必须换文件）。cat pem 读文件里的 notAfter 与握手现场对照——两者一致说明过期的是文件，重启一万次读到的还是同一张。
+    read: |
+      pem 里的 notAfter=Nov 19 03:14:07 2026 GMT 与握手发出来的完全一致——磁盘上躺的就是这张过期证书，「重启加载新证书」不成立，处置必须换文件。最后一步 date 对当前时间，确认过期是事实，同时排除时钟漂移造成的「假过期」。
+    knowledge: [net-tls-cert-lifecycle]
 
   - id: diag_date_now
     description: "诊断依据：当前时间是 12 月 10 日，证书已过期 21 天，同时排除时钟漂移"
     category: diagnosis
     command: "date"
     expect: "contains:Dec 10 03:12:44 CST 2026"
+    why: |
+      文件与握手都指向 11 月 19 日到期。还剩最后一个竞争假设：机器时钟被拨快了，证书其实没过期——那修法在时钟同步而不是换证书，误判会把一次续期事故当成 NTP 事故处理。date 的当前时间与 notAfter 对照，两条时间对得上才能把「过期」钉成事实。
+    read: |
+      date 输出 Thu Dec 10 03:12:44 CST 2026——12 月 10 日在 11 月 19 日之后 21 天，过期坐实，时钟漂移假设排除。诊断闭合：cp /opt/pki/shop.internal/fullchain.pem 到 /etc/nginx/ssl/shop.internal.pem，网关每次握手都从磁盘读证书，文件一换下次握手即生效；-k 只放行这一个客户端，重启读到的还是同一张旧证书。
+    knowledge: [linux-clock-skew, net-tls-cert-lifecycle]
 
   - id: diag_port_listening
     description: "诊断依据：443 端口在监听，服务是活的，问题不在网络层"
     category: diagnosis
     command: "nc -zv 10.20.3.11 443"
     expect: "contains:succeeded"
+    why: |
+      证书过期已由 num=10 定性，但还要排除叠加的网络故障：如果 443 根本没在监听，curl 报的会是 (7) 而不是 (60)，处置方向就完全不同。竞争假设：服务死了（重启进程）、服务活着但证书过期（换证书文件）。nc 主动探测端口，succeeded 与 refused 直接判别 TCP 层的死活。
+    read: |
+      nc 报 Connection to 10.20.3.11 443 port [tcp] succeeded!——TCP 层完全正常、服务活着，「网关挂了」排除，失败只发生在 TLS 握手的证书校验这一步。下一步 cat 磁盘上那张 pem，确认过期的是文件本身还是进程缓存了旧证书——这决定重启有没有用。
+    knowledge: [net-refused-vs-timeout, net-tls-cert-lifecycle]
 
   - id: fix_handshake_ok
     description: "修复依据：换证书之后握手能过，校验返回 0"
@@ -310,6 +337,13 @@ solution:
     需要写进事故记录的是：证书续期没有纳入变更检查项。
     跟进单要指向两件事——证书到期前的自动续期与到期告警，
     以及变更清单里加上「证书与密钥」这一栏。
+fix_reasoning:
+  why: |
+    诊断链闭合在磁盘上的 shop.internal.pem 过期 21 天。竞争修法：curl -k——服务端发出去的仍是过期证书，浏览器与各语言 SDK 照旧失败，还把中间人风险转给调用方、在访问日志留下 tls_verify=off 的绕过凭据；重启 nginx——文件没换证书没变；回拨系统时钟——给所有依赖时间的服务引入漂移；cp 续期证书覆盖旧文件——握手校验的输入直接变新，是唯一治本动作。
+  read: |
+    cp 成功无回显。验证读数：openssl 的 notAfter 推到 Mar  8 03:14:07 2027 GMT、Verify return code: 0 (ok)；curl 返回 {"status":"ok"}；access.log 无 tls_verify=off、nginx Main PID: 3312 不变——没有重启也没有跳过校验，握手靠新证书自己过的。任一读数没回来，说明换的不是网关正在读的那张文件。
+  knowledge: [net-tls-cert-lifecycle, linux-clock-skew]
+
 hints:
   - tier: 1
     text: "curl 的返回码是分层的：(60) 是证书校验失败，(7) 是连接被拒，(28) 是超时。看到 (60) 就该想到证书，而不是网络。"

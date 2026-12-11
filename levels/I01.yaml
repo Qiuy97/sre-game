@@ -157,21 +157,35 @@ checks:
   category: diagnosis
   command: ic status
   expect: 'contains:"Sev": "P2"'
+  why: |
+    开抢后下单错误率 8 分钟从 0.3% 爬到 6.2%，峰值每分钟 12,000 单换算约 744 单失败，失败在支付环节构成资损。此时两条路线竞争：百分比绝对值不高，维持 P2 继续排查；或核心链路加资损加持续恶化三条判据成立，立即切 P0 动员。定级是指挥的第一个动作而不是排查后的文书，ic status 的 Sev、Escalations、CadenceMin 三个字段直接给出当前档位与业务影响是否匹配。
+  read: |
+    Sev 字段是 P2，而业务口径每分钟约 744 单失败且涉及支付资损——定级与影响面不匹配坐实，「百分比不高所以 P2 够用」被裁掉。P2 档位下资源动员、通报节奏、升级路径全部按低档运转，需要继续核对升级与节奏两个配套字段。
+  knowledge: [ic-severity]
 - id: diag_no_escalation
   description: 诊断依据：Escalations 为空列表，资损口径成立却没有升级到任何更高层级
   category: diagnosis
   command: ic status
   expect: 'contains:"Escalations": []'
+  read: |
+    Escalations 是空列表，资损口径成立却没有升级到任何更高层级，技术总监不知道事故发生。「等错误率突破 10% 再升级」把触发条件错当成阈值，烧录还在继续，这条也被裁掉。升级与定级必须联动。
+  knowledge: [ic-escalation]
 - id: diag_cadence_30
   description: 诊断依据：通报节奏 30 分钟是 P2 档位，大促 P0 事故下等于半小时信息真空
   category: diagnosis
   command: ic status
   expect: 'contains:"CadenceMin": 30'
+  read: |
+    CadenceMin 为 30，是 P2 的通报节奏，配在 P0 事故上等于开抢后半小时信息真空，业务方追问为什么没人通报正是后果。节奏必须跟随定级压到 5 分钟。
+  knowledge: [ic-comms-cadence]
 - id: diag_incident_open
   description: 诊断依据：Closed 为 false，事故仍在进行，定级字段是当前唯一的档位信号
   category: diagnosis
   command: ic status
   expect: 'contains:"Closed": false'
+  read: |
+    Closed 为 false，事故仍在进行，定级字段是当前唯一的档位信号，纠正窗口还开着。诊断链闭合：ic declare --sev P0 切档位、ic escalate --to 技术总监 触发跨域动员、ic comms --cadence 5 压节奏，三个动作联动才是完整档位切换，只改 Sev 一个字段配套动作就缺位。
+  knowledge: [ic-severity, ic-comms-cadence]
 - id: fix_sev_p0
   description: 修复依据：定级已切换为 P0，资源动员与指挥档位对齐业务影响
   category: fix
@@ -275,3 +289,9 @@ solution:
     '
   lesson: 定级是指挥体系的档位开关，判据是业务影响与趋势而不是百分比绝对值。核心链路加资损口径加持续恶化就是 P0；定级、升级、通报节奏必须联动切换，验证回到 ic status 的 Sev、Escalations、CadenceMin
     三个字段。
+fix_reasoning:
+  why: |
+    诊断链已闭合：核心链路加资损加持续恶化三条判据指向 P0，而指挥状态停在 P2。竞争修法逐个过：维持 P2 等错误率涨到更高阈值——升级触发条件是趋势与业务口径，等待的每 5 分钟按当前口径又是约 3,700 单失败；先拉人排查后补定级——定级决定动员范围与通报节奏，排查在错误档位下没有效率；定 P0 同时对外公告全站故障——内部动员级别与对外事实口径是两件事，夸大影响制造恐慌。declare、escalate、comms 三个动作联动才是完整档位切换。
+  read: |
+    fix_command 三段输出依次是 Sev 为 P0、Escalations 含技术总监、CadenceMin 为 5 且 Channel 为 war-room-双12。验证回到 ic status：Sev 字段 P0、Escalations 非空、CadenceMin 为 5，三个字段同时落位才算档位切换完成；Closed 仍为 false，事故继续处理而不是关闭。任一字段没变，说明只改了定级没改配套动作。
+  knowledge: [ic-severity, ic-escalation, ic-comms-cadence]

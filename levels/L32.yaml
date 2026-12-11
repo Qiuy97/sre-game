@@ -341,36 +341,63 @@ checks:
     category: diagnosis
     command: "ss -tanp"
     expect: "contains:estab=186"
-
+    why: |
+      单台卡住已确认，还要分清「忙」与「卡」：忙是连接多但响应快、连接不断回收，卡是请求挂住不回、连接只涨不掉——前者指向扩容，后者指向恢复实例。ss -tanp 的上游池统计按实例给出 estab 连接数，与响应时间放在一起读才能判别倾斜的成因形态。
+    read: |
+      10.20.3.44 的 estab=186，另外两台只有 estab=26——连接高度倾斜，且这 186 条是挂着不回来的请求：健康实例秒回所以连接一直在低位。扩容不会让挂起的连接消失，这就是超时率只从 33% 稀释到 25% 的机制。同一份输出里还有每台的 p99，接着读它把「卡」量化。
+    knowledge: [net-lb-imbalance, jvm-thread-pool]
   - id: diag_pool_p99
     description: "诊断依据：同一台实例的 p99 是 30012 毫秒，其它实例是 13 毫秒"
     category: diagnosis
     command: "ss -tanp"
     expect: "contains:p99=30012ms"
+    read: |
+      .44 的 p99=30012ms、max_queue=42，另外两台 p99=13ms、max_queue=0——响应时间顶到 30 秒超时线、队列堆积，与 estab=186 互相印证：请求发进去就挂住。CPU 96% 是请求堆住的结果不是原因。下一步读访问日志，按 upstream 地址确认这些挂住的请求最终被网关判成了什么状态。
+    knowledge: [net-lb-imbalance]
 
   - id: diag_access_log
     description: "诊断依据：访问日志里发往这台实例的请求全部 504、耗时 30 秒"
     category: diagnosis
     command: "cat /var/log/nginx/access.log"
     expect: "contains:upstream=\"http://10.20.3.44:8080/order/api\" status=504"
+    why: |
+      连接分布与 p99 已把 .44 钉为卡住。动手前最后确认网关对这些挂起请求的判定：504（上游没回，恢复实例）还是 502（上游回了错，查进程）——状态码不同处置不同。access.log 每行带 upstream 与 status 字段，按后端地址分组就能读出 .44 上请求的真实结局。
+    read: |
+      upstream="http://10.20.3.44:8080/order/api" 的那条 status=504、rt=30.011——请求挂满 30 秒被 proxy_read_timeout 掐断，与 p99=30012ms 对上。诊断闭合：ssh app-node-03 systemctl restart order-api-01 清掉卡住的线程池，让这台实例恢复响应；扩容、换算法、摘池都不恢复它的依赖，摘池只是止血。
+    knowledge: [net-lb-imbalance, net-502-vs-504]
 
   - id: diag_health_ok
     description: "诊断依据：健康检查探的那个接口秒回——它探得太浅，所以故障实例留在池里"
     category: diagnosis
     command: "curl -sS http://10.20.3.44:8080/health"
     expect: "contains:\"status\":\"ok\""
+    why: |
+      订单接口超时率 33%，扩容只降到 25%，换 round_robin 纹丝不动，监控上一台实例 CPU 99% 其余 12%。竞争假设：容量不足（扩容）、算法不合适（改算法）、单台实例卡住（定位并恢复那台）。先 curl 嫌疑实例 10.20.3.44 的 /health——健康检查探的就是这个接口，看它自报什么状态，解释它为什么还留在池里。
+    read: |
+      返回 {"status":"ok","instance":"app-node-03"}——健康检查接口秒回正常，实例自报健康，这正是它一直留在上游池里按比例接流量的原因。但「自报健康」不等于「能处理请求」：/health 不碰真实依赖。下一步 curl 同一台的真实业务接口 /order/api 对照。
+    knowledge: [net-lb-imbalance, troubleshooting-metric-vs-symptom]
 
   - id: diag_real_api_timeout
     description: "诊断依据：同一台机器的真实业务接口却要等到超时"
     category: diagnosis
     command: "curl -sS http://10.20.3.44:8080/order/api"
     expect: "contains:Operation timed out"
+    why: |
+      /health 自报 ok。竞争假设：实例整体健康、超时是网关分发问题（改网关配置），或实例浅层健康而深层卡住（恢复那台实例）。同一台机器的真实接口是最直接的判别：/order/api 若也秒回，问题在接入层；若挂住不回，问题在实例内部的处理链上。
+    read: |
+      curl: (28) Operation timed out after 30000 milliseconds with 0 bytes received——同一台机器 /health 秒回、/order/api 等满 30 秒一个字节都没回来。「实例健康」证伪：请求发进去就挂住，处理线程被慢依赖拖住。下一步 curl 另一台实例 .45 的同一接口做对照，排除「整个池子都慢」。
+    knowledge: [net-lb-imbalance, jvm-slow-dependency]
 
   - id: diag_other_instance_ok
     description: "诊断依据：另外两台实例同样的接口 13 毫秒返回——不是容量问题"
     category: diagnosis
     command: "curl -sS http://10.20.3.45:8080/order/api"
     expect: "contains:\"status\":\"ok\""
+    why: |
+      .44 的真实接口已确认挂住。竞争假设：整个池子容量不足（扩容有效，但现场扩容只把超时率从 33% 稀释到 25%），或只有 .44 一台卡住（恢复单台）。同样的流量入口、同样的接口，curl 另一台实例 .45 的响应直接判别故障面是「全池」还是「单台」。
+    read: |
+      .45 返回 {"status":"ok"}——同一接口另一台实例正常应答，「全池容量不足」裁掉，问题锁定 .44 单台。这也解释了扩容为什么只稀释超时率：卡住的实例还在池里按比例接请求。下一步 ss -tanp 看上游池的连接分布，量化它「卡」到什么程度。
+    knowledge: [net-lb-imbalance]
 
   - id: fix_pool_balanced
     description: "修复依据：连接不再堆在那一台上，分布恢复均匀"
@@ -441,6 +468,13 @@ solution:
     需要写进事故记录的是：健康检查要覆盖真实依赖链
     （至少加一个带真实查询的探针），并且上游池要配置
     「失败即摘除」的被动健康检查，避免浅层健康检查把坏实例留在池里。
+fix_reasoning:
+  why: |
+    诊断链闭合在 order-api-01 被慢依赖拖住、/health 探不到真实依赖所以一直留在池里。竞争修法：扩容——分母变大但卡住的实例照样接请求，186 条挂起连接一条不会消失；换 round_robin——只改新请求发给谁，改不了实例卡住；摘池——止血有效但实例还在配置里，健康检查放它回来就重演；restart order-api-01——清掉卡住的线程池，响应恢复，分布自然回匀。
+  read: |
+    systemctl restart 成功无回显。验证读数：ss 上游池三台 estab 回到 79/79/80、p99 全部 13ms、max_queue=0，estab=186 与 p99=30012ms 消失；shop-upstream.conf 仍是 least_conn、三台 server、没有 10.20.3.47——两条红线证明没有靠换算法或扩容掩盖。分布与 p99 都回来才算修好，只降一点超时率说明卡住的实例还在池里。
+  knowledge: [net-lb-imbalance, jvm-thread-pool, ic-mitigation-first]
+
 hints:
   - tier: 1
     text: "负载不均先看分布不看容量：ss -tanp 会给出上游池里每台实例的连接数与 p99。连接数高加上响应时间长，说明请求发进去就挂住了。"

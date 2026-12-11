@@ -58,11 +58,22 @@ checks:
   category: diagnosis
   command: kubectl describe deployment checkout-service -n ecommerce-prod
   expect: contains:Replicas
+  why: |
+    删 Deployment 会波及什么，先读它在所有权树里的位置与期望。竞争假设：只删管理者本身、rs 与 Pod 留存（orphan 式清理）；级联回收 rs 与 Pod、整个应用下线（默认 GC）；Pod 被别的控制器重建（删除无效）。describe deployment 的 Replicas 期望与 ScalingReplicaSet 事件判别它持有哪些子对象。
+  read: |
+    Replicas 一行 2 desired | 2 updated | 2 total | 2 ready | 2 available，Events 里 deployment-controller 把 checkout-service-7c9d4f6b8 扩到 2：Deployment 持有 ReplicaSet、ReplicaSet 持有 Pod 的所有权树成立。删父对象默认级联回收，下一步删 Deployment 再验证 Pod 是否随之消失。
+  knowledge: [k8s-owner-gc, core-object-relations]
 - id: k02_c1
   description: 删 Deployment 后 Pod 被级联回收
   category: fix
   command: kubectl get pods -n ecommerce-prod -l app=checkout-service
   expect: not_contains:checkout-service
+fix_reasoning:
+  why: |
+    所有权树决定删除的波及面：Deployment 是根，rs 与 Pod 是子孙。竞争操作：删单个 Pod——父控制器还在，删了立即重建，服务下不了线；scale 或 rollout undo——改期望与回滚版本，都不触及所有权；删 Deployment——GC 沿 ownerReferences 级联回收 rs 与 Pod，整个应用真正下线。清理应用与重启实例是两种操作。
+  read: |
+    delete 输出 deployment.apps "checkout-service" deleted。kubectl get pods -l app=checkout-service 返回 No resources found，get rs 与 get deployments 里 checkout-service 行同时消失——三层一起回收才是级联生效。若 Pod 还在或被重建，说明删的只是子对象，父控制器仍持有期望。
+  knowledge: [k8s-owner-gc, core-object-relations]
 scoring:
   diagnosis_correct:
     label: 原理读对

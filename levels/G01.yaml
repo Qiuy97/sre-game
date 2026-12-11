@@ -104,6 +104,11 @@ decisions:
 - id: zone
   title: 故障域拓扑怎么拆
   prompt: 预算 80 万/年、目标 10 万 QPS。冗余的单位是故障域不是实例；挂一区后剩的容量要扛住目标。
+  why: |
+    FAIL p_isolation 显示应用故障域 0，冗余的单位是故障域不是实例。三条路各有代价：单区加快切 4 万最省，但机房级故障切换窗口内全损，隔离仍 FAIL；双区 18 万拆故障域，标称 240k 挂一区剩 120k 压过 100k 底线；三区 32 万冗余最足但吃掉预算四成，挤占数据与降级层。本决策判别冗余是按机房数还是按实例数算。
+  read: |
+    decide 输出 Pick 为 multi-az-2，CostWan 18，TotalCostWan 18，18 万是 80 万预算的第一笔开销。双区标称容量挂一区后仍高于 100k 目标，容量折扣成立。但数据层仍单区，隔离要求应用与数据都跨区，下一步 decide data 把副本放进第二个故障域。
+  knowledge: [cloud-arch-multi-az, obs-capacity-math]
   options:
   - command: arch decide --id zone --pick multi-az-2
     label: 双可用区双活（+18 万/年，标称 240k QPS）
@@ -118,6 +123,11 @@ decisions:
 - id: data
   title: 数据层放几个故障域
   prompt: 应用跨区之后数据层单区仍是单点；多写要配冲突解决。
+  why: |
+    应用已双区，数据故障域仍是 0，单库单区还是单点。单写加跨区副本 12 万写在一区读副本跨区，没有冲突问题；分片多写 20 万容量最大但必须再配冲突解决决策，否则双写互相覆盖；单库不动 2 万最省但隔离原则继续 FAIL。本决策判别数据层冗余是靠副本买还是靠写容量买。
+  read: |
+    Pick 为 single-writer-replica，CostWan 12，TotalCostWan 30。单写意味着没有多写冲突，conflict 决策可以留 none；跨区副本给读缓存降级提供可读副本，也补齐数据故障域。下一步 decide degradation，副本到位后缓存降级的前提才成立。
+  knowledge: [cloud-arch-multi-az, mysql-replication-lag]
   options:
   - command: arch decide --id data --pick single-writer-replica
     label: 单写加跨区副本（+12 万/年）
@@ -132,6 +142,11 @@ decisions:
 - id: degradation
   title: 依赖坏时保什么
   prompt: 降级路要和数据方案配套：读缓存降级依赖数据层有副本可读。
+  why: |
+    FAIL p_degradation 指依赖坏时核心链路直接打穿。读缓存降级 6 万保核心读但要求数据层有跨区副本；写排队异步 8 万不依赖副本但写链路延迟上升，适合多写组合；不做降级 0 万省钱但依赖坏时全损。上一步单写副本已带跨区副本，本决策判别降级路是否与数据方案配套而不是孤立存在。
+  read: |
+    Pick 为 cached，CostWan 6，TotalCostWan 36。缓存降级依赖数据层副本，上一步单写副本已带跨区副本，p_degradation 转 PASS；若数据层选了单库，这 6 万买到的仍是 FAIL。36 万不到 80 万预算一半，给 conflict 与验收留足余量，下一步 decide conflict 收口数据一致性配套。
+  knowledge: [res-fallback-degradation, dep-circuit-fallback]
   options:
   - command: arch decide --id degradation --pick cached
     label: 读缓存降级（+6 万/年，依赖副本）
@@ -146,6 +161,11 @@ decisions:
 - id: conflict
   title: 多写冲突怎么解
   prompt: 单写不需要冲突解决；多写没有冲突解决就是互相覆盖。
+  why: |
+    数据层是单写，写只落一区，没有第二个写者来覆盖。最后写胜出加版本号 4 万买的是多写场景的极端并发覆盖容忍，单写下花 4 万买空保险；none 0 万与单写配套，p_data 按 writers <= 1 直接过。本决策判别冲突解决是多写的必配项还是可随手买的通用保险。
+  read: |
+    Pick 为 none，CostWan 0，TotalCostWan 维持 36。p_data 判据是单写或有冲突决策，单写满足前者，none 不是缺口。若数据层选了分片多写，这个 none 会让 p_data 因多写无冲突解决而 FAIL。四项决策落齐，下一步 arch verify 逐原则验收。
+  knowledge: [coord-idempotency-backstop, res-retry-amplification]
   options:
   - command: arch decide --id conflict --pick none
     label: 单写无需冲突解决（0 万）
@@ -157,6 +177,11 @@ decisions:
 - id: verify
   title: 提交设计，逐原则验收
   prompt: 验收只看原则覆盖，不看走了哪条路径。
+  why: |
+    四项决策落齐 TotalCostWan 36。两种验收态度：只看总价是否低于 80 万，或逐条核对原则覆盖。前者会漏掉预算过但隔离 FAIL 的情况——6 万的廉价组合只过预算与数据两条。arch verify 把五条原则各算成一行结论，验收只认覆盖面不认路径，三区加分片的 64 万组合同样全过。
+  read: |
+    CostWan: 36 / BudgetWan: 80，PASS p_budget、p_isolation、p_capacity、p_degradation、p_data 五行全绿，Design 段回显四个 pick。终态验收就看这五行加代价行：任一 FAIL 带数字原因，回对应决策改 pick 即可，不必推倒整条链。全 PASS 则结算按五条原则评分项给满分。
+  knowledge: [obs-capacity-math, obs-slo-error-budget]
   options:
   - command: arch verify
     label: 运行设计验收
@@ -169,11 +194,21 @@ checks:
   category: diagnosis
   command: arch show --constraints
   expect: contains:80
+  why: |
+    评审给的约束只有口头数字：预算 80 万/年、目标 10 万 QPS、SLA 99.95%。两种读法导向不同方案：把 10 万当标称容量，单区 120k 看起来够用；把它当挂一区后的底线，标称至少要 2 倍。arch show --constraints 的 Constraints 段把 budget_wan/qps_target/zones_available 钉成数字，配合 catalog 的 capacity_kqps 才能在选选项前算清冗余折扣。
+  read: |
+    Constraints 段 budget_wan 80、qps_target 100000、sla 99.95%、zones_available 3。80 是硬闸，各选项年成本求和不能超；100000 是折扣后底线不是标称目标。拿着这四个数，下一步 arch verify 看现状单区单库设计在哪些原则上 FAIL，再按 FAIL 行补决策。
+  knowledge: [obs-capacity-math, obs-slo-error-budget]
 - id: g01_obs1
   description: 读初始验收：未决策时隔离原则 FAIL
   category: diagnosis
   command: arch verify
   expect: contains:FAIL p_isolation
+  why: |
+    上一步约束钉死预算 80 万与折扣后目标 100k。现状单区单库设计有两种可能：原则是软建议勉强过，或原则是硬约束多项 FAIL。arch verify 把每条原则算成 PASS/FAIL 结论行，FAIL 行带具体数字，直接指出该先补哪个决策，而不是凭目录猜哪个选项满足哪条原则。
+  read: |
+    CostWan: 0 / BudgetWan: 80，PASS p_budget 与 PASS p_data 是未决策时的白送项；FAIL p_isolation 带应用故障域 0 / 数据故障域 0，FAIL p_capacity 带挂一区后剩 0 kqps < 目标 100 kqps，FAIL p_degradation 指无降级路。三条 FAIL 对应 zone、data、degradation 三个决策，先从 zone 拆故障域开始。
+  knowledge: [cloud-arch-multi-az, res-fallback-degradation]
 - id: g01_p_isolation
   description: 故障域隔离原则
   category: p_isolation

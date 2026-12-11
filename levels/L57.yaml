@@ -193,6 +193,11 @@ checks:
     expect:
       - "contains:canary-error-rate: 12.4%"
       - "contains:baseline-error-rate: 0.3%"
+    why: |
+      整体错误率 2.7%，值班判断不算严重，但业务反馈部分订单履约状态不更新。整体率是按流量加权的平均数，它掩盖两种局面：全部实例都略坏要查公共依赖；一小批实例严重坏要查那批的版本或配置。canary 的 baseline 与 canary-error-rate 把平均数拆开，是灰度排查的第一判别。
+    read: |
+      weight: 20%，canary-error-rate: 12.4%，baseline-error-rate: 0.3%——2.7% 正是 0.2 乘 12.4% 加 0.8 乘 0.3% 稀释出来的，错误高度集中在灰度批次，公共依赖抖动假设裁掉。下一步 status 对实例与版本的映射，把错误落到具体 revision。
+    knowledge: [release-canary-compatibility, troubleshooting-metric-vs-symptom]
 
   - id: diag_two_revisions
     description: "诊断依据：10 个实例上同时跑着两个 revision"
@@ -201,6 +206,11 @@ checks:
     expect:
       - "contains:revision=12"
       - "contains:revision=13"
+    why: |
+      灰度错误率 12.4% 对基线 0.3%，还要确认实例与版本的映射：两个 revision 各跑一批才能按批对照查新版本变更；若全部实例同版本，灰度标签就失去意义，要查配置或数据差异。status 逐实例列 revision 与 config_hash，是归因用的映射表。
+    read: |
+      10 个实例里 -0 到 -7 是 revision=12，-8 与 -9 是 revision=13，config_hash 全部 a1b2c3——配置一致，只有代码版本不同，灰度批次恰好就是那两台。下一步 events 按 revision 归因，验证错误是否只落在新版本上。
+    knowledge: [release-canary-compatibility, release-bluegreen-canary-gitops]
 
   - id: diag_errors_attributed
     description: "诊断依据：错误按 revision 归因全部落在 revision 13，基线一次都没有"
@@ -209,18 +219,31 @@ checks:
     expect:
       - "contains:revision 13: 971 (100.0%)"
       - "contains:revision 12: 0 (0.0%)"
+    why: |
+      实例与版本的映射已拿到，但灰度批次错误率高还要落到逐条错误的归因：错误均匀分布在两个 revision 上是公共下游问题，要查依赖；全部集中在 revision 13 上是新版本变更引入，要查那次发布内容。events 的 errors by revision 段给出按版本的归因计数。
+    read: |
+      errors by revision 里 revision 12: 0 (0.0%)、revision 13: 971 (100.0%)——971 次失败没有一次来自基线，系统性错误集中在新版本，下游抖动假设裁掉。报错实例正是 -8 与 -9。接着读同一份输出的异常类型，确定是哪一类不兼容。
+    knowledge: [release-canary-compatibility, rel-canary-criteria]
 
   - id: diag_format_mismatch
     description: "诊断依据：报错是事件格式不匹配，指向新旧版本不兼容"
     category: diagnosis
     command: "deployctl events"
     expect: "contains:OrderEventFormatMismatch"
+    read: |
+      错误 MESSAGE 是 OrderEventFormatMismatch: expected event-format v1, got v2 (schema id=evt.v2)——下游结算消费者只认 v1，灰度实例写出的 v2 事件被拒绝。不是新版本算错了，是跨服务契约不兼容。下一步 history 确认哪次变更把格式切到了 v2。
+    knowledge: [release-canary-compatibility]
 
   - id: diag_recent_change
     description: "诊断依据：发布历史显示最近一次变更正是切换订单事件格式"
     category: diagnosis
     command: "deployctl history"
     expect: "contains:switch order event format to v2"
+    why: |
+      格式不匹配已坐实，最后要找变更来源定责任与修法：revision 13 主动切了格式，要把产出改回兼容或推动下游升级；下游消费者自己改了契约，则要查下游发布。history 的 MESSAGE 列写明每个 revision 的变更内容，是归因证据。
+    read: |
+      revision 13 是 ops-team 的 feat: switch order event format to v2，revision 12 还是 order event format v1——这次发布单方面切了生产端格式，没确认下游兼容能力。诊断链闭合：fix 选 deployctl set-config order.event-format=v1 让灰度产出与基线一致，保住发布继续放量；下线灰度只是让指标好看。
+    knowledge: [release-canary-compatibility, cicd-pipeline-design]
 
   - id: fix_format_aligned
     description: "修复依据：灰度当前的事件格式与基线一致了"
@@ -289,6 +312,12 @@ solution:
     没有确认下游消费者的兼容能力就进入灰度。
     修复跟进单要指向两件事——发布流程里加"下游兼容性确认"这一关，
     以及事件格式这类跨服务契约的变更要有回滚开关。
+fix_reasoning:
+  why: |
+    根因是 revision 13 单方面把事件格式切到 v2，下游只认 v1。竞争修法：canary --weight=0%——错误率确实掉回 0.3%，但那是放弃发布，不兼容一个字节没变；扩容到 20 实例——灰度占比仍 20%，错误按比例放大，现场整体率反而升到 5.4%；重启灰度实例——产物没变，写出的仍是 v2。set-config order.event-format=v1 让两版产出格式一致，是保住发布功能的修法。
+  read: |
+    fix_command 输出 config updated: order.event-format=v1。验证读数：cat 配置 event-format: v1；canary 的 weight 仍是 20%，canary-error-rate 回落到 0.3% 与基线持平；events 的 error-rate: 0.3%、revision 13 归因 0 (0.0%)，OrderEventFormatMismatch 消失；status 的 instances: 10，-8 与 -9 仍是 revision=13——灰度没下线没扩容。灰度错误率没回到基线，说明格式没真正对齐。
+  knowledge: [release-canary-compatibility, rel-canary-criteria, ic-mitigation-first]
 hints:
   - tier: 1
     text: "整体错误率 2.7% 是加权平均（0.2 × 12.4% + 0.8 × 0.3%）。别看它，先看错误落在哪个 revision 上：deployctl events 会按 revision 归因。"

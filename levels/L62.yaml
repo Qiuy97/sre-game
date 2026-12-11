@@ -141,21 +141,41 @@ checks:
   category: diagnosis
   command: mysql -e 'SHOW FULL PROCESSLIST'
   expect: contains:Time
+  why: |
+    数据库巡检第一步读谁连着、在干什么：接口慢有两种局面——连接数打满（新连接被拒）要查连接池与 max_connections，个别连接执行过长（长事务或锁等待）要查那条 SQL。processlist 的 Command/Time/State 列区分：Sleep 是空闲连接，Query 且 Time 持续涨是在执行，State 写明在做什么。
+  read: |
+    两条连接：Id 18 Command Sleep Time 312 是空闲连接不占算力；Id 41 Query Time 287、State Sending data，Info 是 orders 表的 SELECT——这条查询已执行 287 秒，远超正常毫秒级，是需要关注的异常读数。尾部 Threads_connected: 64、Threads_running: 3，连接数远未打满。下一步 SHOW GLOBAL STATUS 读累计计数器，判别这条长查询是慢查询还是锁等待。
+  knowledge: [mysql-connection-exhaustion, mysql-lock-wait-vs-slow-query]
 - id: l62_c1
   description: status 读连接计数
   category: diagnosis
   command: mysql -e 'SHOW GLOBAL STATUS'
   expect: contains:Threads_connected
+  why: |
+    processlist 看到 287 秒的查询，但执行久有两种原因：SQL 本身慢（Slow_queries 会计数）要查执行计划，等行锁（不计入慢查询）要查持锁事务。GLOBAL STATUS 的 Slow_queries 与 Innodb_row_lock_waits/Innodb_row_lock_time 两组计数器区分这两者，Threads_connected 对 Max_used_connections 读连接水位。
+  read: |
+    Slow_queries: 0 但 Innodb_row_lock_waits: 37、Innodb_row_lock_time: 91204——那条 287 秒的查询没被计入慢查询，时间花在等行锁；Threads_connected: 64、Max_used_connections: 88，连接水位健康；Active_transactions: 2，Seconds_Behind_Master: 0 复制无延迟。锁等待方向坐实，下一步 VARIABLES 读事务配置，判别锁为什么迟迟不释放。
+  knowledge: [mysql-lock-wait-vs-slow-query, mysql-replication-lag]
 - id: l62_c2
   description: innodb 读事务与锁
   category: diagnosis
   command: mysql -e 'SHOW ENGINE INNODB STATUS'
   expect: contains:TRANSACTION
+  why: |
+    最后一步把锁等待落到具体事务：两个角色要分清——持锁者（ACTIVE 久、locks held but not waiting）要查它为什么不提交，等锁者（LOCK WAIT）要查它在等哪一行。INNODB STATUS 的 TRANSACTION 段 ACTIVE 时长与 lock mode、LOCKS 段的 held/waiting 标记是这两个角色的判别读数。
+  read: |
+    TRANSACTION 4188 ACTIVE 1204 sec、lock_mode X locks held but not waiting——持有行排他锁 20 分钟未提交，是持锁者；TRANSACTION 4213 ACTIVE 312 sec 且 LOCK WAIT 5 lock struct(s)——是等锁者，对应 processlist 里那条 287 秒查询。行锁属于事务：4188 不提交，4213 就一直等。四项读数齐了：连接水位、锁等待计数器、事务配置、持锁现场读全，巡检结算；真实故障里这条链的终点是找到未提交事务推动提交或回滚。
+  knowledge: [mysql-innodb-row-lock]
 - id: l62_c3
   description: variables 读事务配置
   category: diagnosis
   command: mysql -e 'SHOW VARIABLES'
   expect: contains:autocommit
+  why: |
+    锁等待已坐实，还要读事务环境判别持锁时长：autocommit 关闭或代码开显式事务不提交，行锁会随事务一直持有，要查业务提交逻辑；隔离级别与 wait_timeout 决定锁等待与连接回收行为。VARIABLES 的 autocommit、transaction_isolation、max_connections 是这一判别的配置基线。
+  read: |
+    autocommit: ON、transaction_isolation: REPEATABLE-READ、max_connections: 150、wait_timeout: 28800，slow_query_log: ON 且 long_query_time: 1——配置本身健康：默认自动提交，慢查询阈值 1 秒。autocommit ON 仍有长事务，说明业务代码显式开了事务没提交，锁随事务不随语句。下一步 INNODB STATUS 读事务与锁现场，找到持锁事务。
+  knowledge: [mysql-transaction-isolation, mysql-innodb-row-lock]
 scoring:
   diagnosis_correct:
     label: 本栈判据读全

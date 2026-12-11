@@ -225,24 +225,44 @@ checks:
     category: diagnosis
     command: "kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor"
     expect: "contains:380000"
+    why: |
+      大促预热把生产速率从每秒 400 条拉到 1500 条，LAG 涨到 38 万，值班第一反应是消费者挂了。LAG 大有两种可能：消费者死了或被踢出组（CURRENT-OFFSET 停住，修法救活或重建）、活着只是慢（CURRENT-OFFSET 仍在推进，修法是容量与并行度）。--describe 按分区给出 CURRENT-OFFSET、LOG-END-OFFSET、LAG 与 CONSUMER-ID，判别滞后分布与归属。
+    read: |
+      六个分区各自 LAG 380000，CURRENT-OFFSET 都是 1020000、LOG-END-OFFSET 都是 1400000——滞后均匀分布在每个分区，不是单分区异常；CONSUMER-ID 列全是同一个 order-processor-1-abc123，六个分区都挂在一个实例名下。下一步 --members 确认成员数与各成员领到的分区数。
+    knowledge: [kafka-lag]
 
   - id: diag_single_member_owns_all
     description: "诊断依据：成员表里只有一个消费者实例，它一个人领了 6 个分区"
     category: diagnosis
     command: "kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor --members"
     expect: "contains:order-processor-1-abc123 /10.20.3.11 order-processor-1 6"
+    why: |
+      上一步 CONSUMER-ID 列全是同一个实例。两种解释：组里有多个实例但分配异常、分区集中到一个（修法查 rebalance 与分配策略）、组里只剩一个实例、串行扛六个分区（修法扩实例补并行度）。--members 的成员行数与 #PARTITIONS 列判别分区到底分给了几个实例。
+    read: |
+      成员表只有一行 order-processor-1-abc123，#PARTITIONS 是 6——一个实例串行扛六个分区，每个分区分到的处理时间只有六分之一，生产每秒 1500 条对吞吐每秒 300 条，积压必然越滚越大。但还要确认它是活着还是卡死，下一步 broker 日志看提交记录是否仍在出现。
+    knowledge: [kafka-lag, kafka-consumer-rebalance]
 
   - id: diag_consumer_alive
     description: "诊断依据：broker 日志里的提交记录还在出现，offset 仍在往前推——消费者是活着只是慢"
     category: diagnosis
     command: "cat /var/log/kafka/kafka-server.log"
     expect: "contains:Commit offsets {order-events-0=1020000}"
+    why: |
+      上一步确认单实例扛六个分区。消费慢有两种方向：进程卡死或已死（Commit offsets 停住，修法救进程）、活着但并行度不够（提交持续出现、offset 前进，修法扩实例）。broker 日志里 Commit offsets 的出现频率与 offset 增量判别消费者是死是活，这一步决定处置是救活还是扩容。
+    read: |
+      Commit offsets {order-events-0=1019880} 之后是 {order-events-0=1020000}，每次前进 120 左右——消费者活着只是慢，「消费者挂了」假设裁掉；删组重建会丢已提交 offset 造成全量重放，挪 offset 会跳过积压订单，都不可取。下一步消费端日志确认分区分配，坐实并行度不足。
+    knowledge: [kafka-lag, troubleshooting-signal-order]
 
   - id: diag_one_instance_assigned_all
     description: "诊断依据：消费端日志确认 6 个分区全挂在同一个实例上"
     category: diagnosis
     command: "cat /var/log/kafka/consumer-order-processor.log"
     expect: "contains:Assigned partitions [order-events-0, order-events-1, order-events-2, order-events-3, order-events-4, order-events-5] to member order-processor-1-abc123"
+    why: |
+      上一步 broker 提交记录确认消费者活着只是慢。慢的成因有两种：分配异常、其它实例没领到分区（修法查 rebalance 过程）、组里只有一个实例、分区自然全归它（修法扩实例到与分区数相当）。消费端日志的 Assigned partitions 行判别分区分配是否符合组内成员数的预期。
+    read: |
+      Assigned partitions [order-events-0 到 order-events-5] 全部 to member order-processor-1-abc123，后续 Commit succeeded 也全出自同一进程——分配没有异常，是组里只有这一个成员。诊断闭合：systemctl start 把消费实例扩到六个、每实例领一个分区，吞吐从每秒 300 条提到 1800 条、超过生产速率；扩分区只会让单实例扛更多。
+    knowledge: [kafka-lag, kafka-consumer-rebalance]
 
   - id: fix_lag_drained
     description: "修复依据：并行度补上之后各分区积压收敛到阈值以内，current/end/lag 三个数自洽"
@@ -308,6 +328,13 @@ solution:
     需要写进事故记录的是：这次缩容是发布脚本把副本数写死的，
     跟进单要指向发布模板，并且要给「消费组实例数 < topic 分区数」
     配一条告警。
+fix_reasoning:
+  why: |
+    诊断闭合：发布误缩容到只剩一个实例，六个分区被串行处理。竞争修法逐个过：删组重建——已提交 offset 一起消失，228 万条事件全量重放，下游重复消费；reset-offsets 挪到最新——38 万条积压订单被永久跳过，LAG 归零但业务数据没了；扩分区到九个——分区是并行度的天花板不是并行度本身，单实例扛九个更慢；给 broker 加机器——不改变消费端串行处理的事实。systemctl start @2 到 @6 扩到六个实例，是唯一真正提高并行度的动作。
+  read: |
+    start 之后 --describe 各分区 1399760 1400000 240，LAG 从 380000 收敛到 240；--members 六行、每行 #PARTITIONS 为 1；broker 日志 Commit offsets 推进到 1399640→1399760，没有 were reset to 记录；--list 仍有 order-processor；kafka-topics 的 PartitionCount: 6 未变。rebalance 后 LAG 不会瞬间归零，看的是 CURRENT-OFFSET 的推进速度。跟进单指向发布模板写死的副本数，并补实例数低于分区数的告警。
+  knowledge: [kafka-lag, kafka-at-least-once]
+
 hints:
   - tier: 1
     text: "LAG 是按分区算出来的差值，不是消费组的总数。先用 --describe 按分区看一遍，再用 broker 日志里的提交记录确认 CURRENT-OFFSET 还在不在往前推。"

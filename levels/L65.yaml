@@ -102,16 +102,31 @@ checks:
   category: diagnosis
   command: jstat -gcutil 3871 1000 2
   expect: contains:FGC
+  why: |
+    运行时巡检第一步读 GC 基线：接口慢有两种 GC 形态——Young GC 过频（YGC 差值大，分配速率高）要查对象创建，Full GC 反复回收不动（FGC 涨且 O 列居高不下）要查堆泄漏。jstat -gcutil 必须采两次算差值：单次快照只是累计数，看不出频率。
+  read: |
+    两次采样 FGC 都是 0、FGCT 都是 0.00，YGC 也都是 0——差值为零，采样期间没有发生任何 GC，这是安静基线；O 列 0.0 说明老年代空。若 FGC 差值大于 0 且 O 列回收后仍贴近 100，是堆压力或泄漏信号；若 YGC 每秒加 1 而 YGCT 差值仅 0.01 秒，属正常年轻代回收。下一步 jcmd 读堆占用明细。
+  knowledge: [jvm-gc-frequency]
 - id: l65_c1
   description: jstack 读线程状态
   category: diagnosis
   command: jstack 3871
   expect: contains:Full thread dump
+  why: |
+    最后一步读线程基线：CPU 高有两种形态——业务线程真在算（RUNNABLE 栈顶集中在同一方法）要查热点代码，锁竞争或死锁（BLOCKED/WAITING 堆在同一把锁上）要查锁顺序。jstack 的线程状态与栈顶方法区分这两者，dump 末尾的 deadlock 段是死锁的直接证据。
+  read: |
+    输出以 Full thread dump OpenJDK 64-Bit Server VM (1.8.0_382-b05 mixed mode) 开头——这是线程 dump 的标准头，确认拿到了完整 dump 的入口。在 populated 的 dump 里数 RUNNABLE 与 BLOCKED 的占比：多个 RUNNABLE 栈顶停在同一方法是热点循环信号，大量 BLOCKED 等同一把锁是竞争信号，出现 Found one Java-level deadlock 段直接坐实死锁。三项读数齐了：GC 零事件、堆空、dump 入口正常，运行时健康基线读全，巡检结算，这份基线留作 JVM 故障时的对照。
+  knowledge: [jvm-cpu-hotspot, jvm-deadlock]
 - id: l65_c2
   description: jcmd 读堆占用
   category: diagnosis
   command: jcmd 3871 GC.heap_info
   expect: contains:heap
+  why: |
+    GC 计数器只说明回收没回收，堆结构要另一组读数：两种局面要分清——老年代持续贴近上限（Full GC 后仍降不下来）要查泄漏或扩堆，年轻代过小导致频繁晋升（region 分配失衡）要查 G1 参数。GC.heap_info 的 garbage-first heap total/used、old generation 占比与 Metaspace 是堆健康的判别读数。
+  read: |
+    garbage-first heap total 0K、used 0K，old generation used 0K of 1K (0.0%)，Metaspace used 0K——堆完全空，与 jstat 的零计数一致，健康基线；region size 1024K、24 young、3 survivors 给出 G1 的 region 构成。若 old generation used 贴着 total 且 FGC 在涨，是泄漏形态；若 Metaspace 持续涨，查类加载。下一步 jstack 读线程状态分布。
+  knowledge: [jvm-offheap-leak, jvm-gc-frequency]
 scoring:
   diagnosis_correct:
     label: 本栈判据读全

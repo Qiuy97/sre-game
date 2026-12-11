@@ -165,6 +165,7 @@ fault:
   applied_where: "ingress/shop-frontend 的 spec.rules[0].http.paths[0].backend.service.name"
 
 checks:
+
   - id: "diag_pods_all_healthy"
     description: "诊断依据：所有 Pod 都是 READY 1/1、STATUS Running、RESTARTS 0，后端应用层完全健康"
     category: "diagnosis"
@@ -174,6 +175,12 @@ checks:
       - "contains:Running"
       - "not_contains:CrashLoopBackOff"
       - "not_contains:0/1"
+    why: |
+      现象是集群内直连 promotion-service 返回 200、外部域名 /promotion 却 404。竞争假设：后端应用故障（Pod 异常，修应用），或入口路由层断链（Ingress 后端引用错，修路由）。get pods 的 READY 与 STATUS 先确认后端容器层是否健康，把后端挂了这条排除。
+    read: |
+      promotion-service 三个副本与 shop-api 两个副本全是 READY 1/1、STATUS Running、RESTARTS 0，没有 CrashLoopBackOff——后端应用层完全健康，后端挂了裁掉。集群内通而外部 404，断点在入口层，下一步 get events 找 Ingress 类拒绝事件。
+    knowledge: [troubleshoot-state-branching, net-502-vs-504]
+
   - id: "diag_endpoints_normal"
     description: "诊断依据：promotion-service 的端点里有三个后端地址且端口是 8080，后端这一段是好的"
     category: "diagnosis"
@@ -182,6 +189,12 @@ checks:
       - "contains:10.244.0.4:8080"
       - "contains:10.244.0.119:8080"
       - "contains:10.244.0.32:8080"
+    why: |
+      事件点名 promotion-service-mall 无端点，但真实后端 promotion-service 是否健康还没验证。竞争假设：真实后端也空（selector 选不中 Pod，修 Service 或标签），或真实后端齐全只是 Ingress 指错了名字（修 Ingress backend）。get endpoints promotion-service 的 ENDPOINTS 列判别。
+    read: |
+      ENDPOINTS 列有三个后端地址、端口都是 8080，不是 <none>——真实后端 promotion-service 完全健康，selector 选得到 Pod。问题不在后端而在 Ingress 指向的名字，下一步 get configmap 看路由变更记录，确认这个名字是怎么来的。
+    knowledge: [net-service-endpoints, zero-service-labels]
+
   - id: "diag_event_no_backend"
     description: "诊断依据：事件流里有 NoBackend 警告，消息直接点名 promotion-service-mall 找不到可用端点——这是把'外部 404'翻译成'后端引用断了'的决定性证据"
     category: "diagnosis"
@@ -189,18 +202,36 @@ checks:
     expect:
       - "contains:NoBackend"
       - "contains:no endpoints available for backend service promotion-service-mall"
+    why: |
+      上一步 Pod 全绿，后端健康但外部 404。竞争假设：Ingress Controller 本身故障（所有 Ingress 一起挂，修控制器），或单条规则后端引用断（只影响一条路径，修规则）。get events 的 REASON 与 MESSAGE 判别：NoBackend 会点名是哪个后端 Service 找不到端点。
+    read: |
+      三条 Warning 的 REASON 是 NoBackend，OBJECT 是 Ingress/shop-frontend，MESSAGE 写 no endpoints available for backend service promotion-service-mall——直接点名 promotion-service-mall 这个后端找不到端点，且只挂在 shop-frontend 上。控制器整体故障方向初步排除，下一步 get endpoints promotion-service 确认真实后端是否健康。
+    knowledge: [zero-events-reading, net-502-vs-504]
+
   - id: "diag_ing_table_shows_wrong_backend"
     description: "诊断依据：kubectl get ing 的 PORTS 列显示 shop-frontend 的后端是 promotion-service-mall:80，拼错的 Service 名字一眼可见"
     category: "diagnosis"
     command: "kubectl get ing -n ecommerce-prod"
     expect:
       - "contains:promotion-service-mall:80"
+    why: |
+      变更记录指向同步任务误改 upstream。竞争假设：错名只写在 configmap 没真正生效（Ingress 仍指对，修配置同步），或错名已写进 Ingress 的 backend（修 Ingress）。get ing 的 PORTS 列直接列出每条 Ingress 的后端 Service 名与端口，判别错名是否生效。
+    read: |
+      shop-frontend 的 PORTS 列是 promotion-service-mall:80,shop-api:80，错名确实生效；对照 shop-legacy 的 PORTS 是 promotion-service:80。下一步 describe ing shop-frontend 看清 /promotion 路径的 backend.service.name 具体值。
+    knowledge: [troubleshoot-layered-method, zero-service-labels]
+
   - id: "diag_describe_shows_wrong_name"
     description: "诊断依据：describe shop-frontend 的 /promotion 路径 backend.service.name 是 promotion-service-mall"
     category: "diagnosis"
     command: "kubectl describe ing shop-frontend -n ecommerce-prod"
     expect:
       - "contains:name: promotion-service-mall"
+    why: |
+      get ing 已见 shop-frontend 后端含 promotion-service-mall:80。竞争假设：错名挂在 /promotion 路径（修该路径 backend），或整条 Ingress 都指错（修整条）。describe ing 的 Spec rules paths 段逐路径给出 backend.service.name，判别故障精确到哪条路径。
+    read: |
+      Spec 里 /promotion 路径的 backend.service.name 是 promotion-service-mall、port 80，而 /api 路径的 backend 是 shop-api——故障精确到 /promotion 这一条路径，不是整条 Ingress 失效。下一步 get svc 确认 promotion-service-mall 在集群里到底存不存在。
+    knowledge: [zero-describe-reading, net-502-vs-504]
+
   - id: "diag_backend_service_absent"
     description: "诊断依据：kubectl get svc 的列表里只有 promotion-service 与 shop-api，promotion-service-mall 根本不在集群里——后端名字写错了，不是 selector 对不上"
     category: "diagnosis"
@@ -208,6 +239,12 @@ checks:
     expect:
       - "contains:promotion-service"
       - "not_contains:promotion-service-mall"
+    why: |
+      describe 已锁定 /promotion 指向 promotion-service-mall。竞争假设：这个 Service 存在但 selector 选不中 Pod（修 selector 或标签），或 Service 根本不存在（名字写错，修 Ingress backend）。get svc 的 NAME 列判别对象是否存在，这是两条修法的分水岭。
+    read: |
+      Service 列表里有 promotion-service 与 shop-api，唯独没有 promotion-service-mall——对象根本不存在，是名字写错而不是 selector 对不上。修法落在改 Ingress 的 backend 名字，而不是新建空壳 Service 或改 selector。下一步 describe ing shop-legacy 做同机制对照。
+    knowledge: [zero-service-labels, net-service-endpoints]
+
   - id: "diag_control_ingress_healthy"
     description: "诊断依据：对照组 shop-legacy 指向 promotion-service 且工作正常，说明 Ingress Controller 与集群网络层都在工作，问题精确落在 shop-frontend 这一条规则上"
     category: "diagnosis"
@@ -215,6 +252,12 @@ checks:
     expect:
       - "contains:name: promotion-service"
       - "not_contains:promotion-service-mall"
+    why: |
+      promotion-service-mall 不存在坐实名字写错。竞争假设：Ingress Controller 或集群网络层故障（所有 Ingress 一起挂，修基础设施），或只是 shop-frontend 这条规则写错（修规则）。对照同控制器下另一条 Ingress shop-legacy 是否正常，判别机制是否在工作。
+    read: |
+      shop-legacy 的 /promotion 路径 backend 是真实存在的 promotion-service，host 是 legacy.ecommerce.com，同一个 ingressClassName nginx、同一个 ADDRESS，工作正常——对照线排除控制器与集群网络层故障，问题精确落在 shop-frontend 这一条规则。下一步 get svc shop-api 确认同 Ingress 的 /api 后端存在。
+    knowledge: [troubleshoot-layered-method, net-tls-cert-lifecycle]
+
   - id: "diag_config_changelog"
     description: "诊断依据：路由配置里记录着 /promotion 的 upstream 被同步任务从 promotion-service 改成了 promotion-service-mall，改动来源与时间点明确"
     category: "diagnosis"
@@ -222,6 +265,12 @@ checks:
     expect:
       - "contains:gateway-config-sync"
       - "contains:promotion-service-mall"
+    why: |
+      真实后端端点齐全，Ingress 却指向 promotion-service-mall。竞争假设：这个名字是有人刻意新建的商城集群（应建 Service），或配置同步把 upstream 改错了（应改回）。configmap 的 changelog 字段记录变更来源与时间，判别名字是误改还是有意。
+    read: |
+      changelog 写着 gateway-config-sync 把 /promotion 的 upstream 由 promotion-service 改为 promotion-service-mall，注明商城促销集群尚未在 ecommerce-prod 落地——是一次配置同步误改，不是有意新建。下一步 get ing 看 PORTS 列里这个错名是否真的挂在 shop-frontend 上。
+    knowledge: [release-config-drift, zero-yaml-reading]
+
   - id: "diag_api_path_backend_exists"
     description: "诊断依据：同一条 Ingress 的 /api 路径后端 shop-api 在 Service 列表里存在，故障精确到路径级别而不是整条 Ingress 失效"
     category: "diagnosis"
@@ -229,6 +278,12 @@ checks:
     expect:
       - "contains:shop-api"
       - "contains:80/TCP"
+    why: |
+      对照 Ingress 正常，故障锁定 shop-frontend 的 /promotion。还要确认同一条 Ingress 的其它路径是否受累。竞争假设：整条 Ingress 失效（/api 也挂，修整条），或只有 /promotion 断（/api 正常，修单路径）。get svc shop-api 判别 /api 后端是否存在。
+    read: |
+      shop-api 在 Service 列表里、PORT(S) 是 80/TCP——/api 路径后端存在且正常，故障只断 /promotion 一条路径。诊断闭合：把 shop-frontend 的 /promotion backend 改回真实存在的 promotion-service，而不是动 shop-legacy、改 selector 或重建后端 Pod。
+    knowledge: [net-service-endpoints, zero-service-labels]
+
   - id: "fix_ing_backend_corrected"
     description: "修复依据：shop-frontend 的后端列表里 promotion-service-mall 已经消失，说明后端引用被改成了真实存在的 Service"
     category: "fix"
@@ -293,7 +348,6 @@ checks:
     command: "kubectl describe deployment promotion-service -n ecommerce-prod"
     expect:
       - "contains:v1.9.4"
-
 solution:
   fix_command: 'kubectl apply -f lab/manifests/L15/ingress-fixed.yaml -n ecommerce-prod'
   explanation: |
@@ -312,6 +366,13 @@ solution:
     最后要记住这类故障的隐蔽性：promotion-service 的 Pod 全绿、探针通过、Endpoints 齐全、所有基于后端健康度的告警都不会响，只有从集群外访问域名的拨测能发现。所以"集群内直连通"绝不能当成"服务没问题"的证据——当现象是"集群内通、外部不通"时，这句话本身就是最强的排查线索，它直接指向入口层。
   lesson: |
     Ingress 是路由声明，不是服务；Controller 解析后端要走两跳——名字找到 Service，Service 的 selector 找到 Pod——任意一跳断了对外都是 404，而 404 的语义是"这个 URI 没有可用后端"，它与后端是否健康无关。因此"集群内直连通、外部域名 404"是入口层故障的强信号，应该第一时间去看 Ingress 而不是怀疑 Pod。判别两类根因：kubectl get svc 报 NotFound 是名字写错（改 Ingress 的 backend），能列出来但 endpoints 是 <none> 是 selector 对不上（修 Service 或 Pod 标签）。排查入口层故障时，先找同机制的对照对象（另一条 Ingress、另一个域名），一条对照线就能把"控制器坏了"和"这条规则写错了"分开。同时要记住 Ingress 类故障在集群监控上是隐形的——只有外部拨测能发现。
+
+fix_reasoning:
+  why: |
+    诊断闭合在 /promotion 的 backend 指向不存在的 promotion-service-mall。竞争修法：新建 promotion-service-mall Service——没有 Pod 带能被它选中的标签，建出来也是空壳，404 依旧；改 promotion-service 的 selector 或 Pod 标签——后端本来健康，动它反而破坏正常链路；重启控制器或后端 Pod——断的是名字到 Service 这一跳，重启不会让不存在的对象出现。把 /promotion 的 backend.service.name 改回 promotion-service 是唯一触及根因的动作。
+  read: |
+    apply 输出 ingress/shop-frontend configured。验证读数：get ing 的 PORTS 列 promotion-service-mall 消失、变成 promotion-service:80,shop-api:80；describe 的 /promotion backend.service.name 是 promotion-service，/api 仍是 shop-api，host 仍 shop.ecommerce.com；events 回到 No resources found，NoBackend 消失；promotion-service 端点仍三个 8080；shop-legacy 仍指 promotion-service、selector 仍 app=promotion-service、镜像仍 v1.9.4。哪个读数没回来，就说明改的不是路由这一层。
+  knowledge: [net-502-vs-504, zero-service-labels, release-config-drift]
 
 hints:
   - tier: 1

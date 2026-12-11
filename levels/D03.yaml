@@ -104,16 +104,32 @@ checks:
   category: diagnosis
   command: dep show --service checkout
   expect: contains:3
+  why: |
+    推演显示 4 倍放大，要在配置里找到倍数来源。竞争假设：RetryMax 过大（收敛重试预算）；TimeoutMs 过大让每次重试占线程更久（收敛超时）；两者叠加（组合收敛）。dep show 的 RetryMax 与 TimeoutMs 各管一件事：放大倍数只由重试次数决定，占用时长才由超时决定。
+  read: |
+    RetryMax 是 3，加首发恰好 4 倍，与推演的 RetryAmplification 对上；TimeoutMs 5000 是占用时长的另一层问题。重试救的是瞬时抖动，救不了已坏的依赖——决策方向是把预算收敛到 1，让放大倍数降到 2。
+  knowledge: [dep-retry-budget]
 - id: d03_c1
   description: 推演重试放大 4 倍
   category: diagnosis
   command: dep simulate --kill payment
   expect: contains:4
+  why: |
+    重试是不是放大器，先看依赖挂掉时的压力形态再下结论。竞争假设：重试只提高瞬时抖动成功率、对已坏依赖无害（保留次数）；每次重试都打向坏节点形成数倍压力（收敛预算）；压力占满线程池级联（还要配熔断）。dep simulate --kill payment 的 RetryAmplification 把放大倍数量化出来。
+  read: |
+    Killed payment、AffectedUpstream 只有 checkout，RetryAmplification 是 4：首发加三次重试，四倍压力全打向已坏的 payment，Symptom 的级联警告说明这不是无害重试。下一步 dep show --service checkout 读 RetryMax 当前值，确认倍数从哪来。
+  knowledge: [dep-retry-budget, res-retry-amplification]
 - id: d03_c2
   description: 重试已收敛到预算内
   category: fix
   command: dep show --service checkout
   expect: contains:1
+fix_reasoning:
+  why: |
+    RetryMax 3 让坏节点承受 4 倍压力，而重试救不了已坏的依赖。竞争修法：保留 3 次赌下游恢复——压力持续放大，加速压垮；直接归零——瞬时抖动也失去一次挽救机会；收敛到 1——放大倍数从 4 降到 2，保留一次抖动容错，写操作另按幂等原则不重试。预算的本质是下游可承受的额外压力。
+  read: |
+    dep show --service checkout 的 RetryMax 从 3 变 1；再跑 dep simulate --kill payment，RetryAmplification 从 4 降到 2，Symptom 改写为重试放大 2 倍。TimeoutMs 仍是 5000，超时倒挂是另一层决策本关不碰；倍数没降说明改的不是 checkout。
+  knowledge: [dep-retry-budget, res-retry-amplification]
 scoring:
   diagnosis_correct:
     label: 判据读对

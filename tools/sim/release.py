@@ -615,6 +615,10 @@ class ReleaseSystem:
             if arg.isdigit():
                 revision = arg
                 break
+            # 接受 r42 这类带前缀写法（关卡 fix_command 常用），剥前缀取数字
+            if arg.startswith("r") and arg[1:].isdigit():
+                revision = arg[1:]
+                break
         if not revision:
             return ("", "error: must specify a revision\n", 1)
         history = rel.get("history") or []

@@ -228,26 +228,51 @@ checks:
   category: diagnosis
   command: aliyun vpc DescribeVSwitches
   expect: 'not_contains:"ZoneId": "cn-hangzhou-b"'
+  why: |
+    上一步确认数据层做对了、白名单含两网段。网络层两种可能：已有 b 区 vSwitch（可直接 RunInstances）、只有 a 区网段（必须先 CreateVSwitch，否则跨区没有落点）。DescribeVSwitches 的 ZoneId 分布与 CidrBlock 判别。
+  read: |
+    TotalCount 1，只有 vsw-bp1a，ZoneId cn-hangzhou-a，CidrBlock 10.0.1.0/24。网络层没有 b 区落点，诊断闭合：网络、计算、接入三层单区，数据层做对。修复按依赖顺序 CreateVSwitch 建 b 区 10.0.2.0/24、RunInstances 同规格同镜像、AddBackendServers 挂进 SLB；a 区加机器或动 RDS 都不触及根因。
+  knowledge: [cloud-arch-vpc, cloud-deploy-order]
 - id: diag_single_zone_instance
   description: 诊断依据：实例列表里没有 cn-hangzhou-b 的机器，计算层是单可用区
   category: diagnosis
   command: aliyun ecs DescribeInstances
   expect: 'not_contains:"ZoneId": "cn-hangzhou-b"'
+  why: |
+    RDS 主备切换 30 秒完成，下单成功率却仍是 0，SLB 健康检查全失败。三个方向：平台侧可用区抖动未恢复（等恢复或提工单）、guest 侧应用进程故障（重启进程）、架构单可用区（补第二可用区）。DescribeInstances 的 ZoneId 分布与 Status 判别实例故障还是架构单点：Running 且只有一个 ZoneId 指向后者。
+  read: |
+    TotalCount 1，只有 i-bp1app01，ZoneId cn-hangzhou-a，Status Running，InstanceType ecs.c7.xlarge。实例活着，平台没把它拿走，重启与工单方向排除；计算层是单可用区。下一步 DescribeLoadBalancerAttribute 看接入层后端是否同样单点。
+  knowledge: [cloud-arch-multi-az, cloud-ecs-platform-vs-guest]
 - id: diag_slb_single_backend
   description: 诊断依据：SLB 后端列表里没有第二台机器，接入层流量全部落在 a 区
   category: diagnosis
   command: aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web
   expect: 'not_contains:"ServerId": "i-bp1app02"'
+  why: |
+    上一步只有一台 a 区实例且 Running。接入层三种可能：SLB 自身故障（重建）、后端列表单点（挂第二区后端）、监听端口错配（改监听）。DescribeLoadBalancerAttribute 的 LoadBalancerStatus、BackendServerPort 与 BackendServers 列表把三者分开。
+  read: |
+    LoadBalancerStatus active，ListenerPort 80、BackendServerPort 80 配置无误，BackendServers 只有 ServerId i-bp1app01 一个后端。SLB 故障与端口错配排除，流量只能落 a 区。下一步 DescribeDBInstances 确认数据层是否已跨区，决定要补哪几层。
+  knowledge: [cloud-arch-three-tier, cloud-arch-multi-az]
 - id: diag_rds_ha
   description: 诊断依据：RDS 的 Category 为 HighAvailability，数据层采购决策已经做对
   category: diagnosis
   command: aliyun rds DescribeDBInstances
   expect: 'contains:"Category": "HighAvailability"'
+  why: |
+    上一步 SLB 后端单点坐实。数据层两种可能：也是单可用区（需重建跨区 RDS）、已跨区但被上层单点架空（不动 RDS，补计算与接入）。DescribeDBInstances 的 Category 字段判别 Basic 还是 HighAvailability。
+  read: |
+    Category HighAvailability，ZoneId cn-hangzhou-a，ZoneIdSlave1 cn-hangzhou-b，DBInstanceStatus Running。数据层主备已跨区且切换成功，重建数据库方向排除。下一步 DescribeDBInstanceAttribute 核对备库可用区与白名单细节，锁定数据层零改动。
+  knowledge: [cloud-arch-multi-az, cloud-arch-three-tier]
 - id: diag_rds_cross_zone
   description: 诊断依据：ZoneIdSlave1 为 cn-hangzhou-b 且不等于主库可用区，数据库主备确实跨区
   category: diagnosis
   command: aliyun rds DescribeDBInstanceAttribute --DBInstanceId rm-bp1order
   expect: 'contains:"ZoneIdSlave1": "cn-hangzhou-b"'
+  why: |
+    上一步 Category 为 HighAvailability。仍需判别：主备是否真跨区（同区则 HA 名不副实，要改采购）、白名单是否已覆盖未来 b 区网段（决定建实例后要不要 ModifySecurityIps）。DescribeDBInstanceAttribute 的 ZoneIdSlave1 与 SecurityIPList 给出答案。
+  read: |
+    ZoneIdSlave1 cn-hangzhou-b 不等于 ZoneId cn-hangzhou-a，SecurityIPList 已含 10.0.1.0/24,10.0.2.0/24。主备真跨区，b 区网段已在白名单，数据层不需要任何变更。下一步 DescribeVSwitches 看网络层有没有 b 区落点，网络先行。
+  knowledge: [cloud-deploy-whitelist, cloud-arch-multi-az]
 - id: fix_vswitch_b
   description: 修复依据：cn-hangzhou-b 的 vSwitch 已建成，网络层跨区成立
   category: fix
@@ -336,3 +361,9 @@ solution:
 
     '
   lesson: 可用区是云上故障域的最小单位。多可用区要网络、计算、接入、数据四层各自跨区，漏掉任何一层，其它层的冗余都会被单点架空；数据库主备跨区是采购决策，必须在创建时定对。
+fix_reasoning:
+  why: |
+    诊断链闭合：三层单可用区，数据层已跨区。竞争修法逐个过：a 区再加一台 ECS，同故障域机房级抖动照样一锅端；给 SLB 多加监听端口，后端列表仍只有 a 区机器；把 RDS 切回 a 区主库，放弃唯一做对的跨区设计。三步跨区（建 b 区 vSwitch、起 b 区实例、挂 SLB 后端）才把故障域真正拆开。
+  read: |
+    fix_command 三段输出：CreateVSwitch 返回 VSwitchId vsw-bp1b，RunInstances 返回 InstanceIdSets 含 i-bp1app02，AddBackendServers 返回 BackendServers 两个 ServerId。验证读数：DescribeVSwitches TotalCount 2 且两个 ZoneId，DescribeInstances 出现 i-bp1app02 ZoneId cn-hangzhou-b，DescribeLoadBalancerAttribute 后端含 i-bp1app02 Port 80 Weight 100，RDS 仍 HighAvailability。任一读数没回来说明漏了某一层。
+  knowledge: [cloud-arch-multi-az, cloud-deploy-order, cloud-arch-vpc]

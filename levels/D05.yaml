@@ -103,6 +103,11 @@ checks:
   category: diagnosis
   command: dep show --service checkout
   expect: contains:off
+  why: |
+    checkout 同时依赖 payment 与 inventory，一个慢依赖会不会拖垮另一个，取决于资源池是否隔离。竞争假设：线程池共享、慢依赖占满全池（开舱壁按依赖隔离）；入口无限制、突发流量压垮下游（配限流）；两者都缺（组合配置）。dep show 的 Bulkhead 与 RateLimit 两个字段判别隔离与限速各自的有无。
+  read: |
+    Bulkhead 是 off、RateLimit 是 0：资源池不隔离、入口不限速。payment 变慢时 checkout 的线程会被它吃光，inventory 跟着遭殃；突发流量还能直接压垮下游。两道闸都缺，决策是舱壁与限流一起配，把爆炸半径压回单依赖。
+  knowledge: [dep-rate-bulkhead, res-bulkhead-isolation]
 - id: d05_c1
   description: 限流已配置
   category: fix
@@ -113,6 +118,12 @@ checks:
   category: fix
   command: dep show --service checkout
   expect: contains:on
+fix_reasoning:
+  why: |
+    共享池加无限速，慢依赖与突发流量都能把爆炸半径扩到整个 checkout。竞争修法：只开舱壁——池隔离了但突发仍会压垮下游；只配限流——入口速率受控但慢依赖照样占满共享池；舱壁 on 加限流 200 一起落——横向隔离资源池、纵向控制入口速率，两道闸各管一个方向，阈值按下游可承受压力定。
+  read: |
+    dep show --service checkout 的 RateLimit 从 0 变 200、Bulkhead 从 off 变 on，两条判据同读一份输出。Circuit 仍是 off、RetryMax 仍是 3，simulate 的放大倍数也不因本决策下降：隔离控的是爆炸半径横向边界，不替代熔断与重试收敛。
+  knowledge: [dep-rate-bulkhead, res-rate-limiting, res-bulkhead-isolation]
 scoring:
   diagnosis_correct:
     label: 判据读对

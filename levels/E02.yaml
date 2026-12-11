@@ -178,26 +178,43 @@ checks:
   category: diagnosis
   command: deployctl canary --analysis
   expect: 'contains:"AutoRollback": "off"'
+  why: |
+    判据已定义且 r57 烧录率 20.0 早已击穿上限 5.0，面板标红 15 分钟却没有任何动作，值班被另一起 P1 占用。竞争假设：判据太严该放宽让 r57 通过；或值班疏忽下次注意看面板；或判据有定义无执行，auto_rollback 关着让门禁退化成仪表盘。canary --analysis 的 AutoRollback 对照 Criteria 数值与基线 Burn 判别缺口在标准还是在执行。
+  read: |
+    AutoRollback 为 off，判据击穿不会触发回滚动作，结论只是面板上一行红字，止血速度取决于值班什么时候腾出手。执行缺位坐实。
+  knowledge: [rel-auto-rollback]
 - id: diag_criteria_defined
   description: 诊断依据：ErrorRateMax 为 0.005，判据本身已定义，缺的是执行而不是标准
   category: diagnosis
   command: deployctl canary --analysis
   expect: 'contains:"ErrorRateMax": 0.005'
+  read: |
+    ErrorRateMax 为 0.005、BurnMax 为 5.0，判据本身已定义且口径一致——缺的是执行而不是标准，「放宽判据」方向被裁掉。
+  knowledge: [rel-canary-criteria]
 - id: diag_canary_burn_breach
   description: 诊断依据：r57 烧录率 20.0，是判据上限 5.0 的 4 倍，每小时烧掉月预算约 2.78%
   category: diagnosis
   command: deployctl canary --analysis
   expect: 'contains:"Burn": 20.0'
+  read: |
+    r57 的 Burn 为 20.0，是上限 5.0 的 4 倍，每小时烧掉月预算 20/720≈2.78%，18 分钟无人处置约烧 0.83%。等待必须用预算计价。
+  knowledge: [rel-burn-rate-gate]
 - id: diag_canary_error_breach
   description: 诊断依据：r57 错误率 0.02，是错误率上限 0.005 的 4 倍，两条判据同时击穿
   category: diagnosis
   command: deployctl canary --analysis
   expect: 'contains:"ErrorRate": 0.02'
+  read: |
+    r57 的 ErrorRate 为 0.02，是错误率上限 0.005 的 4 倍，两条判据同时击穿，没有任何争论空间。
+  knowledge: [rel-canary-criteria]
 - id: diag_baseline_healthy
   description: 诊断依据：基线 r56 烧录率 0.6 远低于上限，排除判据偏紧导致误判的方向
   category: diagnosis
   command: deployctl canary --analysis
   expect: 'contains:"Burn": 0.6'
+  read: |
+    基线 r56 的 Burn 为 0.6 远低于上限 5.0，判据没有偏紧，击穿是 r57 的真实缺陷不是误判，Promoted 为 false 尚未扩散。诊断链闭合：set-criteria 维持判据数值只把 auto-rollback 置 on，再 rollback --revision r57 处置当前这次击穿——自动回滚对下一次生效，这一次仍需手工撤灰度。
+  knowledge: [rel-auto-rollback]
 - id: fix_auto_rollback_on
   description: 修复依据：AutoRollback 已打开，下一次判据击穿由机器秒级执行回滚
   category: fix
@@ -321,3 +338,9 @@ solution:
 
     '
   lesson: 判据定义与判据执行是两件事，auto_rollback 为 off 时门禁只是仪表盘。烧录率把响应延迟换算成错误预算损失，多故障并发时人的分钟级延迟是常态；判据保守、动作果断，误回滚代价是重发一次，漏回滚代价是预算烧穿，复盘留给人，止血交给机器。
+fix_reasoning:
+  why: |
+    诊断链闭合：判据已定义而执行开关关闭，击穿后止血挂在人的注意力上。竞争修法：放宽到 0.05/50——让标准迁就事故，面板不标红失败请求一个不少；手工回滚后下次注意——多故障并发时注意力冲突是常态，注意解决不了；promote——把 2% 错误率扩散到全量，每秒失败从 3.6 升到 36；怕误回滚宁可人工确认——误回滚代价是重发一次，漏回滚代价是预算烧穿，代价不对称。维持判据打开执行再回滚当前击穿是唯一接通判定到动作链路的处置。
+  read: |
+    fix_command 的 set-criteria 段输出 RequestId 为 sim，rollback 段撤掉当前灰度。验证回到 canary --analysis：AutoRollback 为 on，ErrorRateMax 仍为 0.005、BurnMax 仍为 5.0 未被放松，Promoted 仍为 false。下一次击穿由机器秒级执行，人保留无责复盘而不是串在止血路径上。
+  knowledge: [rel-auto-rollback, rel-canary-criteria]

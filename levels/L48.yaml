@@ -215,12 +215,22 @@ checks:
     category: diagnosis
     command: "jstat -gcutil 3871 1000 3"
     expect: 'regex:37\s+41\.80.*38\s+42\.25.*39\s+42\.70'
+    why: |
+      下单接口 P99 从 45ms 涨到 3.2s，而 CPU 42%、内存 25%、磁盘 61% 全部正常。变慢有两种方向：CPU 热点或锁争抢（修法查线程与热点方法）、GC 停顿吃掉响应时间（修法查 GC 频率与老年代）。jstat -gcutil 连续采样的 FGC 差值与 O 列判别是不是 GC 在拖慢接口，单次采样看不出频率。
+    read: |
+      三次采样 FGC 37→38→39、FGCT 41.80→42.70，约每秒一次 Full GC；O 列 92.0→92.8→93.6，Full GC 之后几乎不降还在涨——对象仍被引用着，不是浮动垃圾。下一步 jmap -histo:live 看堆被哪个类占满。
+    knowledge: [jvm-gc-frequency]
 
   - id: diag_old_gen_full
     description: "诊断依据：老年代用了 92%，Full GC 之后也几乎不降，说明对象还被引用着"
     category: diagnosis
     command: "jcmd 3871 GC.heap_info"
     expect: "contains:(92.0%)"
+    why: |
+      上一步 OrderSnapshot 184 万个实例。对象滞留有两种位置：年轻代晋升过快（修法调 survivor 与晋升阈值）、已定居老年代、Full GC 也收不走（修法找引用持有者）。GC.heap_info 的 old generation used/of 与百分比判别对象压在哪一代，Metaspace 行同时排除类加载方向。
+    read: |
+      old generation used 964662K of 1048576K (92.0%)——快照对象定居老年代，与 jstat O 列 Full GC 后不降吻合；Metaspace used 184320K 正常，类加载方向裁掉。下一步 as.sh sysprop 看有没有缓存持有这些对象、它的淘汰配置是什么。
+    knowledge: [jvm-gc-frequency]
 
   - id: diag_histogram_top
     description: "诊断依据：类直方图第一名是 OrderSnapshot，184 万个实例占了 987MB，堆被这一类对象撑满"
@@ -229,18 +239,33 @@ checks:
     expect:
       - "contains:com.ecommerce.order.OrderSnapshot"
       - "contains:1842196"
+    why: |
+      上一步 Full GC 每秒一次、老年代 92% 不降。堆满有两种解释：堆太小、装不下正常业务对象（修法扩堆）、某类对象泄漏、被强引用收不走（修法找持有者并切断）。jmap -histo:live 的 #instances 与 #bytes 排名判别堆被谁占满，live 参数保证统计的是存活对象。
+    read: |
+      第一名 com.ecommerce.order.OrderSnapshot，1842196 个实例占 987417056 字节约 987MB；第二名 OrderEntity 只有 12408 个——堆被单一类快照对象撑满，「堆太小」假设裁掉，方向转向这类对象为什么不释放。下一步 GC.heap_info 确认老年代占用。
+    knowledge: [jvm-gc-frequency, troubleshooting-signal-order]
 
   - id: diag_cache_unbounded
     description: "诊断依据：缓存配置 maxSize=0 表示不限制，写进去的对象永远不会被淘汰"
     category: diagnosis
     command: "as.sh 3871 sysprop"
     expect: 'regex:order\.snapshot\.cache\.maxSize\s+0'
+    why: |
+      上一步老年代 92% 被 OrderSnapshot 占据。持有者有两种形态：缓存有上限但配得太大（修法调小上限）、缓存无上限、对象只进不出（修法补淘汰上限）。sysprop 的 order.snapshot.cache.maxSize 值判别快照对象被谁持有、有没有淘汰机制。
+    read: |
+      order.snapshot.cache.maxSize 是 0——0 表示不限制，快照只进不出，这就是持有者。下一步应用日志交叉验证 Full GC 频率与 GC 前后堆大小，证据链闭合后再动手。
+    knowledge: [jvm-gc-frequency, release-config-drift]
 
   - id: diag_gc_log
     description: "诊断依据：应用日志里的 Full GC 记录印证了 GC 频率与老年代用量"
     category: diagnosis
     command: "cat /var/log/app/order-service.log"
     expect: "contains:Full GC (Allocation Failure)"
+    why: |
+      上一步找到 maxSize=0 的无上限缓存。最后一环是交叉验证：jstat 采样是巧合（日志应无密集 Full GC 记录）、持续分配失败（日志应有连续的 Full GC (Allocation Failure) 且 GC 后堆大小不降）。应用日志的 Full GC 行判别 GC 行为与前面读数是否互相印证。
+    read: |
+      三条 Full GC (Allocation Failure) 2147483K->964662K(2097152K)，停顿 452 到 469ms——GC 后堆停在 964662K，与 heap_info 的老年代 used 完全一致，交叉验证成立；业务日志仍在 order accepted，进程没死，是被停顿拖慢。诊断闭合：as.sh sysprop order.snapshot.cache.maxSize 20000 给缓存补淘汰上限；扩 MaxHeapSize 只是推迟撑满时间，184 万个对象还在。
+    knowledge: [jvm-gc-frequency, troubleshooting-signal-order]
 
   - id: fix_gc_calm
     description: "修复依据：三次采样的 FGC 不再增长，Full GC 停了"
@@ -300,6 +325,13 @@ solution:
     的缓存本身支持按上限淘汰），但**真正的修复跟进单**要指向
     「为什么把一个生产缓存的上限配成 0」——这属于配置治理，
     要在发布流程里加上限的校验。
+fix_reasoning:
+  why: |
+    诊断闭合：maxSize=0 的无上限缓存持有 184 万个 OrderSnapshot，老年代 92% 收不走。竞争修法逐个过：扩 MaxHeapSize——2g 改 4g 只是推迟撑满，强引用对象一个没少，停顿反而更长；重启进程——缓存清空但 maxSize=0 还在，几小时后重新撑满；调 G1 参数——对象活着，任何 GC 算法都收不走强引用。as.sh sysprop order.snapshot.cache.maxSize 20000 让缓存淘汰旧快照，对象变得可回收，Full GC 才会停。
+  read: |
+    sysprop 返回 name: order.snapshot.cache.maxSize value: 20000 oldValue: 0。验证读数：jstat 三次采样 FGC 停在 37、FGCT 41.80 不再涨，O 列回落到 29.7；GC.heap_info 老年代 used 311296K (29.7%)；jmap 里 OrderSnapshot 从 1842196 降到 20480 个实例；vmoption 的 MaxHeapSize 仍是 2147483648。任一读数没回来，说明上限没改生效。跟进单：本地缓存必须带上限与淘汰策略，补老年代占比与 Full GC 频率告警。
+  knowledge: [jvm-gc-frequency, ic-mitigation-first, release-config-drift]
+
 hints:
   - tier: 1
     text: "GC 频繁的判据是差值，不是绝对值：jstat -gcutil 3871 1000 3 采三次，看 FGC 这一列是不是在涨。单次采样只会给你一个累计数字，看不出频率。"

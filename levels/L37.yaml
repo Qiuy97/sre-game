@@ -275,30 +275,49 @@ checks:
     category: diagnosis
     command: "mysql -h db-replica-02 -e 'SHOW REPLICA STATUS'"
     expect: "contains:412"
-
+    why: |
+      主库已找到 386 秒未提交的 DELETE。竞争假设：复制链路断了（修链路）、从库回放能力不足（优化从库）、从库在等主库提交（处置在主库）。SHOW REPLICA STATUS 的 Seconds_Behind_Source 给延迟量级，IO/SQL 线程状态判别是「断」还是「等」——Running 为 Yes 时优化从库完全用错方向。
+    read: |
+      Seconds_Behind_Source 412——从库落后 412 秒，与「读到七分钟前旧数据」对上；Exec_Source_Log_Pos 与 Relay_Log_Pos 都是 102938441，接收位点已追平，卡的是回放。同一份输出里的线程状态接着读，确认它是在等不是在报错。
+    knowledge: [mysql-replication-lag]
   - id: diag_sql_thread_alive
     description: "诊断依据：SQL 线程是 running 的——从库在等，不是在断"
     category: diagnosis
     command: "mysql -h db-replica-02 -e 'SHOW REPLICA STATUS'"
     expect: "regex:Replica_SQL_Running\\s+\\|\\s+Yes"
+    read: |
+      Replica_IO_Running 与 Replica_SQL_Running 都是 Yes——链路没断；Replica_SQL_Running_State 写着 Waiting for the primary to commit，直接说明在等主库提交。「从库坏了」与「从库慢」都裁掉，成因在主库。下一步 SHOW MASTER STATUS 看主库 binlog，确认大事务在持续产生变更。
+    knowledge: [mysql-replication-lag, zero-corroboration]
 
   - id: diag_primary_big_transaction
     description: "诊断依据：主库上有一条还没结束的批量 DELETE"
     category: diagnosis
     command: "mysql -h db-primary-01 -e 'SHOW FULL PROCESSLIST'"
     expect: "contains:DELETE FROM order_items"
-
+    why: |
+      商品详情读到旧数据，运营反馈「刚改的价格没生效」，从库延迟 412 秒还在涨。竞争假设：从库回放慢（在从库上加索引/优化）、主库有未提交的大事务（去主库找）。复制是严格串行的：主库事务不提交，从库 SQL 线程只能等 COMMIT。先看主库 PROCESSLIST 的 Info 与 Time，找那条跑了很久的语句。
+    read: |
+      Id 4120、User settlement_job，Info 是 DELETE FROM order_items WHERE created_at < '2026-01-01'，State executing——清理任务正在主库上批量删除，Threads_running 8，主库正扛着它。同一行的 Time 列接着读，确认这条 DELETE 跑了多久还没提交。
+    knowledge: [mysql-replication-lag]
   - id: diag_primary_transaction_seconds
     description: "诊断依据：那条事务在主库上已经跑了 386 秒"
     category: diagnosis
     command: "mysql -h db-primary-01 -e 'SHOW FULL PROCESSLIST'"
     expect: "contains:386"
+    read: |
+      Time 列 386——这条 DELETE 跑了 386 秒仍未结束，320 万行的删除在一个事务里不提交，从库只能等它的 COMMIT。下一步去从库 SHOW REPLICA STATUS，确认复制线程是「在等」而不是「断了」——两者的修法完全不同。
+    knowledge: [mysql-replication-lag, mysql-innodb-row-lock]
 
   - id: diag_primary_writing_binlog
     description: "诊断依据：主库 binlog 一直在往前写，说明有大量变更在往从库推"
     category: diagnosis
     command: "mysql -h db-primary-01 -e 'SHOW MASTER STATUS'"
     expect: "contains:binlog.000042"
+    why: |
+      从库确认在等主库提交。动手前最后交叉验证：主库是否真的在持续产生变更——若 binlog 位点不动，延迟可能另有成因（比如从库回放卡住）。SHOW MASTER STATUS 的 File 与 Position 给当前写入位点，与从库已执行位点对照，判别「主库在写、从库在等」这条因果链。
+    read: |
+      binlog.000042 的 Position 102938441，GTID 集合已到 1-88214——主库持续往前写，从库的 Exec_Source_Log_Pos 停在同一位点等那个事务的 COMMIT。诊断闭合：mysql -h db-primary-01 -e 'KILL 4120' 终止大事务，主库回滚、从库收到 ROLLBACK 无需回放 320 万行，延迟立刻回落；在从库加索引、切读流量、重启从库都改不了这段等待。
+    knowledge: [mysql-replication-lag, zero-corroboration]
 
   - id: fix_lag_gone
     description: "修复依据：从库延迟回落到个位数秒"
@@ -368,6 +387,13 @@ solution:
     根因是清理任务没有分批、也没有 WHERE 范围保护，
     一次事务删了三百二十万行；修复跟进单要指向那个清理脚本，
     要求按主键范围分批提交，并给「大事务超过 60 秒未提交」加告警。
+fix_reasoning:
+  why: |
+    诊断链闭合在主库连接 4120 的 DELETE 386 秒未提交、从库 SQL 线程等 COMMIT。竞争修法：从库加索引——回放成本由主库发来的行数决定，索引改不了，从库 CPU 22% 也没在忙；读流量切回主库——往正扛大事务的一侧加压，可能把写一起压垮；重启从库——积压从头回放，延迟更大更久；跳过事务——数据永久分叉；KILL 主库大事务——回滚写进 binlog，从库无需回放，延迟立刻回落。
+  read: |
+    在主库 KILL 4120 成功无回显。验证读数：从库 Seconds_Behind_Source 回到 0、SQL_Running_State 变为 Waiting for enough relay log；主库 Processlist 不再有 DELETE FROM order_items、Threads_running:3；从库 Uptime:86400 不变——没有重启。延迟归零与大事务消失两个读数同时成立才算修好，终止是止血，清理脚本不分批才是根因跟进。
+  knowledge: [mysql-replication-lag, ic-mitigation-first]
+
 hints:
   - tier: 1
     text: "延迟在从库上，但成因未必在从库。先确认复制线程是 running 的——那说明从库在等上游，不是在断。"

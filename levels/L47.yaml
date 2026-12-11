@@ -255,36 +255,66 @@ checks:
     category: diagnosis
     command: "cat /var/log/kafka/producer-order-producer.log"
     expect: "contains:last offset 1021240, acked by broker 1"
+    why: |
+      上一步 0 号分区 log end 只有 1020000。缺失段有两种解释：生产端根本没发成功（日志应无 ack 记录，是业务误判）、生产端拿到过成功应答但数据已不在（ack offset 应超前 log end，丢失坐实）。生产端日志的 Batch sent 与 acked 措辞判别这一段消息是否曾被确认写入。
+    read: |
+      Batch sent to order-events-0, last offset 1021240, acked by broker 1——生产端拿到过到 1021240 的成功应答，比当前日志末端多 1240 条，正是对账缺失的数量；应答者是 broker 1。下一步 broker 日志看它发生了什么。
+    knowledge: [kafka-replication-min-isr, kafka-at-least-once]
 
   - id: diag_log_end_offset_short
     description: "诊断依据：0 号分区的 log end offset 只有 1020000，与 ack 差 1240 就是丢失的条数"
     category: diagnosis
     command: "kafka-run-class.sh kafka.tools.GetOffsetShell --broker-list kafka-1:9092 --topic order-events --time -1"
     expect: "contains:order-events:0:1020000"
+    why: |
+      上一步确认单副本也能应答写入。消息缺失有两种解释：消息在日志里、消费端没处理（log end 应超前于已提交 offset，LAG 不该是 0）、消息随故障 broker 丢失（log end 应落后于生产端拿到的 ack）。GetOffsetShell --time -1 读各分区日志末端，判别数据到底在不在日志里。
+    read: |
+      order-events:0:1020000，1/2 号分区都是 1400000——0 号分区日志末端停在 1020000，与消费组已提交位点一致，所以 LAG 为 0，消费端确实无辜。下一步生产端日志看当时拿到的最大应答 offset，两者之差就是丢失条数。
+    knowledge: [kafka-replication-min-isr, kafka-lag]
 
   - id: diag_broker_down
     description: "诊断依据：broker 日志里有 broker 1 挂掉与 leader 选举的记录"
     category: diagnosis
     command: "cat /var/log/kafka/kafka-server.log"
     expect: "contains:[Broker id=1] Fatal error"
+    why: |
+      上一步确认 ack 1021240 超前 log end 1240 条，应答者是 broker 1。数据消失有两种解释：broker 1 还活着但日志被 retention 清理（应查 retention 与删除记录）、broker 1 崩溃、新 leader 没有这一段（应有 Fatal error 与 leader 选举记录）。broker 日志的 ERROR/WARN 措辞判别是清理还是崩溃。
+    read: |
+      [Broker id=1] Fatal error, shutting down: java.io.IOException: Failed to write to log directory，随后 Broker 1 is no longer available, triggering leader election——broker 1 因写盘失败崩溃，leader 漂到未追平的副本，只有 broker 1 确认过的 1240 条随之丢失。下一步生产端配置看为什么单副本应答就算成功。
+    knowledge: [kafka-replication-min-isr, troubleshooting-signal-order]
 
   - id: diag_isr_short
     description: "诊断依据：0 号分区的同步副本只剩 2 和 3，挂掉的 broker 不在 ISR 里"
     category: diagnosis
     command: "kafka-topics.sh --bootstrap-server kafka-1:9092 --describe --topic order-events"
     expect: "contains:Isr: 2,3"
+    why: |
+      对账发现少了一整批订单，而消费组 LAG 为 0、状态 Stable，消费侧一切正常。消息消失有两种方向：消费端跳过了消息（offset 被挪动、提交记录异常，修法查消费进度）、消息根本没写全（副本集不完整，修法查 ISR 与写入约束）。topics --describe 的 Replicas 对 Isr 判别副本集是否健康。
+    read: |
+      三个分区 Replicas: 1,2,3 但 Isr: 2,3——broker 1 已掉出同步副本，Leader 全漂到 2/3。副本集不完整，「消息没写全」方向浮现。下一步 kafka-configs 看 min.insync.replicas，确认副本不足时写入是否仍被允许。
+    knowledge: [kafka-replication-min-isr]
 
   - id: diag_min_insync_replicas
     description: "诊断依据：topic 的 min.insync.replicas 是 1，副本掉到只剩一个也允许继续写"
     category: diagnosis
     command: "kafka-configs.sh --bootstrap-server kafka-1:9092 --describe --entity-type topics --entity-name order-events"
     expect: "contains:min.insync.replicas=1"
+    why: |
+      上一步 Isr 只剩 2,3。写入屏障有两种可能：min.insync.replicas=2、副本不足会拒写（生产端应收到错误，静默丢失不成立）、=1、leader 一个副本就能应答（单副本数据丢失窗口存在）。kafka-configs --describe 的 min.insync.replicas 判别 broker 侧有没有拦住单副本写入。
+    read: |
+      min.insync.replicas=1——ISR 缩到只剩 leader 也允许写，broker 侧没有屏障。结合 Isr: 2,3，存在只有一个副本持有数据的窗口。下一步 GetOffsetShell 读各分区实际日志末端，与生产端拿到的应答对比。
+    knowledge: [kafka-replication-min-isr]
 
   - id: diag_acks_one
     description: "诊断依据：生产端 acks 是 1，leader 落盘就算写成功，不等副本"
     category: diagnosis
     command: "cat /opt/app/order-producer/application.yml"
     expect: "contains:acks: 1"
+    why: |
+      上一步确认 broker 1 崩溃、leader 漂移。应答语义有两种配置：acks=all 但 min.insync.replicas=1 放行单副本（修法在 topic 侧）、acks=1、leader 落盘即算成功（修法在生产端）。application.yml 的 acks 值判别生产端到底在等几个副本的确认。
+    read: |
+      acks: 1、retries: 0——leader 落盘即算成功，不等副本，失败也不重试。诊断闭合：acks=1 加 min.insync.replicas=1 的组合，单副本 broker 崩溃必然丢已应答消息。修法是 min.insync.replicas 提到 2 加 acks 改 -1 两者一起；重置 offset 重放没有用，丢的消息已不在任何副本的日志里。
+    knowledge: [kafka-replication-min-isr]
 
   - id: fix_min_insync_replicas
     description: "修复依据：min.insync.replicas 提到 2，副本不够时 broker 会直接拒写"
@@ -360,6 +390,13 @@ solution:
     缺口必须从上游业务数据回捞，这是一条独立的跟进项；
     同时要给「broker 存活实例数 / ISR 长度」配告警，
     它比消息丢失本身更早出现。
+fix_reasoning:
+  why: |
+    诊断闭合：acks=1 加 min.insync.replicas=1，broker 1 崩溃带走 1240 条已应答消息。竞争修法逐个过：reset-offsets --to-earliest 重放——消息已不在日志里，重放找不回；提高 ReplicationFactor——副本三个已够，缺的是同步约束不是数量；只改 acks=-1——ISR 缩到 1 时 all 退化成单副本应答，窗口仍在；只提 min.insync.replicas=2——acks=1 根本不等 ISR。两者必须一起改：topic 的 min.insync.replicas=2 加生产端 acks: -1 并重启，副本不够时 broker 拒写，生产端拿到错误而不是假成功。
+  read: |
+    alter 返回 Dynamic config for topic order-events is: min.insync.replicas=2。验证读数：configs --describe 的 min.insync.replicas=2；application.yml 的 acks: -1；生产端日志 ProducerConfig values 里 acks=-1，新配置已生效；消费组 LAG 仍为 0、offset 未被挪动；ReplicationFactor: 3 未变。已丢的 1240 条靠业务对账补回，本修复关闭的是静默丢消息的窗口。跟进：补 ISR 收缩与 broker Fatal 告警，把 acks 与 min.insync.replicas 作为一对配置评审。
+  knowledge: [kafka-replication-min-isr, ic-mitigation-first]
+
 hints:
   - tier: 1
     text: "先把两个 offset 放在一起比：生产端日志里拿到 ack 的最后 offset，和 kafka-run-class.sh kafka.tools.GetOffsetShell 拿到的 log end offset。ack 更大，差值就是丢的条数。"

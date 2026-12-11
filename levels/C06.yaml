@@ -235,21 +235,41 @@ checks:
   category: diagnosis
   command: aliyun rds DescribeDBInstanceAttribute --DBInstanceId rm-bp1order
   expect: 'contains:"SecurityIPList": "127.0.0.1"'
+  why: |
+    上一步来源锁定 vsw-bp1a。连接超时三种可能：连接串写错（改应用配置）、白名单缺失（ModifySecurityIps）、实例故障（提工单）。DescribeDBInstanceAttribute 的 SecurityIPList 与 ConnectionString 判别。
+  read: |
+    SecurityIPList 只有 127.0.0.1，ConnectionString rm-bp1order.mysql.rds.aliyuncs.com 正常。连接串方向排除；应用网段不在白名单，连接被数据库侧丢弃，这是超时的直接原因。下一步 DescribeDBInstances 确认实例健康，排除平台侧故障。
+  knowledge: [cloud-deploy-whitelist, net-refused-vs-timeout]
 - id: diag_rds_running
   description: 诊断依据：数据库实例 Running，排除实例故障方向
   category: diagnosis
   command: aliyun rds DescribeDBInstances
   expect: 'contains:"DBInstanceStatus": "Running"'
+  why: |
+    上一步白名单只有回环。两种可能：实例故障叠加白名单问题（工单加改配置）、实例健康纯用户侧配置（只改白名单）。DescribeDBInstances 的 DBInstanceStatus 判别。
+  read: |
+    DBInstanceStatus Running，Category HighAvailability，ZoneIdSlave1 cn-hangzhou-b。实例与主备架构都健康，工单方向排除，这是用户侧配置问题。下一步 DescribeVSwitches 拿 vsw-bp1a 的精确网段，白名单要按网段放行。
+  knowledge: [cloud-deploy-whitelist, cloud-arch-three-tier]
 - id: diag_app_subnet
   description: 诊断依据：应用所在 vSwitch 网段为 10.0.1.0/24，确认需要放行的来源网段
   category: diagnosis
   command: aliyun vpc DescribeVSwitches
   expect: 'contains:"CidrBlock": "10.0.1.0/24"'
+  why: |
+    上一步实例 Running。白名单写法三种：加单个 IP（漏掉同网段其它实例）、按网段放行（覆盖该网段全部实例）、写 0.0.0.0/0（暴露全网）。DescribeVSwitches 的 CidrBlock 给出该放行的精确网段。
+  read: |
+    vsw-bp1a CidrBlock 10.0.1.0/24，vsw-bp1b 10.0.2.0/24，Status Available。网络底座正常，要放行的就是这两个网段。诊断闭合：ModifySecurityIps 写入 10.0.1.0/24,10.0.2.0/24，按网段而非单 IP 更不写 0.0.0.0/0；重启数据库或查路由都不触及这一层。
+  knowledge: [cloud-arch-vpc, cloud-deploy-whitelist]
 - id: diag_app_vswitch
   description: 诊断依据：应用实例落在 vsw-bp1a，来源网段与白名单缺口对上
   category: diagnosis
   command: aliyun ecs DescribeInstances
   expect: 'contains:"VSwitchId": "vsw-bp1a"'
+  why: |
+    新网段实例全部 connection timeout，老网段正常。三个方向：RDS 实例故障（平台侧）、网络路由问题（查路由与 NAT）、数据库侧来源过滤（边界按网段划分）。先确认应用来源网段：DescribeInstances 的 VSwitchId 锁定失败连接的出处。
+  read: |
+    i-bp1app01 VSwitchId vsw-bp1a，i-bp1app02 vsw-bp1b，Status 均 Running。应用实例本身健康，失败连接来自 vsw-bp1a 网段；超时而非拒绝说明包被静默丢弃。下一步 DescribeDBInstanceAttribute 查白名单。
+  knowledge: [cloud-deploy-whitelist, net-refused-vs-timeout]
 - id: fix_whitelist_contains_cidr
   description: 修复依据：白名单已包含应用网段 10.0.1.0/24
   category: fix
@@ -358,3 +378,9 @@ solution:
     '
   lesson: RDS 白名单与安全组是两层串联的访问控制。timeout 指向来源过滤或路径，denied 指向认证；故障按网段划分边界时直接查白名单。ModifySecurityIps 整体替换要写全网段，0.0.0.0/0
     是红线。
+fix_reasoning:
+  why: |
+    竞争修法逐个过：重启 RDS 或提工单，实例健康问题在用户侧白名单；查 VPC 路由与 NAT，同 VPC 内网正常路由无变更；核对连接串，ConnectionString 正常；白名单写 0.0.0.0/0 一劳永逸，等于取消来源过滤把数据库暴露给全网。ModifySecurityIps 按网段放行才治本且暴露面最小。
+  read: |
+    ModifySecurityIps 执行后返回 RequestId。验证读数：DescribeDBInstanceAttribute 的 SecurityIPList 变为 10.0.1.0/24,10.0.2.0/24，不再是 127.0.0.1，且没有 0.0.0.0/0。应用连接池恢复，connection timeout 消失，老网段不受影响。
+  knowledge: [cloud-deploy-whitelist, net-refused-vs-timeout]

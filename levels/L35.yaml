@@ -237,30 +237,53 @@ checks:
     category: diagnosis
     command: "mysql -e 'SHOW GLOBAL STATUS'"
     expect: "contains:Slow_queries:1284"
+    why: |
+      Processlist 锁定那条 43 秒的 SELECT。竞争假设：等锁排队（row_lock 计数器涨）、全表扫描（Slow_queries 涨而锁计数为零）——一个修事务层、一个修索引层。SHOW GLOBAL STATUS 里 Slow_queries 与 Innodb_row_lock_waits 是两组独立计数器，对照读就能把「慢」分到正确的层。
+    read: |
+      Slow_queries:1284——超过 long_query_time=1 的语句累计一千多条，且 Processlist 里反复出现同一条，「语句自己跑得久」坐实，方向收敛到执行计划。同一份输出里的 Innodb_row_lock_waits 接着读，把锁等待方向也验一遍。
+    knowledge: [mysql-lock-wait-vs-slow-query]
 
   - id: diag_slow_statement_running
     description: "诊断依据：Processlist 里那条带 seller_id 的 SELECT 已经跑了 43 秒"
     category: diagnosis
     command: "mysql -e 'SHOW FULL PROCESSLIST'"
     expect: "contains:seller_id = 8823"
+    why: |
+      商家后台上线 seller_id 筛选后订单列表 P99 从 200ms 涨到 43 秒，数据库 CPU 只有 18%，InnoDB Status 没有锁等待记录。竞争假设：锁等待排队（找持锁者）、算力不足（加机器）、语句要读的行太多（看执行计划）。SHOW FULL PROCESSLIST 的 Time 与 Info 列先锁定是哪条语句在跑、跑了多久。
+    read: |
+      Id 5233 的 Time 是 43，State 为 Sending data，Info 正是带 seller_id = 8823 的那条 SELECT——新版本的筛选语句跑了 43 秒还在读数据，Threads_running 只有 4，瓶颈不在并发。下一步 SHOW GLOBAL STATUS 看慢查询与锁等待两组计数器，给「慢」分型。
+    knowledge: [mysql-lock-wait-vs-slow-query, troubleshooting-metric-vs-symptom]
 
   - id: diag_explain_full_scan
     description: "诊断依据：EXPLAIN 显示 type=ALL、possible_keys=NULL，要读八百多万行"
     category: diagnosis
     command: "mysql -e \"EXPLAIN SELECT id, order_no, seller_id, created_at FROM orders WHERE seller_id = 8823 AND created_at > '2026-11-01' ORDER BY created_at DESC LIMIT 200\""
     expect: "contains:8429133"
+    why: |
+      慢查询坐实、锁等待排除。竞争假设：有索引但优化器没选（强制索引或改写 SQL）、根本没有索引可用（补索引）、数据量天然大（归档分区）。EXPLAIN 的 type、possible_keys、rows 三列判别：possible_keys=NULL 是「从来就没有索引」，不是「索引失效」，两者的修法完全不同。
+    read: |
+      type=ALL、possible_keys=NULL、key=NULL、rows=8429133、Extra Using where——全表扫描八百多万行，优化器手里一个能用的索引都没有，「强制索引」无对象可指。扫描量由行数决定，加机器与调大 buffer pool 都不改变这个数。下一步 SHOW INDEX 确认表上到底有哪些索引、缺的是哪一列。
+    knowledge: [mysql-explain-type]
 
   - id: diag_table_indexes
     description: "诊断依据：表上只有 PRIMARY 与 idx_created_at，seller_id 不在任何索引里"
     category: diagnosis
     command: "mysql -e 'SHOW INDEX FROM orders'"
     expect: "contains:idx_created_at"
+    why: |
+      EXPLAIN 已给出 possible_keys=NULL。最后核实 seller_id 是否真的不在任何索引里——复合索引的第二列无法单独用于等值过滤，若它藏在某个复合索引后排，修法就不是新建而是调整。SHOW INDEX 的 Key_name 与 Column_name 列给出每个索引的列构成，直接判别缺的是哪一列。
+    read: |
+      表上只有 PRIMARY(id) 与 idx_created_at(created_at) 两个索引，seller_id 不在任何索引里——需求加了过滤列、索引没跟上，与「三个月前建的索引」的经过吻合。诊断闭合：ALTER TABLE orders ADD INDEX idx_seller_created (seller_id, created_at)，等值列在前、范围列在后；KILL 那条语句只止血这一次，下次筛选照样全表扫描。
+    knowledge: [mysql-explain-type, mysql-lock-wait-vs-slow-query]
 
   - id: diag_not_lock_wait
     description: "诊断依据：等锁计数为 0，排除锁等待这一类原因"
     category: diagnosis
     command: "mysql -e 'SHOW GLOBAL STATUS'"
     expect: "contains:Innodb_row_lock_waits:0"
+    read: |
+      Innodb_row_lock_waits:0——没有人在等行锁，锁等待方向排除（Innodb_row_lock_time:91204 是历史累计，不代表此刻）。语句是在真的读数据，不是在排队。下一步 EXPLAIN 这条 SELECT，看它要读多少行、有没有索引可走。
+    knowledge: [mysql-lock-wait-vs-slow-query, mysql-explain-type]
 
   - id: fix_index_created
     description: "修复依据：seller_id 上的复合索引已经建好"
@@ -334,6 +357,13 @@ solution:
     需要写进事故记录的是：这次补索引只覆盖了 seller_id + created_at
     这一条路径，其它新增的过滤列还要靠"慢查询巡检 + 索引评审"
     这条流程兜住，否则下一次需求上线还会重演。
+fix_reasoning:
+  why: |
+    诊断链闭合在 seller_id 无索引、每条筛选请求全表扫描 8429133 行。竞争修法：加机器——扫描量由行数决定，CPU 18% 也证明算力不是瓶颈；调大 buffer pool——缓存的是数据页，救不了「没有索引可用」，计划仍是 ALL；重启实例——慢查询计数器清零，毁掉证据而问题还在；KILL 5233——只让这一次请求早结束；补复合索引——计划从 ALL 变 ref，是唯一改变扫描量的动作。
+  read: |
+    ALTER 返回 Query OK, 0 rows affected (2.71 sec)。验证读数：SHOW INDEX 出现 idx_seller_created 两行（Seq 1 seller_id、Seq 2 created_at）；同一条语句 EXPLAIN 变为 type=ref、key=idx_seller_created、rows=128、Extra Using index condition；Processlist 不再有 seller_id = 8823 那条语句；innodb_buffer_pool_size:134217728 未改、Com_kill:0——两条红线证明没有靠调参或杀语句冒充修复。
+  knowledge: [mysql-explain-type, ic-mitigation-first]
+
 hints:
   - tier: 1
     text: "接口 43 秒但数据库 CPU 只有 18%，这不是算力问题。想一想：一条 SQL 要读多少行？"

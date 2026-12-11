@@ -202,26 +202,43 @@ checks:
   category: diagnosis
   command: dr show
   expect: 'contains:"DrillLast": ""'
+  why: |
+    备份 15 分钟前刚跑过满足 RPO，但半年前真实事故人肉串行恢复花了 75 分钟，远超 30 分钟承诺，改进手册从没在演练里验证。竞争假设：备份新鲜 DR 就没问题；或 RTO 目标太严该放宽；或恢复能力是未验证的假设，需要隔离副本演练实测。dr show 的 DrillLast、DowntimeMin 对照 RtoMin 判别恢复耗时有没有实测支撑。
+  read: |
+    DrillLast 为空字符串，恢复流程从没正式演练，RTO 没有任何实测支撑。没恢复过的备份是假设不是能力。
+  knowledge: [res-restore-drill-rto]
 - id: diag_rto_paper
   description: 诊断依据：RtoMin 30 是纸面承诺，不是实测能力
   category: diagnosis
   command: dr show
   expect: 'contains:"RtoMin": 30'
+  read: |
+    RtoMin 为 30 是纸面承诺，文档里写 30 分钟不代表真能 30 分钟恢复，目标不是能力。
+  knowledge: [res-restore-drill-rto]
 - id: diag_downtime_exceeds
   description: 诊断依据：历史恢复耗时 75 分钟超出 RTO 30 分钟 2.5 倍，旧流程不达标
   category: diagnosis
   command: dr show
   expect: 'contains:"DowntimeMin": 75'
+  read: |
+    DowntimeMin 为 75，半年前实测恢复超出 RTO 2.5 倍，旧流程不达标。改进手册预期 22 分钟但未经演练验证，预期不是能力，「放宽 RTO」被裁掉。
+  knowledge: [res-restore-drill-rto]
 - id: diag_backup_fresh
   description: 诊断依据：备份 15 分钟前刚跑过满足 RPO，缺口在恢复验证不在备份时效
   category: diagnosis
   command: dr show
   expect: 'contains:"BackupAgeMin": 15'
+  read: |
+    BackupAgeMin 为 15 小于 RpoMin 60，RPO 这条腿达标——缺口在恢复验证不在备份时效，「备份新鲜就够」被裁掉。
+  knowledge: [res-backup-rpo]
 - id: diag_not_restored
   description: 诊断依据：生产库正常运行 Restored false，演练应在隔离副本上跑而非覆盖生产
   category: diagnosis
   command: dr show
   expect: 'contains:"Restored": false'
+  read: |
+    Restored 为 false，生产库正常运行，演练应在隔离副本上跑而非覆盖生产。诊断链闭合：dr drill --run 用现有新鲜快照在副本上跑改进手册实测耗时，不能在生产上 restore 制造灾难，再刷一次 backup 也不改变恢复耗时。
+  knowledge: [res-restore-drill-rto]
 - id: fix_drill_done
   description: 修复依据：演练已跑，DrillLast 记为当天，恢复能力从假设变成实测
   category: fix
@@ -334,3 +351,9 @@ solution:
     '
   lesson: 备份新鲜是 RPO，恢复够快是 RTO。没演练过的恢复点是假设不是能力。RTO 拆成 provisioning 加回放加校验逐段压缩，演练在隔离副本上实测，判据是 DrillLast
     非空且实测耗时落在承诺内，不是纸面目标，更不能在生产上 restore 来证明。
+fix_reasoning:
+  why: |
+    诊断链闭合：RPO 达标而 RTO 无实测，75 分钟历史耗时超承诺 2.5 倍。竞争修法：放宽 RTO 到 90 分钟——改目标不是修能力，接受灾难时多停 1 小时；生产上 dr restore——拿快照覆盖活库抹掉当前订单，验证能力不能先制造灾难；再 dr backup——备份已新鲜，刷新不改变恢复耗时。dr drill --run 在隔离副本上实测是唯一把纸面 RTO 变成可验证数字的动作。
+  read: |
+    fix_command 输出 DrillLast 记为演练日期、DowntimeMin 为 22。验证回到 dr show：DrillLast 非空、DowntimeMin 22 小于等于 RtoMin 30 留 8 分钟余量，Restored 仍为 false 生产未被触碰，RtoMin 仍为 30 未被放宽。预热备机把 provisioning 从 30 压到 2 分钟、并行回放把串行 40 压到 15、校验 5，合计 22——改进手册被实测验证，RTO 从纸面变成能力。
+  knowledge: [res-restore-drill-rto, res-backup-rpo]

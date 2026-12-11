@@ -155,16 +155,31 @@ checks:
   category: diagnosis
   command: kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --group order-events
   expect: contains:LAG
+  why: |
+    消息层巡检第一步读消费进度：LAG 大不等于故障，两种局面要分清——生产速率突增（消费吞吐正常，峰值过后追平）只需观察，消费能力下降（实例缩容或卡住，LAG 持续扩大）要查消费端。describe 的 CURRENT-OFFSET 对 LOG-END-OFFSET 的差值与 CONSUMER-ID 分配是判别读数。
+  read: |
+    order-events 分区 0 的 CURRENT-OFFSET 1000 等于 LOG-END-OFFSET 1000，LAG 0——消费完全追平生产，健康基线；CONSUMER-ID c-1、CLIENT-ID order-processor，分区有归属不是无人认领。若 LAG 持续涨且 CONSUMER-ID 为空，是分区无消费者，查消费进程与重平衡。下一步 --list 读消费组清单。
+  knowledge: [kafka-lag, kafka-consumer-rebalance]
 - id: l64_c1
   description: list 读消费组
   category: diagnosis
   command: kafka-consumer-groups.sh --bootstrap-server kafka:9092 --list
   expect: contains:order-events
+  why: |
+    消费组存在性与状态要单独确认：消费停摆有两种局面——组还在但成员空（消费者全下线）要查进程，组本身没了（配置改了组名）则旧组积压无人认领。--list 列出全部消费组，与 describe 的分配交叉印证，确认组在且有人消费。
+  read: |
+    list 输出里 order-events 组在列，LAG 0——与 describe 交叉印证一致：组存在、进度追平、无积压。若组不在 list 里但 topic 仍有写入，是消费组名被改或消费者全下线，积压会在旧组名下累积。下一步 topics --list 读主题清单，收齐消息层巡检。
+  knowledge: [kafka-lag, kafka-consumer-rebalance]
 - id: l64_c2
   description: topics list 读主题
   category: diagnosis
   command: kafka-topics.sh --bootstrap-server kafka:9092 --list
   expect: contains:order-events
+  why: |
+    最后一步读主题存在性：topic 层有两种局面——主题被删或改名（生产端写失败或写到新主题，旧消费组读空）要查生产配置，主题在但分区副本配置变了要查 describe 的 ISR。topics --list 给出当前存在的主题，是生产与消费配置交叉印证的基线。
+  read: |
+    topics --list 输出 order-events——主题存在，与消费组订阅的主题名一致，生产与消费在同一主题上。三项读数齐了：消费进度 LAG 0、消费组在列、主题存在，消息层健康基线读全，巡检结算；真实故障里 LAG 持续扩大要先比生产速率与消费吞吐，再查分区分配。
+  knowledge: [kafka-lag, kafka-replication-min-isr]
 scoring:
   diagnosis_correct:
     label: 本栈判据读全

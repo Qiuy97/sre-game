@@ -212,21 +212,39 @@ checks:
   category: diagnosis
   command: aliyun ecs DescribeDisks
   expect: 'contains:"PerformanceLevel": "PL0"'
+  why: |
+    上一步实例 Running 且 CPU 空闲。磁盘三种可能：容量不够（扩到 1TB）、PL 等级封顶（ModifyDiskSpec 换 PL1）、盘类型问题（换 Category）。DescribeDisks 的 PerformanceLevel、Category、Size 判别，IOPS 上限按公式 min{1800+50×容量, PL上限}。
+  read: |
+    DiskId d-i-bp1db01 挂在 i-bp1db01，PerformanceLevel PL0，Size 500。成本优化变更把等级降到 PL0，官方公式 min{1800+50×500, 10000} 封顶 10000，与监控 IOPS 水平线吻合；扩容到 1TB 只改公式第一项，PL0 的 10000 天花板不动。下一步确认 Category，排除盘类型问题。
+  knowledge: [cloud-fault-ess-iops, cloud-proc-disk-bandwidth]
 - id: diag_disk_essd
   description: 诊断依据：磁盘 Category 为 cloud_essd，确认是 ESSD 性能等级问题而非盘类型问题
   category: diagnosis
   command: aliyun ecs DescribeDisks
   expect: 'contains:"Category": "cloud_essd"'
+  read: |
+    Category cloud_essd。盘类型是 ESSD 而非高效云盘，问题在性能等级不在盘类型，无需换 Category。诊断闭合：ModifyDiskSpec 把 d-i-bp1db01 升到 PL1，上限跳到 50000 档，500GB 公式值 26800 生效；升配 ECS、优化 SQL、重启数据库都不触及存储队列这一层。
+  knowledge: [cloud-fault-ess-iops, cloud-ecs-disk-snapshot]
 - id: diag_system_disk
   description: 诊断依据：实例详情 SystemDisk 段确认 cloud_essd，磁盘形态与磁盘列表一致
   category: diagnosis
   command: aliyun ecs DescribeInstanceAttribute --InstanceId i-bp1db01
   expect: 'contains:"Category": "cloud_essd"'
+  why: |
+    报表库 P99 从 15ms 涨到 900ms，CPU 只有 8%，IOPS 贴水平线。三个方向：算力不够（升配 ECS）、SQL 问题（加索引）、存储性能等级（换 PL）。DescribeInstanceAttribute 的 SystemDisk 段给出磁盘类别与性能等级。
+  read: |
+    SystemDisk Category cloud_essd，PerformanceLevel PL0，Size 500；InstanceType ecs.r7.xlarge，Memory 32768，Status Running。内存形态正确算力空闲，瓶颈不在 CPU；磁盘是 ESSD PL0。下一步 DescribeInstances 确认实例健康，再读磁盘列表。
+  knowledge: [cloud-fault-ess-iops, linux-iowait]
 - id: diag_instance_running
   description: 诊断依据：实例 Running，排除实例故障，瓶颈在磁盘性能等级
   category: diagnosis
   command: aliyun ecs DescribeInstances
   expect: 'contains:"Status": "Running"'
+  why: |
+    上一步 SystemDisk 为 PL0 且实例是 r7 内存型。两种可能：实例故障导致慢（平台侧）、实例健康纯磁盘等级问题（换 PL）。DescribeInstances 的 Status 判别。
+  read: |
+    i-bp1db01 Status Running，InstanceType ecs.r7.xlarge，Cpu 4 Memory 32768。实例自身健康，升配方向排除：CPU 8% 说明算力空闲，加核不动存储队列。下一步 DescribeDisks 读磁盘列表的 PerformanceLevel 与 IOPS，把瓶颈证据闭合。
+  knowledge: [cloud-ecs-lifecycle, cloud-fault-ess-iops]
 - id: fix_disk_pl1
   description: 修复依据：磁盘列表出现 PerformanceLevel PL1 的数据库主机磁盘，IOPS 上限脱离 PL0 封顶
   category: fix
@@ -282,3 +300,9 @@ solution:
   fix_command: aliyun ecs ModifyDiskSpec --DiskId d-i-bp1db01 --PerformanceLevel PL1
   explanation: ESSD 性能级支持在线变更（ModifyDiskSpec），无需换机；变更后 IOPS 上限随 PL 提升，数据库慢查询回落。
   lesson: ESSD IOPS 上限由 PL 与容量共同决定，公式值超过 PL 封顶时扩容量无效。数据库慢而 CPU 空闲加 IOPS 水平线，瓶颈在存储性能等级。换 PL 是根因修复，升配算力、扩容量、重启都无效。
+fix_reasoning:
+  why: |
+    竞争修法逐个过：升配更大规格 ECS，CPU 8% 算力空闲加核无效；优化 SQL 加索引，慢是 IO 排队不是执行计划；磁盘扩容到 1TB，公式第一项抬高但 PL0 的 10000 天花板不动；重启数据库清队列，清完继续触顶。ModifyDiskSpec 换 PL1 才把 IOPS 上限换一个量级。
+  read: |
+    fix_command 输出 RequestId 与 OrderId。验证读数：DescribeDisks 的 PerformanceLevel 变为 PL1，Size 500 不变，IOPS 字段升到 50000；DescribeInstances 里 i-bp1db01 仍在列表、Status Running、InstanceType ecs.r7.xlarge。原主机保留内存形态不变只换磁盘等级，IO 队列排空后 P99 回到 15ms 基线。
+  knowledge: [cloud-fault-ess-iops, cloud-proc-disk-bandwidth, cloud-ecs-disk-snapshot]

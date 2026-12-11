@@ -229,24 +229,38 @@ checks:
     expect:
       - "contains:established: 148/150"
       - "contains:rejected: 352"
+    why: |
+      发布瞬间下游连接数从 38 冲到 148/150 并开始拒绝，接口错误率 9.4%。两种性质修法不同：下游算不过来要查慢查询或换更强的库；连接来得太多要查谁在建连接。connections 输出的 established/rejected 与 downstream-cpu/slow-queries 两组读数，把慢与打满分开。
+    read: |
+      established: 148/150 贴着 max-connections: 150，rejected: 352——服务端连接位满了，新连接直接被拒，上游的 Too many connections 是等不到连接而不是等不到结果。接着读同一份输出的需求峰值，算清这些连接需求从哪来。
+    knowledge: [release-connection-storm, mysql-connection-exhaustion]
 
   - id: diag_demand_peak
     description: "诊断依据：需求峰值 500 = 10 个实例 × 池上限 50，直接撞上上游 150 的限制"
     category: diagnosis
     command: "deployctl connections"
     expect: "contains:peak-demand: 500 (10 instances x pool max 50)"
+    read: |
+      peak-demand: 500 (10 instances x pool max 50)——需求峰值是实例数乘单实例池上限，500 撞 150，单实例看着安全的参数乘上实例数就是打满下游的量。乘数坐实，接着看为什么十个实例会同时重建。
+    knowledge: [obs-capacity-math, release-connection-storm]
 
   - id: diag_rebuild_aligned
     description: "诊断依据：重建时刻几乎完全对齐，集体重建才是打满的直接原因"
     category: diagnosis
     command: "deployctl connections"
     expect: "contains:rebuild-alignment: 0.95"
+    read: |
+      rebuild-alignment: 0.95、reconnect-rate: 1420/s——重建时刻几乎完全对齐，连接数在上限附近剧烈抖动：服务端断开、客户端池子补新，风暴自我放大。对齐是集体重建的直接原因，接着确认打满时刻的触发源是不是那次发布。
+    knowledge: [release-connection-storm]
 
   - id: diag_release_moment
     description: "诊断依据：连接打满的时刻与发布时刻对得上"
     category: diagnosis
     command: "deployctl connections"
     expect: "contains:release-event: 2026-12-10 15:22:08"
+    read: |
+      release-event: 2026-12-10 15:22:08 order-service revision 13 rollout，落在 window 15:21~15:26 内——连接打满的时刻与发布时刻吻合，触发源是这次滚动替换而不是业务流量增长。接着读下游自身的健康读数，排除数据库算不过来。
+    knowledge: [release-connection-storm, release-rollout]
 
   - id: diag_downstream_not_slow
     description: "诊断依据：下游自己没变慢，问题不在下游算力"
@@ -255,6 +269,9 @@ checks:
     expect:
       - "contains:downstream-cpu: 6%"
       - "contains:downstream-slow-queries: 0"
+    read: |
+      downstream-cpu: 6%、downstream-p99: 3ms、downstream-slow-queries: 0——下游根本没变慢，只是连接数到了上限于是拒绝新连接。换更强的数据库方向裁掉，问题在上游的连接需求侧。下一步 cat 配置看池上限与重建周期参数，找修法的落点。
+    knowledge: [mysql-connection-exhaustion, jvm-connection-pool]
 
   - id: diag_pool_config
     description: "诊断依据：配置里的池上限 50、max-lifetime 300000 毫秒且没有抖动"
@@ -264,6 +281,11 @@ checks:
       - "contains:pool-size: 50"
       - "contains:max-lifetime-ms: 300000"
       - "contains:max-lifetime-jitter: 0%"
+    why: |
+      需求峰值 500 与重建对齐度 0.95 都已拿到，还差配置里的两个数：池上限决定乘数，缩小它能降峰值；max-lifetime 与 jitter 决定重建时刻是否对齐，加抖动能打散峰值。cat application.yml 的 datasource 段给出这三个现值，是选修法参数的依据。
+    read: |
+      pool-size: 50、max-lifetime-ms: 300000、max-lifetime-jitter: 0%——固定 5 分钟生命周期完全无抖动，同批部署的实例连接同时到期。诊断链闭合：fix 选 deployctl set-config datasource.pool-size=12，需求峰值降到 10 乘 12 等于 120，落进 150 以内并留两成余量；给 max-lifetime 加抖动是同判据下另一条成立的路。
+    knowledge: [release-connection-storm, jvm-connection-pool]
 
   - id: fix_no_rejection
     description: "修复依据：下游不再拒绝连接"
@@ -339,6 +361,12 @@ solution:
     「实例数 × 池上限 ≤ 下游 max_connections 的 80%」这一条来定，
     以后新增实例或者改池上限都要重算；
     二是 max-lifetime 必须带抖动，避免任何一批同源实例同时重建。
+fix_reasoning:
+  why: |
+    根因是乘数（10 乘 50 等于 500）加上重建时刻对齐（jitter 0%）。竞争修法：max_connections 调到 300——需求峰值仍是 500，只是把打满时刻往后推，现场连接涨到 298/300 照样被拒；重启下游——断开后十个实例同时重建，风暴原样再来；缩到 4 实例——峰值 200 仍大于 150，且拿容量换稳定。pool-size=12 让峰值 120 落进上限并留余量，即使重建仍对齐也打不满。
+  read: |
+    fix_command 输出 config updated: datasource.pool-size=12。验证读数：connections 的 peak-demand 变为 120 (10 instances x pool max 12)，established: 120/150 不再贴上限，rejected: 0，reconnect-rate 从 1420/s 回落到 28/s；max-connections 仍是 150，status 的 instances: 10——没抬上限没缩容。rebuild-alignment 仍 0.95 但峰值已进上限，这正是缩小乘数路线的预期形态；rejected 没归零说明峰值仍超上限。
+  knowledge: [release-connection-storm, obs-capacity-math, jvm-connection-pool]
 hints:
   - tier: 1
     text: "先分清「下游慢」和「下游被打满」。同一份输出里看 downstream-cpu、slow-queries、P99：下游没变慢，说明它只是连接数到了上限。"

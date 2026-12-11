@@ -255,18 +255,33 @@ checks:
     category: diagnosis
     command: "cat /sys/fs/cgroup/pids.max"
     expect: "contains:512"
+    why: |
+      报错指向任务数配额。cgroup 的 pids 控制器限制的是一组任务的总数（进程加线程），竞争假设：配额本身够大（失败另有原因）与配额偏小又被吃满（修法是释放被占的任务）。cat /sys/fs/cgroup/pids.max 给出上限，它要与 pids.current 成对判读。
+    read: |
+      输出 512——这个 cgroup 的任务配额只有 512，不是整机 32768 那个量级。systemd 给服务划的配额与整机无关，机器闲不等于配额宽裕。下一步 cat /sys/fs/cgroup/pids.current 看已用多少，是否贴着 512。
+    knowledge: [linux-pids-limit]
 
   - id: diag_pids_current
     description: "诊断依据：pids.current 已经到 509，只剩三个名额"
     category: diagnosis
     command: "cat /sys/fs/cgroup/pids.current"
     expect: "contains:509"
+    why: |
+      配额上限 512 在手，最后一个数是当前用量。竞争假设：current 远低于 512（配额没撞，查 ulimit -u 或其它限制）与 current 贴顶（EAGAIN 解释一切，修法是停掉吃任务的进程）。cat /sys/fs/cgroup/pids.current 与上一步的 512 成对，是这类故障唯一的关键证据。
+    read: |
+      输出 509——509/512 只剩 3 个名额，任何一次 fork 或建线程都撞顶，与 /proc/loadavg 的 2/509 吻合。对照 briefing 的进程信息：新上线的 report-worker（pid 7702）开了 480 个线程，509 个任务里它一个占 480，order-service 自己才 22 个线程。诊断链闭合：kill -9 7702 归还配额，调 ulimit -u、调 fs.file-max、加内存、扩容 CPU 都不会让 pids.current 变小。
+    knowledge: [linux-pids-limit]
 
   - id: diag_task_count
     description: "诊断依据：/proc/loadavg 的总任务数是 509，平时只有三十出头"
     category: diagnosis
     command: "cat /proc/loadavg"
     expect: "contains:2/509"
+    why: |
+      CPU 与内存都排除，「机器闲却起不来进程」指向数量配额。竞争假设：任务数正常、失败另有原因（查 ulimit 或代码）与任务数被某个进程异常吃满（修法是找到它并停掉）。/proc/loadavg 第四个字段「可运行数/总任务数」给出整机任务总量，与平时的三十出头对照判别。
+    read: |
+      第四个字段 2/509——可运行才 2 个，总任务却高达 509，平时只有三十出头。可运行少解释了 load 只有 2.34，总数 509 说明大量任务以线程形式存在：线程也算任务，一个进程狂开线程就能吃满配额，外面看却「只占一个进程」。下一步 ulimit -n 排除句柄类配额，再读报错原文。
+    knowledge: [linux-pids-limit, linux-load-average]
 
   - id: diag_fork_error
     description: "诊断依据：应用报的是创建线程失败，不是堆内存不足"
@@ -275,24 +290,44 @@ checks:
     expect:
       - "contains:unable to create native thread"
       - "contains:Resource temporarily unavailable"
+    why: |
+      资源类原因全部排除，需要报错原文定方向。竞争假设：堆内存不足（OutOfMemoryError: Java heap space，修法是内存方向）与 native 线程创建失败（unable to create native thread，修法是任务数配额）。两种报错都挂着 OutOfMemoryError 的名字，内核路径完全不同，日志措辞判别。
+    read: |
+      ERROR java.lang.OutOfMemoryError: unable to create native thread: Resource temporarily unavailable——名字挂着 OutOfMemoryError，失败的却是 native 线程创建，errno 是 EAGAIN 不是 ENOMEM，堆内存方向裁掉；前一条 INFO scheduler pool resized, workers=64 说明失败发生在线程池扩容时。方向锁定任务数配额，下一步 cat /sys/fs/cgroup/pids.max 读 cgroup 的配额上限。
+    knowledge: [linux-pids-limit]
 
   - id: diag_not_memory
     description: "诊断依据：内存还有 11264M 可用，内存不是原因"
     category: diagnosis
     command: "free -m"
     expect: "contains:5120"
+    why: |
+      CPU 排除。fork 失败的 errno 有两种：ENOMEM（内存不够，修法是加内存）与 EAGAIN（数量配额撞顶，修法是释放配额）。free -m 的 used、available 与 Swap 行判别内存这条路径是否成立。
+    read: |
+      Mem 行 used 只有 5120、available 还有 27648，Swap 行 4096 0 4096 一页没换——32G 机器还有 27G 可分配，内存不足假设裁掉；真是 ENOMEM 的话报错应是 Java heap space 类而不是 create native thread。CPU 与内存都闲却创建不出任务，配额类嫌疑上升，下一步 cat /proc/loadavg 看整机任务总数。
+    knowledge: [linux-pids-limit]
 
   - id: diag_not_cpu
     description: "诊断依据：load 只有 2.34，CPU 很闲，机器整体不忙"
     category: diagnosis
     command: "uptime"
     expect: "contains:2.34"
+    why: |
+      告警现场是订单服务的定时任务起不来，日志报 unable to create native thread: Resource temporarily unavailable。「起不来进程」直觉是资源不够：竞争假设有 CPU 不够（修法是扩容算力）、内存不够（修法是加内存）、配额类限制（修法是找到配额并释放）。uptime 的 load average 与 16 核对照，先判别机器是不是真的忙。
+    read: |
+      load average: 2.34, 2.51, 2.62——16 核机器 load 只有 2.34，CPU 大量空闲，算力不足假设裁掉，扩容不会让新进程起来。资源类原因要逐个排除，下一步 free -m 看内存。
+    knowledge: [linux-pids-limit, linux-load-average]
 
   - id: diag_not_fd
     description: "诊断依据：句柄上限是 65536，句柄不是原因"
     category: diagnosis
     command: "ulimit -n"
     expect: "contains:65536"
+    why: |
+      任务总数 509 异常，但配额结论前还要排除另一种常见配额：文件句柄。竞争假设：句柄上限撞顶（报错应是 too many open files，修法是调 ulimit -n）与任务数配额撞顶（报错是 Resource temporarily unavailable，修法是释放 pids 配额）。ulimit -n 的 open files 行判别句柄路径是否成立。
+    read: |
+      open files (-n) 65536——句柄上限宽裕，句柄方向裁掉；max user processes (-u) 32768 也远没满，ulimit -u 这条用户进程数配额同样没撞。下一步读应用日志，用报错原文区分失败发生在哪条内核路径。
+    knowledge: [linux-pids-limit, linux-fd-limits]
 
   - id: fix_pids_released
     description: "修复依据：cgroup 的任务数回落到配额之下"
@@ -365,6 +400,13 @@ solution:
     让配额在服务级别有明确的边界，而不是全靠默认的 512。
     同时要把 cgroup 的 pids.current 做成告警——
     这一类故障在撞顶之前是完全静默的。
+fix_reasoning:
+  why: |
+    配额证据闭合：pids.max 512、pids.current 509，report-worker 的 480 个线程吃掉了配额。竞争修法：加内存或扩容 CPU——内存还有 27G 可用、load 只有 2.34，资源类动作与任务配额无关；调大 ulimit -u——它管单用户进程数，不管 cgroup 里含线程的任务数，两者互不替代；调大 fs.file-max——句柄路径已排除；重启 order-service——吃配额的 report-worker 还在跑，线程池一扩容再次撞顶。kill -9 7702 让 480 个任务立刻归还，是唯一触及根因的动作；线程池上限与 TasksMax 配置留给跟进单。
+  read: |
+    kill -9 7702 无输出、退出码 0。验收读数：pids.current 从 509 落到 29，远低于 512 的配额；/proc/loadavg 变成 0.42 0.51 0.63 0/29——总任务数回到 29，那 480 个线程随进程消失；curl 8084 的 health 返回 "status":"ok"，定时任务能创建线程了。红线：ulimit -u 仍是 32768、fs.file-max 仍是 65536，没靠调配额掩盖。pids.current 没掉说明杀错了进程；只有接口恢复而任务数仍贴顶，说明只是喘了口气，扩容还会复发。
+  knowledge: [linux-pids-limit, ic-mitigation-first]
+
 hints:
   - tier: 1
     text: "机器很闲却起不来进程，先排除资源：free 看内存、uptime 看负载、ulimit -n 看句柄。三样都正常，说明撞的是某种配额。"

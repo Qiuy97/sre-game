@@ -246,36 +246,63 @@ checks:
     category: diagnosis
     command: "redis-cli INFO memory"
     expect: "contains:used_memory:2109731839"
+    why: |
+      商品缓存命中率从 92% 掉到 31%，数据库 CPU 从 30% 涨到 68%、回源涨到 3.9 倍。竞争假设：缓存容量天然不够（加内存）、流量突增（扩容）、某个 key 吃掉内存触发淘汰（找出那个 key）。INFO memory 的 used_memory 与 maxmemory 比值判别离淘汰线还有多远——水位贴顶时命中率塌方往往不是流量问题。
+    read: |
+      used_memory:2109731839、maxmemory:2147483648——水位已到上限的 98%，几乎没有余量，maxmemory_policy:allkeys-lru。越过上限 Redis 就按策略踢 key，命中率塌方的来源大概率在这。下一步 INFO stats 看淘汰是否正在发生、有没有伤到命中率。
+    knowledge: [redis-eviction-policy]
 
   - id: diag_policy_allkeys_lru
     description: "诊断依据：淘汰策略是 allkeys-lru，它会把热数据也踢掉"
     category: diagnosis
     command: "redis-cli CONFIG GET maxmemory-policy"
     expect: "contains:allkeys-lru"
+    why: |
+      1.5G 的报表 key 已定位。淘汰策略决定踢谁：volatile-lru 只踢带 TTL 的 key，allkeys-lru 对所有 key 按 LRU 踢、不区分冷热——热数据是否安全由它决定。CONFIG GET maxmemory-policy 的返回判别命中率塌方的机制，也排除「改成 noeviction 就不踢」这条歧路。
+    read: |
+      maxmemory-policy 返回 allkeys-lru——不区分冷热，商品详情的热 key 照样被踢，这就是命中率塌方的机制而不是「缓存太小」。下一步 TTL 看那个报表 key 会不会自己过期——决定它是会收缩还是只会继续涨。
+    knowledge: [redis-eviction-policy]
 
   - id: diag_evicted_keys_rising
     description: "诊断依据：evicted_keys 不为零且在涨，说明此刻确实在淘汰"
     category: diagnosis
     command: "redis-cli INFO stats"
     expect: "contains:evicted_keys:18426"
-
+    why: |
+      水位已贴顶。竞争假设：内存满但还没开始淘汰（命中率塌另有原因，比如热 key 过期）、正在淘汰且伤到热数据（evicted_keys 在涨）。INFO stats 的 evicted_keys 是淘汰累计计数，keyspace_hits/misses 是命中率的分子分母——两组数一起读判别淘汰是否正在伤害命中率。
+    read: |
+      evicted_keys:18426——淘汰确实在发生且按监控还在涨；rejected_connections:0、instantaneous_ops_per_sec:8421 说明实例本身在正常处理命令，不是卡住，是淘汰在伤命中率。同一份输出里的 keyspace_misses 接着读，确认 miss 的量级。
+    knowledge: [redis-eviction-policy, troubleshooting-metric-vs-symptom]
   - id: diag_miss_rate_collapse
     description: "诊断依据：miss 涨得比 hit 快，命中率已经在塌"
     category: diagnosis
     command: "redis-cli INFO stats"
     expect: "contains:keyspace_misses:982331"
+    read: |
+      keyspace_hits:4821330、keyspace_misses:982331——两者都是启动以来的累计值，单帧算不出当前命中率，但近百万次 miss 叠加 evicted_keys:18426，说明淘汰踢掉了客户端要读的数据，监控上 92% 掉到 31% 正是它的结果。下一步 --bigkeys 找出是谁吃掉了内存。
+    knowledge: [redis-eviction-policy]
 
   - id: diag_hog_key
     description: "诊断依据：--bigkeys 扫出的最大 key 是报表那个 set，占 1.5G"
     category: diagnosis
     command: "redis-cli --bigkeys"
     expect: "contains:report:sku:daily:20261110"
+    why: |
+      淘汰正在伤命中率已确认。竞争假设：数据普遍增长（加容量才治本）、单个无限增长的 key 挤占空间（处理那一个就够）。--bigkeys 的 bytes 列判别：若最大 key 占了实例的大半，问题就是它而不是容量——加内存只是给它的继续增长腾地方。
+    read: |
+      最大的 key 是 report:sku:daily:20261110，type: set、length: 8400000、bytes: 1610612736——一个 key 占 1.5G，是 2G 实例的 75%，每日报表任务把全量 SKU 统计写进了一个 set。下一步 CONFIG GET 确认淘汰策略，看它踢的是谁。
+    knowledge: [redis-bigkey, redis-eviction-policy]
 
   - id: diag_hog_key_no_ttl
     description: "诊断依据：这个 key 的 TTL 是 -1，它永远不会自己过期"
     category: diagnosis
     command: "redis-cli TTL report:sku:daily:20261110"
     expect: "contains:-1"
+    why: |
+      allkeys-lru 确认会踢热数据。最后一个问题：这个 1.5G 的 key 会不会自己收缩——若设了 TTL，等它过期即可缓解；若没有 TTL，写入方每天往里塞成员，它只会继续涨，必须人工处理。TTL 的返回判别：-1 是永不过期，-2 是已不存在，正数是倒计时。
+    read: |
+      TTL 返回 -1——报表 key 永不过期，调大 maxmemory 只是把下一次淘汰推迟几天。诊断闭合：redis-cli UNLINK report:sku:daily:20261110 单独处理掉它，水位回落、淘汰停止、热数据保留；FLUSHALL 把热数据一起清掉，改 noeviction 会把淘汰变成写入拒绝。
+    knowledge: [redis-bigkey, redis-eviction-policy]
 
   - id: fix_memory_relieved
     description: "修复依据：内存水位回落到 499119103，离上限还有余量"
@@ -348,6 +375,13 @@ solution:
     按天分片、或者只保留统计结果而不保留明细成员。
     修复跟进单要指向那个报表任务，
     同时补上"缓存 key 体积超过 100MB"的巡检告警。
+fix_reasoning:
+  why: |
+    诊断链闭合在没有 TTL 的报表 set 占 1.5G、把 2G 实例顶到上限，allkeys-lru 连热数据一起踢。竞争修法：调大 maxmemory 到 4G——key 还会涨，淘汰推迟几天后重演；FLUSHALL——水位降但命中率归零，68% 的数据库 CPU 瞬间打满；改 noeviction——写请求收到 OOM command not allowed，预热与报表写入全失败；UNLINK 单个 key——水位回落且热数据保留，是唯一同时满足两个判据的动作。
+  read: |
+    UNLINK 执行后返回 (integer) 1。验证读数：used_memory 回落到 499119103（上限的 23%）；TTL product:1001:detail 返回 600——热 key 还在；DBSIZE 1279999——keyspace 只少了一个；CONFIG GET maxmemory 2147483648 与 allkeys-lru 均未改。水位回落、热 key 仍在、只少一个 key 三件事同时成立才算修好，根因跟进指向报表任务的 TTL 与分片。
+  knowledge: [redis-eviction-policy, redis-bigkey, dep-graph-blast]
+
 hints:
   - tier: 1
     text: "内存顶到上限之后 Redis 会按策略踢 key。先用 redis-cli INFO memory 和 redis-cli CONFIG GET maxmemory maxmemory-policy 看水位和策略，再看 evicted_keys 有没有在涨。"

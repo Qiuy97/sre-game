@@ -235,30 +235,50 @@ checks:
     category: diagnosis
     command: "mysql -e 'SHOW GLOBAL STATUS'"
     expect: "contains:Threads_connected:150"
-
+    why: |
+      下单接口报 ERROR 1040 (Too many connections)、错误率 22%，但数据库 CPU 只有 11%、磁盘 IO 正常。竞争假设：数据库扛不住（扩容）、连接名额被占满（找谁占着不还）。「连不上」听起来像资源问题，现场却相反。SHOW GLOBAL STATUS 的 Threads_connected 是已占名额，与上限对照判别是算力还是名额。
+    read: |
+      Threads_connected:150、Max_used_connections:150——已占名额撞到历史峰值，「连不上」是名额用完而不是算不过来，CPU 11% 与此吻合。同一份输出里的 Aborted_connects 接着读，确认后来的请求是被拒之门外还是进来了变慢。
+    knowledge: [mysql-connection-exhaustion, troubleshooting-metric-vs-symptom]
   - id: diag_aborted_connects_rising
     description: "诊断依据：被拒绝的连接尝试在涨，说明后来的请求根本没进到数据库"
     category: diagnosis
     command: "mysql -e 'SHOW GLOBAL STATUS'"
     expect: "contains:Aborted_connects:4821"
+    read: |
+      Aborted_connects:4821——四千多次连接尝试被直接拒绝，这些请求根本没进数据库，所以没有慢查询、没有锁等待，去查慢查询日志是在查一个没发生过的问题。下一步 SHOW VARIABLES 看名额上限是多少、数据库会不会替应用清理空闲连接。
+    knowledge: [mysql-connection-exhaustion]
 
   - id: diag_max_connections_value
     description: "诊断依据：数据库的连接上限是 150，与已连接数相等"
     category: diagnosis
     command: "mysql -e 'SHOW VARIABLES'"
     expect: "contains:max_connections:150"
+    why: |
+      已连接数与被拒计数都拿到了。竞争假设：上限设得太小（调大 max_connections）、应用侧连接池过大或泄漏（清泄漏并改池配置）——前者几分钟就能「修好」但会复发，后者才是根因。SHOW VARIABLES 的 max_connections 给出名额总量，与三个实例的 maxPoolSize=120 对照，判别撞墙是不是必然。
+    read: |
+      max_connections:150，与 Threads_connected 相等——名额一个不剩。三个实例的连接池各按 120 的上限建连，池子总量远超 150，撞墙是配置注定的。同一份输出里的 wait_timeout 接着读，看数据库会不会主动替应用回收空闲连接。
+    knowledge: [mysql-connection-exhaustion, jvm-connection-pool]
 
   - id: diag_leaked_idle_connections
     description: "诊断依据：按空闲时长倒序查连接视图，前排连接全部来自 10.20.3.17 且空闲超过两小时"
     category: diagnosis
     command: "mysql -e \"SELECT ID, USER, HOST, COMMAND, TIME, STATE, INFO FROM information_schema.processlist WHERE COMMAND = 'Sleep' ORDER BY TIME DESC LIMIT 10\""
     expect: "contains:10.20.3.17"
+    why: |
+      名额用尽且数据库不会替应用清理。竞争假设：健康连接池的正常空闲（Sleep 本身不是问题，不该动），或某个客户端借了不还（泄漏，要精准清理）。SHOW FULL PROCESSLIST 不显示 HOST，information_schema.processlist 的 HOST 与 TIME 列判别：同一来源地址加空闲极久，才是泄漏的指纹。
+    read: |
+      前十条 Sleep 全部来自 10.20.3.17，TIME 从 7607 到 7274 秒——同一客户端建了连接两小时不归还，泄漏坐实；Sleep 本身不是问题，空闲两小时还不归还才是。诊断闭合：用 SELECT CONCAT('KILL ', id, ';') 按 host LIKE '10.20.3.17%' AND time > 600 生成语句再管道给 mysql，只清这一批；调大上限或重启应用都不触及泄漏代码。
+    knowledge: [mysql-connection-exhaustion, jvm-connection-pool]
 
   - id: diag_wait_timeout
     description: "诊断依据：wait_timeout 是 28800 秒，数据库不会主动替应用清理空闲连接"
     category: diagnosis
     command: "mysql -e 'SHOW VARIABLES'"
     expect: "contains:wait_timeout:28800"
+    read: |
+      wait_timeout:28800——连接要空闲满 8 小时数据库才断开，两小时内不会替应用清理。泄漏的连接会一直挂到把名额占满，这解释了「为什么只涨不回落」。下一步用 information_schema.processlist 按空闲时长倒序查，找出占着名额不还的那批连接属于谁。
+    knowledge: [mysql-connection-exhaustion, jvm-connection-pool]
 
   - id: fix_leaked_connections_gone
     description: "修复依据：10.20.3.17 那批泄漏的空闲连接已经不在连接视图里"
@@ -329,6 +349,13 @@ solution:
     需要写进事故记录的是：KILL 泄漏连接是**止血**，
     根因在应用侧——连接池上限必须小于数据库上限并留出余量，
     泄漏的那段代码要补上归还，修复跟进单要指向这两个地方。
+fix_reasoning:
+  why: |
+    诊断链闭合在 10.20.3.17 泄漏的 12 条空闲连接占满 150 个名额。竞争修法：调大 max_connections 到 500——1040 消失但泄漏连接一条没少，新池又会占满 500；重启订单服务——断得掉但池按 120 重新占满，几分钟后复发且重启期间全量失败；调小 wait_timeout——健康空闲一起被断，三实例同时重连；按来源与空闲时长精准批量 KILL——只摘泄漏那批，健康池一条不动。
+  read: |
+    批量 KILL 管道执行成功无回显。验证读数：连接视图前排 Sleep 变为来自 10.20.3.11/.12/.13、TIME 140 秒级，10.20.3.17 消失；Threads_connected:138、COUNT(*) 为 138——健康的 138 条一条没动；Com_kill:12 恰好等于泄漏条数；max_connections:150 未改。泄漏连接消失与连接数回落两个读数都回来才算修好，KILL 是止血，池上限与归还代码是根因跟进。
+  knowledge: [mysql-connection-exhaustion, jvm-connection-pool, ic-mitigation-first]
+
 hints:
   - tier: 1
     text: "Error 1040 加 CPU 只有 11%，这不是资源不够，是名额用完了。先看 Threads_connected 和 max_connections 对不对得上。"

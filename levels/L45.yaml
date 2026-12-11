@@ -270,30 +270,53 @@ checks:
     category: diagnosis
     command: "mysql -h mysql-order-01 -e 'SELECT order_no, kafka_offset, COUNT(*) AS c FROM orders GROUP BY order_no, kafka_offset HAVING c > 1'"
     expect: "contains:B20261110000921"
+    why: |
+      财务对账发现同一订单号出现多行。重复行有两种来源：业务侧重复提交（重复行不应带 kafka offset 字段，修法查入口幂等）、消费侧重放写入（行上带 kafka_offset 且 offset 超前于已提交位置，修法查崩溃与提交时序）。GROUP BY order_no, kafka_offset HAVING c>1 判别重复行的形态与来源。
+    read: |
+      B20261110000921 与 B20261110000922 各两行、B20261110000923 三行，kafka_offset 分别是 1020048、1020049、1020050——重复行带着 kafka 位点，且都超前于已提交的 1020000，是重放写入的签名。下一步消费端日志看是否崩在处理与提交之间。
+    knowledge: [kafka-at-least-once, coord-idempotency-backstop]
 
   - id: diag_consumer_crashed
     description: "诊断依据：消费端在写库过程中被 OOM 打断，崩在处理与提交之间"
     category: diagnosis
     command: "cat /var/log/kafka/consumer-order-processor.log"
     expect: "contains:Interrupted while writing batch"
+    why: |
+      上一步确认重复行带着超前于已提交位置的 offset。重放有两种解释：生产端重复发送（消费端日志应无崩溃，消息本身重复，修法查生产端）、消费端写库后未提交就崩溃、重启从已提交位点重放（日志应有崩溃与 resume 记录，修法查崩溃原因与写入幂等）。消费端日志的 ERROR 与 Starting 行判别重放是怎么发生的。
+    read: |
+      Interrupted while writing batch: java.lang.OutOfMemoryError: Java heap space——消费端在写库途中被 OOM 打断，崩溃点恰好落在处理与提交之间。
+    knowledge: [kafka-at-least-once, linux-oom-killer]
 
   - id: diag_resumed_from_committed
     description: "诊断依据：重启后从上一个已提交 offset 继续，这就是重放的起点"
     category: diagnosis
     command: "cat /var/log/kafka/consumer-order-processor.log"
     expect: "contains:resuming from committed offset 1020000"
+    read: |
+      Starting consumer, group=order-processor, resuming from committed offset 1020000——重启后从上一个已提交位点继续，1020000 之后已写库但未提交的消息被重放，这就是重复行的来源。下一步 broker 日志确认已提交位点确实停在业务数据之后。
+    knowledge: [kafka-at-least-once]
 
   - id: diag_last_commit
     description: "诊断依据：broker 日志里最后一次提交停在 1020000，已提交位置落后于业务数据"
     category: diagnosis
     command: "cat /var/log/kafka/kafka-server.log"
     expect: "contains:Commit offsets {order-events-0=1020000}"
+    why: |
+      上一步确认消费端崩溃后从 1020000 恢复。已提交位点有两种可能：提交其实超前、重复行另有来源（broker 提交记录应大于 1020000，修法回查业务入口）、提交停在崩溃前、已写库未提交段必然重放（最后提交停在 1020000，修法是幂等写入）。broker 日志 Commit offsets 的最后一条判别提交与业务数据的先后。
+    read: |
+      最后一次 Commit offsets {order-events-0=1020000}，之后再无新提交——已提交位点落后于已写库的 1020048 到 1020050，这一段重启即重放。至少一次语义下 offset 提交与业务写入不是原子的，崩溃窗口必然产生重复。下一步 dmesg 确认进程确实被内核杀过。
+    knowledge: [kafka-at-least-once]
 
   - id: diag_oom_kill
     description: "诊断依据：内核确实杀过消费进程，确认消费者在处理途中重启过"
     category: diagnosis
     command: "dmesg | grep -i 'killed process'"
     expect: "contains:Killed process 5501"
+    why: |
+      上一步确认提交停在 1020000、重放窗口存在。崩溃有两种解释：进程自行退出（dmesg 应无 kill 记录，修法查应用退出逻辑）、内核 OOM 杀进程（dmesg 应有 Killed process 记录，修法查内存并让写入幂等）。dmesg 的 kill 记录与 constraint 类型判别重启是不是内存问题触发的。
+    read: |
+      Out of memory: Killed process 5501 (order-processor-consumer)，oom-kill:constraint=CONSTRAINT_MEMCG——内核确实因 cgroup 内存上限杀过消费进程，崩溃、重启、重放的链条闭合。诊断闭合：把 write-mode 从 insert 改成 upsert，重放写入幂等，重复行不再产生；把提交挪到处理之前会把重复换成丢消息，不可取。
+    knowledge: [linux-oom-killer, kafka-at-least-once]
 
   - id: fix_duplicates_gone
     description: "修复依据：重放不再产生重复行，下游查询已经没有 cnt 大于 1 的订单"
@@ -364,6 +387,13 @@ solution:
     触发原因，OOM 只是症状；跟进单要指向批量写库时的堆内存占用，
     同时给「已提交 offset 落后于业务数据位置」配一条监控，
     它比重复行本身更早出现。
+fix_reasoning:
+  why: |
+    诊断闭合：OOM 崩溃落在写库与提交之间，重启从已提交位点重放，insert 写入产生重复行。竞争修法逐个过：把提交挪到处理之前——重放窗口没了但崩溃即丢消息，重复换成丢失更糟；手动跳过已重放的 offset——窗口里未处理的消息一起被跳过；只清理重复行不改写入方式——下次崩溃照样重放。sed 把 write-mode: insert 改成 upsert 并重启三个消费实例，业务唯一键保证重放多少次结果都一样，是幂等兜底。
+  read: |
+    重启后重复行查询返回 Empty set (0.00 sec)，不再有 cnt 大于 1 的订单；application.yml 的 write-mode: upsert、commit-mode 仍是 after；--describe 各分区 1399760 1400000 240，重放窗口追平。offset 未被挪到最新，提交时机未挪到处理之前。OOM 本身要另开跟进单查堆内存与批量大小；幂等写入保证的是重放期间的正确性，不是消除崩溃。
+  knowledge: [kafka-at-least-once, coord-idempotency-backstop, linux-oom-killer]
+
 hints:
   - tier: 1
     text: "先在下游把重复行查出来，注意行上带着 kafka_offset 那一列——它能告诉你这批消息是什么时候写进去的。"

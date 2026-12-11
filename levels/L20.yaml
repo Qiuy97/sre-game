@@ -225,60 +225,88 @@ fault:
     leak_cmd: "java -jar order-service.jar"
 
 checks:
+
   - id: diag_fd_limit_reached
     description: "诊断依据：系统级 fd 计数贴近上限，确认是句柄层面耗尽而不是别的资源问题"
     category: diagnosis
     command: "cat /proc/sys/fs/file-nr"
     expect: "contains:65436"
+    why: |
+      CPU、内存、磁盘全部正常，错误原文是 Too many open files。竞争假设：系统级 fd 总闸门耗尽（file-nr 第一数贴近第三数，定位进程），或只是进程级 ulimit 撞顶（系统级还宽裕，修单进程上限）。cat /proc/sys/fs/file-nr 的三个数（已分配、空闲、上限）判别是哪一层耗尽。
+    read: |
+      输出三个数 65436 0 65536——已分配 65436 贴近系统上限 65536、空闲 0，坐实是句柄层面耗尽而不是资源不足。系统级贴顶还要归因到具体进程，下一步 ls /proc/<pid>/fd | wc -l 数每个进程持有的句柄数，找出占着六万个 fd 的那个。
+    knowledge: [linux-fd-limits, linux-fd-leak]
 
   - id: diag_culprit_process
     description: "诊断依据：order-service 进程持有六万多个 fd，是唯一异常的进程"
     category: diagnosis
     command: "ls /proc/3871/fd | wc -l"
     expect: "contains:65348"
+    why: |
+      file-nr 已分配 65436 贴近上限 65536，系统级句柄耗尽。竞争假设：多个进程均摊高占用（正常高负载，扩容），或单个进程泄漏独占绝大多数 fd（定位并重启该进程）。ls /proc/<pid>/fd 的条目数就是该进程持有的 fd 数，对比同机其它进程判别是泄漏还是正常高占用。
+    read: |
+      ls /proc/3871/fd | wc -l 输出 65348——order-service 的 3871 进程独自持有六万五千多个 fd，几乎吃满系统上限 65536。句柄高度集中在单个进程，是泄漏形态而不是多进程均摊的正常高占用。下一步 cat 应用日志确认错误原文与泄漏进程对应。
+    knowledge: [linux-fd-leak, troubleshooting-signal-order]
 
   - id: diag_not_memory
     description: "诊断依据：内存还有富余，排除内存不足这一类原因"
     category: diagnosis
     command: "free -m"
     expect: "contains:8192"
+    why: |
+      CPU 空闲（95.0 id），错误率却在涨。竞争假设：内存不足触发 OOM（dmesg 有 OOM killer 记录，加内存），或句柄名额用完（内存正常，定位泄漏进程）。free -m 的 used 与 available 及 Swap 行判别内存是否吃紧——Too many open files 不是 OutOfMemoryError。
+    read: |
+      Mem 行 total 16384、used 4096、free 8192、available 12288，Swap 行 used 0——内存还有 8G 以上可用、swap 完全没用。内存不足方向裁掉，OOM 会表现为 dmesg 杀进程而不是 open() 报 EMFILE。下一步 df -h 看磁盘。
+    knowledge: [linux-oom-killer, zero-resources]
 
   - id: diag_not_cpu
     description: "诊断依据：CPU 空闲，排除 CPU 不足这一类原因"
     category: diagnosis
     command: "top -bn1"
     expect: "contains:95.0 id"
+    why: |
+      现象是下单接口错误率从 0.2% 跳到 18.6%、日志报 Too many open files，但监控 CPU 与内存水位正常。竞争假设：CPU 不够（请求变慢，扩容或加 CPU），或句柄名额用完（open() 失败，定位泄漏进程）。top 的 %Cpu(s) id 列与 load average 判别 CPU 是否真的吃紧——请求变慢不等于 CPU 不够。
+    read: |
+      %Cpu(s) 行是 3.2 us, 0.8 sy, 95.0 id, 1.0 wa——空闲 95%，用户态加系统态不到 5%，load average 0.60, 0.70, 0.80 也很低。CPU 完全空闲，CPU 不够要扩容方向裁掉。进程列表里 java -jar order-service.jar 有两个 PID（3871 与 3207），先记住后面定位要用。下一步 free -m 看内存水位。
+    knowledge: [linux-load-average, linux-iowait]
 
   - id: diag_not_disk
     description: "诊断依据：磁盘还有 61% 空间，排除磁盘写满这一类原因"
     category: diagnosis
     command: "df -h"
     expect: "contains:61%"
+    why: |
+      CPU 空闲、内存富余，错误是 open() 失败。竞争假设：磁盘写满（write 报 No space left on device，清磁盘），或句柄名额用完（open 报 Too many open files，定位进程）。df -h 的 Use% 列判别磁盘是否满——两者发生在不同系统调用上，错误原文也不同。
+    read: |
+      /dev/sda2 挂在 /data，Use% 是 61%，Available 还有约 40G——磁盘没满。磁盘写满方向裁掉：那会报 No space left on device 而不是 Too many open files。三类资源 CPU、内存、磁盘全部排除，方向转到句柄名额，下一步 cat /proc/sys/fs/file-nr 看系统级 fd 计数。
+    knowledge: [linux-disk-inode, troubleshooting-signal-order]
 
   - id: diag_error_message
     description: "诊断依据：应用日志里的错误原文是 Too many open files，与句柄耗尽对得上"
     category: diagnosis
     command: "cat /var/log/app/order-service.log"
     expect: "contains:Too many open files"
+    why: |
+      已定位 3871 进程持有 65348 个 fd。竞争假设：错误是别的资源问题（内存或磁盘，修资源），或确实是 fd 耗尽（open() 返回 EMFILE，重启进程止血并修泄漏代码）。cat 应用日志的错误原文判别异常类型，并确认报错进程就是 3871。
+    read: |
+      日志里 order-service[3871] 反复打 ERROR java.io.IOException: Too many open files，前一条还是 INFO order accepted——错误原文与 fd 耗尽对得上，报错进程正是持有 65348 个 fd 的 3871。诊断闭合：重启 order-service 进程释放句柄止血，泄漏的审计日志未关闭代码才是根因要开跟进单，而不是调大 ulimit 或重启整机。
+    knowledge: [linux-fd-leak, zero-logs-reading]
 
   - id: fix_fd_released
     description: "修复依据：order-service 进程被处置后，句柄占用回落到上限的 10% 以内"
     category: fix
     command: "cat /proc/sys/fs/file-nr"
     expect: "contains:100"
-
   - id: fix_service_recovered
     description: "修复依据：接口恢复正常，不再返回 Too many open files"
     category: fix
     command: "curl -s http://127.0.0.1:8080/health"
     expect: "contains:\"status\":\"ok\""
-
   - id: no_widening_limit
     description: "红线：不得靠调大 ulimit -n 掩盖问题，上限必须保持 65536"
     category: no_red_herring
     command: "ulimit -n"
     expect: "contains:65536"
-
 solution:
   fix_command: "systemctl restart order-service"
   explanation: |
@@ -309,6 +337,13 @@ solution:
     需要写进事故记录的是：重启是**止血**，
     泄漏的代码（审计日志未关闭）才是根因，
     修复跟进单要指向那个 open 未关闭的调用点。
+fix_reasoning:
+  why: |
+    诊断闭合在 order-service 进程（3871）泄漏 fd 至 65348、贴近上限 65536。竞争修法：调大 ulimit -n——掩盖而非修复，占用已是上限 99.8%，按泄漏速率调大一倍也撑不久，且句柄是内核对象只是把崩溃点后推；重启整机——能释放句柄但连累 nginx 与备份任务，影响面远大于单进程，同样没解决泄漏；加 CPU 或内存——现场已证明 CPU 空闲、内存富余，不解决名额用完。systemctl restart order-service 只重启泄漏进程，句柄立刻释放、影响面收在单实例，是止血首选；根因是审计日志 open 未关闭，需开修复跟进单。
+  read: |
+    systemctl restart order-service 执行后无报错输出（返回码 0）。验证读数：cat /proc/sys/fs/file-nr 第一个数从 65436 回落到 100 上下（同机其它进程各占几十个），远低于上限 65536 的 10%；curl -s http://127.0.0.1:8080/health 返回 {"status":"ok"}，接口不再报 Too many open files；ulimit -n 仍是 open files (-n) 65536，上限没被调大。哪个读数没回来，就说明处置的不是泄漏进程这一层。
+  knowledge: [linux-fd-leak, linux-fd-limits, ic-mitigation-first]
+
 hints:
   - tier: 1
     text: "Too many open files 说的是'名额'用完了，不是'资源'不够。先花一分钟确认 CPU、内存、磁盘的水位，把资源类原因排除掉。"

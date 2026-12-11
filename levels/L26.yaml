@@ -238,42 +238,73 @@ checks:
     category: diagnosis
     command: "dmesg"
     expect: "contains:EDAC MC0"
+    why: |
+      告警现场三个症状同时出现：TLS 握手报 certificate validity check failed、分布式事务超时率 34%、两边日志时间差 4 秒多。竞争假设：证书本身过期或被吊销（修法是重签证书）、本机时钟漂移（修法是恢复时间同步）、网络抖动（修法是查链路）。多症状指向不同方向是时钟类故障的特征；漂移又分 chrony 自身问题与内核硬件错误打断同步两种，dmesg 的 EDAC 与 mce 记录判别硬件层是否先动了手。
+    read: |
+      dmesg 里有 EDAC MC0: 3 Uncorrected error(s) at channel 0 DIMM 1，更早还有 1 Corrected error(s)——内存错误从可纠正升级到不可纠正，硬件故障假设成立，且记录比业务症状早了数小时，是这条链的根因候选。「纯证书问题」方向走弱，下一步读同一份输出里的 MCE 记录，看内核是否接管了处理。
+    knowledge: [linux-clock-skew, obs-symptom-vs-cause]
 
   - id: diag_machine_check
     description: "诊断依据：dmesg 里有 Machine check exception 与 MCE 处理流程的记录"
     category: diagnosis
     command: "dmesg"
     expect: "contains:Machine check exception"
+    read: |
+      同一份输出里还有 mce: Machine check exception: Machine Check: 0x9e Unknown error, CPU 3 与 Machine check handler: server error，随后是 Removing affected DIMM 和 4 pages marked offline——MCE 处理流程接管，受影响的内存页被下线。硬件错误不止被记录，还触发了内核动作，这类动作足以打断时间同步链路。下一步读业务日志，确认漂移的下游症状形态。
+    knowledge: [linux-clock-skew]
 
   - id: diag_clock_offset
     description: "诊断依据：chronyc 报出偏差量是 4.200 秒"
     category: diagnosis
     command: "chronyc tracking"
     expect: "contains:4.200 seconds"
+    why: |
+      业务日志给出 4200ms 偏差。偏差有两种性质，修法完全不同：已同步但有偏差（多为一次抖动，makestep 能按回去）与根本没同步（时间源链路断了，机器自由漂移，必须恢复同步服务）。chronyc tracking 的 System time 给偏差量与方向，Leap status 判别性质，后者比前者更重要。
+    read: |
+      System time: 4.200 seconds fast of NTP time——本机快 4.2 秒，与业务日志的 4200ms 吻合，Reference ID 仍指向 10.20.0.10。偏差量坐实，但 4.2 秒本身定不了修法，下一步读同一份输出的 Leap status，定偏差的性质。
+    knowledge: [linux-clock-skew]
 
   - id: diag_not_synchronised
     description: "诊断依据：Leap status 是 Not synchronised，说明不是偏差而是没有时间源"
     category: diagnosis
     command: "chronyc tracking"
     expect: "contains:Leap status     : Not synchronised"
+    read: |
+      Leap status: Not synchronised——不是「同步但有偏差」，是没有可用时间源，机器按最后一次已知频率自由走，误差随时间累积。手动 makestep 只按回读数，不算修复。下一步 systemctl status chronyd 看同步服务是否活着，找链路断点。
+    knowledge: [linux-clock-skew]
 
   - id: diag_chronyd_dead
     description: "诊断依据：chronyd 服务处于 inactive (dead)，时间同步链路是断的"
     category: diagnosis
     command: "systemctl status chronyd"
     expect: "contains:inactive (dead)"
+    why: |
+      Not synchronised 说明链路断了，断点有两种候选：chronyd 进程自己死了（修法是恢复服务）与服务活着但源不可达（修法是查源与网络）。systemctl status chronyd 的 Active 行判别服务死活，Loaded 行的 enabled 状态说明它该不该自动恢复。
+    read: |
+      Active: inactive (dead)——chronyd 没在运行，Loaded 行显示 enabled 却没有自动拉起；停机时刻与 dmesg 里 03:22 的 MCE、Removing affected DIMM 记录落在同一分钟，硬件错误打断时间同步的因果链闭合。下一步 chronyc sources 确认时间源状态，补全链路侧证据。
+    knowledge: [linux-clock-skew]
 
   - id: diag_source_unreachable
     description: "诊断依据：chronyc sources 里时间源的状态是 ^?，联系不上"
     category: diagnosis
     command: "chronyc sources"
     expect: "contains:^? 10.20.0.10"
+    why: |
+      chronyd 已确认死亡，还要回答「拉起来之后能不能重新选上源」：竞争假设是源本身不可达（服务端或网络问题，只恢复 chronyd 不够）与源正常、断点只在本机服务（恢复 chronyd 即可重新同步）。chronyc sources 的行首状态符与 Reach 列判别源的可达性。
+    read: |
+      10.20.0.10 与备源 10.20.0.11 都是 ^?，Reach 0、Stratum 0——从未收到过应答，与 chronyd 死亡一致：没有进程去问源，源自然全不可达。诊断链闭合：DIMM 不可纠正错误 → MCE 处理 → chronyd 退出 → 失去时间源 → 漂移 4.2 秒 → TLS 与事务失败。修法是 systemctl restart chronyd 恢复同步链路，makestep 只按读数、重启 trade-service 不触及时钟；内存条要另行上报更换。
+    knowledge: [linux-clock-skew]
 
   - id: diag_tls_failure
     description: "诊断依据：业务侧的现象是 TLS 握手校验失败，与时钟偏移对得上"
     category: diagnosis
     command: "cat /var/log/app/trade-service.log"
     expect: "contains:SSLHandshakeException"
+    why: |
+      dmesg 坐实硬件错误与内核处理。现在要把硬件与业务症状连起来：竞争假设是证书本身过期（报错应指向证书内容，与本机时间无关）与本机时钟漂移让有效期比对失败（报错应带本机时间偏差）。应用日志里 SSLHandshakeException 的措辞与事务超时记录判别两者。
+    read: |
+      SSLHandshakeException: certificate validity check failed, local clock ahead of reference by 4200ms——报错明写本机时钟比参考快 4200ms，证书被拒是因为本机时间落到有效期之外，不是证书本身坏，重签证书方向裁掉；distributed tx commit timeout after 3000ms, clock skew 4200ms——3 秒超时的事务因 4.2 秒时差被对端判超时，同一根因。下一步 chronyc tracking 量化偏差并读同步状态。
+    knowledge: [linux-clock-skew, net-tls-cert-lifecycle]
 
   - id: fix_clock_aligned
     description: "修复依据：时钟偏差归零"
@@ -358,6 +389,13 @@ solution:
     另外，EDAC 与 MCE 的记录要单独建一条告警：
     这一类故障里，硬件问题的信号出现得比业务症状早好几个小时，
     抓住那个窗口才有可能在业务受影响之前处理。
+fix_reasoning:
+  why: |
+    根因在硬件：DIMM 1 不可纠正错误触发 MCE，打断 chronyd，机器失去时间源漂了 4.2 秒。竞争修法：重签证书——证书是好的，本机时间在有效期外，新证照样被拒；chronyc makestep——读数立刻对齐但 Leap status 仍是 Not synchronised、源仍是 ^?，下次抖动又漂，是最容易自我欺骗的处置；重启 trade-service——新进程照样拿着偏的时钟去握手；重启网卡——不会让 chronyd 自动恢复选源。systemctl restart chronyd 把同步服务拉起来重新选源，配置里的 makestep 对齐偏差，是唯一恢复「同步状态」的动作；换内存条、摘节点流量是根因收尾，命令行只能止血。
+  read: |
+    restart chronyd 无输出、退出码 0。验收读数：chronyc tracking 的 System time 回到 0.000 seconds、Leap status 变成 Synchronised；sources 里 10.20.0.10 行首从 ^? 变 ^*、Reach 377，备源也可达；chronyc activity 的 Leap status 是 Normal；curl 8085 的 health 返回 "status":"ok"；ps 里 8801 仍是原来的 trade-service，没重启业务。读数对齐而 Leap status 仍 Not synchronised，说明只手动校了时、没恢复同步；EDAC 不可纠正错误的告警与换内存条的跟进单必须跟上，否则下一次 MCE 还会打断链路。
+  knowledge: [linux-clock-skew, net-tls-cert-lifecycle, ic-mitigation-first]
+
 hints:
   - tier: 1
     text: "TLS 握手失败不一定是证书的问题——证书有效期是按时间比对的。先看 chronyc tracking，确认偏差有多大、是不是 Not synchronised。"

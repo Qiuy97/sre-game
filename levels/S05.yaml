@@ -202,26 +202,47 @@ checks:
   category: diagnosis
   command: cap show --service checkout-service
   expect: 'contains:"PerInstanceQPS": 500'
+  why: |
+    上一步 0.012 坐实饱和点后非线性，分母只能取 500。旧计划还有两种读法：20 副本仍有效（压测太保守，目录 800 口径可继续用），或分母变更已作废老计划（Required 按 500 重算，20 副本变成缺口，必须重新定稿）。cap show 的 PerInstanceQPS、RequiredReplicas、Replicas 三个字段判别：分母是否已更新到压测口径、Required 是否重算、现有计划是否停留在旧分母结论上。
+  read: |
+    PerInstanceQPS 500——分母已更新到压测口径，目录标称 800 被替换。这不是改一个字段，是作废所有基于旧分母的结论：扩容计划、成本预算、峰值预案都要跟着重算。PeakQPS 12000 与 HeadroomPct 30 未变，分子与余量仍是评审口径。
+  knowledge: [obs-loadtest-criteria]
 - id: diag_required_recomputed
   description: 诊断依据：RequiredReplicas 重算为 32，ceil(12000 × 1.3 / 500)，分母变更触发全公式重算
   category: diagnosis
   command: cap show --service checkout-service
   expect: 'contains:"RequiredReplicas": 32'
+  read: |
+    RequiredReplicas 32——ceil(12000 乘 1.3 除以 500) 等于 ceil(31.2) 等于 32，分母缩水 37.5% 让 Required 从 20 涨到 32。公式三个输入各有口径：峰值取预估、余量取评审要求、单实例取本次压测，任何一个输入换口径都要重算，旧分母的结论不能沿用。
+  knowledge: [obs-capacity-math]
 - id: diag_plan_stale
   description: 诊断依据：现有副本与计划仍是 20，停留在旧分母 800 的结论上，缺口 12 副本
   category: diagnosis
   command: cap show --service checkout-service
   expect: 'contains:"Replicas": 20,'
+  read: |
+    Replicas 20——现有副本与计划停留在旧分母 800 的结论上，缺口 12 副本。按压测口径 20 副本总容量 10000，连裸峰值 12000 都不够，更不用说加余量的需求 15600。修复是 cap plan 定稿 32 副本，MeetsPeak 是唯一验收门，不沿用目录 800、不取平均档位、不砍余量。
+  knowledge: [obs-capacity-math, capacity-loadtest]
 - id: diag_saturation_500
   description: 诊断依据：压测饱和点 500，双判据通过的最高档位，容量分母的唯一合法来源
   category: diagnosis
   command: promql query 'checkout:loadtest_saturation_qps'
   expect: contains:"500"
+  why: |
+    大促 T-5 天全链路压测完成，目录标称单实例 800 QPS，但压测报告给出另一个数。分母有两种竞争口径：目录标称可用（日常轻混合口径能代表大促），或必须取压测实测（大促混合叠加优惠券校验与库存预扣，每请求成本上升，饱和点下降），分母错了整个容量公式系统性偏少。promql checkout:loadtest_saturation_qps 读压测确认的最高通过档位，判别分母的唯一合法来源。
+  read: |
+    饱和档位返回 500——压测确认的最高通过档位，比目录标称 800 缩水 37.5%。大促混合叠加优惠券校验与库存预扣，每请求成本上升，同样硬件饱和点下降，目录 800 对大促是虚假输入。容量取双判据通过的最高档位而不是平均档位，平均 650 落在失败区间。下一步 promql 读 600 档错误率，确认饱和点后的非线性放大，排除线性外推。
+  knowledge: [obs-loadtest-criteria, obs-sli-measurement]
 - id: diag_overload_nonlinear
   description: 诊断依据：600 QPS 档错误率 0.012，负载加 20% 错误率放大 13 倍，饱和点后非线性，平均档位不可用
   category: diagnosis
   command: promql query 'checkout:loadtest_overload_error_ratio'
   expect: contains:"0.012"
+  why: |
+    上一步饱和档位 500，分母缩水 37.5%。还要排除一种估算诱惑：线性外推（负载从 500 到 600 只加 20%，错误率按比例上升，平均档位或目录标称加安全系数就能估容量）。饱和点后系统进入非线性区：到达速率超过处理速率，队列累积，延迟按队列长度放大，超时触发重试进一步加压。promql checkout:loadtest_overload_error_ratio 读 600 档错误率，对照预算 0.001 判别放大幅度。
+  read: |
+    600 档错误率返回 0.012，是预算 0.001 的 12 倍——对照通过档的 0.0009，负载只加 20%（500 到 600），错误率放大约 13 倍，教科书级非线性形态。线性外推在饱和点后完全失效，平均档位 650 对应一个已经过载的运行点，按它算 24 副本会把每个实例推过饱和点。容量分母只能取 500。下一步 cap show 读更新后的 PerInstanceQPS 与重算的 Required，确认旧计划缺口多大。
+  knowledge: [obs-loadtest-criteria, capacity-loadtest]
 - id: fix_plan_thirty_two
   description: 修复依据：扩容计划定稿 32 副本，等于新分母下的 Required，缺口清零
   category: fix
@@ -232,6 +253,12 @@ checks:
   category: fix
   command: cap check --service checkout-service --replicas 32
   expect: 'contains:"MeetsPeak": true'
+fix_reasoning:
+  why: |
+    诊断链闭合：分母 500、Required 32、旧计划 20 缺口 12。竞争方案逐个过：沿用目录 800 的 20 副本——日常轻混合口径对大促是虚假输入，总容量 10000 连裸峰值都不够，MeetsPeak 直接 false；取平均档位 650 算 24——650 落在失败区间，峰值把实例推过饱和点，错误率按 0.012 小时级烧穿预算；扩到 40——超出判据 25%，余量 30% 已覆盖抖动与单实例故障，多买 8 个副本无对应风险覆盖，过度配置也是失误；砍余量到 10% 算 27——分母已缩水 37.5% 后再拆保险，任何实例退出即击穿容量。cap plan 定稿 32 副本，总容量 16000 覆盖需求 15600，是唯一过判据的方案。
+  read: |
+    fix_command 返回 PlanReplicas 32、MeetsPeak true，新计划定稿。验证读数：cap check --replicas 32 返回 PlanReplicas 32、RequiredReplicas 32、MeetsPeak true；回 cap show 核对 PeakQPS 12000、PerInstanceQPS 500、HeadroomPct 30 三个输入保持压测与评审口径——判据的 true 建立在实测分母而不是标称或平均上。MeetsPeak 仍 false 要查副本是否低于 32 或分母被改回 800。计划通过还要在峰值前完成实际扩容与就绪验证，计划不等于容量。
+  knowledge: [obs-loadtest-criteria, obs-capacity-math]
 score:
   max_points: 100
   breakdown:

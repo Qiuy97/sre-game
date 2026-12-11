@@ -194,30 +194,55 @@ checks:
     category: diagnosis
     command: "deployctl events"
     expect: "contains:IncompatibleModelVersionException"
+    why: |
+      已经回滚到 revision 12，接口错误率却还有 6.3%。回滚后故障不消失有两种解释：回滚没生效，要重新执行或确认版本；故障源不在应用版本里，要查配置与数据。events 的异常类型先定方向：仍是解码异常说明是版本格式问题，业务异常则另有原因。
+    read: |
+      1264 次错误仍是 IncompatibleModelVersionException，消息写明 payload model-version 2.9.0 cannot be decoded by runtime common-model 2.4.1，errors by revision 全归 revision 12——旧代码在读新格式数据，故障没随回滚消失，只是换了原因。下一步 history 确认回滚记录与时间线。
+    knowledge: [release-rollback-data-mismatch]
 
   - id: diag_rollback_record
     description: "诊断依据：发布历史里有一条回滚记录，说明故障出现在回滚之后"
     category: diagnosis
     command: "deployctl history"
     expect: "contains:rollback: revert to revision 12"
+    why: |
+      解码异常持续，要区分回滚引发的次生故障与原本故障没修好：历史里有回滚记录且报错时间在其后，说明回滚只切了应用没切数据，要并排三个版本；没有回滚记录则前一个判断不成立，要重查发布内容。history 的 REVISION/TIME/MESSAGE 列给出完整变更时间线。
+    read: |
+      时间线清楚：14:03:47 revision 13 上线，MESSAGE 是 release 3.5.0 (common-model 2.9.0 + schema v2)；14:51:12 ops-team 执行 rollback: revert to revision 12——发布同时动了依赖与数据结构，回滚记录在案。下一步 status 确认应用确实退回了，排除回滚没生效。
+    knowledge: [release-rollback-boundary, release-rollback-data-mismatch]
 
   - id: diag_app_rolled_back
     description: "诊断依据：当前跑的确实是 revision 12，排除「回滚没生效」这个假设"
     category: diagnosis
     command: "deployctl status"
     expect: "contains:revision=12"
+    why: |
+      history 有回滚记录，但记录存在不等于执行成功：当前仍是 revision 13 说明回滚没生效，要重新执行；已是 revision 12 且实例就绪，说明回滚生效而故障仍在，问题在回滚够不到的层。status 的 REVISION 与 READY 列是这一判别的直接证据。
+    read: |
+      REVISION 12、READY 3/3，三个实例 revision=12、restarts: 0——回滚确实生效，没生效假设裁掉。故障还在说明回滚的边界覆盖不了它，下一步 runtime 看这一版实际加载的依赖是哪一份。
+    knowledge: [release-rollback-boundary]
 
   - id: diag_runtime_old
     description: "诊断依据：运行时加载的是 common-model 2.4.1"
     category: diagnosis
     command: "deployctl runtime"
     expect: "contains:effective: com.ecommerce:common-model:2.4.1"
+    why: |
+      应用退回 12，解码异常仍报 runtime 2.4.1 读不了 2.9.0。现在要把三个版本并排找错位：运行时加载、配置声明、数据格式，任何两者对不上都是故障源。runtime 的 effective 行先给出第一个数，也验证回滚是否把依赖一起带回了。
+    read: |
+      classpath 只有 BOOT-INF/lib/common-model-2.4.1.jar，effective: com.ecommerce:common-model:2.4.1——应用与它带的依赖确实一起退回了，与异常消息里的 runtime 版本吻合。下一步 schema 看数据侧退没退，这是回滚边界的关键一问。
+    knowledge: [release-rollback-data-mismatch, release-dependency-conflict]
 
   - id: diag_config_declares_new
     description: "诊断依据：配置声明的 model-version 仍是 2.9.0，它没有跟着回滚"
     category: diagnosis
     command: "cat /opt/app/config/application.yml"
     expect: "contains:model-version: 2.9.0"
+    why: |
+      最后一个数是配置声明：配置也退回 2.4.1 说明只有数据掉队，要往前修对齐数据；配置仍是 2.9.0 说明配置中心的值也不在回滚范围内，三层里两层没退。cat application.yml 的 model-version 行给出配置中心现值，完成三版本对照。
+    read: |
+      cat 输出 order 段下 model-version: 2.9.0——配置中心的值没随回滚退回。三版本对照完成：运行时 2.4.1、声明 2.9.0、数据 2.9.0。诊断链闭合：数据已是新格式，fix 选 deployctl rollback 13 把应用切到与数据匹配的那一版——rollback 语义是切到指定 revision，当前在 12，所以这是一次向前修复。
+    knowledge: [release-rollback-data-mismatch, release-config-drift]
 
   - id: diag_schema_left_new
     description: "诊断依据：数据结构仍是 v2、数据格式仍是 2.9.0，迁移不在回滚范围内"
@@ -226,6 +251,11 @@ checks:
     expect:
       - "contains:schema-version: v2"
       - "contains:model-format: 2.9.0"
+    why: |
+      运行时 2.4.1 已确认，修复方向完全取决于数据侧：数据也退回老格式则是配置或缓存问题，要查配置来源；数据仍是新格式则回滚制造了旧代码读新数据的次生故障，只能往前修对齐。schema 的 schema-version、model-format 与 rows-in-current-format 是判别读数。
+    read: |
+      schema-version: v2、model-format: 2.9.0、rows-in-current-format: 42680，applied-by 是 order-service revision 13 (migration 20261210-01)——迁移由独立流水线执行，不在回滚范围内，4.27 万行已是新格式。往后退堵死：退到 11 只会带上更老的 2.3.0。下一步 cat 配置凑齐三版本对照。
+    knowledge: [release-rollback-data-mismatch]
 
   - id: fix_runtime_matches_data
     description: "修复依据：运行时加载的版本与数据格式对齐了"
@@ -300,6 +330,12 @@ solution:
     跨版本的数据结构变更必须有独立的 down 迁移方案，
     以及发布前要确认回滚路径覆盖了全部变更类型，
     否则回滚本身会制造次生故障。
+fix_reasoning:
+  why: |
+    根因是回滚只切了应用与依赖，配置中心的值和 schema v2 迁移都不在回滚范围内。竞争修法：再退到 revision 11——那一版 common-model 2.3.0 更老，与新格式数据离得更远；重启——不改变依赖版本、配置值与库里数据；清本地缓存——脏数据在库里不在缓存，清完照样用 2.4.1 读新格式行。rollback 13 把应用切到带 2.9.0 的那一版，三个版本重新对齐，是往前修不是往后退。
+  read: |
+    fix_command 输出 order-service switched to revision 13 (was 12)。验证读数：runtime 的 effective 变为 com.ecommerce:common-model:2.9.0，classpath 只剩 2.9.0 的 jar；status 的 REVISION 13、READY 3/3、restarts: 0；events 的 error-rate: 0.0%，IncompatibleModelVersionException 消失。effective 没变 2.9.0，说明切到的版本仍与数据格式不匹配。跟进单：跨版本数据结构变更必须有独立的 down 迁移方案。
+  knowledge: [release-rollback-data-mismatch, release-rollback-boundary]
 hints:
   - tier: 1
     text: "报错还是解码异常，说明方向仍然是版本。回滚只切应用，不切配置中心的值，也不切数据结构——先把三个版本并排看一眼。"

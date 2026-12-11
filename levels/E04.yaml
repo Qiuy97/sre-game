@@ -186,21 +186,39 @@ checks:
   category: diagnosis
   command: runbook show --id rb-scale-order
   expect: 'contains:"Automated": "off"'
+  why: |
+    峰值扩容照 wiki 手工执行 7 步花了 25 分钟，第 5 步连接池参数按记忆填错引发数据库连接打满的二次故障，上次大促同样漏过这一步。竞争假设：值班不仔细需要加粗文档加强培训；或手工流程本身把止血时间押在注意力上，漏步是必然产物需要自动化。runbook show 的 Automated 与 DryRunOk 判别预案是机器可执行序列还是手抄清单。
+  read: |
+    Automated 为 off，7 个步骤全部手工执行，参数靠人敲，第 5 步存在按记忆填的机会。toil 形态坐实。
+  knowledge: [rel-runbook-automation]
 - id: diag_never_dry_run
   description: 诊断依据：DryRunOk 为 false，这条预案从未通过干跑验证，正确性没有证据
   category: diagnosis
   command: runbook show --id rb-scale-order
   expect: 'contains:"DryRunOk": false'
+  read: |
+    DryRunOk 为 false，这条预案从未通过干跑验证，正确性没有证据，每次真实执行都是第一次执行。下一步 runbook lint 确认是否存在机器无法执行的步骤。
+  knowledge: [rel-dry-run-gate]
 - id: diag_lint_manual_step
   description: 诊断依据：lint 的 Issues 含 manual-step，存在机器无法执行的步骤，不具备可演练性
   category: diagnosis
   command: runbook lint --id rb-scale-order
   expect: contains:manual-step
+  why: |
+    show 给出 Automated off、DryRunOk false。竞争假设：步骤大体可自动化只有个别手工；或含机器无法执行的步骤，整条预案不具备可演练性。runbook lint 的 Issues 列表直接给出 manual-step 判据。
+  read: |
+    Issues 含 manual-step: 仍有人工步骤，toil 未消除——只要还有手工步骤机器就无法干跑，预案正确性从未被验证。下一步看同库对照预案，确认自动化在这里是否已有成熟样本。
+  knowledge: [rel-runbook-automation, rel-dry-run-gate]
 - id: diag_contrast_automated
   description: 诊断依据：对照预案 rb-rollback-payment 的 Automated 为 on，自动化在同一预案库里已有成熟样本
   category: diagnosis
   command: runbook show --id rb-rollback-payment
   expect: 'contains:"Automated": "on"'
+  why: |
+    rb-scale-order 手工且不可演练。竞争假设：自动化在这个预案库里没有先例风险未知；或同库已有自动化成熟样本可以照搬路径。runbook show --id rb-rollback-payment 的 Automated 与 DryRunOk 给出对照。
+  read: |
+    rb-rollback-payment 的 Automated 为 on、DryRunOk 为 true，4 个步骤已是机器可执行序列且通过干跑——同库已有成熟样本，自动化路径可行。诊断链闭合：runbook execute --id rb-scale-order --dry-run 把步骤机器可执行化并在不碰生产的前提下验证整条链路，而不是加粗文档或跳过演练。
+  knowledge: [rel-runbook-automation]
 - id: fix_runbook_automated
   description: 修复依据：rb-scale-order 的 Automated 为 on，步骤成为机器可执行序列，参数不再靠记忆填写
   category: fix
@@ -322,3 +340,9 @@ solution:
     '
   lesson: 手工 runbook 的代价是三重的：执行时间、漏步风险、无法演练。toil 消除靠 automated 置 on 加 dry-run 验证，判据是 Automated 为 on、DryRunOk
     为 true、lint 无 manual-step；自动化把判断前移到编写阶段，执行不再依赖值班的注意力。
+fix_reasoning:
+  why: |
+    诊断链闭合：预案手工、从未干跑、lint 报 manual-step，同库已有自动化对照。竞争修法：等大促结束再自动化——下一次峰值继续付 25 分钟加二次故障的代价；加粗第 5 步——文档对抗注意力而注意力恰恰稀缺，上次大促已验证挡不住漏步；删掉 runbook 现写脚本——抛弃预案沉淀，漏步风险更高且无法演练；跳过 dry-run——把脚本第一次执行留给真实峰值。execute --dry-run 自动化加验证是唯一消除 toil 三重代价的动作。
+  read: |
+    fix_command 输出 Id 为 rb-scale-order、DryRunOk 为 true。验证三条判据：runbook show 的 Automated 为 on、DryRunOk 为 true；runbook lint 的 Issues 为空列表不再含 manual-step。参数由机器按预案填写，第 5 步不存在按记忆填的机会，执行时间从 25 分钟压到分钟级。预案每次修订后要重新干跑，验证跟着变更走。
+  knowledge: [rel-runbook-automation, rel-dry-run-gate]

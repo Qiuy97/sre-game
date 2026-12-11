@@ -206,31 +206,61 @@ checks:
   category: diagnosis
   command: aliyun ecs DescribePrice --InstanceType ecs.t6-c1m1.large --PriceUnit Month
   expect: contains:"TradePrice"
+  why: |
+    采购草案给应用选 t6，唯一判据是月价最低。两种解读：t6 的便宜是容量折扣（先买小不够再升配）、是形态让渡（CPU 积分耗尽锁基线，升配救不回）。DescribePrice 拿到 TradePrice 基线，结合 t 系积分机制判断便宜换走了什么。
+  read: |
+    TradePrice 82.0，Currency CNY。t6 月价确实最低，但 t 系便宜来自 CPU 积分：耗尽后锁回基线，是形态问题不是容量问题。下一步拿 c7 月价，差价就是持续算力的价格。
+  knowledge: [cloud-proc-family, cloud-proc-cost-traps]
 - id: diag_price_c7
   description: 诊断依据：拿到 c7 计算型的月价，与 t6 的差价是持续算力的价格
   category: diagnosis
   command: aliyun ecs DescribePrice --InstanceType ecs.c7.xlarge --PriceUnit Month
   expect: 'contains:"Currency": "CNY"'
+  why: |
+    上一步 t6 月价 82.0。差价两种解读：容量差（升配 t6 规格可补）、形态差（c 系持续性能无积分机制）。DescribePrice 的 TradePrice 对比把换形态的成本量化，判别加钱能不能救。
+  read: |
+    TradePrice 642.0，约为 t6 的 7.8 倍。差价买的是持续稳定的 CPU 而非更多核，压测预演里积分耗尽后 P99 从 80ms 涨到 2s 证明核心链路不能用 t 系。下一步拿 r7 内存型报价，数据库主机是另一种形态。
+  knowledge: [cloud-proc-family, cloud-proc-billing]
 - id: diag_price_r7
   description: 诊断依据：拿到 r7 内存型的月价，数据库主机吃内存，形态与 c 系不同
   category: diagnosis
   command: aliyun ecs DescribePrice --InstanceType ecs.r7.xlarge --PriceUnit Month
   expect: contains:"TradePrice"
+  why: |
+    上一步 c7 月价 642.0。数据库主机两种选法：沿用 c 系计算型（算力优先）、选 r 系内存型（1:8 内存比，缓冲池吃内存）。DescribePrice 的 r7 报价决定内存形态的采购成本。
+  read: |
+    TradePrice 826.0，比 c7 每月贵 184，换的是数据库需要的内存形态。三种报价齐了，下一步确认资源现状：草案若没落地就能一次按判据创建，无需迁移。
+  knowledge: [cloud-proc-family, cloud-proc-cost-traps]
 - id: diag_no_instances
   description: 诊断依据：实例列表为空，选型错误还停留在草案层，没有既成事实要迁移
   category: diagnosis
   command: aliyun ecs DescribeInstances
   expect: not_contains:"InstanceType"
+  why: |
+    上一步三种形态报价就绪。两种现状：草案已执行（要停机迁移改规格，代价高）、尚未执行（零迁移成本直接按判据创建）。DescribeInstances 的 TotalCount 判别有没有既成事实。
+  read: |
+    TotalCount 0，Instance 列表为空。选型错误还停留在纸面，没有要迁移的既成事实。下一步 DescribeLoadBalancers 确认带宽计费草案是否也没落地。
+  knowledge: [cloud-proc-family, cloud-ecs-lifecycle]
 - id: diag_no_rds
   description: 诊断依据：数据库列表为空，共享型草案没有落地，可以直接按正确判据创建
   category: diagnosis
   command: aliyun rds DescribeDBInstances
   expect: not_contains:"DBInstanceId"
+  why: |
+    上一步 SLB 列表为空。RDS 两种现状：共享型 n2 已创建（改独享要迁移）、为空（直接 CreateDBInstance 独享加高可用跨区）。DescribeDBInstances 判别，同时确认磁盘 PL 决策点在 RunInstances 参数。
+  read: |
+    TotalCount 0，DBInstance 列表为空。三类资源均未创建，诊断闭合：草案四项全错但都没落地，零迁移成本。修复按序创建 c7 按量 PL1 两台、r7 PL1 数据库主机、mysql.x4.large.2c HighAvailability 跨区、paybytraffic SLB。
+  knowledge: [cloud-proc-billing, cloud-deploy-order]
 - id: diag_no_slb
   description: 诊断依据：SLB 列表为空，固定带宽草案没有落地，计费方式可以在创建时一次定对
   category: diagnosis
   command: aliyun slb DescribeLoadBalancers
   expect: not_contains:"LoadBalancerId"
+  why: |
+    上一步实例列表为空。SLB 两种现状：已按 1Mbps 固定带宽创建（要改计费或重建）、未创建（创建时一次定对 paybytraffic）。DescribeLoadBalancers 判别。
+  read: |
+    TotalCount 0，LoadBalancer 列表为空。固定带宽草案没落地，InternetChargeType 可以在创建时定对。下一步 DescribeDBInstances 确认共享型数据库草案是否也未执行。
+  knowledge: [cloud-proc-disk-bandwidth, cloud-proc-cost-traps]
 - id: fix_app_family
   description: 修复依据：应用实例已按 c7 计算型创建，持续算力形态正确
   category: fix
@@ -339,3 +369,9 @@ solution:
 
     '
   lesson: 云采购是四个独立决策：实例族看负载形态、计费看负载曲线、磁盘 PL 看 IO 类型、带宽计费看流量形状。每一项最便宜的选项背后都有一个会在生产兑现的代价，判据逐项过，不能用单价排序代替。
+fix_reasoning:
+  why: |
+    竞争修法逐个过：先买 t6 不够再升配，把形态错误当容量错误，升配要停机迁移；磁盘加容量不换 PL，突破不了 PL0 的 IOPS 天花板；全部包年包月锁折扣，把未知负载曲线变成沉没成本；固定带宽控账单，峰值直接丢包。四次创建各按判据选形态才治本。
+  read: |
+    fix_command 四段输出：RunInstances 返回 InstanceIdSets 含 i-bp1app01、i-bp1app02 与 i-bp1app03，CreateDBInstance 与 CreateLoadBalancer 各返回新资源 ID。验证读数：DescribeInstances 有 ecs.c7.xlarge 两台与 ecs.r7.xlarge 一台、InstanceChargeType PostPaid，DescribeDisks PerformanceLevel PL1，DescribeDBInstances DBInstanceClass mysql.x4.large.2c Category HighAvailability ZoneIdSlave1 cn-hangzhou-b，DescribeLoadBalancers InternetChargeType paybytraffic。四项各自可查，缺一说明某项决策没做对。
+  knowledge: [cloud-proc-family, cloud-proc-billing, cloud-proc-disk-bandwidth]

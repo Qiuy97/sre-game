@@ -253,24 +253,44 @@ checks:
     category: diagnosis
     command: "curl -sS http://10.20.3.44:8080/pay/api"
     expect: "contains:Operation timed out"
+    why: |
+      支付回调 100% 失败，值班把客户端超时从 30 秒调到 60 秒后没有一条成功，只是堆积更久。竞争假设：链路丢包（查安全组/路由）、服务端进程没起（去服务端确认）、客户端超时太短（已被调参无效证伪）。curl 的错误码先给失败分型：(28) 超时是没有回音，(7) 被拒是包到了没人接——两者的排查方向相反。
+    read: |
+      curl: (28) Operation timed out after 30001 milliseconds with 0 bytes received——客户端等满 30 秒没有任何回音。超时的信息量比被拒少：分不清「路上被丢」还是「对端不应答」，不能据此断定网络有问题。下一步 ssh 到服务端 app-node-03 本机 curl 同一个端口，换一端看同一件事。
+    knowledge: [net-refused-vs-timeout, res-timeout-budget]
 
   - id: diag_server_refused
     description: "诊断依据：服务端本机访问同一个端口是秒回被拒，说明包到了但没有进程在听"
     category: diagnosis
     command: "ssh app-node-03 curl -sS http://10.20.3.44:8080/pay/api"
     expect: "contains:Connection refused"
+    why: |
+      客户端只看到超时。竞争假设：安全组静默丢包（改放行策略）、服务没在监听（拉起服务）。判别方法是两端对照：若真是链路不通，服务端本机访问自己也应该超时；若端口没人听，本机会秒回 refused——本机回环不经过安全组，两个假设的输出形态完全不同。
+    read: |
+      curl: (7) Failed to connect to 10.20.3.44 port 8080: Connection refused——服务端本机秒回被拒，包到了内核但 8080 上没有进程在听。「链路不通」裁掉：外层安全组丢包掩盖了内层进程没起来，客户端的超时只是它的投影。下一步 ss -lntp 看服务端到底谁在监听。
+    knowledge: [net-refused-vs-timeout, zero-corroboration]
 
   - id: diag_no_listener
     description: "诊断依据：服务端上没有任何进程监听 8080"
     category: diagnosis
     command: "ssh app-node-03 ss -lntp"
     expect: "not_contains:8080"
+    why: |
+      本机 refused 指向无人监听，但还要分清两种形态：进程活着却监听在别的端口或地址（改配置），进程根本没跑（拉起服务）。ss -lntp 的 Local Address:Port 列列出全部监听端口——8080 在不在、在哪个地址上，直接判别「听错地方」与「根本没听」。
+    read: |
+      LISTEN 行只有 10.20.3.44:22，没有 8080；TcpExt: retrans 0.0% 也说明本机没有丢包重传。「监听错端口」排除，8080 上没有任何进程。下一步 systemctl status payment-service 确认服务单元的状态——是崩了还是被停了，决定处置与跟进方向。
+    knowledge: [net-refused-vs-timeout, troubleshoot-layered-method]
 
   - id: diag_service_inactive
     description: "诊断依据：服务单元是 inactive (dead)，进程根本没在跑"
     category: diagnosis
     command: "ssh app-node-03 systemctl status payment-service"
     expect: "contains:inactive (dead)"
+    why: |
+      8080 已确认无人监听。竞争假设：进程崩溃退出（要先查退出原因再拉起，否则拉起再崩）、服务被变更停掉后没拉起（直接 start 并补变更兜底）。systemctl 的 Active 行与 Main PID 判别：inactive (dead) 是干净地停着，崩溃会留下 failed 记录与退出码，两者的跟进单指向完全不同。
+    read: |
+      Active: inactive (dead)，Main PID: -- (0)、Tasks: 0——单元是停着的，不是崩溃残留，与凌晨变更停掉后没拉起的经过吻合。诊断闭合：ssh app-node-03 systemctl start payment-service，进程监听 8080 后安全组按服务声明自动放通，客户端超时与服务端被拒两端现象同时消失；调大客户端超时或扩容都不触及这一层。
+    knowledge: [net-refused-vs-timeout, cloud-deploy-sg]
 
   - id: fix_port_listening
     description: "修复依据：服务起来之后 8080 重新有进程在听"
@@ -334,6 +354,13 @@ solution:
     以及客户端侧的连接失败要按「被拒/超时」分别统计——
     这一类故障在客户端侧的监控上完全看不出根因，
     没有服务端视角就只能靠猜。
+fix_reasoning:
+  why: |
+    诊断链闭合在 payment-service 被停掉未拉起、8080 无人监听，安全组按服务声明放通使外部只看到超时。竞争修法：调大 connect-timeout——超时是结果不是原因，等 60 秒只是堆积更慢；扩容——进程没在跑，新机器上也要有人拉起；重启网关——新连接照样被丢/被拒，还打断在途请求；在服务端 start payment-service——端口监听恢复、安全组随之放通，两端现象一次消除。
+  read: |
+    systemctl start 成功无回显。验证读数：服务端 ss -lntp 出现 10.20.3.44:8080 的 LISTEN 行；客户端 curl 返回 {"status":"ok"}，不再等满 30 秒；client.conf 的 connect-timeout = 30 未改、nginx Main PID: 3312 不变——两条红线证明没有靠调超时或重启网关绕过。端口与客户端两个读数都回来才算修好。
+  knowledge: [net-refused-vs-timeout, cloud-deploy-sg]
+
 hints:
   - tier: 1
     text: "先分清两种失败：Connection refused 是包到了但没人接（服务端没进程在听），Operation timed out 是包根本没回来。客户端只看到超时，说明信息量不够，得去服务端看。"

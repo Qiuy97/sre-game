@@ -206,26 +206,47 @@ checks:
   category: diagnosis
   command: res show --service payment
   expect: 'contains:"CircuitBreaker": "off"'
+  why: |
+    通道错误率持续 60%，响应仍在 1000ms 契约内——返回的是错误不是慢，payment 线程池使用率涨到 95%。竞争假设：超时预算不对需要调整；或重试不够需要多试穿透；或持续失败需要熔断切断调用加降级保留业务。res show --service payment 的 CircuitBreaker、Fallback 与 TimeoutMs 三个字段一起判别缺口在预算还是在结构性保护。
+  read: |
+    CircuitBreaker 为 off，对持续失败的通道没有任何切断机制，每次调用等满超时再失败，线程照样被占住。熔断缺位坐实。
+  knowledge: [res-circuit-breaker]
 - id: diag_payment_no_fallback
   description: 诊断依据：payment 降级路径为空，熔断即使打开也没有流量去向
   category: diagnosis
   command: res show --service payment
   expect: 'contains:"Fallback": ""'
+  read: |
+    Fallback 为空字符串，即使熔断打开流量也没有去向。降级路径缺位，切断调用之后业务往哪里走没有答案。
+  knowledge: [res-fallback-degradation]
 - id: diag_gateway_no_fallback
   description: 诊断依据：gateway 通道层也没有备用路径，失败只能硬扛
   category: diagnosis
   command: res show --service gateway
   expect: 'contains:"Fallback": ""'
+  why: |
+    payment 熔断 off、fallback 空而超时预算正确。通道层 gateway 的竞争假设：备用路径在通道层已有，payment 可以借用；或每层调用不可靠依赖都要有自己的保护，边缘与中间层不能互相替代。res show --service gateway 的 Fallback 判别通道层是否提供备用去向。
+  read: |
+    gateway 的 Fallback 同样为空，CircuitBreaker 为 off，通道层没有备用路径，失败只能硬扛。借用通道层保护的假设被裁掉，下一步对比边缘层 checkout 已有的保护，确认缺口只在中间层。
+  knowledge: [dep-circuit-fallback]
 - id: diag_checkout_breaker_on
   description: 诊断依据：checkout 边缘熔断已打开并降级，对比出 payment 中间层缺保护
   category: diagnosis
   command: res show --service checkout
   expect: 'contains:"CircuitBreaker": "on"'
+  why: |
+    payment 与 gateway 都无保护。边缘层 checkout 的竞争假设：边缘熔断已经保住整条链，中间层不需要重复建设；或边缘保护只让边缘不挂，payment 内部仍在耗尽资源。res show --service checkout 的 CircuitBreaker 与 Fallback 给出边缘层实际保护形态，对照出中间层缺口。
+  read: |
+    checkout 的 CircuitBreaker 为 on、Fallback 为 order_pending、Threshold 为 50——边缘熔断已跳闸降级，订单能下但支付被推迟，保住了下单却保不住即时支付转化。边缘保护不能替代中间层，诊断链闭合：给 payment 打开熔断、阈值 50、降级到 backup_channel，让流量从故障通道移开。
+  knowledge: [res-circuit-breaker, dep-graph-blast]
 - id: diag_payment_timeout_ok
   description: 诊断依据：payment 超时 900ms 预算正确，问题不在超时而在缺熔断与降级
   category: diagnosis
   command: res show --service payment
   expect: 'contains:"TimeoutMs": 900'
+  read: |
+    TimeoutMs 为 900、RetryMax 为 1，超时预算正确——问题不在慢而在持续失败，「调超时」被裁掉。下一步看 gateway 通道层有没有备用路径。
+  knowledge: [res-timeout-budget]
 - id: fix_payment_fallback
   description: 修复依据：payment 降级路径指向备用通道，熔断打开后流量有去向
   category: fix
@@ -333,3 +354,9 @@ solution:
 
     '
   lesson: 超时治慢，熔断治持续失败。阈值落在噪声地板之上、线程耗尽点之下；fallback 是带业务代价的降级路径。边缘熔断只保护边缘，每层调用不可靠依赖都要有自己的熔断与降级，判据是保护就位而不是成功率暂时回升。
+fix_reasoning:
+  why: |
+    诊断链闭合：超时预算正确而 payment 无熔断无降级，持续 60% 错误率下线程硬扛。竞争修法：加超时到 3000ms——错误响应不会因等待变成功，只是多占线程；重试提到 5 次——持续故障重试无法穿透，还把故障通道压得更死且有重复扣款风险；阈值设 10%——正常噪声地板 1-3% 叠加抖动就误熔断，把 97% 好流量推向降级；拒绝所有支付——把部分失败升级成业务全停。打开熔断阈值 50 加 backup_channel 降级是带业务代价的结构性保护。
+  read: |
+    fix_command 输出 RequestId 为 sim。验证回到 res show --service payment：CircuitBreaker 为 on、Fallback 为 backup_channel、Threshold 为 50，TimeoutMs 仍为 900 未被改动。判据是保护就位而不是支付成功率暂时回升——回升可能是通道自己恢复，只有熔断与降级在场才是结构性保护。备用通道费率翻倍成功率降 5 个百分点，是需产品与财务确认的业务取舍。
+  knowledge: [res-circuit-breaker, res-fallback-degradation]

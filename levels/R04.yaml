@@ -198,26 +198,43 @@ checks:
   category: diagnosis
   command: dr show
   expect: 'contains:"BackupAgeMin": 2880'
+  why: |
+    订单库健康读写正常，监控只看进程存活与磁盘水位，DR 巡检却发现恢复点退化。竞争假设：有备份就算 DR 达标；或恢复能力有问题需要演练；或备份任务静默失败让恢复点退到几十小时前，RPO 超标。dr show 的 BackupAgeMin 对照 RpoMin 判别备份时效，DrillLast 与 DowntimeMin 判别恢复能力是否已验证，两条腿分开看。
+  read: |
+    BackupAgeMin 为 2880 即 48 小时，最近成功备份停在两天前，恢复点严重退化。备份存在不等于备份新鲜。
+  knowledge: [res-backup-rpo]
 - id: diag_rpo
   description: 诊断依据：RPO 承诺 60 分钟，备份时效超出承诺 48 倍
   category: diagnosis
   command: dr show
   expect: 'contains:"RpoMin": 60'
+  read: |
+    RpoMin 为 60，业务承诺最多丢 1 小时数据，2880/60=48 超出承诺 48 倍。此刻若库损坏将丢失约 86.4 万笔订单，风险是潜在的但赌注极大。
+  knowledge: [res-backup-rpo]
 - id: diag_rto
   description: 诊断依据：RTO 30 分钟是恢复时间目标，与备份时效是两个独立指标
   category: diagnosis
   command: dr show
   expect: 'contains:"RtoMin": 30'
+  read: |
+    RtoMin 为 30 是恢复时间目标，与备份时效是两个独立指标，RPO 超标不能用 RTO 达标来掩盖。
+  knowledge: [res-restore-drill-rto]
 - id: diag_drill_old
   description: 诊断依据：三个月前演练过恢复，恢复能力已验证，当前缺口是备份时效不是恢复能力
   category: diagnosis
   command: dr show
   expect: 'contains:"DrillLast": "2026-09-15"'
+  read: |
+    DrillLast 为 2026-09-15，三个月前演练过恢复，DowntimeMin 为 22 落在 RTO 内——恢复能力本身已验证，当前缺口是备份时效不是恢复能力，「需要演练」被裁掉。
+  knowledge: [res-restore-drill-rto]
 - id: diag_restored_true
   description: 诊断依据：订单库当前存活读写正常，风险是潜在恢复点退化而非即时故障
   category: diagnosis
   command: dr show
   expect: 'contains:"Restored": true'
+  read: |
+    Restored 为 true，订单库当前存活读写正常，风险是潜在恢复点退化而非即时故障。诊断链闭合：dr backup --run 立即生成新备份让恢复点归零，不能用 restore 拿旧快照覆盖活库抹掉 48 小时订单，不能用 drill 代替备份，更不能放宽 RPO 让过期备份合规。
+  knowledge: [res-backup-rpo, obs-symptom-vs-cause]
 - id: fix_backup_fresh
   description: 修复依据：新备份已生成，BackupAgeMin 归零，恢复点回到当前
   category: fix
@@ -316,3 +333,9 @@ solution:
     '
   lesson: RPO 看备份多新，RTO 看恢复多快。backup_age 超过 rpo 就是恢复点退化，库健康不代表达标。静默失败靠 backup_age 告警抓，刷新用 dr backup 不用
     restore，更不能放宽目标让过期备份合规。
+fix_reasoning:
+  why: |
+    诊断链闭合：credential 过期让备份静默失败 48 小时，RPO 超标 48 倍而恢复能力已验证。竞争修法：dr restore 刷新——拿 48 小时前快照覆盖活库会抹掉订单制造真实资损，方向完全反了；dr drill 证明备份能用——它测恢复耗时不生成新备份，RPO 仍超标；放宽 RPO 到 3 天——改目标不是修问题，接受多丢 72 倍订单；等今晚 cron——credential 没修再跑还是失败。dr backup --run 是唯一刷新恢复点的动作。
+  read: |
+    fix_command 输出 BackupAgeMin 为 0。验证回到 dr show：BackupAgeMin 归零、RpoMin 仍为 60 未被放宽，DrillLast 仍是 2026-09-15、Restored 仍为 true，恢复能力与生产状态都没有被无谓改动。手动 backup 只是止血，根因跟进单要指向 credential 轮换与按 backup_age 告警，否则下一次迁移还会静默失败。
+  knowledge: [res-backup-rpo]

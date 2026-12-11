@@ -39,7 +39,7 @@ incident:
     - "/var/log/nginx/error.log 里今天这两条错误原文完全不同：一个是 connect() failed (111: Connection refused)，一个是 upstream timed out (110: Connection timed out)"
     - "nc -zv 10.20.3.44 8080 报 Connection refused，nc -zv 10.20.3.55 8080 报 succeeded"
     - "网关进程本身活着，ss -lntp 里 443 一直在监听"
-    - "dig shop.internal 返回 NOERROR，解析结果正确"
+    - "dig shop.internal 返回 NOERROR 但 ANSWER 为 0——status 正常不代表有答案，空答案才是线索"
   red_herrings:
     - what: "网关进程有问题，重启一下网关"
       why_wrong: "502 的原文是 connect() failed (111: Connection refused)，这是网关去连上游时被拒了——网关自己没出错，重启它只是换一批 worker 去撞同一堵墙。重启之后 5xx 曲线一条没动，这条事实本身就把「网关进程有问题」这个假设否掉了。"
@@ -268,36 +268,66 @@ checks:
     category: diagnosis
     command: "curl -i https://shop.internal/order/api"
     expect: "contains:502 Bad Gateway"
+    why: |
+      告警现场是订单接口大面积 502、库存接口同时冒 504，值班重启网关后 5xx 曲线一条没动。竞争假设有三个：网关进程自己坏了（修网关）、网关超时太短（调 proxy_read_timeout）、上游出了故障（查上游）。curl -i 的状态行与 Server 头先确认这个 5xx 是谁编出来的、属于哪一类，再决定往哪一层查。
+    read: |
+      状态行是 HTTP/1.1 502 Bad Gateway，Server 是 nginx/1.20.1——5xx 由网关生成，但网关能完整应答，说明进程活着，「网关坏了」不成立。502 的语义是上游回了错，最常见是连接被拒。库存那条 504 是不是同一回事，下一步 curl 库存接口对比状态码。
+    knowledge: [net-502-vs-504, troubleshooting-signal-order]
 
   - id: diag_error_refused
     description: "诊断依据：错误原文是 connect() failed (111: Connection refused)，说明上游回了错——连接被拒，不是超时"
     category: diagnosis
     command: "cat /var/log/nginx/error.log"
     expect: "contains:connect() failed (111: Connection refused)"
+    why: |
+      nc 已给出两台上游一拒一通，但探测是此刻的快照，要与网关在请求时刻记下的失败原文互证——日志若指向别的 upstream 地址或别的 errno，说明查错了对象。竞争假设：订单线连接被拒（111，修进程）、库存线读响应超时（110，修耗时）。error.log 每行的 errno 与 upstream 字段按地址分组，正好判别这两条线各自的失败性质。
+    read: |
+      两条 connect() failed (111: Connection refused) 的 upstream 都是 http://10.20.3.44:8080/order/api，另一条 upstream timed out (110: Connection timed out) 的 upstream 是 .55 的 inventory——与两次 nc 结果完全对上，还有一条 upstream server temporarily disabled 的 warn 指向 .44。诊断闭合：订单线根因是 app-node-03 上 order-api 没起来，处置选 ssh app-node-03 systemctl start order-api；重启网关与调大超时都不触及这一层，库存的 504 要另线跟进。
+    knowledge: [net-502-vs-504, zero-corroboration]
 
   - id: diag_upstream_refused
     description: "诊断依据：nc 打上游 8080 端口被拒，与日志原文交叉验证"
     category: diagnosis
     command: "nc -zv 10.20.3.44 8080"
     expect: "contains:Connection refused"
+    why: |
+      订单接口 502、解析正常，怀疑落到订单上游 10.20.3.44:8080。竞争假设：进程没起来或没监听这个端口（修法是把进程拉起来）、中间设备把包丢了（修法是查安全组/链路）。前者 nc 会立刻报 refused，后者 nc 会等到超时——一次主动探测就能把「没人听」和「路上丢」分开。
+    read: |
+      nc 报 connect to 10.20.3.44 port 8080 (tcp) failed: Connection refused——包到了对端主机、内核回了 RST，8080 上没有进程在监听，不是链路丢包。订单线的根因方向锁定在 order-api 进程本身。下一步 nc 打库存上游 10.20.3.55:8080 做对照，确认 504 那台是不是同样的死法。
+    knowledge: [net-refused-vs-timeout, net-502-vs-504]
 
   - id: diag_inventory_504
     description: "诊断依据：库存这条链路是 504（上游没回），与订单的 502 是两回事"
     category: diagnosis
     command: "curl -i https://shop.internal/inventory/api"
     expect: "contains:504 Gateway Time-out"
+    why: |
+      上一步订单接口拿到 502 Bad Gateway。监控里另一批 5xx 集中在库存接口，值班曾把超时从 30 秒调到 300 秒，结果 504 变多、502 一条没少。竞争假设：两条链路同一个根因（可以一起处置），或两个上游各坏各的（必须分开定位）。curl 库存接口的状态行判别它到底是「上游回了错」还是「上游没回」。
+    read: |
+      状态行是 HTTP/1.1 504 Gateway Time-out——与订单的 502 性质相反：网关连上了库存上游，只是等不到响应头。调大超时让 504 变多正符合这个机制：客户端要等满更久才拿到错误。两条线必须分开查，先排除它们共同依赖的 DNS 层，下一步 dig 域名看解析。
+    knowledge: [net-502-vs-504]
 
   - id: diag_slow_upstream_reachable
     description: "诊断依据：504 的上游端口能连上，只是慢——这正是它与 502 的分水岭"
     category: diagnosis
     command: "nc -zv 10.20.3.55 8080"
     expect: "contains:succeeded"
+    why: |
+      订单上游已确认 refused。库存那条是 504，竞争假设：它的进程也死了（那应该同样 refused、返回 502），或进程活着但处理慢（端口连得上，慢在响应阶段）。nc 打 10.20.3.55:8080 的结果直接判别——succeeded 说明 TCP 握手能完成，「进程死了」不成立，504 的成因只能往耗时与队列方向查。
+    read: |
+      nc 报 Connection to 10.20.3.55 8080 port [tcp] succeeded!——库存上游端口在监听、进程活着，与订单上游的 refused 形成对照：同一网关后面一台拒连接、一台慢响应，两条线根因相反坐实。下一步读 nginx 错误日志原文，把 nc 的探测结果与网关请求时刻的失败记录对上。
+    knowledge: [net-502-vs-504, net-refused-vs-timeout]
 
   - id: diag_dns_ok
     description: "诊断依据：DNS 解析正常，排除解析类原因"
     category: diagnosis
     command: "dig shop.internal"
     expect: "contains:status: NOERROR"
+    why: |
+      两条链路一个 502 一个 504，都指向网关背后的上游。动手查上游前先排除公共依赖：如果域名解析失败或解析慢，两条链路会一起出错，修法在 DNS 层；解析正常才轮到逐台查上游。dig 的 status 与 Query time 两个字段判别解析这一层是错、是慢、还是好的。
+    read: |
+      HEADER 行 status: NOERROR，Query time: 3 msec——解析不报错也不慢，DNS 与网络抖动方向裁掉，与值班此前 dig/ping 正常的记录吻合。问题锁定在两个上游自身。下一步 nc 打订单上游 10.20.3.44 的 8080，验证 502 是不是连接被拒。
+    knowledge: [net-dns-resolution-chain, troubleshooting-signal-order]
 
   - id: fix_upstream_listening
     description: "修复依据：order-api 起来之后，8080 端口上有进程在听"
@@ -356,6 +386,13 @@ solution:
     库存那条 504 的根因是 app-node-04 上的处理耗时涨到 31 秒
     （CPU 71%、内存 9216M，疑似线程池打满或下游依赖变慢），
     它不属于网关这一层，要单独跟进。
+fix_reasoning:
+  why: |
+    诊断链闭合在 order-api 进程未启动、8080 无人监听。竞争修法逐个过：重启网关——502 的成因在上游，新 worker 照样撞同一堵墙，还打断在途请求；调大 proxy_read_timeout——连接被拒发生在握手阶段，走不到读响应头，502 一条不会少，504 那边反而让用户多等；ssh 到 app-node-03 把 order-api 拉起来——进程监听 8080，网关再连就通，是唯一触及根因的动作。
+  read: |
+    systemctl start 成功时无回显。验证读数：nc 打 10.20.3.44:8080 从 refused 变为 succeeded；curl 订单接口返回 HTTP/1.1 200 OK 与 {"status":"ok"}；systemctl status nginx 的 Main PID: 3312 保持原样、nginx.conf 里 proxy_read_timeout 30s 未被改动——两条红线证明没有靠重启网关或放宽超时掩盖。任一读数没回来，说明处置没落在上游进程这一层。
+  knowledge: [net-502-vs-504, troubleshoot-layered-method]
+
 hints:
   - tier: 1
     text: "5xx 先分层。nginx 的错误日志里写的是失败的性质：Connection refused 与 upstream timed out 指向两个完全不同的方向，先去读原文。"

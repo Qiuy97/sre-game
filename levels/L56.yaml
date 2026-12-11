@@ -190,6 +190,11 @@ checks:
     category: diagnosis
     command: "deployctl events"
     expect: "contains:IncompatibleModelVersionException"
+    why: |
+      错误率从 0.2% 跳到 4.7%，这次发布只动了 common-model 版本号，业务代码一行没改，资源水位全正常。错误率跳升有两个方向：业务逻辑缺陷要修代码；数据格式与依赖版本对不上要对齐版本。events 的 MESSAGE 异常类型是第一道判别：解码异常与业务异常指向完全不同的修复层。
+    read: |
+      1842 次错误全是 IncompatibleModelVersionException，消息写明 payload model-version 2.9.0 cannot be decoded by runtime common-model 2.4.1——解码器不认识数据格式，业务逻辑方向裁掉。异常已点名两个版本，下一步 deployctl runtime 确认运行时真正加载的是哪一份。
+    knowledge: [release-dependency-conflict]
 
   - id: diag_two_versions
     description: "诊断依据：依赖树里 common-model 出现了两个版本，compile 与 runtime 打架"
@@ -198,30 +203,55 @@ checks:
     expect:
       - "contains:common-model:jar:2.9.0:compile"
       - "contains:common-model:jar:2.4.1:runtime"
+    why: |
+      运行时生效的是 2.4.1，但直接依赖声明的应是 2.9.0，老版本必有另一个入口：传递依赖带进来的要排除或锁定，打包脚本混入旧 jar 的要修打包流程。dependency:tree 按来源列出每个依赖的版本与 scope，两份 common-model 各自的父节点就是判别字段。
+    read: |
+      common-model:jar:2.9.0:compile 是直接依赖，另一份 common-model:jar:2.4.1:runtime 挂在 platform-boot-starter:4.2.0 之下——老版本是 starter 以 runtime 作用域带进来的，一起被打进产物。冲突来源定位，下一步 cat 配置确认声明版本，把三个版本并排对齐。
+    knowledge: [release-dependency-conflict]
 
   - id: diag_runtime_old
     description: "诊断依据：运行时真正加载的是老的 2.4.1，与配置声明的不是同一份"
     category: diagnosis
     command: "deployctl runtime"
     expect: "contains:effective: com.ecommerce:common-model:2.4.1"
+    why: |
+      异常消息说 runtime 是 2.4.1，但 POM 里写什么与进程加载什么是两件事：真加载了 2.4.1 说明冲突在打包产物里，要锁版本重新打包；加载的其实是 2.9.0 则问题在数据侧，要查谁写入了新格式。runtime 的 classpath 清单与 effective 行判别这两种局面。
+    read: |
+      classpath 同时列着 BOOT-INF/lib/common-model-2.4.1.jar 与 common-model-2.9.0.jar 两份，effective: com.ecommerce:common-model:2.4.1——classpath 靠前的生效，运行时确实是老版本。同一依赖在产物里出现两份，冲突坐实。下一步 schema 看库里数据实际用的格式，定修复方向。
+    knowledge: [release-dependency-conflict]
 
   - id: diag_declared_new
     description: "诊断依据：配置里声明的 model-version 是 2.9.0"
     category: diagnosis
     command: "cat /opt/app/config/application.yml"
     expect: "contains:model-version: 2.9.0"
+    why: |
+      最后一环是对齐声明版本：配置也写 2.4.1 说明升级只改了依赖没改配置，要改配置；配置写 2.9.0 说明三个版本里只有运行时掉队，锁依赖即可。cat application.yml 的 model-version 行给出配置中心的当前声明值，凑齐三版本对照的最后一个数。
+    read: |
+      cat 输出 order 段下 model-version: 2.9.0——配置声明与数据格式都是 2.9.0，只有运行时 2.4.1 掉队，三版本对照完成。诊断链闭合：fix 选 deployctl pin-dependency com.ecommerce:common-model:2.9.0 锁定版本并重新打包，让产物里只剩一份；重启、回滚、扩容都触及不到这一层。
+    knowledge: [release-dependency-conflict]
 
   - id: diag_data_format
     description: "诊断依据：库里数据已经按 2.9.0 格式写入，老版本读不了"
     category: diagnosis
     command: "deployctl schema"
     expect: "contains:model-format: 2.9.0"
+    why: |
+      运行时 2.4.1 已坐实，但修复方向取决于数据侧：数据还是老格式就把声明降回去对齐，改配置即可；数据已经是新格式就只能让应用跟上数据，升级运行时。schema 的 model-format 与 rows-in-current-format 给出数据实际格式与存量行数，是这两条路的判别读数。
+    read: |
+      schema-version: v2、model-format: 2.9.0、rows-in-current-format: 184203，applied-by 是 pricing-service revision 41——18.4 万行运价快照已被上游服务按 2.9.0 写入，数据不会跟着应用回滚退回去。降级路线堵死，只能把运行时对齐到 2.9.0。下一步 history 确认冲突是哪次变更引入的。
+    knowledge: [release-rollback-data-mismatch, release-dependency-conflict]
 
   - id: diag_change_record
     description: "诊断依据：发布历史显示最近一次变更正是升级 common-model"
     category: diagnosis
     command: "deployctl history"
     expect: "contains:bump common-model to 2.9.0"
+    why: |
+      三个版本里运行时与数据已确认对不上，还要找到变更来源才能定修复落点：CI 升级引入的要锁依赖重新打包，手工改配置引起的要改回配置。history 的 REVISION 与 MESSAGE 列把最近变更排成时间线，revision 13 的变更内容就是判别证据。
+    read: |
+      revision 13 是 ci-bot 的 feat: bump common-model to 2.9.0，上一条 revision 12 是 chore: bump common-model to 2.4.1——冲突正是这次 CI 依赖升级引入的，业务代码没动。下一步 mvn dependency:tree 看第二份 2.4.1 是从哪个入口带进来的。
+    knowledge: [release-dependency-conflict, cicd-pipeline-design]
 
   - id: fix_runtime_aligned
     description: "修复依据：运行时加载的版本与配置声明的版本对齐了"
@@ -289,6 +319,12 @@ solution:
     这一步，platform-boot-starter 以 runtime 作用域带进来的那份没有被排除。
     修复跟进单要指向打包流程：同一 artifact 出现多版本时构建必须失败，
     而不是让它进到产物里靠 classpath 顺序决定谁生效。
+fix_reasoning:
+  why: |
+    根因是 platform-boot-starter 传递带入的 2.4.1 进了产物，classpath 靠前的生效。竞争修法：重启——classpath 顺序写在产物里，重启后加载的还是同一份 2.4.1；整体回滚到 revision 12——那一版带的就是 2.4.1，数据已是 2.9.0 格式，回滚后照样读不出；扩容到 6 实例——每个实例按同样比例报错。pin-dependency 锁定 2.9.0 并重新打包，依赖树只剩一份，三个版本重新对齐。
+  read: |
+    fix_command 输出 dependency pinned to com.ecommerce:common-model:2.9.0, artifact rebuilt。验证读数：runtime 的 classpath 只剩 common-model-2.9.0.jar，effective 变为 2.9.0；dependency:tree 里不再有 2.4.1；events 的 error-rate: 0.0%、revision 13 归因 0 (0.0%)；status 仍是 revision=13、instances: 3、restarts: 0——没回滚没扩容没重启。effective 没变 2.9.0，说明锁定的版本没真正被加载。
+  knowledge: [release-dependency-conflict, release-rollback-boundary, cicd-pipeline-design]
 hints:
   - tier: 1
     text: "报错是 IncompatibleModelVersionException，不是业务异常。解码类报错说明这一方不认识那种数据格式，先别查业务逻辑，去查版本。"

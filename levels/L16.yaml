@@ -169,6 +169,7 @@ fault:
   applied_where: "poddisruptionbudget/order-api-pdb 的 spec.minAvailable"
 
 checks:
+
   - id: "diag_pods_all_healthy"
     description: "诊断依据：所有 Pod 都是 READY 1/1、STATUS Running、RESTARTS 0，服务本身完全健康——坏掉的不是服务而是变更流程"
     category: "diagnosis"
@@ -178,12 +179,24 @@ checks:
       - "contains:Running"
       - "not_contains:CrashLoopBackOff"
       - "not_contains:0/1"
+    why: |
+      现象是发布流水线卡在等待驱逐旧副本、节点 drain 不返回，但业务接口正常。竞争假设：服务自身故障（Pod 异常，修应用），或副本不足（扩容），或可用性预算限制中断（修 PDB）。get pods 的 READY、STATUS、RESTARTS 先确认服务是否健康，把服务挂了排除。
+    read: |
+      order-api 三个副本与 coupon-service 三个副本全是 READY 1/1、STATUS Running、RESTARTS 0——服务本身完全健康，坏掉的不是服务而是变更流程。服务故障方向裁掉，下一步 get events 看驱逐为什么被拒。
+    knowledge: [troubleshoot-state-branching, scal-hpa-pdb]
+
   - id: "diag_replicas_sufficient"
     description: "诊断依据：Deployment 的 Replicas 是 3 desired | 3 updated | 3 total | 3 ready | 3 available，副本一个都不缺，扩容方向不成立"
     category: "diagnosis"
     command: "kubectl describe deployment order-api -n ecommerce-prod"
     expect:
       - "contains:3 desired | 3 updated | 3 total | 3 ready | 3 available"
+    why: |
+      事件点名 disruption budget 挡住驱逐。竞争假设：副本数不够导致预算算不出余量（扩容），或副本充足但 minAvailable 写死等于副本数（修 PDB 值）。describe deployment 的 Replicas 行给出当前副本数，是算 disruptionsAllowed 的输入。
+    read: |
+      Replicas 行是 3 desired | 3 updated | 3 total | 3 ready | 3 available，副本一个不缺——扩容方向不成立，服务有 3 个健康副本。矛盾点浮现：副本够却驱逐不了，下一步 get endpoints 确认流量分发也正常，再往预算查。
+    knowledge: [obj-deployment-replicaset, zero-describe-reading]
+
   - id: "diag_event_eviction_blocked"
     description: "诊断依据：事件流里有 EvictionBlocked 警告，消息直接点名 disruption budget——这是把'驱逐被拒'翻译成'预算挡住了'的决定性证据"
     category: "diagnosis"
@@ -191,6 +204,12 @@ checks:
     expect:
       - "contains:EvictionBlocked"
       - "contains:violate the pod's disruption budget"
+    why: |
+      Pod 全绿但驱逐被拒、发布卡住。竞争假设：节点故障导致排空失败（修节点），或滚动更新参数太激进（修 Deployment strategy），或可用性预算挡住 Eviction（修 PDB）。get events 的 REASON 与 MESSAGE 判别：EvictionBlocked 会写明拒绝理由是 disruption budget。
+    read: |
+      三条 Warning 的 REASON 是 EvictionBlocked，OBJECT 是 PodDisruptionBudget/order-api-pdb，MESSAGE 写 Cannot evict pod as it would violate the pod's disruption budget——拒绝理由是预算而不是节点。节点故障方向裁掉，下一步 describe deployment order-api 确认副本数是否充足。
+    knowledge: [zero-events-reading, scal-hpa-pdb]
+
   - id: "diag_pdb_table_zero_allowed"
     description: "诊断依据：PDB 表格里 order-api-pdb 的 ALLOWED 列是 0，一个 Pod 都不允许驱逐"
     category: "diagnosis"
@@ -198,6 +217,12 @@ checks:
     expect:
       - "contains:order-api-pdb"
       - "regex:order-api-pdb\\s+3\\s+0\\s+3\\s+3"
+    why: |
+      业务侧全正常却驱逐被拒，矛盾指向预算。竞争假设：PDB 机制故障（所有服务都驱逐不了，修基础设施），或这条 PDB 的 minAvailable 写错（修预算值）。get pdb 的 MIN-AVAILABLE、CURRENT、ALLOWED 三列摆在一起就能算出余量：ALLOWED 等于 CURRENT 减 MIN-AVAILABLE。
+    read: |
+      order-api-pdb 行 MIN-AVAILABLE 是 3、ALLOWED 是 0、CURRENT 是 3、DESIRED 是 3——当前可用 3 减去下限 3 等于 0，一个 Pod 都驱逐不掉。下一步 describe pdb order-api-pdb 确认 minAvailable 的具体值与 selector。
+    knowledge: [scal-hpa-pdb, troubleshooting-metric-vs-symptom]
+
   - id: "diag_pdb_min_equals_replicas"
     description: "诊断依据：describe 显示 order-api-pdb 的 minAvailable 是 3，与 Deployment 的 3 个副本完全相等，等于不允许任何自愿中断"
     category: "diagnosis"
@@ -205,6 +230,12 @@ checks:
     expect:
       - "contains:minAvailable: 3"
       - "contains:app: order-api"
+    why: |
+      get pdb 已见 order-api-pdb 的 ALLOWED 为 0、MIN-AVAILABLE 为 3。竞争假设：minAvailable 配错等于副本数（修值），或 selector 选错了工作负载（修 selector）。describe pdb 的 Spec minAvailable 与 selector 判别预算到底约束谁、下限是多少。
+    read: |
+      Spec 段 minAvailable: 3、maxUnavailable: null，selector 是 matchLabels app: order-api——下限 3 恰好等于 Deployment 的 3 副本，disruptionsAllowed 恒为 0，等于不允许任何自愿中断。下一步 describe pdb coupon-service-pdb 做同机制对照。
+    knowledge: [scal-hpa-pdb, zero-describe-reading]
+
   - id: "diag_control_pdb_allows_eviction"
     description: "诊断依据：对照组 coupon-service-pdb 同样是 3 副本却用 maxUnavailable: 1，允许驱逐一个——说明 PDB 机制本身在工作，差别只在预算写法"
     category: "diagnosis"
@@ -212,6 +243,12 @@ checks:
     expect:
       - "contains:maxUnavailable: 1"
       - "contains:app: coupon-service"
+    why: |
+      order-api-pdb 的 minAvailable: 3 等于副本数坐实。竞争假设：PDB 机制本身坏了（所有 PDB 都卡，修基础设施），或只是这条预算写法错（修值）。对照同样 3 副本、同样有 PDB 的 coupon-service-pdb 用的是哪种写法、是否允许驱逐，判别机制是否在工作。
+    read: |
+      coupon-service-pdb 的 Spec 是 maxUnavailable: 1、minAvailable: null，selector app: coupon-service——同样 3 副本却用相对值写法，允许同时掉 1 个，排空正常。对照线证明 PDB 机制在工作，差别只在 order-api-pdb 把绝对下限写死成 3。诊断闭合：把 minAvailable 调到 2 或改用 maxUnavailable: 1，而不是删 PDB、扩副本或改滚动更新参数。
+    knowledge: [scal-hpa-pdb, troubleshoot-layered-method]
+
   - id: "diag_endpoints_normal"
     description: "诊断依据：order-api 的端点里有三个后端地址且端口都是 8080，流量分发正常，排除 Service 层"
     category: "diagnosis"
@@ -219,6 +256,12 @@ checks:
     expect:
       - "count_gte:2"
       - "contains:8080"
+    why: |
+      副本充足（3 ready | 3 available）但驱逐被拒。竞争假设：Service 层故障导致端点空（修 Service），或端点正常、问题纯在预算（修 PDB）。get endpoints 的 ENDPOINTS 列判别流量分发是否正常，排除 Service 层。
+    read: |
+      ENDPOINTS 列有三个后端地址、端口都是 8080——流量分发正常，Service 层排除。业务侧一切正常（Pod 绿、副本够、端点齐），坏的是变更流程，下一步 get pdb 看可用性预算的账。
+    knowledge: [net-service-endpoints, zero-service-labels]
+
   - id: "fix_pdb_min_available_lowered"
     description: "修复依据：PDB 表格里 order-api-pdb 的 MIN-AVAILABLE 已经降到 2，低于 3 个副本，驱逐额度重新出现"
     category: "fix"
@@ -277,7 +320,6 @@ checks:
     expect:
       - "contains:max unavailable"
       - "not_contains:maxUnavailable: 1"
-
 solution:
   fix_command: 'kubectl apply -f lab/manifests/L16/pdb-fixed.yaml -n ecommerce-prod'
   explanation: |
@@ -300,6 +342,13 @@ solution:
     最后记住 PDB 的边界：它只约束自愿中断（节点排空、滚动更新），完全不保护 Pod 免受节点宕机、OOM、硬件故障这些非自愿中断。所以 PDB 卡住不会让服务变差，它只是让维护窗口超时；也因此，"把 PDB 删掉"从来不是一个合理的止损手段——真正要改的是预算值。
   lesson: |
     PDB 管的是自愿中断，不管节点故障；它的账只有一条：disruptionsAllowed = 当前健康副本数 - minAvailable，所以 minAvailable 等于副本数时 disruptionsAllowed 恒为 0，一个 Pod 都驱逐不掉。这类故障的特征是"业务侧一切正常，坏掉的是变更流程"——发布卡在等待驱逐、drain 不返回，而所有基于 Pod 健康度的告警都不会响，因此排查入口是矛盾现象本身：副本够、Pod 绿，为什么驱逐不了？修法是让预算与副本数匹配（minAvailable 调到副本数减一，或改用语义更稳的 maxUnavailable），而不是删除 PDB、扩容副本或改 Deployment 的滚动更新参数——修复的落点必须在产生错误的那条约束上，同时 minAvailable 这种绝对值会随副本数变化而失真，maxUnavailable 不会。
+
+fix_reasoning:
+  why: |
+    诊断闭合在 minAvailable: 3 等于 3 副本、disruptionsAllowed 恒 0。竞争修法：删 PDB——节点排空可一次干掉 3 副本，订单接口真实降级，拆安全带换能开动；扩副本到 5——用资源规模掩盖配置错误，违反大促冻结，且 minAvailable 是绝对值不会跟着副本数变；改 Deployment 的 rollingUpdate.maxUnavailable——只让发布走一步，drain 走 Eviction API 仍被同一条 PDB 卡住。把 minAvailable 调到 2（或等价改 maxUnavailable: 1）是唯一既放行驱逐又保住可用性下限的修法。
+  read: |
+    apply 输出 poddisruptionbudget/order-api-pdb configured。验证读数：get pdb 里 order-api-pdb 的 MIN-AVAILABLE 降到 2、ALLOWED 变成 1；describe 的 minAvailable: 2、maxUnavailable: null，selector 仍 app: order-api；events 回到 No resources found，EvictionBlocked 消失；Deployment 副本仍 3 desired | 3 ready | 3 available，Pod 仍全 1/1；coupon-service-pdb 仍 maxUnavailable: 1、镜像仍 v5.1.0、滚动更新参数未动。哪个读数没回来，就说明改的不是预算这一层。
+  knowledge: [scal-hpa-pdb, obj-deployment-replicaset, ic-mitigation-first]
 
 hints:
   - tier: 1
