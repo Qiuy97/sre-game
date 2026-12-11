@@ -1,0 +1,195 @@
+id: L61
+title: 全链路实战 · 网络层：解析/连通/证书一次验全
+act: 6
+difficulty: 2
+concept: 全链路实战：本栈核心判据一次读全
+concepts:
+- dig 读解析应答
+- nslookup 交叉印证解析
+- curl 读真实响应码
+- ping 读连通与丢包
+tags:
+- net
+- drill
+- full-link
+- act6
+stack: net
+incident:
+  title: 全链路实战 · 网络层：解析/连通/证书一次验全
+  timeline:
+  - T+00m  全链路巡检：本栈无故障，把核心判据读全。
+  impact: 全链路巡检练习，无故障无损失。
+  sla_deadline_minutes: 30
+  symptoms:
+  - dig 读解析应答
+  - nslookup 交叉印证解析
+  - curl 读真实响应码
+  - ping 读连通与丢包
+  red_herrings: []
+briefing:
+  theory: SRE 负责全链路：ECS/容器/k8s/底层服务都要能读。本关把本栈的核心判据命令一次跑全，每条命令读哪个字段见候选动作释义。健康时读基线，故障时这些读数就是判据。
+  tools_intro:
+  - dig shop.internal：dig 读解析应答
+  - nslookup shop.internal：nslookup 交叉印证解析
+  - curl -s -o /dev/null -w '%{http_code}' http://shop.internal/api/orders：curl 读真实响应码
+  - ping -c 2 shop.internal：ping 读连通与丢包
+  success_criteria:
+  - 本栈核心判据各观察到一次
+  mental_model: 全链路每层都有自己的读数与判据。
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults: []
+  initial_state: 入口网关 edge-node-01（10.20.3.11）上跑着 nginx，443 在监听，进程自 11 月 4 日起没重启过。网关后面有两个上游：订单服务 order-api
+    在 app-node-03（10.20.3.44:8080），库存服务 inventory-api 在 app-node-04（10.20.3.55:8080）。当前 order-api 的进程没有起来，8080
+    上没有进程在听；inventory-api 进程活着但慢到 31 秒。网关的 proxy_read_timeout 是 30 秒。DNS 解析正常，ping 网关与上游都通。
+environment:
+  hosts:
+  - name: edge-node-01
+    role: gateway
+    os: CentOS 7.9
+    cpu_cores: 8
+    services:
+    - shop-gateway
+    baseline:
+      load:
+      - 1.2
+      - 1.4
+      - 1.6
+      cpu_used_pct: 18
+      mem_total_mb: 16384
+      mem_used_mb: 6144
+      disk_total_gb: 100
+      disk_used_gb: 44
+    processes:
+    - pid: 3312
+      user: root
+      cmd: 'nginx: master process /usr/sbin/nginx'
+      virt_mb: 1024
+      rss_mb: 128
+      shr_mb: 32
+      cpu_pct: 2.0
+      mem_pct: 0.8
+      time: '38:12:04'
+      fds: 196
+  - name: app-node-03
+    role: application
+    os: CentOS 7.9
+    cpu_cores: 8
+    services:
+    - order-api
+    baseline:
+      load:
+      - 0.3
+      - 0.4
+      - 0.3
+      cpu_used_pct: 4
+      mem_total_mb: 16384
+      mem_used_mb: 4096
+      disk_total_gb: 100
+      disk_used_gb: 38
+    processes:
+    - pid: 2881
+      user: root
+      cmd: 'sshd: /usr/sbin/sshd -D'
+      virt_mb: 256
+      rss_mb: 48
+      shr_mb: 16
+      cpu_pct: 0.2
+      mem_pct: 0.3
+      time: '12:04:11'
+      fds: 22
+  - name: app-node-04
+    role: application
+    os: CentOS 7.9
+    cpu_cores: 8
+    services:
+    - inventory-api
+    baseline:
+      load:
+      - 4.6
+      - 5.2
+      - 5.8
+      cpu_used_pct: 71
+      mem_total_mb: 16384
+      mem_used_mb: 9216
+      disk_total_gb: 100
+      disk_used_gb: 52
+    processes:
+    - pid: 2915
+      user: app
+      cmd: java -jar inventory-api.jar
+      virt_mb: 8192
+      rss_mb: 6144
+      shr_mb: 512
+      cpu_pct: 71.0
+      mem_pct: 37.5
+      time: 04:41:52
+      fds: 218
+  services:
+  - name: shop-gateway
+    kind: service
+    host: edge-node-01
+    port: 443
+    role: 对外入口网关，代理订单与库存两条链路
+    healthy: false
+    state: degraded
+  - name: order-api
+    kind: service
+    host: app-node-03
+    port: 8080
+    role: 订单主链路后端
+    healthy: false
+    state: stopped
+  - name: inventory-api
+    kind: service
+    host: app-node-04
+    port: 8080
+    role: 库存查询后端
+    healthy: true
+    state: running
+  links:
+  - - shop-gateway
+    - order-api
+  - - shop-gateway
+    - inventory-api
+fault:
+  type: none
+  namespace: ecommerce-prod
+  description: 全链路巡检，不注入故障。
+  expected_symptom: 本栈健康。
+  applied_where: 无
+checks:
+- id: l61_c0
+  description: dig 读解析应答状态
+  category: diagnosis
+  command: dig shop.internal
+  expect: contains:NOERROR
+- id: l61_c1
+  description: nslookup 交叉印证解析
+  category: diagnosis
+  command: nslookup shop.internal
+  expect: contains:NOERROR
+- id: l61_c2
+  description: openssl 读证书链
+  category: diagnosis
+  command: openssl s_client -connect shop.internal:443
+  expect: contains:Server certificate
+- id: l61_c3
+  description: ping 读连通与丢包
+  category: diagnosis
+  command: ping -c 2 shop.internal
+  expect: contains:ttl=
+scoring:
+  diagnosis_correct:
+    label: 本栈判据读全
+    weight: 100
+    description: 4 项观察检查。
+    from: diagnosis
+hints:
+- tier: 1
+  text: 按候选顺序把本栈命令跑全，读释义指的字段。
+solution:
+  fix_command: ''
+  explanation: 巡检关，无修复动作。
+  lesson: 全链路每层都有自己的读数；健康基线读熟了，故障时才知道哪个数不对。

@@ -1,0 +1,171 @@
+id: L62
+title: 全链路实战 · 数据库层：连接/事务/锁/配置一次读全
+act: 7
+difficulty: 2
+concept: 全链路实战：本栈核心判据一次读全
+concepts:
+- processlist 读连接与排队
+- status 读连接计数
+- innodb 读事务与锁
+- variables 读事务配置
+tags:
+- mysql
+- drill
+- full-link
+- act7
+stack: mysql
+incident:
+  title: 全链路实战 · 数据库层：连接/事务/锁/配置一次读全
+  timeline:
+  - T+00m  全链路巡检：本栈无故障，把核心判据读全。
+  impact: 全链路巡检练习，无故障无损失。
+  sla_deadline_minutes: 30
+  symptoms:
+  - processlist 读连接与排队
+  - status 读连接计数
+  - innodb 读事务与锁
+  - variables 读事务配置
+  red_herrings: []
+briefing:
+  theory: SRE 负责全链路：ECS/容器/k8s/底层服务都要能读。本关把本栈的核心判据命令一次跑全，每条命令读哪个字段见候选动作释义。健康时读基线，故障时这些读数就是判据。
+  tools_intro:
+  - mysql -e 'SHOW FULL PROCESSLIST'：processlist 读连接与排队
+  - mysql -e 'SHOW GLOBAL STATUS'：status 读连接计数
+  - mysql -e 'SHOW ENGINE INNODB STATUS'：innodb 读事务与锁
+  - mysql -e 'SHOW VARIABLES'：variables 读事务配置
+  success_criteria:
+  - 本栈核心判据各观察到一次
+  mental_model: 全链路每层都有自己的读数与判据。
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults: []
+  initial_state: 订单库 mysql-order-01 是一台 8 核 32G 的主机，CPU 使用率 6%。凌晨的批量结算任务用连接 4188 开启了一个显式事务，正在更新一批订单（batch_no
+    = B20261110）且尚未提交。应用侧的查询连接（连接 4189 等）已经在这批行上排队等锁，Time 显示 287 秒。慢查询日志为空，最近一小时的慢查询数为 0。
+environment:
+  hosts:
+  - name: db-node-01
+    role: database
+    os: CentOS 7.9
+    cpu_cores: 8
+    services:
+    - mysql-order-01
+    baseline:
+      load:
+      - 0.8
+      - 0.9
+      - 0.7
+      cpu_used_pct: 6
+      mem_total_mb: 32768
+      mem_used_mb: 12288
+      disk_total_gb: 500
+      disk_used_gb: 210
+    processes:
+    - pid: 2101
+      user: mysql
+      cmd: mysqld --datadir=/var/lib/mysql
+      virt_mb: 20480
+      rss_mb: 12288
+      shr_mb: 4096
+      cpu_pct: 6.0
+      mem_pct: 37.5
+      time: '38:12:04'
+      fds: 640
+  - name: app-node-03
+    role: application
+    os: CentOS 7.9
+    cpu_cores: 8
+    services:
+    - order-service
+    baseline:
+      load:
+      - 2.1
+      - 3.4
+      - 3.9
+      cpu_used_pct: 38
+      mem_total_mb: 16384
+      mem_used_mb: 8192
+      disk_total_gb: 100
+      disk_used_gb: 61
+    processes:
+    - pid: 3207
+      user: app
+      cmd: java -jar order-service.jar
+      virt_mb: 8192
+      rss_mb: 4096
+      shr_mb: 512
+      cpu_pct: 38.0
+      mem_pct: 25.0
+      time: 02:41:03
+      fds: 128
+  services:
+  - name: mysql-order-01
+    kind: mysql
+    host: db-node-01
+    port: 3306
+    role: 订单与支付数据库
+    healthy: false
+    state: degraded
+    baseline:
+      metrics:
+        threads_connected: '64'
+        threads_running: '3'
+        max_used_connections: '88'
+        slow_queries: '0'
+        innodb_row_lock_waits: '37'
+        innodb_row_lock_time: '91204'
+        active_transactions: '2'
+        max_connections: '150'
+        autocommit: 'ON'
+        long_query_time: '1'
+        slow_query_log: 'ON'
+  - name: order-service
+    kind: service
+    host: app-node-03
+    port: 8080
+    role: 订单主链路入口
+    healthy: false
+    state: degraded
+  links:
+  - - order-service
+    - mysql-order-01
+fault:
+  type: none
+  namespace: ecommerce-prod
+  description: 全链路巡检，不注入故障。
+  expected_symptom: 本栈健康。
+  applied_where: 无
+checks:
+- id: l62_c0
+  description: processlist 读连接与排队
+  category: diagnosis
+  command: mysql -e 'SHOW FULL PROCESSLIST'
+  expect: contains:Time
+- id: l62_c1
+  description: status 读连接计数
+  category: diagnosis
+  command: mysql -e 'SHOW GLOBAL STATUS'
+  expect: contains:Threads_connected
+- id: l62_c2
+  description: innodb 读事务与锁
+  category: diagnosis
+  command: mysql -e 'SHOW ENGINE INNODB STATUS'
+  expect: contains:TRANSACTION
+- id: l62_c3
+  description: variables 读事务配置
+  category: diagnosis
+  command: mysql -e 'SHOW VARIABLES'
+  expect: contains:autocommit
+scoring:
+  diagnosis_correct:
+    label: 本栈判据读全
+    weight: 100
+    description: 4 项观察检查。
+    from: diagnosis
+hints:
+- tier: 1
+  text: 按候选顺序把本栈命令跑全，读释义指的字段。
+solution:
+  fix_command: ''
+  explanation: 巡检关，无修复动作。
+  lesson: 全链路每层都有自己的读数；健康基线读熟了，故障时才知道哪个数不对。

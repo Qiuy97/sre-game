@@ -1,0 +1,127 @@
+id: L65
+title: 全链路实战 · 运行时层：GC/线程/堆一次读全
+act: 9
+difficulty: 2
+concept: 全链路实战：本栈核心判据一次读全
+concepts:
+- jstat 读 GC 次数与占比
+- jstack 读线程状态
+- jcmd 读堆占用
+tags:
+- jvm
+- drill
+- full-link
+- act9
+stack: jvm
+incident:
+  title: 全链路实战 · 运行时层：GC/线程/堆一次读全
+  timeline:
+  - T+00m  全链路巡检：本栈无故障，把核心判据读全。
+  impact: 全链路巡检练习，无故障无损失。
+  sla_deadline_minutes: 30
+  symptoms:
+  - jstat 读 GC 次数与占比
+  - jstack 读线程状态
+  - jcmd 读堆占用
+  red_herrings: []
+briefing:
+  theory: SRE 负责全链路：ECS/容器/k8s/底层服务都要能读。本关把本栈的核心判据命令一次跑全，每条命令读哪个字段见候选动作释义。健康时读基线，故障时这些读数就是判据。
+  tools_intro:
+  - jstat -gcutil 3871 1000 2：jstat 读 GC 次数与占比
+  - jstack 3871：jstack 读线程状态
+  - jcmd 3871 GC.heap_info：jcmd 读堆占用
+  success_criteria:
+  - 本栈核心判据各观察到一次
+  mental_model: 全链路每层都有自己的读数与判据。
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults: []
+  initial_state: app-node-03 是 8 核 16G 的应用机，CPU 使用率 42%、内存 4096M/16384M、磁盘 /data 使用率 61%，资源水位全部正常。order-service（Java
+    进程，pid 3871）运行中，堆上限 2g（MaxHeapSize=2147483648），使用 G1。应用日志里每分钟十几条 Full GC (Allocation Failure)，老年代每次只降几十
+    K。
+environment:
+  hosts:
+  - name: app-node-03
+    role: application
+    os: CentOS 7.9
+    cpu_cores: 8
+    services:
+    - order-service
+    baseline:
+      load:
+      - 3.2
+      - 3.8
+      - 4.1
+      cpu_used_pct: 42
+      iowait_pct: 3
+      mem_total_mb: 16384
+      mem_used_mb: 4096
+      disk_total_gb: 100
+      disk_used_gb: 61
+    processes:
+    - pid: 3871
+      user: app
+      cmd: java -jar order-service.jar
+      virt_mb: 12288
+      rss_mb: 2600
+      shr_mb: 512
+      cpu_pct: 42.0
+      mem_pct: 15.9
+      time: 02:41:03
+      fds: 128
+    logs:
+    - 'Nov 10 03:05:12 app-node-03 order-service[3871]: INFO  order accepted, orderNo=B20261110000921'
+    - 'Nov 10 03:09:44 app-node-03 order-service[3871]: WARN  Full GC (Allocation Failure) 2147483K->964662K(2097152K)
+      452.318ms'
+    - 'Nov 10 03:10:31 app-node-03 order-service[3871]: WARN  Full GC (Allocation Failure) 2147483K->964662K(2097152K)
+      468.902ms'
+    - 'Nov 10 03:11:18 app-node-03 order-service[3871]: WARN  Full GC (Allocation Failure) 2147483K->964662K(2097152K)
+      455.117ms'
+    - 'Nov 10 03:11:22 app-node-03 order-service[3871]: INFO  order accepted, orderNo=B20261110000924'
+  services:
+  - name: order-service
+    kind: service
+    host: app-node-03
+    port: 8080
+    role: 订单主链路入口
+    healthy: false
+    state: degraded
+  links:
+  - - order-service
+    - app-node-03
+fault:
+  type: none
+  namespace: ecommerce-prod
+  description: 全链路巡检，不注入故障。
+  expected_symptom: 本栈健康。
+  applied_where: 无
+checks:
+- id: l65_c0
+  description: jstat 读 GC 次数与占比
+  category: diagnosis
+  command: jstat -gcutil 3871 1000 2
+  expect: contains:FGC
+- id: l65_c1
+  description: jstack 读线程状态
+  category: diagnosis
+  command: jstack 3871
+  expect: contains:Full thread dump
+- id: l65_c2
+  description: jcmd 读堆占用
+  category: diagnosis
+  command: jcmd 3871 GC.heap_info
+  expect: contains:heap
+scoring:
+  diagnosis_correct:
+    label: 本栈判据读全
+    weight: 100
+    description: 3 项观察检查。
+    from: diagnosis
+hints:
+- tier: 1
+  text: 按候选顺序把本栈命令跑全，读释义指的字段。
+solution:
+  fix_command: ''
+  explanation: 巡检关，无修复动作。
+  lesson: 全链路每层都有自己的读数；健康基线读熟了，故障时才知道哪个数不对。

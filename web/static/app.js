@@ -1455,8 +1455,24 @@ const TIERS = [
   { max: 9, name: '第四阶 · 高级判断' },
 ];
 function ladder() {
-  return state.levels.slice().sort((a, b) =>
-    (a.difficulty - b.difficulty) || (Number(a.act) - Number(b.act)) || (a.id < b.id ? -1 : 1));
+  // 难度阶内按栈轮转：全链路从早期就交替出现，不被单一栈垄断
+  const byDiff = {};
+  for (const l of state.levels) (byDiff[l.difficulty] = byDiff[l.difficulty] || []).push(l);
+  const out = [];
+  for (const diff of Object.keys(byDiff).map(Number).sort((a, b) => a - b)) {
+    const groups = {};
+    for (const l of byDiff[diff].sort((a, b) => (Number(a.act) - Number(b.act)) || (a.id < b.id ? -1 : 1))) {
+      (groups[l.stack || 'k8s'] = groups[l.stack || 'k8s'] || []).push(l);
+    }
+    const queues = Object.values(groups);
+    let i = 0;
+    while (queues.some((qq) => qq.length)) {
+      const qq = queues[i % queues.length];
+      if (qq.length) out.push(qq.shift());
+      i++;
+    }
+  }
+  return out;
 }
 function tierOf(l) {
   for (let i = 0; i < TIERS.length; i++) if (l.difficulty <= TIERS[i].max) return i;

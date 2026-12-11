@@ -1,0 +1,173 @@
+id: L60
+title: 全链路实战 · 主机层：水位/IO/句柄/连接一次读全
+act: 5
+difficulty: 2
+concept: 全链路实战：本栈核心判据一次读全
+concepts:
+- top 读 CPU 与 load
+- free 读内存 available
+- df 读文件系统水位
+- vmstat 读运行队列与 IO 等待
+- iostat 读磁盘饱和
+- ss 读监听与连接
+tags:
+- linux
+- drill
+- full-link
+- act5
+stack: linux
+incident:
+  title: 全链路实战 · 主机层：水位/IO/句柄/连接一次读全
+  timeline:
+  - T+00m  全链路巡检：本栈无故障，把核心判据读全。
+  impact: 全链路巡检练习，无故障无损失。
+  sla_deadline_minutes: 30
+  symptoms:
+  - top 读 CPU 与 load
+  - free 读内存 available
+  - df 读文件系统水位
+  - vmstat 读运行队列与 IO 等待
+  - iostat 读磁盘饱和
+  - ss 读监听与连接
+  red_herrings: []
+briefing:
+  theory: SRE 负责全链路：ECS/容器/k8s/底层服务都要能读。本关把本栈的核心判据命令一次跑全，每条命令读哪个字段见候选动作释义。健康时读基线，故障时这些读数就是判据。
+  tools_intro:
+  - top -bn1：top 读 CPU 与 load
+  - free -m：free 读内存 available
+  - df -h：df 读文件系统水位
+  - vmstat 1 2：vmstat 读运行队列与 IO 等待
+  - iostat -x 1 2：iostat 读磁盘饱和
+  - ss -lntp：ss 读监听与连接
+  success_criteria:
+  - 本栈核心判据各观察到一次
+  mental_model: 全链路每层都有自己的读数与判据。
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults: []
+  initial_state: app-node-03 上运行 order-service（Java 进程，pid 3871）。8 核 16G 机器，内存 used 4G、CPU 空闲、磁盘 /data
+    使用率 61%。order-service 进程当前持有 60000 多个 fd，方向全部是 /var/log/app/order-service-*.log。机器上还跑着 nginx worker
+    与备份 rsync，它们各持有几十个 fd，一切正常。
+environment:
+  hosts:
+  - name: app-node-03
+    role: application
+    os: CentOS 7.9
+    cpu_cores: 8
+    services:
+    - order-service
+    baseline:
+      load:
+      - 0.6
+      - 0.7
+      - 0.8
+      cpu_used_pct: 4
+      iowait_pct: 1
+      mem_total_mb: 16384
+      mem_used_mb: 4096
+      swap_total_mb: 2048
+      swap_used_mb: 0
+      disk_total_gb: 100
+      disk_used_gb: 61
+      fd_limit: 65536
+      fd_used: 1200
+      proc_limit: 32768
+      proc_count: 412
+    processes:
+    - pid: 3207
+      user: app
+      cmd: java -jar order-service.jar
+      virt_mb: 8192
+      rss_mb: 3072
+      shr_mb: 512
+      cpu_pct: 3.0
+      mem_pct: 18.8
+      time: 01:22:10
+      fds: 42
+    - pid: 3291
+      user: app
+      cmd: 'nginx: worker process'
+      virt_mb: 512
+      rss_mb: 96
+      shr_mb: 32
+      cpu_pct: 1.0
+      mem_pct: 0.6
+      time: 00:03:11
+      fds: 28
+    - pid: 3402
+      user: root
+      cmd: rsync --daemon /data/backup
+      virt_mb: 256
+      rss_mb: 48
+      shr_mb: 16
+      cpu_pct: 0.5
+      mem_pct: 0.3
+      time: 00:00:22
+      fds: 18
+    logs:
+    - 'Nov 10 03:12:01 app-node-03 order-service[3871]: INFO  order accepted, orderNo=B20261110000921'
+    - 'Nov 10 03:12:04 app-node-03 order-service[3871]: ERROR java.io.IOException: Too many open files'
+    - 'Nov 10 03:12:04 app-node-03 order-service[3871]: ERROR java.io.IOException: Too many open files'
+    - 'Nov 10 03:12:07 app-node-03 kernel: TCP: request_sock_TCP: Possible SYN flooding on port 8080.'
+  services:
+  - name: order-service
+    kind: service
+    host: app-node-03
+    port: 8080
+    role: 订单主链路入口
+    healthy: false
+    state: degraded
+  links:
+  - - order-service
+    - app-node-03
+fault:
+  type: none
+  namespace: ecommerce-prod
+  description: 全链路巡检，不注入故障。
+  expected_symptom: 本栈健康。
+  applied_where: 无
+checks:
+- id: l60_c0
+  description: top 读 CPU 与 load
+  category: diagnosis
+  command: top -bn1
+  expect: contains:%Cpu
+- id: l60_c1
+  description: free 读内存 available
+  category: diagnosis
+  command: free -m
+  expect: contains:Mem
+- id: l60_c2
+  description: df 读文件系统水位
+  category: diagnosis
+  command: df -h
+  expect: contains:/
+- id: l60_c3
+  description: vmstat 读运行队列与 IO 等待
+  category: diagnosis
+  command: vmstat 1 2
+  expect: contains:procs
+- id: l60_c4
+  description: iostat 读磁盘饱和
+  category: diagnosis
+  command: iostat -x 1 2
+  expect: contains:util
+- id: l60_c5
+  description: ss 读监听与连接
+  category: diagnosis
+  command: ss -lntp
+  expect: contains:LISTEN
+scoring:
+  diagnosis_correct:
+    label: 本栈判据读全
+    weight: 100
+    description: 6 项观察检查。
+    from: diagnosis
+hints:
+- tier: 1
+  text: 按候选顺序把本栈命令跑全，读释义指的字段。
+solution:
+  fix_command: ''
+  explanation: 巡检关，无修复动作。
+  lesson: 全链路每层都有自己的读数；健康基线读熟了，故障时才知道哪个数不对。

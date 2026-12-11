@@ -1,0 +1,180 @@
+id: L64
+title: 全链路实战 · 消息层：积压/分区/消费组一次读全
+act: 8
+difficulty: 2
+concept: 全链路实战：本栈核心判据一次读全
+concepts:
+- describe 读消费积压
+- describe 读分区与 ISR
+- list 读消费组
+tags:
+- kafka
+- drill
+- full-link
+- act8
+stack: kafka
+incident:
+  title: 全链路实战 · 消息层：积压/分区/消费组一次读全
+  timeline:
+  - T+00m  全链路巡检：本栈无故障，把核心判据读全。
+  impact: 全链路巡检练习，无故障无损失。
+  sla_deadline_minutes: 30
+  symptoms:
+  - describe 读消费积压
+  - describe 读分区与 ISR
+  - list 读消费组
+  red_herrings: []
+briefing:
+  theory: SRE 负责全链路：ECS/容器/k8s/底层服务都要能读。本关把本栈的核心判据命令一次跑全，每条命令读哪个字段见候选动作释义。健康时读基线，故障时这些读数就是判据。
+  tools_intro:
+  - kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --group order-events：describe 读消费积压
+  - kafka-topics.sh --bootstrap-server kafka:9092 --describe --topic order-events：describe 读分区与 ISR
+  - kafka-consumer-groups.sh --bootstrap-server kafka:9092 --list：list 读消费组
+  success_criteria:
+  - 本栈核心判据各观察到一次
+  mental_model: 全链路每层都有自己的读数与判据。
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults: []
+  initial_state: 订单事件集群 kafka-cluster-01 部署在 kafka-node-01（16 核 64G），order-events 有 6 个分区、副本数 3、min.insync.replicas
+    为 1。消费组 order-processor 从 6 个实例缩容到 1 个之后，6 个分区全部由 order-processor-1-abc123 串行处理，生产速率每秒 1500 条、该实例吞吐每秒
+    300 条，每个分区的 LAG 都停在 380000 并且还在扩大。消费进程在 app-node-03 上活着，CPU 42%、内存正常，broker 日志里的提交记录仍然每 4 秒出现一次。
+environment:
+  hosts:
+  - name: app-node-03
+    role: application
+    os: CentOS 7.9
+    cpu_cores: 8
+    services:
+    - order-processor
+    baseline:
+      load:
+      - 3.2
+      - 3.6
+      - 3.9
+      cpu_used_pct: 42
+      iowait_pct: 2
+      mem_total_mb: 16384
+      mem_used_mb: 8192
+      disk_total_gb: 100
+      disk_used_gb: 61
+    processes:
+    - pid: 5501
+      user: app
+      cmd: java -jar order-processor-consumer.jar --group order-processor
+      virt_mb: 8192
+      rss_mb: 4096
+      shr_mb: 512
+      cpu_pct: 42.0
+      mem_pct: 25.0
+      time: 04:12:38
+      fds: 96
+    logs:
+    - 'Dec 10 03:12:41 app-node-03 order-processor-consumer[5501]: INFO  [Consumer] Commit succeeded {order-events-0=1020000}'
+    - 'Dec 10 03:12:45 app-node-03 order-processor-consumer[5501]: INFO  [Consumer] poll timeout, assigned
+      6 partitions, batch size 500'
+  - name: kafka-node-01
+    role: message
+    os: CentOS 7.9
+    cpu_cores: 16
+    services:
+    - kafka-cluster-01
+    baseline:
+      load:
+      - 4.1
+      - 4.6
+      - 4.2
+      cpu_used_pct: 38
+      iowait_pct: 3
+      mem_total_mb: 65536
+      mem_used_mb: 32768
+      disk_total_gb: 500
+      disk_used_gb: 268
+    processes:
+    - pid: 2101
+      user: kafka
+      cmd: java -Xmx32G -Xms32G -server kafka.Kafka /opt/kafka/bin/kafka-server-start.sh
+      virt_mb: 40960
+      rss_mb: 32768
+      shr_mb: 4096
+      cpu_pct: 38.0
+      mem_pct: 50.0
+      time: '31:04:12'
+      fds: 512
+  services:
+  - name: kafka-cluster-01
+    kind: kafka
+    host: kafka-node-01
+    port: 9092
+    role: 订单事件消息集群
+    healthy: true
+    state: degraded
+    baseline:
+      metrics:
+        topic: order-events
+        group: order-processor
+        partitions: '6'
+        replication_factor: '3'
+        produce_rate: '1500'
+        consumer_rate: '300'
+    detail:
+      consumer_groups:
+      - group: order-events
+        topic: order-events
+        state: Stable
+        partitions:
+        - partition: 0
+          current: 1000
+          end: 1000
+          lag: 0
+          consumer: c-1
+          host: 10.0.1.5
+          client: order-processor
+      topics:
+      - name: order-events
+  - name: order-processor
+    kind: service
+    host: app-node-03
+    port: 8081
+    role: 订单事件消费端
+    healthy: false
+    state: degraded
+  links:
+  - - order-processor
+    - kafka-cluster-01
+fault:
+  type: none
+  namespace: ecommerce-prod
+  description: 全链路巡检，不注入故障。
+  expected_symptom: 本栈健康。
+  applied_where: 无
+checks:
+- id: l64_c0
+  description: describe 读消费积压 LAG
+  category: diagnosis
+  command: kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --group order-events
+  expect: contains:LAG
+- id: l64_c1
+  description: list 读消费组
+  category: diagnosis
+  command: kafka-consumer-groups.sh --bootstrap-server kafka:9092 --list
+  expect: contains:order-events
+- id: l64_c2
+  description: topics list 读主题
+  category: diagnosis
+  command: kafka-topics.sh --bootstrap-server kafka:9092 --list
+  expect: contains:order-events
+scoring:
+  diagnosis_correct:
+    label: 本栈判据读全
+    weight: 100
+    description: 3 项观察检查。
+    from: diagnosis
+hints:
+- tier: 1
+  text: 按候选顺序把本栈命令跑全，读释义指的字段。
+solution:
+  fix_command: ''
+  explanation: 巡检关，无修复动作。
+  lesson: 全链路每层都有自己的读数；健康基线读熟了，故障时才知道哪个数不对。

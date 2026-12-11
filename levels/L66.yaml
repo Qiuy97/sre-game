@@ -1,0 +1,117 @@
+id: L66
+title: 全链路实战 · 变更层：历史/灰度/flag 一次读全
+act: 10
+difficulty: 2
+concept: 全链路实战：本栈核心判据一次读全
+concepts:
+- history 读变更历史
+- canary 读灰度状态
+- flag 读开关与 rollout
+tags:
+- release
+- drill
+- full-link
+- act10
+stack: release
+incident:
+  title: 全链路实战 · 变更层：历史/灰度/flag 一次读全
+  timeline:
+  - T+00m  全链路巡检：本栈无故障，把核心判据读全。
+  impact: 全链路巡检练习，无故障无损失。
+  sla_deadline_minutes: 30
+  symptoms:
+  - history 读变更历史
+  - canary 读灰度状态
+  - flag 读开关与 rollout
+  red_herrings: []
+briefing:
+  theory: SRE 负责全链路：ECS/容器/k8s/底层服务都要能读。本关把本栈的核心判据命令一次跑全，每条命令读哪个字段见候选动作释义。健康时读基线，故障时这些读数就是判据。
+  tools_intro:
+  - deployctl history：history 读变更历史
+  - deployctl canary：canary 读灰度状态
+  - flag list：flag 读开关与 rollout
+  success_criteria:
+  - 本栈核心判据各观察到一次
+  mental_model: 全链路每层都有自己的读数与判据。
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults: []
+  initial_state: order-service 有三个实例（order-service-7c9d4f6b8-0/1/2），跑的都是 revision 12 的同一份镜像。实例 0 与 1 的
+    config_hash 是 a1b2c3，实例 2 的 config_hash 是 d4e5f6。实例 2 挂载的配置里下游超时被改成了 30000 毫秒，另外两个还是 3000 毫秒。发布系统里记录的期望值仍然是
+    3000 毫秒——也就是说实例 2 绕过了发布系统。最近一次变更是运维手工在灰度实例上调超时。
+environment:
+  hosts:
+  - name: app-node-03
+    role: application
+    os: CentOS 7.9
+    cpu_cores: 8
+    services:
+    - order-service
+    baseline:
+      load:
+      - 1.8
+      - 1.9
+      - 2.1
+      cpu_used_pct: 22
+      mem_total_mb: 16384
+      mem_used_mb: 6144
+      disk_total_gb: 100
+      disk_used_gb: 44
+    processes:
+    - pid: 3207
+      user: app
+      cmd: java -jar order-service.jar
+      virt_mb: 8192
+      rss_mb: 3072
+      shr_mb: 512
+      cpu_pct: 22.0
+      mem_pct: 18.8
+      time: 01:22:10
+      fds: 128
+  services:
+  - name: order-service
+    kind: service
+    host: app-node-03
+    port: 8080
+    role: 订单主链路入口
+    healthy: false
+    state: degraded
+  links:
+  - - order-service
+    - app-node-03
+fault:
+  type: none
+  namespace: ecommerce-prod
+  description: 全链路巡检，不注入故障。
+  expected_symptom: 本栈健康。
+  applied_where: 无
+checks:
+- id: l66_c0
+  description: history 读变更历史
+  category: diagnosis
+  command: deployctl history
+  expect: contains:REVISION
+- id: l66_c1
+  description: canary 读灰度状态
+  category: diagnosis
+  command: deployctl canary
+  expect: contains:canary
+- id: l66_c2
+  description: flag 读开关与 rollout
+  category: diagnosis
+  command: flag list
+  expect: contains:Flags
+scoring:
+  diagnosis_correct:
+    label: 本栈判据读全
+    weight: 100
+    description: 3 项观察检查。
+    from: diagnosis
+hints:
+- tier: 1
+  text: 按候选顺序把本栈命令跑全，读释义指的字段。
+solution:
+  fix_command: ''
+  explanation: 巡检关，无修复动作。
+  lesson: 全链路每层都有自己的读数；健康基线读熟了，故障时才知道哪个数不对。

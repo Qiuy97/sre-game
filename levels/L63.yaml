@@ -1,0 +1,176 @@
+id: L63
+title: 全链路实战 · 缓存层：内存/客户端/慢日志一次读全
+act: 7
+difficulty: 2
+concept: 全链路实战：本栈核心判据一次读全
+concepts:
+- INFO 读内存与淘汰
+- INFO 读客户端连接
+- INFO 读 key 空间
+- SLOWLOG 读慢命令
+tags:
+- redis
+- drill
+- full-link
+- act7
+stack: redis
+incident:
+  title: 全链路实战 · 缓存层：内存/客户端/慢日志一次读全
+  timeline:
+  - T+00m  全链路巡检：本栈无故障，把核心判据读全。
+  impact: 全链路巡检练习，无故障无损失。
+  sla_deadline_minutes: 30
+  symptoms:
+  - INFO 读内存与淘汰
+  - INFO 读客户端连接
+  - INFO 读 key 空间
+  - SLOWLOG 读慢命令
+  red_herrings: []
+briefing:
+  theory: SRE 负责全链路：ECS/容器/k8s/底层服务都要能读。本关把本栈的核心判据命令一次跑全，每条命令读哪个字段见候选动作释义。健康时读基线，故障时这些读数就是判据。
+  tools_intro:
+  - redis-cli INFO memory：INFO 读内存与淘汰
+  - redis-cli INFO clients：INFO 读客户端连接
+  - redis-cli INFO keyspace：INFO 读 key 空间
+  - redis-cli SLOWLOG GET 5：SLOWLOG 读慢命令
+  success_criteria:
+  - 本栈核心判据各观察到一次
+  mental_model: 全链路每层都有自己的读数与判据。
+lab:
+  namespace: ecommerce-prod
+  manifests: []
+  injected_faults: []
+  initial_state: 缓存实例 redis-cache-01 跑在 cache-node-01 上，CPU 使用率 3%，内存 1G 主机。key wechat:user:followers:8823
+    是一个 hash，120 万个 field，占 52428800 字节。缓存预热任务到期，这个 key 刚被自动过期删除，删除动作同步释放内存，事件循环被卡住 812 毫秒——慢日志里留有那条 DEL
+    的记录。当前 instantaneous_ops_per_sec 是 0，used_memory 1073741824，maxmemory 1073741824，maxmemory-policy
+    是 allkeys-lru。
+environment:
+  hosts:
+  - name: cache-node-01
+    role: cache
+    os: CentOS 7.9
+    cpu_cores: 8
+    services:
+    - redis-cache-01
+    baseline:
+      load:
+      - 0.4
+      - 0.5
+      - 0.3
+      cpu_used_pct: 3
+      mem_total_mb: 16384
+      mem_used_mb: 8192
+      disk_total_gb: 100
+      disk_used_gb: 42
+    processes:
+    - pid: 3101
+      user: redis
+      cmd: redis-server /etc/redis/redis.conf --maxmemory 1gb
+      virt_mb: 4096
+      rss_mb: 2048
+      shr_mb: 512
+      cpu_pct: 3.0
+      mem_pct: 12.5
+      time: '12:04:19'
+      fds: 92
+  - name: app-node-03
+    role: application
+    os: CentOS 7.9
+    cpu_cores: 8
+    services:
+    - user-center
+    baseline:
+      load:
+      - 2.6
+      - 3.2
+      - 3.0
+      cpu_used_pct: 37
+      mem_total_mb: 16384
+      mem_used_mb: 8192
+      disk_total_gb: 100
+      disk_used_gb: 61
+    processes:
+    - pid: 3307
+      user: app
+      cmd: java -jar user-center.jar
+      virt_mb: 8192
+      rss_mb: 4096
+      shr_mb: 512
+      cpu_pct: 37.0
+      mem_pct: 25.0
+      time: 01:12:07
+      fds: 96
+  services:
+  - name: redis-cache-01
+    kind: redis
+    host: cache-node-01
+    port: 6379
+    role: 用户中心与商品缓存
+    healthy: false
+    state: degraded
+    baseline:
+      metrics:
+        used_memory: '1073741824'
+        used_memory_human: 1.00G
+        maxmemory: '1073741824'
+        maxmemory_policy: allkeys-lru
+        connected_clients: '218'
+        blocked_clients: '0'
+        maxclients: '10000'
+        instantaneous_ops_per_sec: '0'
+        rejected_connections: '0'
+        evicted_keys: '0'
+        keyspace_hits: '4821330'
+        keyspace_misses: '982331'
+        db_size: '1280000'
+        db0: keys=1280000,expires=1200000,avg_ttl=0
+  - name: user-center
+    kind: service
+    host: app-node-03
+    port: 8080
+    role: 用户中心入口
+    healthy: false
+    state: degraded
+  links:
+  - - user-center
+    - redis-cache-01
+fault:
+  type: none
+  namespace: ecommerce-prod
+  description: 全链路巡检，不注入故障。
+  expected_symptom: 本栈健康。
+  applied_where: 无
+checks:
+- id: l63_c0
+  description: INFO 读内存与淘汰
+  category: diagnosis
+  command: redis-cli INFO memory
+  expect: contains:used_memory
+- id: l63_c1
+  description: INFO 读客户端连接
+  category: diagnosis
+  command: redis-cli INFO clients
+  expect: contains:connected_clients
+- id: l63_c2
+  description: INFO 读 key 空间
+  category: diagnosis
+  command: redis-cli INFO keyspace
+  expect: contains:db0
+- id: l63_c3
+  description: SLOWLOG 读慢命令
+  category: diagnosis
+  command: redis-cli SLOWLOG GET 5
+  expect: contains:(integer)
+scoring:
+  diagnosis_correct:
+    label: 本栈判据读全
+    weight: 100
+    description: 4 项观察检查。
+    from: diagnosis
+hints:
+- tier: 1
+  text: 按候选顺序把本栈命令跑全，读释义指的字段。
+solution:
+  fix_command: ''
+  explanation: 巡检关，无修复动作。
+  lesson: 全链路每层都有自己的读数；健康基线读熟了，故障时才知道哪个数不对。

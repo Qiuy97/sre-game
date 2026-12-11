@@ -810,6 +810,48 @@ run_level Z09 \
   "kubectl get configmap checkout-service-config -n ecommerce-prod -o yaml" \
   "kubectl get endpoints checkout-service -n ecommerce-prod"
 
+
+# ---- 全链路 drills L60-L66 / C15 ----
+run_level L60 \
+  "top -bn1" \
+  "free -m" \
+  "df -h" \
+  "vmstat 1 2" \
+  "iostat -x 1 2" \
+  "ss -lntp"
+run_level L61 \
+  "dig shop.internal" \
+  "nslookup shop.internal" \
+  "openssl s_client -connect shop.internal:443" \
+  "ping -c 2 shop.internal"
+run_level L62 \
+  "mysql -e 'SHOW FULL PROCESSLIST'" \
+  "mysql -e 'SHOW GLOBAL STATUS'" \
+  "mysql -e 'SHOW ENGINE INNODB STATUS'" \
+  "mysql -e 'SHOW VARIABLES'"
+run_level L63 \
+  "redis-cli INFO memory" \
+  "redis-cli INFO clients" \
+  "redis-cli INFO keyspace" \
+  "redis-cli SLOWLOG GET 5"
+run_level L64 \
+  "kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --group order-events" \
+  "kafka-consumer-groups.sh --bootstrap-server kafka:9092 --list" \
+  "kafka-topics.sh --bootstrap-server kafka:9092 --list"
+run_level L65 \
+  "jstat -gcutil 3871 1000 2" \
+  "jstack 3871" \
+  "jcmd 3871 GC.heap_info"
+run_level L66 \
+  "deployctl history" \
+  "deployctl canary" \
+  "flag list"
+run_level C15 \
+  "aliyun ecs DescribeInstances" \
+  "aliyun vpc DescribeVpcs" \
+  "aliyun slb DescribeLoadBalancers" \
+  "aliyun rds DescribeDBInstances"
+
 echo "----------------------------------------------------------------"
 printf '通过 %d 关，失败 %d 关\n' "$pass" "$fail"
 [ "$fail" -eq 0 ] || exit 1
