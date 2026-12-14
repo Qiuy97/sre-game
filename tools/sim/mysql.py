@@ -121,6 +121,43 @@ def _render_innodb_trx(t: Dict[str, Any]) -> List[str]:
     return lines
 
 
+def _row_host(row: Dict[str, Any]) -> str:
+    """连接的客户端地址。注入器没写 host 时按连接号派生一个稳定的
+    host:port——同一台应用主机的不同连接用的是不同客户端端口，
+    四十条连接共用一个 10.20.3.11:52330 不是真实 TCP 连接的形态。
+    """
+    host = row.get("host")
+    if host:
+        return str(host)
+    rid = int(row.get("id") or 0)
+    return "10.20.3.%d:%d" % (11 + rid % 3, 52000 + rid % 1000)
+
+
+def _index_covers_slow_query(detail: Dict[str, Any], cols: List[str]) -> bool:
+    """新索引是否覆盖慢查询 WHERE 里的全部过滤列。
+
+    只有覆盖过滤列的索引才会被这条 SQL 选中、改变执行计划；
+    建一个无关索引（比如 status 上的）EXPLAIN 仍然是全表扫描。
+    """
+    sql = str(detail.get("slow_sql") or "")
+    if not sql:
+        return False
+    m = re.search(r"\bWHERE\b(.*?)(?:\bORDER\s+BY\b|\bGROUP\s+BY\b|\bLIMIT\b|$)",
+                  sql, re.IGNORECASE | re.DOTALL)
+    if not m:
+        return False
+    needed = set()
+    for cm in re.finditer(
+            r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|>=|<=|>|<|\bIN\b|\bBETWEEN\b|\bLIKE\b|\bIS\b)",
+            m.group(1), re.IGNORECASE):
+        col = cm.group(1).lower()
+        if col not in ("and", "or", "not", "where"):
+            needed.add(col)
+    if not needed:
+        return False
+    return needed <= {c.lower() for c in cols}
+
+
 def _healthy_processlist() -> List[Dict[str, Any]]:
     """健康基线的连接列表：连接池的正常空闲 Sleep + 一条刚开始的毫秒级查询。
 
@@ -335,13 +372,20 @@ class MySQLSystem:
                 info = info[:77] + "..."
             body.append([
                 row.get("id", 0), row.get("user", "order_app"),
-                row.get("host", "10.20.3.11:52330"), row.get("command", ""),
+                _row_host(row), row.get("command", ""),
                 row.get("time", 0), row.get("state", ""), info,
             ])
         table = _render_table(headers, body)
-        return ("%s\nThreads_connected: %s   Threads_running: %s\n"
-                % (table, metrics.get("threads_connected", "42"),
-                   metrics.get("threads_running", "1")))
+        # 真实 SHOW FULL PROCESSLIST 只有连接表格，没有汇总尾行：
+        # Threads_connected/Threads_running 是 SHOW GLOBAL STATUS 的字段，
+        # 连接计数去那里读，两套输出不混。
+        # 模拟器只渲染抽样行：行数少于真实连接数时明确标注，
+        # 避免「表里 30 行、脚注 148」这种自相矛盾的读数。
+        connected = int(metrics.get("threads_connected") or 0)
+        if connected > len(rows):
+            table += ("\n（抽样 %d 行，总连接见 SHOW GLOBAL STATUS）"
+                      % len(rows))
+        return table
 
     def _processlist_query(self, inst: Dict[str, Any], sql: str) -> Tuple[str, str, int]:
         """SELECT ... FROM information_schema.processlist。
@@ -372,7 +416,7 @@ class MySQLSystem:
                 info = info[:57] + "..."
             body.append([
                 row.get("id", 0), row.get("user", "order_app"),
-                row.get("host", "10.20.3.11:52330"), row.get("db", "ecommerce"),
+                _row_host(row), row.get("db", "ecommerce"),
                 row.get("command", ""), row.get("time", 0),
                 row.get("state", ""), info,
             ])
@@ -613,10 +657,12 @@ class MySQLSystem:
 
     def _alter_table(self, inst: Dict[str, Any], world: Dict[str, Any],
                      sql: str) -> Tuple[str, str, int]:
-        """ALTER TABLE ... ADD INDEX：真的建索引，执行计划随之改变。
+        """ALTER TABLE ... ADD INDEX：真的建索引。
 
         这是"慢查询与缺索引"那一关的修复动作——
         判据是执行计划从 type=ALL 变成走索引，而不是"现在不报错了"。
+        只有覆盖这条 SQL 过滤列的索引才会改变执行计划；
+        无关索引建出来也是全表扫描，拿不到修复分。
         """
         detail = inst.setdefault("detail", {})
         table = detail.setdefault("table", {})
@@ -634,15 +680,18 @@ class MySQLSystem:
                         "cols": cols, "cardinality": 128})
         table["indexes"] = indexes
         detail["indexes"] = indexes
-        # 索引建好之后，之前那条全表扫描的语句有了新计划
-        fixed = detail.get("explain_plan_fixed")
-        if fixed:
-            detail["explain"] = fixed
-        # 正在跑的那条语句会按旧计划跑完；跑完之后同样的 SQL 就是毫秒级了
-        slow_id = str(detail.get("slow_query_id") or "")
-        if slow_id:
-            detail["processlist"] = [r for r in (detail.get("processlist") or [])
-                                     if str(r.get("id")) != slow_id]
+        # 执行计划只在「新索引覆盖这条 SQL 的过滤列」时才改变：
+        # 建一个无关索引（比如 status 上的）不会被选中，EXPLAIN 仍是
+        # 全表扫描，那条慢查询也还在跑——无关索引拿不到修复分。
+        if _index_covers_slow_query(detail, cols):
+            possible = ",".join(str(i.get("name")) for i in indexes
+                                if i.get("name") != "PRIMARY")
+            detail["explain"] = _explain_plan_ref(name, possible)
+            # 正在跑的那条语句会按旧计划跑完；跑完之后同样的 SQL 就是毫秒级了
+            slow_id = str(detail.get("slow_query_id") or "")
+            if slow_id:
+                detail["processlist"] = [r for r in (detail.get("processlist") or [])
+                                         if str(r.get("id")) != slow_id]
         inst["detail"] = detail
         sim_state.save_world(world)
         # 建索引的耗时与行数成正比：八百万行的表是分钟级，不是秒级。
@@ -735,8 +784,19 @@ class MySQLSystem:
                     # 从库消化完已提交积压后追平（不是"收到 ROLLBACK"）。
                     big_tx = str(detail.get("big_tx_id") or "")
                     if big_tx and big_tx == digits:
-                        metrics["threads_running"] = str(
-                            detail.get("after_running") or "3")
+                        running = int(detail.get("after_running") or "3")
+                        metrics["threads_running"] = str(running)
+                        # 活跃线程回落到正常水位：多余的瞬时 SELECT 已执行完
+                        # 回到空闲，表里的 Query 行数与 Threads_running 一致。
+                        query_rows = [r for r in detail["processlist"]
+                                      if str(r.get("command")) == "Query"]
+                        excess = len(query_rows) - running
+                        if excess > 0:
+                            for r in query_rows[len(query_rows) - excess:]:
+                                r["command"] = "Sleep"
+                                r["time"] = 0
+                                r["state"] = ""
+                                r["info"] = None
                         detail["innodb_tail"] = ""
                         _clear_replica_lag(world, inst)
                 inst["detail"] = detail
@@ -881,8 +941,10 @@ def _inject_lock_wait(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
         processlist 里是 Sleep + 大 Time，INNODB STATUS 里事务仍 ACTIVE；
       - 等锁者：改同一批数据的写请求（MVCC 快照读不等行锁，
         普通 SELECT 不会被行 X 锁阻塞，等锁的必须是 DML/锁定读）；
-      - 行锁等待计入 Query_time：等锁语句会进慢日志（Lock_time 占比高），
-        Slow_queries 不为零，判别靠 Lock_time 与 row_lock 计数器。
+      - 行锁等待计入 Query_time：等锁语句会进慢日志，但 Lock_time 极小
+        （它只计语句执行前的服务器层/表级初始锁，不含 InnoDB 行锁等待），
+        记录看起来像普通慢查询；判别靠执行计划与锁证据
+        （INNODB STATUS 的 LOCK WAIT、row_lock 计数器增量），不是 Lock_time 占比。
     """
     params = fault.get("params") or {}
     svc = world.get("services", {}).get(str(fault.get("target") or ""))
@@ -1021,7 +1083,11 @@ def _inject_slow_query(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     possible = ",".join(str(i.get("name")) for i in indexes
                         if i.get("name") != "PRIMARY") or "NULL"
     detail["explain_plan"] = _explain_plan_all(rows, possible)
-    detail["explain_plan_fixed"] = _explain_plan_ref(fix_index)
+    # 修复后的计划：possible_keys 同时列出既有候选 idx_created_at 与
+    # 新建的复合索引——真实 EXPLAIN 不会只列被选中的那一个。
+    possible_fixed = ",".join([str(i.get("name")) for i in indexes
+                               if i.get("name") != "PRIMARY"] + [fix_index])
+    detail["explain_plan_fixed"] = _explain_plan_ref(fix_index, possible_fixed)
     detail["explain"] = detail["explain_plan"]
     detail["processlist"] = [
         {"id": int(params.get("query_id") or 5233), "command": "Query",
@@ -1046,11 +1112,13 @@ def _explain_plan_all(rows: int, possible_keys: str = "NULL") -> str:
     return _render_table(headers, body) + "\n"
 
 
-def _explain_plan_ref(index: str) -> str:
+def _explain_plan_ref(index: str, possible_keys: str = "") -> str:
     headers = ["id", "select_type", "table", "partitions", "type", "possible_keys",
                "key", "rows", "filtered", "Extra"]
-    body = [["1", "SIMPLE", "orders", "NULL", "ref", index, index, "128",
-             "100.00", "Using index condition"]]
+    # possible_keys 列出全部候选索引：新建的复合索引与既有的
+    # idx_created_at 都在候选里，优化器实际选中的是 key 列那个。
+    body = [["1", "SIMPLE", "orders", "NULL", "ref", possible_keys or index,
+             index, "128", "100.00", "Using index condition"]]
     return _render_table(headers, body) + "\n"
 
 
@@ -1120,7 +1188,9 @@ def _inject_connection_exhausted(fault: Dict[str, Any], world: Dict[str, Any]) -
     detail["leak_ids"] = leak_ids
     metrics["max_connections"] = str(max_conn)
     metrics["threads_connected"] = str(params.get("threads_connected") or max_conn)
-    metrics["threads_running"] = str(params.get("threads_running") or 12)
+    # 0 是合法值（全 Sleep 的泄漏现场活跃线程就是 0），不能用 or 兜底吃掉
+    running = params.get("threads_running")
+    metrics["threads_running"] = str(12 if running is None else running)
     metrics["max_used_connections"] = str(params.get("max_used_connections") or max_conn)
     metrics["aborted_connects"] = str(params.get("aborted_connects") or 4821)
     metrics["wait_timeout"] = str(params.get("wait_timeout") or 28800)

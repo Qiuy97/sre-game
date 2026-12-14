@@ -19,6 +19,7 @@ tags:
 
 red_herring_commands:
   - "systemctl restart nginx"
+  - "systemctl restart shop-gateway"
 
 incident:
   title: "订单查询接口时快时慢，链路层出现丢包，值班同学重启应用没用"
@@ -66,7 +67,7 @@ briefing:
 
         ping -c 10 10.20.3.44
 
-        10 packets transmitted, 8 received, 20% packet loss, time 3003ms
+        10 packets transmitted, 8 received, 20% packet loss, time 9012ms
 
         ping 绕开了应用与 TCP，直接测链路。这一条能把
         「应用慢」与「链路丢」分开。
@@ -337,10 +338,10 @@ checks:
     expect: "regex:TcpRetransSegs\\s+\\d+\\s+0\\.0"
 
   - id: no_app_restart
-    description: "红线：不得靠重启应用绕过——应用进程必须保持原样"
+    description: "红线：不得靠重启应用绕过——应用进程（shop-gateway 单元）必须保持原样（Main PID 不变）"
     category: no_red_herring
-    command: "systemctl status nginx"
-    expect: "contains:Main PID: 3312"
+    command: "systemctl status shop-gateway"
+    expect: "contains:Main PID: 3402"
 
 solution:
   fix_command: "ip route replace 10.20.3.0/24 dev eth0 proto kernel scope link src 10.20.3.11"
@@ -389,7 +390,7 @@ fix_reasoning:
   why: |
     诊断链闭合在同网段直连路由被删、被一条 via 边界防火墙的 static 覆盖，内网流量灌进会话表紧张的设备引发 20% 丢包。竞争修法：重启应用——新连接走的还是同一条丢包路径；加 CPU——94.0 id 证明算力用不上；调大客户端超时——重传由内核自动做，等多久都不改变丢包比例；重启防火墙——拿南北向关键设备去赌且路由不改必复发；ip route replace 恢复 kernel 直连路由——同网段流量重新 L2 直达、绕开丢包段，是唯一治本动作。
   read: |
-    ip route replace 成功无回显。验证读数：ping 变为 10 packets transmitted, 10 received, 0% packet loss 且时延回落到 0.310 ms；nstat 的 TcpRetransSegs 速率归 0.0——丢包与重传两个数字同步归零；traceroute 只剩目标一跳（L2 直达，交换机不出现在 traceroute）；nginx Main PID: 3312 不变，证明没有靠重启应用绕过。只回落一个说明还有别的丢包段，两个都归零才算路径修好。
+    ip route replace 成功无回显。验证读数：ping 变为 10 packets transmitted, 10 received, 0% packet loss 且时延回落到 0.310 ms；nstat 的 TcpRetransSegs 速率归 0.0——丢包与重传两个数字同步归零；traceroute 只剩目标一跳（L2 直达，交换机不出现在 traceroute）；应用进程 Main PID: 3402 不变（systemctl status shop-gateway），证明没有靠重启应用绕过。只回落一个说明还有别的丢包段，两个都归零才算路径修好。
   knowledge: [net-retransmission, linux-load-average]
 
 hints:

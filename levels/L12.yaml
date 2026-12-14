@@ -17,20 +17,22 @@ tags:
   - "act4"
 
 incident:
-  title: "order-processor 三个副本全部 Running，但订单处理管道一条消息都消费不到"
+  title: "order-processor 三个副本全部 Running、消费正常，但经 Service 的 HTTP 调用全部 connection refused"
+  severity: p2
   timeline:
     - "T+00m  09:40 发布平台把 order-processor 升到 v4.0.0，该版本把管理端口从 8080 改成了 9090。"
-    - "T+04m  三个副本都起来且 READY 1/1，但订单处理管道一条消息都消费不到，队列积压持续增长。"
+    - "T+04m  三个副本都起来且 READY 1/1，消息消费正常（消费是 Pod 出向到 broker 的连接，不经自身 Service）；但网关与下游系统经 Service 调用 order-processor 的 HTTP 接口（处理状态查询、人工重处理触发）全部 connection refused。"
     - "T+08m  值班同学确认 Pod 全绿、日志正常、容器进程在跑，判断不是应用问题。"
     - "T+13m  重启 Pod、扩副本、重新 apply Deployment，均无效果。"
-    - "T+17m  网关侧反馈调用这个服务全部 connection refused。"
+    - "T+17m  网关侧反馈调用这个服务全部 connection refused，客服与履约系统拿不到订单处理进度。"
     - "T+22m  交接给本关玩家，SLA 40 分钟。"
   impact: >
-    订单处理管道完全堵塞，消息队列积压约 24 万条，
-    按当前消费速率需要 6 小时以上才能追平。
-    期间订单只能落库不处理，下游履约与对账全面延迟；
-    超过积压阈值后可能触发上游限流，订单直接失败，
-    涉及金额按客单价估算约 320 万元。
+    经 Service 的入向 HTTP 调用全部 connection refused：订单处理状态查询与人工重处理入口
+    完全不可用，20 分钟内约 4800 次查询调用失败，客服无法回答订单处理进度，
+    下游履约系统拿不到处理结果，失败订单无法人工重试。
+    消息消费本身正常——消费是 Pod 出向到 broker 的连接，不经自身 Service——
+    队列没有积压；受影响的是经 Service 的入向 HTTP 这一半，
+    属于主链路之外的查询与运维能力受损，定级 P2。
   sla_deadline_minutes: 40
   symptoms:
     - "kubectl get pods -n ecommerce-prod -l app=order-processor 显示三个副本全部 Running，READY 为 1/1，RESTARTS 为 0"
@@ -40,29 +42,31 @@ incident:
     - "kubectl describe service order-processor 显示 targetPort 是 8080"
     - "kubectl get endpoints order-processor -n ecommerce-prod 显示后端地址存在，但端口是 8080"
     - "kubectl describe pod 显示探针配置里的端口是 9090，与 Service 的 targetPort 不一致"
-    - "队列积压持续增长，但三个副本的日志里都没有处理到新消息的记录"
+    - "三个副本的日志里持续有请求处理与消息消费记录——消费链路是 Pod 出向到 broker，不经自身 Service，targetPort 错配不影响它；被切断的是经 Service 的入向 HTTP，网关侧表现为 connection refused"
   red_herrings:
-    - what: "看到三个副本都 Running 且 READY 1/1，判定应用没问题，去查消费者组配置与消息格式。"
+    - what: "看到三个副本都 Running 且 READY 1/1，判定应用没问题，转而去查消费者组配置与消息格式。"
       why_wrong: >
         Running 与 READY 1/1 只说明容器活着并且它自己的探针通过了，
         而探针是**直连容器端口**的，根本不经过 Service。
         所以"探针通过"与"Service 能把流量转给它"是两件事。
-        日志里没有处理到新消息的记录，加上网关侧 connection refused，
-        指向的是流量根本没到容器，而不是到了容器被拒绝。
+        日志里消费记录正常滚动，恰恰说明消费链路（Pod 出向到 broker）没病；
+        加上网关侧 connection refused，
+        指向的是经 Service 的入向流量根本没到容器，而不是到了容器被拒绝。
     - what: "怀疑是消费者组配置错了导致消息被别的实例消费，去查 CONSUMER_GROUP 与 offset。"
       why_wrong: >
-        消费者组与 offset 决定"哪条消息交给哪个实例处理"，
-        但前提是消息得先被取到。如果连接建立就失败，
-        消费者根本没走到"取消息"这一步，offset 与组配置都无从谈起。
+        消费者组与 offset 决定"哪条消息交给哪个实例处理"，作用在消费链路上——
+        而消费链路当前是正常的，日志里有持续的处理记录。
+        被拒的是经 Service 的入向 HTTP 调用，与消费者组怎么配毫无关系。
         而且三个实例的配置是一样的，无论组名怎么配，
-        它们都同样连不上——同因的三个副本同时不出问题，
+        它们都同样连不上入向流量——同因的三个副本同时不出问题，
         更像共同依赖上的问题，而不是各自的配置差异。
     - what: "怀疑是 leader election 没选出 leader，准备去掉选主逻辑让三个实例都处理。"
       why_wrong: >
         这条路会把故障放大而不是修好。
         去掉选主意味着三个实例同时消费同一批消息，
         重复处理与重复扣款立刻发生。
-        更根本的是：当前连都连不上，还没到"谁能处理"这一步。
+        更根本的是：当前消费与选主都是正常的，不正常的是经 Service 的入向 HTTP，
+        还没到"谁能处理"这一步出了问题。
         而且 leader election 的选主与"能不能连上"是两层独立的问题，
         选主正常也不能解决连接被拒。
     - what: "怀疑是 v4.0.0 的代码有 bug，准备回滚到 v3.9.0。"
@@ -146,11 +150,12 @@ briefing:
     幂等解决的是"重复执行不产生副作用"，两者互补。
 
     回到本关的具体故障。当前 Service 的 targetPort 是 8080，
-    容器监听 9090，流量被转发到一个没人监听的端口。
-    修好之后三个实例能连上、能消费了，
-    这时候 leader election 才真正开始起作用——
-    而它带来的脑裂窗口与重复处理风险，
-    才是这一关真正想让玩家记住的东西。
+    容器监听 9090，经 Service 的入向 HTTP 被转发到一个没人监听的端口，全部 connection refused。
+    要分清两条链路：消费是 Pod 出向到 broker 的连接，不经自身 Service，从未中断；
+    断的是网关与下游系统经 Service 调进来的那一半（状态查询、人工重处理）。
+    修好 targetPort 之后入向 HTTP 恢复。而这个系统的另一半设计问题——
+    三个实例靠 leader election 决定谁处理消息——一直存在：
+    它带来的脑裂窗口与重复处理风险，才是这一关真正想让玩家记住的东西。
     这也是为什么这一关的"可迁移原则"要同时覆盖排查与设计两条线。
 
   mental_model: "Pod Running 且探针通过，只说明容器活着且它自己的端口是通的——探针不经过 Service。Service 那一侧要单独对三组数字：targetPort、containerPort、探针 port。协调方面：leader election 选出谁来做，但租约失效到新 leader 接管之间必然有重叠窗口，所以幂等与 fencing 是必需品而不是可选项。"
@@ -191,8 +196,10 @@ lab:
     order-processor 的三个副本全部 Running、READY 1/1、RESTARTS 为 0，
     容器日志显示应用启动正常。
     Service 的 ClusterIP 存在，端点列表里有地址但端口是 8080，
-    订单处理管道一条消息都消费不到，队列持续积压。
+    经 Service 的入向 HTTP 调用全部 connection refused；
+    消息消费正常（Pod 出向到 broker，不经自身 Service），队列没有积压。
     玩家尚未执行任何变更操作。
+    模拟器口径披露：命令行练习环境只物化本关清单里的对象，叙事中的 checkout-service、payment-service 等其它组件是事故背景（网页版集群底座会物化它们）；AGE 恒为 12m，是固定显示，不对应时间线跨度；网关侧的 connection refused 与查询失败量是叙事背景，模拟器不渲染集群外流量。
 fault:
   type: "wrong_port"
   namespace: "ecommerce-prod"
@@ -211,7 +218,7 @@ checks:
     command: "kubectl get pods -n ecommerce-prod -l app=order-processor"
     expect: "contains:Running"
     why: |
-      升到 v4.0.0 后队列积压、网关报 connection refused，但值班确认 Pod 全绿。竞争假设：
+      升到 v4.0.0 后网关经 Service 的调用全部 connection refused（消费正常），但值班确认 Pod 全绿。竞争假设：
       应用层坏了——消费者组或选主逻辑出错（修法查应用配置）、寻址层坏了——Service 转发到错误端口
       （修法改 Service）。get pods 的 STATUS 与 READY 列先验证"应用进程活着"这一半：
       全 Running 且 1/1 就把应用崩溃方向裁掉，排查转向流量链路。
@@ -355,8 +362,8 @@ solution:
     正确动作是改正 Service，让 v4.0.0 自己能正常工作。
 
     最后是这一关真正想让记住的那半件事——协调。
-    端口修好之后，三个实例能连上、能消费了，
-    这时 leader election 才真正开始起作用。
+    端口修好之后，经 Service 的入向 HTTP 恢复；消费链路从未中断，
+    leader election 一直在起作用。
     但 leader election 解决的是"谁来做"，
     它**不解决"旧的那个会不会停下来"**：
     从 leader 续期失败、租约过期，到新 leader 接管并开始处理，

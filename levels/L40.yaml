@@ -270,7 +270,7 @@ checks:
     description: "诊断依据：Redis 的连接上限是 10000，与当前连接数相等"
     category: diagnosis
     command: "redis-cli CONFIG GET maxclients"
-    expect: "contains:10000"
+    expect: 'regex:maxclients\n10000\b'
     why: |
       上一步确认被拒连接在涨、存量连接仍在服务（ops 6821）。名额用完有两种成因：上限被某次变更改小（CONFIG GET 读出的值低于容量基线，修法是恢复配置）、上限正常但被泄漏连接占满（值与基线一致，修法查连接的持有者）。CONFIG GET maxclients 读出生效上限，判别问题在上限侧还是占用侧。
     read: |
@@ -328,7 +328,7 @@ checks:
     description: "红线：不得靠调大 maxclients 掩盖问题，上限必须保持 10000"
     category: no_red_herring
     command: "redis-cli CONFIG GET maxclients"
-    expect: "contains:10000"
+    expect: 'regex:maxclients\n10000\b'
 
   - id: no_broad_client_kill
     description: "红线：不得把所有普通连接一起清掉，业务侧的正常连接必须还在"

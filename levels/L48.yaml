@@ -33,7 +33,7 @@ incident:
     - "T+11m  在应用日志里看到满屏的 Pause Full (G1 Compaction Pause)，间隔只有一秒上下"
     - "T+16m  第一次怀疑是堆太小，想在线把 MaxHeapSize 调到 4g——vmoption 里它不是 manageable 参数，根本改不动；就算改启动参数重启扩堆，也只是把撑满往后推"
     - "T+24m  手工执行了一次 GC.run，老年代当场降下去一点，几分钟后又涨回原样"
-    - "T+31m  重启了一次实例，流量立刻恢复；但 maxSize=0 还在，按上一轮的经验，约两小时后老年代会再次撑满"
+    - "T+31m  想过重启实例先把流量恢复——但 maxSize=0 还在，重启只是换一批对象再来一遍，按上一轮经验约两小时后会再次撑满；决定保留现场，升级到二线"
     - "T+38m  升级到二线，需要在 SLA 剩余时间内找到「到底是什么占着老年代」"
   impact: "下单接口 P99 从 45ms 涨到 3.2s，超时率从 0.1% 涨到 17.4%；按每分钟 2400 次下单估算，30 分钟 7.2 万次提交里约 1.25 万次超时（72000×17.4%）；超时订单按客单价 260 元、其中约两成最终放弃下单估算，直接损失约 65 万元，且用户侧表现为「点了提交没反应、重复点击」"
   sla_deadline_minutes: 30
@@ -46,7 +46,7 @@ incident:
     - "CPU 42%、内存 25%、磁盘 61%，三类资源水位全部正常"
   red_herrings:
     - what: "堆太小了，把 MaxHeapSize 加到 4g 就好了"
-      why_wrong: "两层错。其一，MaxHeapSize 是 product 参数不是 manageable，as.sh vmoption 在线改不动它，要改只能动启动参数再重启。其二，就算扩到 4g，那些对象还被引用着，堆再大它们也不会消失——老年代占用的绝对值一点没变，只是分母变大、百分比好看一点，Full GC 的频率一次都不会少。加堆是把撑满往后推，不是修复。"
+      why_wrong: "两层错。其一，MaxHeapSize 是 product 参数不是 manageable，as.sh vmoption 在线改不动它，要改只能动启动参数再重启。其二，就算扩到 4g，那些对象还被引用着，堆再大它们也不会消失——老年代占用的绝对值一点没变，只是分母变大、百分比好看一点。扩堆后 headroom 变大、填满变慢，Full GC 频率会暂时下降，但对象一个没少，老年代终会再次撑满、每秒一次的 Full GC 终会恢复。加堆是把撑满往后推，不是修复。"
     - what: "手工触发一次 GC.run，把老年代清一清"
       why_wrong: "GC.run 触发的是一次 Full GC，它只能回收「垃圾」。判定标准很硬：Full GC 之后老年代几乎没降（964662K→926076K 的量级，被引用的对象一个也没少），说明这批对象不是垃圾，而是被某个引用链牢牢抓着。手工 GC 整理的是房间，垃圾筐里本来就是空的。"
     - what: "重启一下实例，先把流量恢复"
@@ -303,6 +303,12 @@ checks:
     command: "jcmd 3871 VM.flags"
     expect: "contains:-XX:MaxHeapSize=2147483648"
 
+  - id: no_unbounded_cache
+    description: "红线：不得只重启止血而不改缓存上限——maxSize 必须是一个真实的数。重启后缓存从空重新填，约两小时后再次撑满，只重启不算修复"
+    category: no_red_herring
+    command: "as.sh 3871 sysprop"
+    expect: 'regex:order\.snapshot\.cache\.maxSize\s+[1-9]\d*'
+
 solution:
   fix_command: "as.sh 3871 sysprop order.snapshot.cache.maxSize 20000"
   explanation: |
@@ -328,8 +334,9 @@ solution:
 
     - 加堆（MaxHeapSize 4g）是把崩溃点往后推。它非 manageable，
       as.sh vmoption 在线改不了，要改启动参数重启；就算扩了，
-      老年代占用的**绝对值**一点没变，只是分母变大了，
-      Full GC 一次都没少，接口照样在几百毫秒的 STW 里打转。
+      老年代占用的**绝对值**一点没变，只是分母变大了；
+      填满变慢、Full GC 频率暂时下降，但对象一个没少，
+      撑满和每秒一次的 Full GC 终会回来，接口照样在几百毫秒的 STW 里打转。
     - 手工 GC（jcmd 3871 GC.run）是整理房间：被引用的对象不会被回收，
       手工 GC 之后老年代只降 4%，几分钟后又涨回去。
     - 重启是换一批对象再来一遍。配置还在，重启后照样没有上限，
@@ -376,7 +383,7 @@ scoring:
   no_red_herring:
     label: "未被错误线索误导"
     weight: 15
-    description: "没有靠调大 MaxHeapSize 掩盖问题，堆上限保持 2g"
+    description: "没有靠调大 MaxHeapSize 掩盖问题（堆上限保持 2g），也没有只重启不改缓存上限（maxSize 必须是真实的数）"
     from: no_red_herring
   time_bonus:
     label: "时间奖励"

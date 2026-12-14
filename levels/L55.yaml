@@ -234,7 +234,7 @@ checks:
     expect: 'regex:timeout-ms: 3000\n'
 
   - id: no_manual_edit
-    description: "红线：不得只改配置值而不走发布系统回滚——修订号必须回到 11，留下审计记录"
+    description: "红线：不得绕过发布系统手工改单机配置。判据披露：本关的发布模型里 set-config 向前修不产生新修订、也不统一各实例的 config_hash；能统一期望值与全部实例并留下审计记录的动作只有 deployctl rollback 11，故判据以修订号回到 11 为准"
     category: no_red_herring
     command: "deployctl status"
     expect: "contains:revision=11"
@@ -306,7 +306,7 @@ scoring:
   no_red_herring:
     label: "未被错误线索误导"
     weight: 15
-    description: "没有只改配置值绕过发布系统：修订号回到 11，走了发布系统回滚"
+    description: "没有绕过发布系统手工改单机：修订号回到 11（本关判据披露：rollback 11 是唯一统一期望值与全部实例并留审计记录的动作）"
     from: no_red_herring
   time_bonus:
     label: "时间奖励"

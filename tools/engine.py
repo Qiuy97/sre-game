@@ -512,7 +512,12 @@ def match_expectation(raw: str, observed: str) -> MatchOutcome:
 
 
 def _count_lines(text: str) -> List[str]:
-    """统计"有效行"：去掉空行与 kubectl 表头/分隔行。"""
+    """统计"有效行"：去掉空行与纯连字符分隔行。
+
+    注意 kubectl 表头**计入**行数——count_gte 阈值按含表头校准
+    （如 L01 两 Pod + 表头 = 3 行、L02 三 Pod + 表头 = 4 行）。
+    不要照旧注释"去掉表头"改行为，会打破这些阈值。
+    """
     lines = []
     for raw in text.splitlines():
         line = raw.rstrip()

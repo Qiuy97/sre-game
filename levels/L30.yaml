@@ -26,11 +26,11 @@ incident:
   timeline:
     - "T+00m  业务反馈支付网关接口全部失败，浏览器提示「连接不安全」"
     - "T+05m  curl 复现，报 curl: (60) SSL certificate problem: certificate has expired"
-    - "T+10m  值班同学加了 -k，命令行这一侧能通，于是先这么顶着用"
-    - "T+16m  业务反馈其它客户端仍然报错——用 -k 的只是命令行那一侧"
+    - "T+10m  少数命令行客户端能通，怀疑有人用 -k 跳过校验顶着用；cat /root/.bash_history 却没有 curl -k 的痕迹（历史可能没写入或被清理）"
+    - "T+16m  业务反馈其它客户端仍然报错——就算真有人用 -k 放行，也只影响那一个客户端"
     - "T+22m  openssl x509 -noout -dates 看到 notAfter 是 11 月 19 日，而今天是 12 月 10 日"
     - "T+27m  升级到二线，需要在 SLA 剩余时间内把证书换掉并 reload 生效"
-  impact: "支付网关接口对正常校验的客户端可用率跌到 0%，30 分钟内约 8700 笔支付请求（约 290 笔/分钟）握手失败；期间有 2100 笔被运维用 -k 临时放行，这些请求绕过了证书校验，安全侧需要单独评估"
+  impact: "支付网关接口对正常校验的客户端可用率跌到 0%，30 分钟内约 8700 笔支付请求（约 290 笔/分钟）握手失败；期间约 2100 笔命令行客户端请求成功，疑似有人用 -k 跳过校验放行——命令历史里查不到 curl -k 痕迹，这些请求绕过了证书校验，安全侧需要单独排查评估"
   sla_deadline_minutes: 30
   symptoms:
     - "curl -sS https://shop.internal/pay/api 返回 curl: (60) SSL certificate problem: certificate has expired"
@@ -229,7 +229,7 @@ checks:
     command: "curl -sS https://shop.internal/pay/api"
     expect: "contains:certificate has expired"
     why: |
-      支付网关接口全量失败，浏览器提示「连接不安全」，值班加 -k 能通但其它客户端照旧报错。竞争假设：网关进程挂了（重启）、网络不通（查链路）、TLS 证书校验失败（换证书）。curl 的错误码分层判别：(7) 是连接被拒、(28) 是超时、(60) 是证书校验——失败发生在 TCP 之上、HTTP 之前，连状态码都拿不到。
+      支付网关接口全量失败，浏览器提示「连接不安全」，少数命令行客户端能通（疑似 -k 绕过，命令历史无痕迹）、其它客户端照旧报错。竞争假设：网关进程挂了（重启）、网络不通（查链路）、TLS 证书校验失败（换证书）。curl 的错误码分层判别：(7) 是连接被拒、(28) 是超时、(60) 是证书校验——失败发生在 TCP 之上、HTTP 之前，连状态码都拿不到。
     read: |
       报错原文 curl: (60) SSL certificate problem: certificate has expired——失败钉在证书校验层，「网络不通」与「进程挂了」都不会产生 (60)。下一步 openssl s_client 握手一次，看它给的校验错误码，确认是哪一类证书故障。
     knowledge: [net-tls-cert-lifecycle, troubleshooting-signal-order]

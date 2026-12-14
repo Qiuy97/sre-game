@@ -6,9 +6,9 @@ concept: 综合止血：依赖挂掉时的配置组合决策
 concepts:
 - 推演波及面
 - 读总预算超限与保护缺口
-- 超时与重试已收敛
-- 熔断已开
-- 降级已配
+- 超时与重试未收敛，总预算超出入口
+- 熔断关闭，依赖坏时不停手
+- 无降级路径，失败没有退路
 tags:
 - dep
 - resilience
@@ -21,20 +21,18 @@ incident:
   impact: 配置决策关，无直接损失；决策错误会在依赖挂掉时放大成级联。
   sla_deadline_minutes: 30
   symptoms:
-  - 推演波及面
-  - 读总预算超限与保护缺口
-  - 超时与重试已收敛
-  - 熔断已开
-  - 降级已配
+  - dep simulate --kill payment 显示 AffectedUpstream 只有 checkout，RetryAmplification 为 4，一次失败变四次请求打向已坏的 payment。
+  - dep show --service checkout 显示 TimeoutMs 为 5000、RetryMax 为 3，WorstTotalMs 达 20000ms，超出入口给的 10000ms 总预算。
+  - dep show --service checkout 显示 Circuit 为 off、Fallback 为空串，依赖挂掉时既不会快速失败也没有降级退路。
   red_herrings: []
 briefing:
-  theory: 真实止血是组合决策：超时覆盖下游最坏（不提前放弃）+重试预算收敛（不放大、总预算落回入口预算内）+熔断（快速失败）+降级（保核心）。单改一个数不够。本关入口给 checkout 的总预算是 10000ms（含重试），一次性把 checkout 的四项配置决策到位：超时 4500 覆盖 payment 最坏 2×2000=4000ms 加 500 网络余量，重试 1 让放大从 4 降到 2、总预算 2×4500=9000 落回入口预算内，熔断 on，降级 cached。
+  theory: 真实止血是组合决策：超时覆盖下游最坏（不提前放弃）+重试预算收敛（不放大、总预算落回入口预算内）+熔断（快速失败）+降级（保核心）。单改一个数不够。本关入口给 checkout 的总预算是 10000ms（含重试），一次性把 checkout 的四项配置决策到位：超时 4500 覆盖 payment 最坏 2×2000=4000ms 加 500 网络余量（合法区间 4500-5000，上界由重试 1 时总预算不超入口 10000ms 夹出，4500 是留足余量的标准值），重试 1 让放大从 4 降到 2、总预算 2×4500=9000 落回入口预算内，熔断 on，降级 cached。
   tools_intro:
   - dep simulate --kill payment：推演波及面
   - dep show --service checkout：读总预算超限与保护缺口
-  - dep show --service checkout：超时与重试已收敛
-  - dep show --service checkout：熔断已开
-  - dep show --service checkout：降级已配
+  - dep show --service checkout：验证超时与重试是否收敛
+  - dep show --service checkout：验证熔断是否开启
+  - dep show --service checkout：验证降级路径是否配置
   success_criteria:
   - 决策落状态并通过判据
   mental_model: 懂依赖图与配置策略，不是背命令。
@@ -128,10 +126,10 @@ checks:
     四项读数一起看：TimeoutMs 5000 单次已覆盖 payment 最坏 4000+余量，但 RetryMax 3 让 WorstTotalMs 达 4×5000=20000ms——入口只给 10000ms 总预算，入口早已放弃，checkout 还在占线程做无用功；Circuit off、Fallback 空串。缺口是叠加态：重试放大、总预算超限、无熔断、无降级，单项收敛止不住血。决策要一次把四项组合落齐。
   knowledge: [dep-timeout-strategy, dep-circuit-fallback]
 - id: d07_c2
-  description: 超时已收敛
+  description: 超时已收敛到合法区间 4500-5000
   category: fix
   command: dep show --service checkout
-  expect: 'contains:"TimeoutMs": 4500,'
+  expect: 'regex:"TimeoutMs": (4[5-9][0-9]{2}|5000),'
 - id: d07_c3
   description: 重试已收敛
   category: fix
@@ -156,7 +154,7 @@ fix_reasoning:
   why: |
     四项缺口叠加：重试 3 放大压力并把总预算推到 20000ms 超出入口 10000ms、无熔断不停手、无降级无退路；单次 5000 本身覆盖下游最坏，超时层的问题在总预算不在覆盖。竞争修法：只收敛重试到 1 保留 5000——总预算 10000 恰好顶满入口预算无余量，线程占用仍偏长；只开熔断——打开前的慢调用仍按 5000ms 占线程；四项一次落齐——超时 4500 覆盖 payment 最坏 4000+500 余量、重试 1 让放大降到 2、总预算 9000 留 1000 余量、熔断 on 停手、cached 降级保核心，各堵一个放大环节。
   read: |
-    dep show --service checkout 四项同时变：TimeoutMs 4500、RetryMax 1、WorstTotalMs 9000、Circuit on、Fallback cached；dep simulate --kill payment 的 RetryAmplification 从 4 降到 2。任一字段没变就是组合里漏了那一项；Symptom 文案不随熔断状态改写，验收以四字段与放大倍数为准。
+    dep show --service checkout 四项同时变：TimeoutMs 落在合法区间 4500-5000（标准答案 4500，下界覆盖 payment 最坏 4000+500 余量，上界保证重试 1 时总预算 2×单次不超入口 10000）、RetryMax 1、WorstTotalMs 相应为 9000-10000、Circuit on、Fallback cached；dep simulate --kill payment 的 RetryAmplification 从 4 降到 2。任一字段没变就是组合里漏了那一项；Symptom 文案不随熔断状态改写，验收以四字段与放大倍数为准。
   knowledge: [dep-circuit-fallback, res-timeout-budget, res-retry-amplification]
 scoring:
   diagnosis_correct:

@@ -17,12 +17,13 @@ tags:
   - "act3"
 
 incident:
-  title: "order-service 两个副本一直 Pending，新建的 PVC 迟迟不 Bound"
+  title: "order-service 两个副本一直 Pending：引用的 PVC 对象根本没创建"
+  severity: p1
   timeline:
     - "T+00m  15:20 运维把 order-service 迁到带持久卷的规格，准备启用订单快照功能。"
     - "T+04m  Deployment 已更新，Pod 模板里挂载了名为 order-data 的卷，但 PVC 清单没有一起提交。"
     - "T+08m  两个副本一直 Pending，调度器事件里提示卷找不到。"
-    - "T+12m  节点资源充裕，扩容了两个节点，无效。"
+    - "T+12m  节点资源充裕，值班评估过扩容两个节点，但事件措辞指向卷绑定而不是容量，扩容不解决问题。"
     - "T+17m  交接给本关玩家，SLA 35 分钟。"
   impact: >
     订单快照功能无法启用，订单列表与详情接口持续超时。
@@ -32,14 +33,14 @@ incident:
   sla_deadline_minutes: 35
   symptoms:
     - "kubectl get pods -n ecommerce-prod -l app=order-service 显示两个副本都是 Pending，RESTARTS 为 0"
-    - "kubectl describe pod 显示 Conditions 里 PodScheduled 的 Status 是 False，State 是 ContainerCreating"
+    - "kubectl describe pod 显示 Status 为 Pending、Conditions 里 PodScheduled 的 Status 是 False，容器 State 是 Pending（未被调度、容器未创建；模拟器目前把未调度 Pod 的容器 State 渲染成 ContainerCreating，判断以 Status Pending 与 PodScheduled False 为准——ContainerCreating 是调度成功之后的挂载阶段，本关 Pod 还没到那一步）"
     - "kubectl get events -n ecommerce-prod 里有 FailedScheduling 事件，Message 是 0/3 nodes are available: 3 pod has unbound immediate PersistentVolumeClaims."
     - "kubectl get pvc -n ecommerce-prod 里查不到 order-data 这个 PVC"
     - "kubectl describe deployment order-service 显示 Pod 模板挂载了名为 order-data 的卷，claimName 是 order-data，nodeSelector 把两个副本钉在 node-1"
     - "kubectl get nodes 显示集群资源充裕，节点 CPU 使用率不到 25%"
     - "kubectl get pvc -n ecommerce-prod 返回 No resources found：order-data 这个 PVC 对象根本不存在，不是供给失败"
   red_herrings:
-    - what: "节点资源充裕却排不上，怀疑调度器的资源计算有问题，申请扩了两个节点。"
+    - what: "节点资源充裕却排不上，怀疑调度器的资源计算有问题，准备申请扩两个节点。"
       why_wrong: >
         扩节点解决的是"没有地方放"的问题，而这里卡在"卷绑不上"。
         调度器在过滤节点时，卷绑定是一道独立的门：
@@ -64,7 +65,7 @@ incident:
     - what: "怀疑是探针配置问题导致 Pod 起不来，准备调大 readiness 的 timeoutSeconds。"
       why_wrong: >
         探针是 Pod 已经落到节点、容器已经创建之后才执行的检查。
-        当前 Pod 的 IP 与 Node 都是空的，容器状态是 ContainerCreating，
+        当前 Pod 的 IP 与 Node 都是空的，容器从未被创建，
         说明它从未被调度到任何节点，探针根本还没轮到执行。
         Pod 停在 Pending 时，唯一该看的是调度阶段的判据。
 
@@ -108,8 +109,11 @@ briefing:
 
     **第二，StorageClass 不存在，或没有默认存储类。**
     PVC 声明的 storageClassName 在集群里找不到对应条目，
-    就没有供应者去创建 PV。真实集群里用 kubectl get storageclass 与 describe pvc 的供应者事件排查；
-    本关的现场是 PVC 对象本身不存在（get pvc 为空），不属于这一类。
+    就没有供应者去创建 PV。用 kubectl get storageclass 与 describe pvc 的供应者事件排查：
+    本关已物化 standard 存储类（provisioner diskplugin.csi.alibabacloud.com），
+    get storageclass 能列出它、describe pvc 的 Events 段能看到供应者成功 provisioning，
+    供给侧正常是可以亲自观察到的证据。但本关的现场是 PVC 对象本身不存在（get pvc 为空），
+    不属于存储类缺失这一类——判据链完全落在 PVC 对象存在性上。
 
     **第三，访问模式不被满足。**
     最典型的是 ReadWriteOnce（RWO）：它只能被**一个节点**挂载，
@@ -150,6 +154,7 @@ briefing:
     - "kubectl describe pvc <name> -n ecommerce-prod"
     - "kubectl describe deployment order-service -n ecommerce-prod"
     - "kubectl get storageclass"
+    - "kubectl describe storageclass standard"
   success_criteria:
     - "定位到 Pod 排不上的原因是卷绑定，而不是资源、污点或探针"
     - "确认 order-data 这个 PVC 在集群里不存在"
@@ -175,16 +180,37 @@ lab:
     - id: "pending_pvc_pending"
       description: "Pod 模板引用的 PVC order-data 在集群里不存在，调度器在卷绑定那一轮过滤掉所有节点，两个副本一直 Pending，容器从未创建。"
       applied_where: "pvc/order-data 不存在"
-      expected_symptom: "两个副本都是 Pending，RESTARTS 为 0，IP 与 Node 均为空，容器状态 ContainerCreating；Events 里 FailedScheduling 的 Message 是 0/3 nodes are available: 3 pod has unbound immediate PersistentVolumeClaims.；get pvc 查不到 order-data；节点 CPU 使用率不到 25%；集群里有 standard 这个 StorageClass。"
+      expected_symptom: "两个副本都是 Pending，RESTARTS 为 0，IP 与 Node 均为空，容器从未创建（模拟器把未调度 Pod 的容器 State 渲染成 ContainerCreating，真实集群是 Pending）；Events 里 FailedScheduling 的 Message 是 0/3 nodes are available: 3 pod has unbound immediate PersistentVolumeClaims.；get pvc 查不到 order-data；节点 CPU 使用率不到 25%；集群已物化 standard 这个 StorageClass（get storageclass 可列出、describe pvc 可见供应者事件），供给侧正常可直接观察。"
   initial_state: >
     ecommerce-prod 命名空间下运行着 order-service 的 Deployment（2 副本）、
     同名的 ClusterIP Service、order-service-config ConfigMap，
     以及 checkout-service、payment-service 等其它组件，其它组件一切正常。
     order-service 的两个副本都处于 Pending，Service 端点为空。
-    集群里不存在名为 order-data 的 PVC，但存在 standard 这个 StorageClass，
-    说明存储供给侧是正常的。
+    集群里不存在名为 order-data 的 PVC；存储供给侧是正常的
+    （已物化 standard 存储类，get storageclass 与 describe pvc 可直接观察）。
     集群节点 CPU 使用率不到 25%，资源充裕。
     玩家尚未执行任何变更操作。
+    模拟器口径披露：命令行练习环境只物化本关清单里的对象，其它组件是事故背景
+    （网页版集群底座会物化它们）；AGE 恒为 12m，是固定显示，不对应时间线跨度；
+    集群节点恒为 3 台，叙事中的扩容评估不会真的增加节点。
+
+# 存储供给侧对象：standard StorageClass。本关的故障是 PVC 对象缺失，不是供给方
+# 问题——把 StorageClass 物化出来，玩家就能用 kubectl get storageclass / describe pvc
+# 亲自确认供给侧正常（provisioner 存在、PVC 补建后 Bound），而不是只靠叙事背景。
+# 命令行与网页版都会应用这段内联对象。
+objects:
+  - apiVersion: storage.k8s.io/v1
+    kind: StorageClass
+    metadata:
+      name: standard
+      annotations:
+        storageclass.kubernetes.io/is-default-class: "true"
+    provisioner: diskplugin.csi.alibabacloud.com
+    parameters:
+      type: cloud_efficiency
+    reclaimPolicy: Delete
+    volumeBindingMode: Immediate
+    allowVolumeExpansion: true
 fault:
   type: "pending_pvc_pending"
   namespace: "ecommerce-prod"
@@ -202,12 +228,12 @@ checks:
     command: "kubectl get pods -n ecommerce-prod -l app=order-service"
     expect: "contains:Pending"
     why: |
-      交接背景是迁到带持久卷的规格后副本排不上，扩了两个节点无效、节点 CPU 不到 25%。
+      交接背景是迁到带持久卷的规格后副本排不上，值班评估过扩容但事件措辞指向卷绑定、节点 CPU 不到 25%。
       竞争假设：资源不足要继续扩容，卷绑定失败要补存储对象，污点或亲和性要改调度声明。
       get pods 的 STATUS 与 READY 列先定阶段：Pending 且 0/1 说明调度没成功，容器层修法没有作用对象。
     read: |
       两个副本都是 Pending，RESTARTS 0——不是镜像拉取也不是崩溃重启，排查锁定调度阶段。
-      扩容无效与资源充裕的矛盾说明淘汰节点的不是容量。下一步读 events 里 FailedScheduling 的 Message，
+      资源充裕却排不上的矛盾说明淘汰节点的不是容量。下一步读 events 里 FailedScheduling 的 Message，
       调度器会写明是哪一轮过滤拦下的。
     knowledge:
       - troubleshoot-state-branching
@@ -292,7 +318,7 @@ checks:
     command: "kubectl get endpoints order-service -n ecommerce-prod"
     expect: "not_contains:<none>"
   - id: "fix_no_failed_scheduling"
-    description: "事件里不再有 FailedScheduling"
+    description: "事件里不再有 FailedScheduling（事件消失是模拟器的教学信号：真实集群事件有约 1 小时 TTL，不会因故障修复立即消失）"
     category: "fix"
     command: "kubectl get events -n ecommerce-prod"
     expect: "not_contains:FailedScheduling"
@@ -319,7 +345,8 @@ solution:
     很多人改完 Deployment 模板就以为存储这块完事了。
 
     顺带说明一下为什么这次不是存储供给侧的问题：
-    集群里存在 standard 这个 StorageClass，说明有可用的供应者。
+    集群已物化 standard 这个 StorageClass，供应侧没有病
+    （get storageclass 可列出它、describe pvc 的 Events 段可见供应者成功 provisioning；本关判据链落在 PVC 存在性上）。
     排查 PVC 绑定失败时顺序是：
     先看 PVC 对象在不在（不在就是本关这种情况，直接补上），
     在的话再看 describe pvc 的 Events——
@@ -344,13 +371,13 @@ fix_reasoning:
   why: |
     根因是 order-data 这个 PVC 对象缺失，模板引用本身没错。竞争修法：
     改 Deployment 去掉卷引用——等于放弃订单快照功能，业务迁移目标落空；
-    调 StorageClass 或访问模式——集群里 standard 存储类存在，供给侧没有病，改它无效；
+    调 StorageClass 或访问模式——供给侧没有病（standard 存储类已物化，get storageclass 可确认），改它无效；
     重建 Pod——不会凭空造出集群对象。正解是把 PVC 清单单独 apply 进 ecommerce-prod，
     让调度器的卷绑定轮有对象可绑。
   read: |
     apply 返回 persistentvolumeclaim/order-data configured 后，get pvc 应看到 order-data 一行
     STATUS 为 Bound、VOLUME 是 pv-001、CAPACITY 20Gi、ACCESS MODES ReadWriteOnce、STORAGECLASS standard；
-    随后 get pods 两副本 Running 且 READY 1/1，get endpoints 重新有两个地址，events 回到 No resources found。
+    随后 get pods 两副本 Running 且 READY 1/1，get endpoints 重新有两个地址，events 回到 No resources found（事件消失是模拟器的教学信号，真实集群事件有约 1 小时 TTL）。
     若 PVC 停在 Pending 而不是 Bound，说明绑定的下一层（存储类/供应者）还有问题，改错层了。
   knowledge:
     - zero-storage-basics
@@ -360,7 +387,7 @@ hints:
   - tier: 1
     text: "先看 kubectl get events -n ecommerce-prod。FailedScheduling 的 Message 是 0/3 nodes are available: 3 pod has unbound immediate PersistentVolumeClaims.——这个措辞说明调度器卡在卷绑定那一轮，不是污点也不是资源。接下来核对一下 PVC 到底在不在：kubectl get pvc -n ecommerce-prod。"
   - tier: 2
-    text: "确认 PVC 不存在之后，再去核对引用关系：kubectl describe deployment order-service -n ecommerce-prod，看 Pod 模板的 volumes 段里 claimName 写的是什么。同时确认一下集群里有没有可用的 StorageClass（kubectl get storageclass），以排除存储供给侧的问题。"
+    text: "确认 PVC 不存在之后，再去核对引用关系：kubectl describe deployment order-service -n ecommerce-prod，看 Pod 模板的 volumes 段里 claimName 写的是什么。这一步还可以用 kubectl get storageclass 排除存储供给侧的问题——本关已物化 standard 存储类，供给侧正常可直接观察，判据落在 PVC 存在性上。"
   - tier: 3
     text: "缺的就是 order-data 这个 PVC 对象。用 kubectl apply -f lab/manifests/L09/pvc.yaml 提交它，命名空间 ecommerce-prod，storageClassName 用 standard、accessModes 是 ReadWriteOnce、容量 20Gi。提交后观察 get pvc 变成 Bound、Pod 起来。注意 Deployment 里写了 volumes 段并不会自动创建 PVC，两份清单要分别 apply。"
 

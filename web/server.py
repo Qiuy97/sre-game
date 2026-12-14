@@ -264,6 +264,8 @@ class GameSession:
         for ns, blob in ns_map.items():
             data = json.loads(blob)
             res = data.get("resources") or {}
+            ns_changed = False
+            backoff_pod = ""
             if want_restarts is not None:
                 for pod in (res.get("pods") or {}).values():
                     for cs in ((pod.get("status") or {}).get("containerStatuses") or []):
@@ -271,7 +273,11 @@ class GameSession:
                             if cs.get("restartCount") != want_restarts:
                                 cs["restartCount"] = want_restarts
                                 changed = True
-            if changed:
+                                ns_changed = True
+                                backoff_pod = (pod.get("metadata") or {}).get("name") or backoff_pod
+            # BackOff 事件只注入真正演化了故障 Pod 的那个命名空间，且点名实际
+            # Pod（审计 GK-16：原先硬编码 checkout-service 且每个 ns 都注入）。
+            if ns_changed:
                 evs = res.setdefault("events", {})
                 key = "evolve-backoff-%d" % int(elapsed // 25)
                 if key not in evs:
@@ -280,7 +286,7 @@ class GameSession:
                         "message": "Back-off restarting failed container",
                         "type": "Warning",
                         "lastTimestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                        "involvedObject": {"kind": "Pod", "name": "checkout-service", "namespace": ns},
+                        "involvedObject": {"kind": "Pod", "name": backoff_pod or "checkout-service", "namespace": ns},
                     }
                 ns_map[ns] = json.dumps(data, ensure_ascii=False)
         if changed:
@@ -420,7 +426,9 @@ def _public_step(step: Dict[str, Any], session: GameSession) -> Dict[str, Any]:
         "hint": step.get("hint", ""),
         "focus": step.get("focus", ""),
         "why": step.get("why", ""),
-        "read": step.get("read", ""),
+        # 决策步 read 点名参考项（Pick/CostWan/Spent），选择前下发会泄漏答案
+        # （审计 GK-18）：非 probe 模式下决策步 read 置空，执行后由 run 响应给。
+        "read": step.get("read", "") if (step["kind"] != "decision" or session.probe) else "",
         "knowledge": step.get("knowledge", []),
         "authored": bool(step.get("authored")),
         "choices": [
@@ -740,7 +748,8 @@ class Handler(BaseHTTPRequestHandler):
             if session.finished:
                 payload["finished"] = True
                 payload["score"] = _score_session(session)
-            m = levels_api.reasoning_for_command(session.level, session.id, command)
+            m = levels_api.reasoning_for_command(session.level, session.id, command,
+                                                 upto_index=session.step_index)
             if m:
                 if m["read"]:
                     payload["read"] = m["read"]
@@ -857,8 +866,11 @@ class Handler(BaseHTTPRequestHandler):
                 "step_id": step["id"],
                 "kind": "decision",
                 "message": "决策已记录。没有唯一正确解，终态按原则验收。",
-                # 决策步的 read/focus 是决策时刻的指引，任何选择都适用
-                "read": step.get("read", ""),
+                # 决策步 read 描述的是参考项的结果（审计 GK-11）：只有选参考项
+                # 才附该 read；选非参考项时终端输出是该选择的实际结果，注解若
+                # 仍讲参考项的 Pick/CostWan/Mitigated 就与眼前输出矛盾。
+                "read": step.get("read", "") if chosen.get("correct") else
+                        "你选的是非参考项。终端输出是这个选择的实际结果，对照上方 why 的权衡分析与终态 rubric 看它与参考项的差距——决策关没有唯一正确解，按原则验收。",
                 "focus": step.get("focus", ""),
             }
             if session.step_index >= len(steps):
@@ -880,7 +892,8 @@ class Handler(BaseHTTPRequestHandler):
         # 注解锚定实际执行的命令（审计 A1）：选对时就是本步 read；
         # 选错时若该命令是别的步骤的合法观察，给那一步的 read；
         # 都不是（纯红鲱鱼）则 read 为空，前端隐藏注解、只显示 correction。
-        m = levels_api.reasoning_for_command(session.level, session.id, command)
+        m = levels_api.reasoning_for_command(session.level, session.id, command,
+                                             upto_index=session.step_index)
         payload["read"] = (m or {}).get("read", "")
         payload["focus"] = (m or {}).get("focus", "")
 

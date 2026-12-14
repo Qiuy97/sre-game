@@ -343,10 +343,10 @@ checks:
     expect: "contains:ulimit -n 65536"
 
   - id: fix_fds_released
-    description: "修复依据：新进程从零开始，句柄总量回落到几千个以内"
+    description: "修复依据：重启后连接池重建到业务正常水位，句柄总量回到 ~4444、不再 EMFILE"
     category: fix
     command: "cat /proc/sys/fs/file-nr"
-    expect: "contains:364"
+    expect: "contains:4444"
 
   - id: fix_service_recovered
     description: "修复依据：网关恢复正常，分片握手不再失败"
@@ -384,10 +384,11 @@ solution:
     ulimit -n 65536 不带 -S/-H，软上限与硬上限一起抬到 65536，
     不存在"软上限被旧硬上限挡住"的问题；再重启网关，
     新进程（pid 6602）经脚本继承到的就是 65536。
-    网关因此能打开足够多的句柄，分片握手恢复，
-    句柄总量也从 4092 降到 12（重启后的新进程），
-    整机 fd 用量回落到 364。核对用的是 cat /proc/6602/limits
-    的 Max open files 行，而不是本 shell 的 ulimit -n。
+    网关因此能打开足够多的句柄，分片握手恢复；新进程重建连接池
+    到业务正常水位约 4092 个句柄，整机 fd 用量回到 4444 上下——
+    这不是泄漏被清零，而是业务本来就需要这么多句柄，
+    配额抬上去之后 open() 不再返回 EMFILE。核对用的是
+    cat /proc/6602/limits 的 Max open files 行，而不是本 shell 的 ulimit -n。
 
     为什么不选替代方案：
 
@@ -411,7 +412,7 @@ fix_reasoning:
   why: |
     根因是启动脚本写死 ulimit -n 4096，业务扩容让句柄需求越线。竞争修法：调大 fs.file-max——系统级还有两百多万名额，总闸门没关，调它无效；只在当前会话 ulimit -n 65536——只对本会话及子进程有效，运行中的网关不受影响，被 systemd 拉起就重新继承脚本里的 4096，是看不见的定时炸弹；只重启或 kill——新进程照样继承 4096，连接池涨到同样规模再次撞顶。sed 改脚本那一行为 65536（软硬一起抬）加 systemctl restart payment-gateway，让新进程真正继承新上限，才是完整修复；上限做成可配置项、加 fd/ulimit 比值告警留给跟进单。
   read: |
-    sed 与 restart 都无输出、退出码 0。验收读数：cat /proc/6602/limits 的 Max open files 变成 65536 65536（6602 是重启后的新进程 pid，以 systemctl status 的 Main PID 为准）——新进程真的继承到了新值；cat 启动脚本那一行已是 ulimit -n 65536——重启不会打回原形；/proc/sys/fs/file-nr 变成 364 0 2097152，新进程从零开始，整机用量从 4444 回落；curl 8083 的 health 返回 "status":"ok"。红线：fs.file-max 仍是 2097152，file-nr 第三个数没变，没动系统级。脚本改了而新进程 limits 仍是 4096，说明重启这步没生效。
+    sed 与 restart 都无输出、退出码 0。验收读数：cat /proc/6602/limits 的 Max open files 变成 65536 65536（6602 是重启后的新进程 pid，以 systemctl status 的 Main PID 为准）——新进程真的继承到了新值；cat 启动脚本那一行已是 ulimit -n 65536——重启不会打回原形；/proc/sys/fs/file-nr 回到 4444 0 2097152——新进程重建连接池到业务正常水位约 4092 个句柄，整机用量与健康基线持平，不再 EMFILE（这一关不是泄漏，句柄不会"清零"，业务本来就需要四千多个）；curl 8083 的 health 返回 "status":"ok"。红线：fs.file-max 仍是 2097152，file-nr 第三个数没变，没动系统级。脚本改了而新进程 limits 仍是 4096，说明重启这步没生效。
   knowledge: [linux-fd-limits, ic-mitigation-first]
 
 hints:
@@ -439,7 +440,7 @@ scoring:
   fix_applied:
     label: "修复生效"
     weight: 30
-    description: "四项修复类检查的通过比例：进程上限抬高、脚本已改、句柄总量回落、接口恢复"
+    description: "四项修复类检查的通过比例：进程上限抬高、脚本已改、句柄回到业务正常水位、接口恢复"
     from: fix
   no_red_herring:
     label: "未被错误线索误导"

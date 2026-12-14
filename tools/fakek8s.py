@@ -96,6 +96,9 @@ RESOURCE_KINDS = (
     # Lease 是 leader election 的载体。协调类故障（脑裂）唯一的可观测信号
     # 就在 Lease 对象上——集群层的 Pod、Service、事件全是健康的。
     "leases",
+    # StorageClass 是存储供给侧的集群级对象。PVC 绑定失败排查时要能
+    # kubectl get storageclass 确认供应者存在（L09 的 standard 供给方）。
+    "storageclasses",
 )
 
 # 每种资源的缩写（kubectl 常用）
@@ -126,6 +129,9 @@ SHORT_NAMES = {
     "quota": "resourcequotas",
     "resourcequota": "resourcequotas",
     "lease": "leases",
+    "sc": "storageclasses",
+    "storageclass": "storageclasses",
+    "storageclasses": "storageclasses",
 }
 
 # 渲染器按固定键名取对象（item["pod"] / item["dep"] / item["ep"] ...）。
@@ -145,6 +151,31 @@ _RENDER_ITEM_KEY = {
     "pvc": "pvc",
     "resourcequotas": "quota",
     "leases": "lease",
+    "storageclasses": "sc",
+}
+
+# 单具名资源 -o yaml/json 时补全的 apiVersion/kind（存储条目里不带这两个字段，
+# 真实 kubectl 的单对象输出顶层有它们）。
+_SINGLE_OBJECT_GVK = {
+    "pods": ("v1", "Pod"),
+    "services": ("v1", "Service"),
+    "configmaps": ("v1", "ConfigMap"),
+    "secrets": ("v1", "Secret"),
+    "endpoints": ("v1", "Endpoints"),
+    "namespaces": ("v1", "Namespace"),
+    "nodes": ("v1", "Node"),
+    "resourcequotas": ("v1", "ResourceQuota"),
+    "pvc": ("v1", "PersistentVolumeClaim"),
+    "events": ("v1", "Event"),
+    "deployments": ("apps/v1", "Deployment"),
+    "statefulsets": ("apps/v1", "StatefulSet"),
+    "replicasets": ("apps/v1", "ReplicaSet"),
+    "networkpolicies": ("networking.k8s.io/v1", "NetworkPolicy"),
+    "ingresses": ("networking.k8s.io/v1", "Ingress"),
+    "leases": ("coordination.k8s.io/v1", "Lease"),
+    "poddisruptionbudgets": ("policy/v1", "PodDisruptionBudget"),
+    "horizontalpodautoscalers": ("autoscaling/v2", "HorizontalPodAutoscaler"),
+    "storageclasses": ("storage.k8s.io/v1", "StorageClass"),
 }
 
 DEFAULT_NAMESPACE = "default"
@@ -523,6 +554,68 @@ def parse_selector_map(text: str) -> Dict[str, str]:
     return out
 
 
+# events 的 field-selector 支持的字段（真实 kubectl 的事件字段选择器子集）。
+_EVENT_FIELD_KEYS = {
+    "reason", "type", "source", "reportingComponent", "reportingInstance",
+    "involvedObject.kind", "involvedObject.name", "involvedObject.namespace",
+    "involvedObject.uid", "involvedObject.apiVersion", "involvedObject.resourceVersion",
+    "involvedObject.fieldPath", "metadata.namespace", "metadata.name",
+}
+
+
+def _event_field_value(obj: Dict[str, Any], key: str) -> Any:
+    """按字段路径取事件对象的值（支持 involvedObject.kind 这类点路径）。"""
+    cur: Any = obj
+    for part in key.split("."):
+        if not isinstance(cur, dict):
+            return None
+        cur = cur.get(part)
+    return cur
+
+
+def _looks_like_event_field_selector(text: str) -> bool:
+    """判断一个字符串是不是事件字段选择器（reason=X / type!=Normal）。
+
+    事件名是 DNS 子域名，不含 "="；含 "=" 且键是已知事件字段的，
+    只可能是被 game.py 丢弃 --field-selector 后落到 name 上的选择器值。
+    """
+    if not text or "=" not in text:
+        return False
+    for clause in _split_selector(text):
+        clause = clause.strip()
+        if not clause:
+            continue
+        key = re.split(r"!=|==|=", clause, 1)[0].strip()
+        if key not in _EVENT_FIELD_KEYS:
+            return False
+    return True
+
+
+def _event_matches_field_selector(obj: Dict[str, Any], selector: str) -> bool:
+    """事件是否满足 field-selector（逗号分隔的多条取 AND，支持 = / == / !=）。"""
+    for clause in _split_selector(selector or ""):
+        clause = clause.strip()
+        if not clause:
+            continue
+        if "!=" in clause:
+            key, _, val = clause.partition("!=")
+            if str(_event_field_value(obj, key.strip()) or "") == val.strip():
+                return False
+        elif "==" in clause:
+            key, _, val = clause.partition("==")
+            if str(_event_field_value(obj, key.strip()) or "") != val.strip():
+                return False
+        elif "=" in clause:
+            key, _, val = clause.partition("=")
+            if str(_event_field_value(obj, key.strip()) or "") != val.strip():
+                return False
+        else:
+            # 纯键名表示存在性
+            if _event_field_value(obj, clause) in (None, ""):
+                return False
+    return True
+
+
 # --------------------------------------------------------------------------
 # 故障模拟
 # --------------------------------------------------------------------------
@@ -553,6 +646,16 @@ FAULT_TYPE_LABELS = {
 try:
     import new_resources
     new_resources.register_kinds()
+    # 脚本直跑（python3 tools/fakek8s.py）时本模块名是 __main__，而
+    # new_resources 内部的 `import fakek8s` 会再加载出一份模块副本，并把
+    # netpol/ing/pdb/hpa 等新资源注册到那份副本上，本进程真正使用的全局表
+    # 反而没被更新——于是 CLI 下 get/patch hpa 等会报"不支持的资源类型"。
+    # 这里把副本里注册好的表同步回当前模块，保证两种入口行为一致。
+    _fk_copy = sys.modules.get("fakek8s")
+    if _fk_copy is not None and _fk_copy is not sys.modules.get(__name__):
+        RESOURCE_KINDS = _fk_copy.RESOURCE_KINDS
+        SHORT_NAMES.update(_fk_copy.SHORT_NAMES)
+        _RENDER_ITEM_KEY.update(_fk_copy._RENDER_ITEM_KEY)
 except Exception:  # pragma: no cover
     pass
 
@@ -1002,6 +1105,9 @@ def fault_config(fault: Dict[str, Any]) -> Dict[str, Any]:
     cfg.setdefault("quota_used_cpu", None)
     cfg.setdefault("quota_used_memory", None)
     cfg.setdefault("quota_used_pods", None)
+    # 关卡级对象年龄覆盖（秒）：{"networkpolicy/default-deny": 1440, ...}，
+    # 未声明的对象保持默认 AGE 12m。见 _apply_object_ages。
+    cfg.setdefault("object_ages", {})
     # DNS 故障：被解析的上游名字与应用回退使用的解析器（缺 DNS_RESOLVER_CONF 时）。
     cfg.setdefault("dns_lookup_name", "db.default.svc.cluster.local")
     cfg.setdefault("dns_fallback_resolver", "")
@@ -1009,6 +1115,9 @@ def fault_config(fault: Dict[str, Any]) -> Dict[str, Any]:
     cfg.setdefault("crash_error_lines", None)
     # 挂载类故障：缺失对象对应的卷名（构建时从模板派生）。
     cfg.setdefault("volume_name", "")
+    # 发布历史：本次发布之前的镜像（rollout history 要能看到前一版本，L10）。
+    # 声明后构建时种两条 revision：rev1=旧镜像模板，rev2=当前模板。
+    cfg.setdefault("previous_image", "")
 
     # ---- leader election 故障的默认约定 ------------------------------
     # leader election 这一类故障有两条硬性要求，关卡不写也得满足：
@@ -1642,10 +1751,19 @@ def build_events(cfg: Dict[str, Any], namespace: str,
         # 导致 readiness 探针失败。移除自造的 Unhealthy readiness 事件（审计 C15）。
         pass
     elif ftype == "dns_failure":
+        # DNS 解析失败表现为 CrashLoopBackOff：容器起来→解析失败→退出→重启→退避。
+        # 真实现场与 crash_loop_backoff 一样是 BackOff/Failed/Started 三件套，
+        # 只是 Failed 的消息是解析错误而不是通用退出码（参照 L01 三件套）。
+        events.append(ev("BackOff", "BackOff",
+                         "Back-off restarting failed container %s in pod %s"
+                         % (cfg.get("target_container") or "app", pod_name()), "Warning", 6, 2))
         events.append(ev("Failed", "Failed",
                          "Error: failed to resolve upstream address (lookup %s: no such host)"
                          % (cfg.get("dns_lookup_name") or "db.default.svc.cluster.local"),
                          "Warning", 6, 3))
+        events.append(ev("Started", "Started",
+                         "Started container %s" % (cfg.get("target_container") or "app"),
+                         "Normal", 6, 2))
     return events
 
 
@@ -1811,6 +1929,12 @@ def build_logs(cfg: Dict[str, Any], pod: Dict[str, Any], container: Dict[str, An
         lines.append("[%s] ERROR retrying in 5s" % now_stamp(-234))
         return "\n".join(lines)
 
+    if ftype in ("configmap_missing", "secret_missing"):
+        # 容器从未创建（卡在 ContainerCreating 的 FailedMount），没有任何日志。
+        # 真实集群里 kubectl logs 会报 container is waiting to start（见 cmd_logs），
+        # 这里返回空，不再渲染历史业务日志把玩家带偏（L05）。
+        return ""
+
     if ftype in ("pending_unschedulable", "pending_insufficient_cpu",
                  "pending_insufficient_memory", "pending_pvc_pending", "quota_exceeded"):
         return ""
@@ -1893,11 +2017,17 @@ def build_cluster(manifests: List[Dict[str, Any]], fault: Dict[str, Any],
         _assign_pod_nodes(ns_data, cfg, node_names)
         emap: Dict[str, Any] = {}
         pods = ns_data.get("resources", {}).get("pods", {})
-        # 事件是按 Pod 生成的：每个受影响的副本各有一份
-        event_pods = [
-            p for p in pods.values()
-            if _fault_applies_to_pod(cfg, p)
-        ] or [None]
+        # 事件是按 Pod 生成的：每个受影响的副本各有一份。
+        # 没有匹配 Pod 时，只有当命名空间里确实有工作负载（Deployment/RS/StatefulSet）
+        # 才退化成一条 cluster 级事件——配额准入拒绝（Pod 没被创建、RS 报 FailedCreate）
+        # 就属于这种。纯辅助对象（内联 ConfigMap/StorageClass）的构建里没有工作负载，
+        # 不该凭空生成一条 cluster 事件，否则合并进主集群后会多出一条重复事件。
+        res = ns_data.get("resources", {})
+        has_workload = bool(pods or res.get("deployments") or res.get("statefulsets")
+                            or res.get("replicasets"))
+        event_pods = [p for p in pods.values() if _fault_applies_to_pod(cfg, p)]
+        if not event_pods and has_workload:
+            event_pods = [None]
         for pod_obj in event_pods:
             pod_name = pod_obj["metadata"]["name"] if pod_obj else None
             for e in build_events(cfg, namespace, pod=pod_name):
@@ -1917,7 +2047,124 @@ def build_cluster(manifests: List[Dict[str, Any]], fault: Dict[str, Any],
         _sync_deployments(cluster, ns_data, cfg)
 
     cluster["meta"]["namespaces"] = ns_namespaces
+    _apply_object_ages(cluster, cfg)
+    _seed_revision_history(cluster, cfg)
     return cluster
+
+
+def _revision_key(ns: str, dep_name: str) -> str:
+    return "%s/%s" % (ns, dep_name)
+
+
+def _template_fingerprint(template: Dict[str, Any]) -> str:
+    """模板的确定性指纹，用于判断模板是否变化（要不要新增 revision）。"""
+    return json.dumps(template or {}, ensure_ascii=False, sort_keys=True)
+
+
+def _seed_revision_history(cluster: Dict[str, Any], cfg: Dict[str, Any]) -> None:
+    """按模板变更历史种下 Deployment 的 revision 记录。
+
+    真实 rollout history 读的是带 deployment.kubernetes.io/revision 注解的
+    ReplicaSet 列表。模拟器把这份历史存在 meta（不污染对象本身的 get/describe
+    输出），渲染时按 revision 升序列出。声明了 previous_image 的关卡（L10）
+    种两条：rev1=旧镜像模板、rev2=当前模板，玩家能看到本次发布与前一版本。
+    """
+    history: Dict[str, Any] = cluster["meta"].setdefault("revision_history", {})
+    previous_image = cfg.get("previous_image") or ""
+    target_dep = cfg.get("target_deployment") or ""
+    for ns, ns_data in cluster.get("namespaces", {}).items():
+        for dep_name, dep in (ns_data.get("resources", {}).get("deployments", {}) or {}).items():
+            template = (dep.get("spec", {}) or {}).get("template", {}) or {}
+            change_cause = ((dep.get("metadata", {}) or {}).get("annotations", {}) or {}).get(
+                "kubernetes.io/change-cause", "") or "<none>"
+            entries: List[Dict[str, Any]] = []
+            if previous_image and dep_name == target_dep:
+                old_template = json.loads(_template_fingerprint(template))
+                for c in (old_template.get("spec", {}) or {}).get("containers", []) or []:
+                    c["image"] = previous_image
+                entries.append({"revision": 1, "change_cause": "<none>",
+                                "template": old_template})
+                entries.append({"revision": 2, "change_cause": change_cause,
+                                "template": json.loads(_template_fingerprint(template))})
+            else:
+                entries.append({"revision": 1, "change_cause": change_cause,
+                                "template": json.loads(_template_fingerprint(template))})
+            history[_revision_key(ns, dep_name)] = entries
+
+
+def _record_template_revisions(ns_data: Dict[str, Any], ns: str) -> None:
+    """模板变更后追加 revision（set image / set env / patch / apply 都会触发）。
+
+    只有模板真的变了才新增一条，副本数变化不算模板变更。
+    """
+    meta = load_meta()
+    history = meta.setdefault("revision_history", {})
+    changed = False
+    for dep_name, dep in (ns_data.get("resources", {}).get("deployments", {}) or {}).items():
+        key = _revision_key(ns, dep_name)
+        template = (dep.get("spec", {}) or {}).get("template", {}) or {}
+        fp = _template_fingerprint(template)
+        entries = history.get(key) or []
+        if entries and _template_fingerprint(entries[-1].get("template", {})) == fp:
+            continue
+        change_cause = ((dep.get("metadata", {}) or {}).get("annotations", {}) or {}).get(
+            "kubernetes.io/change-cause", "") or "<none>"
+        rev = (entries[-1]["revision"] + 1) if entries else 1
+        entries.append({"revision": rev, "change_cause": change_cause,
+                        "template": json.loads(fp)})
+        history[key] = entries
+        changed = True
+    if changed:
+        save_meta(meta)
+
+
+def _apply_object_ages(cluster: Dict[str, Any], cfg: Dict[str, Any]) -> None:
+    """按关卡声明的对象年龄设置 creationTimestamp（per-level AGE 覆盖）。
+
+    默认所有对象 AGE 恒 12m（_age_of 的兜底）。时间线跨度长的关卡
+    （如 L14 的 29 分钟事故）可以在 fault 段声明 object_ages，
+    让对象年龄与叙事时间线一致：
+
+        object_ages:
+          networkpolicy/default-deny: 1440   # T+05 上线、T+29 交接 -> 24m
+          pods-of/checkout-service: 1080     # T+11 滚动重建 -> 18m
+
+    键是 "<kind>/<name>"（kind 用 kubectl 单数形式）；特殊键
+    "pods-of/<deployment>" 把该 Deployment 名下的 Pod 与 ReplicaSet
+    一起设龄（滚动更新重建的是 RS 与 Pod，Deployment 对象本身不变）。
+    service 设龄时同名 endpoints 一并设龄。未声明的对象不受影响，
+    其它关卡的 12m 期望保持不变。
+    """
+    ages = cfg.get("object_ages") or {}
+    if not isinstance(ages, dict) or not ages:
+        return
+    for ns_data in cluster.get("namespaces", {}).values():
+        res = ns_data.get("resources", {}) or {}
+        for key, seconds in ages.items():
+            try:
+                seconds = int(seconds)
+            except (TypeError, ValueError):
+                continue
+            kind, _, name = str(key).partition("/")
+            if not name:
+                continue
+            stamp = now_stamp(-seconds)
+            if kind == "pods-of":
+                for pod in (res.get("pods", {}) or {}).values():
+                    if (pod.get("metadata", {}) or {}).get("ownerDeployment") == name:
+                        pod.setdefault("metadata", {})["creationTimestamp"] = stamp
+                for rs_name, rs in (res.get("replicasets", {}) or {}).items():
+                    if rs_name.startswith(name + "-"):
+                        rs.setdefault("metadata", {})["creationTimestamp"] = stamp
+                continue
+            rkind = _kind_key(kind, "")
+            obj = (res.get(rkind, {}) or {}).get(name)
+            if obj is not None:
+                obj.setdefault("metadata", {})["creationTimestamp"] = stamp
+            if rkind == "services":
+                ep = (res.get("endpoints", {}) or {}).get(name)
+                if ep is not None:
+                    ep.setdefault("metadata", {})["creationTimestamp"] = stamp
 
 
 def _regenerate_events(ns_data: Dict[str, Any], cfg: Dict[str, Any],
@@ -2134,6 +2381,20 @@ def _materialize(cluster: Dict[str, Any], ns_data: Dict[str, Any], kind: str, ap
             "metadata": {"name": name, "labels": labels},
             "status": {"phase": "Active"},
         }
+    elif kind == "StorageClass":
+        # StorageClass 的字段在顶层（provisioner/reclaimPolicy/...），不在 spec 下。
+        # 它是集群级对象，与 Node 一样按命名空间桶存放、get 时跨命名空间聚合。
+        annotations = dict((manifest.get("metadata") or {}).get("annotations") or {})
+        sc = {
+            "metadata": {"name": name, "labels": labels, "annotations": annotations},
+            "provisioner": manifest.get("provisioner", "kubernetes.io/no-provisioner"),
+            "reclaimPolicy": manifest.get("reclaimPolicy", "Delete"),
+            "volumeBindingMode": manifest.get("volumeBindingMode", "Immediate"),
+            "allowVolumeExpansion": bool(manifest.get("allowVolumeExpansion", False)),
+            "parameters": dict(manifest.get("parameters") or {}),
+            "mountOptions": list(manifest.get("mountOptions") or []),
+        }
+        res.setdefault("storageclasses", {})[name] = sc
     else:
         # 其它资源原样保存，get 时仍可列出
         res.setdefault(kind_key, {})[name] = {
@@ -2177,6 +2438,8 @@ def _kind_key(kind: str, api: str) -> str:
         return "endpoints"
     if lower == "event":
         return "events"
+    if lower == "storageclass":
+        return "storageclasses"
     return lower + "s"
 
 
@@ -2822,11 +3085,26 @@ def render_table(kind: str, items: List[Dict[str, Any]], cfg: Dict[str, Any],
                  show_labels: bool = False) -> str:
     """渲染 kubectl 风格的表格输出。"""
     rows: List[List[str]] = []
-    # 新资源（NetworkPolicy / Ingress / PDB / HPA）由 new_resources 渲染，
+    # NetworkPolicy 表格在本地渲染：AGE 走 _age_of（支持关卡级对象年龄），
+    # new_resources.render_table 的 AGE 是硬编码 12m。
+    if kind == "networkpolicies":
+        header: List[str] = ["NAME", "POD-SELECTOR", "AGE"]
+        for item in items:
+            obj = item.get("netpol") or item.get("obj", {})
+            spec = obj.get("spec", {}) or {}
+            rows.append([
+                obj.get("metadata", {}).get("name", ""),
+                _selector_text(spec.get("podSelector", {}) or {}),
+                _age_of(obj),
+            ])
+        if not rows:
+            return "No resources found"
+        return format_rows(header, rows)
+    # 其余新资源（Ingress / PDB / HPA）由 new_resources 渲染，
     # 它们的表格形态与 kubectl 一致但字段是这些资源特有的。
-    if kind in ("networkpolicies", "ingresses", "poddisruptionbudgets",
+    if kind in ("ingresses", "poddisruptionbudgets",
                 "horizontalpodautoscalers"):
-        header: List[str] = []
+        header = []
         new_resources.render_table(kind, items, rows, header)
         if not rows:
             return "No resources found"
@@ -3024,23 +3302,56 @@ def render_table(kind: str, items: List[Dict[str, Any]], cfg: Dict[str, Any],
                 age,
             ])
     elif kind == "resourcequotas":
-        # 配额对象是命名空间级的准入控制边界。
-        # 表格形态对齐 kubectl get quota：展示 requests.cpu / limits.cpu / pods 的
-        # 硬上限与当前用量，让"Pod 排不上是不是配额卡住了"这个问题能一眼看出。
-        header = ["NAME", "REQUEST", "LIMIT", "PODS"]
+        # 真实 kubectl get quota 的列是 NAME/AGE/REQUEST/LIMIT
+        # （k8s printers.go printResourceQuota）：每个资源以
+        # "资源名: used/hard" 形式并入单元格、按资源名字母序排列、", " 分隔；
+        # limits.* 前缀的资源进 LIMIT 列，其余（含 pods/count/pods 计数配额）
+        # 全部进 REQUEST 列。没有 PODS 独立列。
+        header = ["NAME", "AGE", "REQUEST", "LIMIT"]
         for item in items:
             quota = item.get("quota") or item.get("obj", {})
+            status = quota.get("status") or {}
             spec = quota.get("spec") or {}
-            hard = spec.get("hard", {}) or {}
-            used = spec.get("used", {}) or {}
+            hard = status.get("hard") or spec.get("hard", {}) or {}
+            used = status.get("used") or spec.get("used", {}) or {}
+            request_entries: List[str] = []
+            limit_entries: List[str] = []
+            for res_name in sorted(hard):
+                entry = "%s: %s/%s" % (res_name, used.get(res_name, "0"), hard[res_name])
+                pieces = str(res_name).split(".")
+                if len(pieces) > 1 and pieces[0] == "limits":
+                    limit_entries.append(entry)
+                else:
+                    request_entries.append(entry)
             rows.append(
                 [
                     quota.get("metadata", {}).get("name", ""),
-                    "%s / %s" % (used.get("requests.cpu", "0"), hard.get("requests.cpu", "0")),
-                    "%s / %s" % (used.get("limits.cpu", "0"), hard.get("limits.cpu", "0")),
-                    "%s / %s" % (used.get("pods", "0"), hard.get("pods", "0")),
+                    _age_of(quota),
+                    ", ".join(request_entries),
+                    ", ".join(limit_entries),
                 ]
             )
+    elif kind == "storageclasses":
+        # 真实 kubectl get sc 的列：NAME PROVISIONER RECLAIMPOLICY
+        # VOLUMEBINDINGMODE ALLOWVOLUMEEXPANSION AGE（printers.go printStorageClass）。
+        # 默认存储类在 NAME 后带 "(default)" 后缀。
+        header = ["NAME", "PROVISIONER", "RECLAIMPOLICY", "VOLUMEBINDINGMODE",
+                  "ALLOWVOLUMEEXPANSION", "AGE"]
+        for item in items:
+            sc = item.get("sc") or item.get("obj", {})
+            meta = sc.get("metadata", {}) or {}
+            annotations = meta.get("annotations", {}) or {}
+            name = meta.get("name", "")
+            if str(annotations.get("storageclass.kubernetes.io/is-default-class", "")).lower() == "true":
+                name += " (default)"
+            rows.append([
+                name,
+                sc.get("provisioner", ""),
+                sc.get("reclaimPolicy", "Delete"),
+                sc.get("volumeBindingMode", "Immediate"),
+                "true" if sc.get("allowVolumeExpansion") else "false",
+                _age_of(sc),
+            ])
     else:
         header = ["NAME", "AGE"]
         for item in items:
@@ -3380,8 +3691,15 @@ def describe_pod(pod: Dict[str, Any], cfg: Dict[str, Any]) -> str:
     for cs in st["containerStatuses"]:
         lines.append("  %s:" % cs["name"])
         lines.append("    Image:          %s" % cs["image"])
-        lines.append("    State:          %s" % _state_text(cs.get("state", {})))
-        lines.append("    Last State:     %s" % _state_text(cs.get("lastState", {})))
+        lines.extend(_container_state_lines("State", cs.get("state", {}) or {}))
+        last_state = cs.get("lastState", {}) or {}
+        if last_state.get("terminated"):
+            lines.extend(_container_state_lines("Last State", last_state))
+        else:
+            # 真实 kubectl 在没有上次终止状态时不输出 Last State 行；
+            # 模拟器保留 <none> 占位行，健康 Pod 的"没退出过"读法有落点
+            # （Z05/L19 的判据与 selftest 的段存在性检查依赖它）。
+            lines.append("    Last State:     <none>")
         lines.append("    Ready:          %s" % ("True" if cs.get("ready") else "False"))
         lines.append("    Restart Count:  %d" % cs.get("restartCount", 0))
         limits = _container_limits(pod, cs["name"])
@@ -3389,6 +3707,13 @@ def describe_pod(pod: Dict[str, Any], cfg: Dict[str, Any]) -> str:
             lines.append("    Limits:")
             lines.append("      cpu:            %s" % limits.get("cpu", "0"))
             lines.append("      memory:         %s" % limits.get("memory", "0"))
+        # 真实 kubectl describe pod 在 Limits 之后还有 Requests 段
+        # （describe.go describeContainers 先 Limits 后 Requests）。
+        requests = _container_requests(pod, cs["name"])
+        if requests:
+            lines.append("    Requests:")
+            lines.append("      cpu:            %s" % requests.get("cpu", "0"))
+            lines.append("      memory:         %s" % requests.get("memory", "0"))
         lines.append("    Environment:")
         env_lines = _container_env_lines(pod, cs["name"])
         if env_lines:
@@ -3431,6 +3756,15 @@ def _container_limits(pod: Dict[str, Any], container_name: str) -> Dict[str, str
         if c.get("name") == container_name:
             res = c.get("resources", {}) or {}
             return res.get("limits", {}) or {}
+    return {}
+
+
+def _container_requests(pod: Dict[str, Any], container_name: str) -> Dict[str, str]:
+    """取容器的资源请求（describe pod 的 Requests 段）。"""
+    for c in pod.get("spec", {}).get("containers", []) or []:
+        if c.get("name") == container_name:
+            res = c.get("resources", {}) or {}
+            return res.get("requests", {}) or {}
     return {}
 
 
@@ -3520,25 +3854,71 @@ def _qos_class(pod: Dict[str, Any]) -> str:
     return "Guaranteed" if guaranteed else "Burstable"
 
 
-def _state_text(state: Dict[str, Any]) -> str:
-    """把容器 state 渲染成 describe 里的一行文本。"""
-    if not state:
-        return "<none>"
-    if "running" in state:
+_RFC1123_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_RFC1123_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                   "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def _rfc1123z(ts: str) -> str:
+    """把模拟时间戳渲染成 kubectl describe 的 RFC1123Z 时间格式。
+
+    真实 kubectl 的 Started/Finished 用 time.RFC1123Z
+    （如 Wed, 31 Dec 2025 23:50:00 +0000）。 weekday/月份名固定英文，
+    不依赖运行环境 locale。
+    """
+    try:
+        t = time.gmtime(calendar.timegm(time.strptime(ts, "%Y-%m-%dT%H:%M:%SZ")))
+    except (ValueError, TypeError):
+        return ts
+    return "%s, %02d %s %04d %02d:%02d:%02d +0000" % (
+        _RFC1123_WEEKDAYS[t.tm_wday], t.tm_mday, _RFC1123_MONTHS[t.tm_mon - 1],
+        t.tm_year, t.tm_hour, t.tm_min, t.tm_sec)
+
+
+def _container_state_lines(label: str, state: Dict[str, Any]) -> List[str]:
+    """按真实 kubectl describe 的多行块格式渲染 State / Last State。
+
+    对应 kubectl describe.go 的 describeStatus：状态名单独一行，
+    Reason/Message/Exit Code/Signal/Started/Finished 缩进一层逐行输出，
+    而不是压成 "Terminated (Exit Code: 1, Reason: Error)" 单行。
+    值列对齐到第 20 列，与 Ready/Restart Count 等既有字段一致。
+    """
+    pad = "    %s:" % label
+    head = pad + " " * (20 - len(pad))
+    sub = "      "
+    lines: List[str] = []
+    if state.get("running"):
+        lines.append(head + "Running")
         started = state["running"].get("startedAt", "")
-        return "Running since %s" % started
-    if "waiting" in state:
-        w = state["waiting"]
-        msg = w.get("message", "")
-        base = w.get("reason", "Waiting")
-        return "%s%s" % (base, (": " + msg) if msg else "")
-    if "terminated" in state:
+        if started:
+            lines.append(sub + "Started:" + " " * 6 + _rfc1123z(started))
+    elif state.get("waiting"):
+        lines.append(head + "Waiting")
+        reason = state["waiting"].get("reason", "")
+        if reason:
+            lines.append(sub + "Reason:" + " " * 7 + reason)
+    elif state.get("terminated"):
         t = state["terminated"]
-        return "Terminated (Exit Code: %s, Reason: %s)" % (
-            t.get("exitCode", 0),
-            t.get("reason", "Completed"),
-        )
-    return "<none>"
+        lines.append(head + "Terminated")
+        reason = t.get("reason", "")
+        if reason:
+            lines.append(sub + "Reason:" + " " * 7 + reason)
+        message = t.get("message", "")
+        if message:
+            lines.append(sub + "Message:" + " " * 6 + message)
+        lines.append(sub + "Exit Code:" + " " * 4 + str(t.get("exitCode", 0)))
+        signal = int(t.get("signal", 0) or 0)
+        if signal > 0:
+            lines.append(sub + "Signal:" + " " * 7 + str(signal))
+        started = t.get("startedAt", "")
+        finished = t.get("finishedAt", "")
+        if started:
+            lines.append(sub + "Started:" + " " * 6 + _rfc1123z(started))
+        if finished:
+            lines.append(sub + "Finished:" + " " * 5 + _rfc1123z(finished))
+    else:
+        lines.append(head + "<none>")
+    return lines
 
 
 def _events_for(pod_name: str, cfg: Dict[str, Any], namespace: str) -> List[Dict[str, Any]]:
@@ -3587,6 +3967,16 @@ def describe_deployment(dep: Dict[str, Any], cfg: Dict[str, Any]) -> str:
     for c in spec["template"]["spec"]["containers"]:
         lines.append("   %s:" % c["name"])
         lines.append("    Image:  %s" % c["image"])
+        # 真实 kubectl describe deployment 的容器段有 Port/Ports 行
+        # （describeContainerBasicInfo）：单端口是 Port: 8080/TCP，
+        # 多端口是 Ports: 逗号分隔，未声明端口是 Port: <none>。
+        cports = c.get("ports", []) or []
+        port_strs = ["%s/%s" % (p.get("containerPort", ""), p.get("protocol", "TCP"))
+                     for p in cports]
+        if len(port_strs) > 1:
+            lines.append("    Ports:  %s" % ", ".join(port_strs))
+        else:
+            lines.append("    Port:   %s" % (port_strs[0] if port_strs else "<none>"))
         requests = (c.get("resources", {}) or {}).get("requests", {}) or {}
         if requests:
             lines.append("    Requests:")
@@ -3635,6 +4025,122 @@ def describe_deployment(dep: Dict[str, Any], cfg: Dict[str, Any]) -> str:
     lines.append("  ----     ------     ----  ----               -------")
     lines.append("  Normal   ScalingReplicaSet  12m  deployment-controller  Scaled up replica set %s-%s to %d"
                  % (meta["name"], _pod_template_hash(meta["name"]), spec.get("replicas", 1)))
+    return "\n".join(lines)
+
+
+def _format_label_selector(sel: Dict[str, Any]) -> str:
+    """按 metav1.FormatLabelSelector 的形态渲染标签选择器（键排序）。"""
+    sel = sel or {}
+    if not isinstance(sel, dict):
+        return str(sel)
+    parts: List[str] = []
+    match_labels = sel.get("matchLabels") or {}
+    parts.extend("%s=%s" % (k, v) for k, v in sorted(match_labels.items()))
+    for expr in sel.get("matchExpressions") or []:
+        key = expr.get("key", "")
+        op = expr.get("operator", "")
+        vals = ",".join(expr.get("values") or [])
+        if op == "In":
+            parts.append("%s in (%s)" % (key, vals))
+        elif op == "NotIn":
+            parts.append("%s notin (%s)" % (key, vals))
+        elif op == "Exists":
+            parts.append(key)
+        elif op == "DoesNotExist":
+            parts.append("!%s" % key)
+    if not parts:
+        parts.extend("%s=%s" % (k, v) for k, v in sorted(sel.items())
+                     if k not in ("matchLabels", "matchExpressions"))
+    return ",".join(parts)
+
+
+def _netpol_rule_lines(rules: List[Dict[str, Any]], direction: str) -> List[str]:
+    """渲染 ingress/egress 规则块（printNetworkPolicySpecIngressFrom/EgressTo）。
+
+    每条规则先列 To Port（端口/协议），再列 From/To（来源/目的选择器）；
+    空规则列表渲染成 <none> (Selected pods are isolated for ... connectivity)。
+    """
+    if not rules:
+        return ["    <none> (Selected pods are isolated for %s connectivity)" % direction]
+    out: List[str] = []
+    ingress = direction == "ingress"
+    for i, rule in enumerate(rules):
+        ports = rule.get("ports") or []
+        if not ports:
+            out.append("    To Port: <any> (traffic allowed to all ports)")
+        else:
+            for p in ports:
+                proto = p.get("protocol") or "TCP"
+                port = p.get("port", "")
+                end_port = p.get("endPort")
+                if end_port:
+                    out.append("    To Port Range: %s-%s/%s" % (port, end_port, proto))
+                else:
+                    out.append("    To Port: %s/%s" % (port, proto))
+        peers = (rule.get("from") if ingress else rule.get("to")) or []
+        if not peers:
+            out.append("    From: <any> (traffic not restricted by source)" if ingress
+                       else "    To: <any> (traffic not restricted by destination)")
+        else:
+            for peer in peers:
+                out.append("    From:" if ingress else "    To:")
+                pod_sel = peer.get("podSelector")
+                ns_sel = peer.get("namespaceSelector")
+                if pod_sel is not None and ns_sel is not None:
+                    out.append("      NamespaceSelector: %s" % _format_label_selector(ns_sel))
+                    out.append("      PodSelector: %s" % _format_label_selector(pod_sel))
+                elif pod_sel is not None:
+                    out.append("      PodSelector: %s" % _format_label_selector(pod_sel))
+                elif ns_sel is not None:
+                    out.append("      NamespaceSelector: %s" % _format_label_selector(ns_sel))
+                elif peer.get("ipBlock"):
+                    ipb = peer.get("ipBlock") or {}
+                    out.append("      IPBlock:")
+                    out.append("        CIDR: %s" % ipb.get("cidr", ""))
+                    out.append("        Except: %s" % ", ".join(ipb.get("except") or []))
+        if i != len(rules) - 1:
+            out.append("    ----------")
+    return out
+
+
+def describe_networkpolicy(obj: Dict[str, Any]) -> str:
+    """真实 kubectl describe netpol 格式（kubectl describe.go describeNetworkPolicy）。
+
+    Spec 段不是 YAML 清单体：PodSelector 是一行标签文本，
+    ingress/egress 渲染成 Allowing ... traffic 规则块，
+    未声明的方向渲染 Not affecting ... traffic，末行 Policy Types。
+    """
+    meta = obj.get("metadata", {}) or {}
+    spec = obj.get("spec", {}) or {}
+    lines: List[str] = []
+    lines.append("Name:         %s" % meta.get("name", ""))
+    lines.append("Namespace:    %s" % meta.get("namespace", DEFAULT_NAMESPACE))
+    created = meta.get("creationTimestamp") or now_stamp(-720)
+    lines.append("Created on:   %s" % created)
+    labels = meta.get("labels", {}) or {}
+    lines.append("Labels:       %s" % (",".join(
+        "%s=%s" % (k, v) for k, v in sorted(labels.items())) or "<none>"))
+    annotations = meta.get("annotations", {}) or {}
+    lines.append("Annotations:  %s" % (",".join(
+        "%s=%s" % (k, v) for k, v in sorted(annotations.items())) or "<none>"))
+    lines.append("Spec:")
+    sel_text = _format_label_selector(spec.get("podSelector", {}) or {})
+    if sel_text:
+        lines.append("  PodSelector:     %s" % sel_text)
+    else:
+        lines.append("  PodSelector:     <none> (Allowing the specific traffic to all pods in this namespace)")
+    policy_types = spec.get("policyTypes") or ["Ingress"]
+    if "Ingress" in policy_types:
+        lines.append("  Allowing ingress traffic:")
+        lines.extend(_netpol_rule_lines(spec.get("ingress") or [], "ingress"))
+    else:
+        lines.append("  Not affecting ingress traffic")
+    if "Egress" in policy_types:
+        lines.append("  Allowing egress traffic:")
+        lines.extend(_netpol_rule_lines(spec.get("egress") or [], "egress"))
+    else:
+        lines.append("  Not affecting egress traffic")
+    lines.append("  Policy Types: %s" % ", ".join(policy_types))
     return "\n".join(lines)
 
 
@@ -3786,6 +4292,127 @@ def describe_service(svc: Dict[str, Any], cfg: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+# 访问模式全称到 kubectl describe pvc 缩写（printers.go 的 shortAccessMode）。
+_ACCESS_MODE_SHORT = {
+    "ReadWriteOnce": "RWO",
+    "ReadOnlyMany": "ROX",
+    "ReadWriteMany": "RWX",
+    "ReadWriteOncePod": "RWOP",
+}
+
+
+def _find_storageclass(name: str) -> Optional[Dict[str, Any]]:
+    """跨命名空间找一个 StorageClass（集群级对象）。"""
+    if not name:
+        return None
+    for ns in list_namespaces():
+        sc = load_namespace(ns).get("resources", {}).get("storageclasses", {}).get(name)
+        if sc is not None:
+            return sc
+    return None
+
+
+def describe_pvc(pvc: Dict[str, Any], cfg: Dict[str, Any], namespace: str,
+                 ns_data: Dict[str, Any]) -> str:
+    """生成 kubectl describe pvc 的输出，含供应者 Events 段。
+
+    PVC 绑定失败的排查落在 describe pvc 的 Events：存储类找不到、供应者报错、
+    访问模式冲突都写在这里。Bound 的 PVC 渲染 ProvisioningSucceeded（供应者
+    成功创建了卷），供应者名取自对应 StorageClass 的 provisioner。
+    """
+    meta = pvc.get("metadata", {}) or {}
+    spec = pvc.get("spec", {}) or {}
+    status = pvc.get("status", {}) or {}
+    name = meta.get("name", "")
+    sc_name = spec.get("storageClassName", "") or ""
+    sc = _find_storageclass(sc_name)
+    provisioner = (sc or {}).get("provisioner", "") if sc else ""
+    phase = status.get("phase", "Bound")
+    volume = spec.get("volumeName", "") or status.get("volumeName", "")
+    if not volume and phase == "Bound":
+        # 与 get pvc 表格一致：Bound 的 PVC 默认绑到 pv-001（模拟器口径）。
+        volume = "pv-001"
+    capacity = ((spec.get("resources", {}) or {}).get("requests", {}) or {}).get("storage", "")
+    modes = spec.get("accessModes", []) or []
+    mode_short = ",".join(_ACCESS_MODE_SHORT.get(m, m) for m in modes)
+    labels = meta.get("labels", {}) or {}
+
+    lines: List[str] = []
+    lines.append("Name:          %s" % name)
+    lines.append("Namespace:     %s" % meta.get("namespace", namespace))
+    lines.append("StorageClass:  %s" % (sc_name or "<none>"))
+    lines.append("Status:        %s" % phase)
+    lines.append("Volume:        %s" % (volume or "<none>"))
+    lines.append("Labels:        %s" % (", ".join("%s=%s" % (k, v) for k, v in labels.items()) or "<none>"))
+    # Bound 的 PVC 带绑定完成注解与供应者注解（真实集群由控制器写入）。
+    annotations = dict(meta.get("annotations", {}) or {})
+    if phase == "Bound":
+        annotations.setdefault("pv.kubernetes.io/bind-completed", "yes")
+        annotations.setdefault("pv.kubernetes.io/bound-by-controller", "yes")
+        if provisioner:
+            annotations.setdefault("volume.beta.kubernetes.io/storage-provisioner", provisioner)
+    if annotations:
+        items = sorted(annotations.items())
+        lines.append("Annotations:   %s: %s" % items[0])
+        for k, v in items[1:]:
+            lines.append("               %s: %s" % (k, v))
+    else:
+        lines.append("Annotations:   <none>")
+    lines.append("Finalizers:    [kubernetes.io/pvc-protection]")
+    lines.append("Capacity:      %s" % (capacity or "<none>"))
+    lines.append("Access Modes:  %s" % (mode_short or "<none>"))
+    lines.append("VolumeMode:    %s" % spec.get("volumeMode", "Filesystem"))
+    # Used By：引用这个 PVC 的 Pod（按卷的 claimName 匹配）。
+    used_by: List[str] = []
+    for pod in (ns_data.get("resources", {}).get("pods", {}) or {}).values():
+        for vol in (pod.get("spec", {}).get("volumes", []) or []):
+            claim = (vol.get("persistentVolumeClaim", {}) or {}).get("claimName", "")
+            if claim == name:
+                used_by.append(pod.get("metadata", {}).get("name", ""))
+                break
+    lines.append("Used By:       %s" % (", ".join(sorted(used_by)) if used_by else "<none>"))
+    lines.append("Events:")
+    lines.append("  Type    Reason                 Age   From                              Message")
+    lines.append("  ----    ------                 ----  ----                              -------")
+    if phase == "Bound" and provisioner:
+        lines.append("  Normal  ProvisioningSucceeded  %s   %s   Successfully provisioned volume %s"
+                     % (_age_of(pvc), provisioner, volume or "pv-001"))
+    elif phase == "Bound":
+        lines.append("  Normal  ProvisioningSucceeded  %s   persistentvolume-controller   Successfully assigned volume %s"
+                     % (_age_of(pvc), volume or "pv-001"))
+    else:
+        lines.append("  Normal  ExternalProvisioning   %s   persistentvolume-controller   Waiting for a volume to be created, either by external provisioner \"%s\" or manually created by system administrator"
+                     % (_age_of(pvc), provisioner or "<none>"))
+    return "\n".join(lines)
+
+
+def describe_storageclass(sc: Dict[str, Any]) -> str:
+    """生成 kubectl describe storageclass 的输出。"""
+    meta = sc.get("metadata", {}) or {}
+    annotations = meta.get("annotations", {}) or {}
+    is_default = str(annotations.get("storageclass.kubernetes.io/is-default-class", "")).lower() == "true"
+    params = sc.get("parameters", {}) or {}
+    mount_opts = sc.get("mountOptions", []) or []
+    lines: List[str] = []
+    lines.append("Name:                  %s" % meta.get("name", ""))
+    lines.append("IsDefaultClass:        %s" % ("Yes" if is_default else "No"))
+    if annotations:
+        items = sorted(annotations.items())
+        lines.append("Annotations:           %s=%s" % items[0])
+        for k, v in items[1:]:
+            lines.append("                       %s=%s" % (k, v))
+    else:
+        lines.append("Annotations:           <none>")
+    lines.append("Provisioner:           %s" % sc.get("provisioner", ""))
+    lines.append("Parameters:            %s" % (", ".join("%s=%s" % (k, v) for k, v in sorted(params.items())) or "<none>"))
+    lines.append("AllowVolumeExpansion:  %s" % ("true" if sc.get("allowVolumeExpansion") else "false"))
+    lines.append("MountOptions:          %s" % (", ".join(mount_opts) or "<none>"))
+    lines.append("ReclaimPolicy:         %s" % sc.get("reclaimPolicy", "Delete"))
+    lines.append("VolumeBindingMode:     %s" % sc.get("volumeBindingMode", "Immediate"))
+    lines.append("Events:                <none>")
+    return "\n".join(lines)
+
+
 # --------------------------------------------------------------------------
 # 命令实现
 # --------------------------------------------------------------------------
@@ -3816,9 +4443,16 @@ class FakeK8s:
     # -- get -------------------------------------------------------------
     def cmd_get(self, kind: str, namespace: Optional[str], selector: Optional[str],
                 output: Optional[str], name: Optional[str], all_namespaces: bool,
-                show_labels: bool = False) -> int:
+                show_labels: bool = False, field_selector: Optional[str] = None) -> int:
         rkind = resolve_kind(kind)
         cfg = self._cfg()
+        # events 的 field-selector：真实 kubectl 用 --field-selector reason=X 过滤。
+        # 经 game.py 路由时该 flag 会被丢弃、其值 "reason=X" 落到 name 上，
+        # 所以这里对 events 额外认 name 里的字段选择器写法（含 "=" 且键是事件字段）。
+        if rkind == "events":
+            if not field_selector and name and _looks_like_event_field_selector(name):
+                field_selector = name
+                name = None
         if rkind == "namespaces":
             ns_data = {"namespace": "", "resources": {"namespaces": {}}}
             meta = load_meta()
@@ -3828,14 +4462,37 @@ class FakeK8s:
                     "status": {"phase": "Active"},
                 }
             items = [{"ns": v} for v in ns_data["resources"]["namespaces"].values()]
-            return self._render(rkind, items, cfg, output, namespace, show_labels)
+            if name:
+                items = [it for it in items if it["ns"]["metadata"]["name"] == name]
+                if not items:
+                    return self._err('Error from server (NotFound): namespaces "%s" not found' % name)
+            return self._render(rkind, items, cfg, output, namespace, show_labels,
+                                single=bool(name))
         if rkind == "nodes":
             nodes: Dict[str, Any] = {}
             for ns in list_namespaces():
                 nd = load_namespace(ns)
                 nodes.update(nd.get("resources", {}).get("nodes", {}))
             items = [{"node": v} for v in nodes.values()]
-            return self._render(rkind, items, cfg, output, namespace, show_labels)
+            if name:
+                items = [it for it in items if it["node"]["metadata"]["name"] == name]
+                if not items:
+                    return self._err('Error from server (NotFound): nodes "%s" not found' % name)
+            return self._render(rkind, items, cfg, output, namespace, show_labels,
+                                single=bool(name))
+        if rkind == "storageclasses":
+            # 集群级对象：跨命名空间聚合（与 Node 同）。
+            scs: Dict[str, Any] = {}
+            for ns in list_namespaces():
+                nd = load_namespace(ns)
+                scs.update(nd.get("resources", {}).get("storageclasses", {}))
+            items = [{"sc": v} for v in scs.values()]
+            if name:
+                items = [it for it in items if it["sc"]["metadata"]["name"] == name]
+                if not items:
+                    return self._err('Error from server (NotFound): storageclasses.storage.k8s.io "%s" not found' % name)
+            return self._render(rkind, items, cfg, output, namespace, show_labels,
+                                single=bool(name))
 
         namespaces = list_namespaces() if all_namespaces else [namespace or DEFAULT_NAMESPACE]
         collected: Dict[str, Any] = {}
@@ -3861,6 +4518,8 @@ class FakeK8s:
             labels = (obj.get("metadata", {}) or {}).get("labels", {}) or {}
             if not match_labels(labels, selector):
                 continue
+            if rkind == "events" and field_selector and not _event_matches_field_selector(obj, field_selector):
+                continue
             items.append({"ns": ns, "obj": obj, _RENDER_ITEM_KEY.get(rkind, rkind): obj})
         if rkind == "pods":
             # Pod 的 status 是模拟推导出来的，存盘时是空的。
@@ -3868,11 +4527,12 @@ class FakeK8s:
             # 否则 kubectl get pod -o jsonpath='{.items[*].status.phase}' 会拿到空。
             for item in items:
                 item["obj"]["status"] = pod_status_text(cfg, item["obj"])
-        return self._render(rkind, items, cfg, output, namespace, show_labels)
+        return self._render(rkind, items, cfg, output, namespace, show_labels,
+                            single=bool(name))
 
     def _render(self, rkind: str, items: List[Dict[str, Any]], cfg: Dict[str, Any],
                 output: Optional[str], namespace: Optional[str],
-                show_labels: bool = False) -> int:
+                show_labels: bool = False, single: bool = False) -> int:
         # 表格渲染按 kind 取固定键名（item["node"] / item["pod"]……），
         # 但 yaml/json 分支读的是 item["obj"]。两边不一致的话，
         # 节点这类资源渲染出来就是空的 {}。
@@ -3881,7 +4541,7 @@ class FakeK8s:
             if "obj" not in item:
                 for key in ("node", "pod", "dep", "svc", "cm", "secret", "ep",
                             "rs", "pvc", "quota", "lease", "netpol", "ing",
-                            "pdb", "hpa", "ns", "event"):
+                            "pdb", "hpa", "ns", "event", "sc"):
                     if key in item:
                         item["obj"] = item[key]
                         break
@@ -3895,21 +4555,33 @@ class FakeK8s:
                 self._out("No resources found")
             return 0
 
-        if output == "json":
+        if output in ("json", "yaml"):
+            # 真实 kubectl：指定 name 取单个对象时，-o yaml/json 顶层直接是
+            # 对象本身（data/spec 在顶层），不包 kind: List/items；
+            # 不带 name 的复数查询才返回 List。
+            if single and len(items) == 1:
+                obj = dict(items[0].get("obj", {}))
+                api, kind_name = _SINGLE_OBJECT_GVK.get(rkind, ("v1", rkind))
+                obj.setdefault("apiVersion", api)
+                obj.setdefault("kind", kind_name)
+                if output == "json":
+                    payload = {"kind": obj.pop("kind"), "apiVersion": obj.pop("apiVersion")}
+                    payload.update(obj)
+                    self._out(json.dumps(payload, ensure_ascii=False, indent=2))
+                else:
+                    # kubectl -o yaml 的键按字母序输出（apiVersion/data/kind/metadata）。
+                    payload = {k: obj[k] for k in sorted(obj)}
+                    self._out(render_yaml(payload))
+                return 0
             payload = {
                 "apiVersion": "v1",
                 "kind": "List",
                 "items": [item.get("obj", {}) for item in items],
             }
-            self._out(json.dumps(payload, ensure_ascii=False, indent=2))
-            return 0
-        if output == "yaml":
-            payload = {
-                "apiVersion": "v1",
-                "kind": "List",
-                "items": [item.get("obj", {}) for item in items],
-            }
-            self._out(render_yaml(payload))
+            if output == "json":
+                self._out(json.dumps(payload, ensure_ascii=False, indent=2))
+            else:
+                self._out(render_yaml(payload))
             return 0
         if output and output.startswith("jsonpath"):
             expr = output.split("=", 1)[1] if "=" in output else output[len("jsonpath"):]
@@ -3990,7 +4662,15 @@ class FakeK8s:
                 return self._err('Error from server (NotFound): nodes "%s" not found' % name)
             self._out(describe_node(node))
             return 0
-        if rkind in ("networkpolicies", "ingresses", "poddisruptionbudgets",
+        if rkind == "networkpolicies":
+            obj = load_namespace(ns).get("resources", {}).get(rkind, {}).get(name)
+            if obj is None:
+                obj = self._find_in_namespaces(rkind, name)
+            if obj is None:
+                return self._err('Error from server (NotFound): networkpolicies.networking.k8s.io "%s" not found' % name)
+            self._out(describe_networkpolicy(obj))
+            return 0
+        if rkind in ("ingresses", "poddisruptionbudgets",
                      "horizontalpodautoscalers"):
             obj = load_namespace(ns).get("resources", {}).get(rkind, {}).get(name)
             if obj is None:
@@ -4014,6 +4694,23 @@ class FakeK8s:
             if rs is None:
                 return self._err('Error from server (NotFound): replicasets.apps "%s" not found' % name)
             self._out(describe_replicaset(rs, cfg, ns))
+            return 0
+        if rkind == "pvc":
+            ns_data = load_namespace(ns)
+            pvc = ns_data.get("resources", {}).get("pvc", {}).get(name)
+            if pvc is None:
+                pvc = self._find_in_namespaces("pvc", name)
+                if pvc is not None:
+                    ns_data = load_namespace(pvc.get("metadata", {}).get("namespace", ns))
+            if pvc is None:
+                return self._err('Error from server (NotFound): persistentvolumeclaims "%s" not found' % name)
+            self._out(describe_pvc(pvc, cfg, ns, ns_data))
+            return 0
+        if rkind == "storageclasses":
+            sc = _find_storageclass(name)
+            if sc is None:
+                return self._err('Error from server (NotFound): storageclasses.storage.k8s.io "%s" not found' % name)
+            self._out(describe_storageclass(sc))
             return 0
         return self._err("describe 暂不支持资源类型：%s" % kind)
 
@@ -4072,6 +4769,20 @@ class FakeK8s:
                     'Error from server (BadRequest): container "%s" is not valid for pod "%s"'
                     % (container, pod)
                 )
+        # 挂载类故障（ConfigMap/Secret 缺失）：容器从未创建，停在 ContainerCreating。
+        # 真实 kubelet 对从未启动的容器取日志会报 waiting to start（kubelet_pods.go），
+        # API server 包成 BadRequest。这里如实返回错误，而不是渲染历史业务日志。
+        if cfg.get("type") in ("configmap_missing", "secret_missing") and _fault_applies_to_pod(cfg, pod_obj):
+            for c in containers:
+                if not _fault_applies_to_container(cfg, c.get("name", "")):
+                    continue
+                st = container_state_for(cfg, pod_obj, c)
+                waiting = (st.get("state", {}) or {}).get("waiting", {}) or {}
+                if waiting.get("reason"):
+                    return self._err(
+                        'Error from server (BadRequest): container "%s" in pod "%s" is waiting to start: %s'
+                        % (c.get("name", ""), pod_obj.get("metadata", {}).get("name", pod), waiting["reason"])
+                    )
         text = "\n".join(build_logs(cfg, pod_obj, c, previous) for c in containers)
         if tail is not None and tail >= 0:
             lines = text.splitlines()
@@ -4231,6 +4942,7 @@ class FakeK8s:
         _sync_deployments({"namespaces": {}}, ns_data, cfg)
         _sync_endpoints({"namespaces": {}}, ns_data, cfg)
         _regenerate_events(ns_data, cfg, ns)
+        _record_template_revisions(ns_data, ns)
         save_namespace(ns, ns_data)
 
     # -- set image -------------------------------------------------------
@@ -4450,6 +5162,22 @@ class FakeK8s:
             return self._err('Error from server (NotFound): deployments.apps "%s" not found' % name)
         containers = dep["spec"]["template"]["spec"]["containers"]
         old_images = (dep.get("status") or {}).get("previousImages") or {}
+        # previousImages 为空时，从 revision 历史取回滚目标的镜像
+        # （--to-revision 指定版本，否则回到上一个 revision）。
+        if not old_images:
+            history = (load_meta().get("revision_history", {}) or {}).get(_revision_key(ns, name)) or []
+            target_entry = None
+            if to_revision is not None:
+                for e in history:
+                    if e.get("revision") == to_revision:
+                        target_entry = e
+                        break
+            elif len(history) >= 2:
+                target_entry = sorted(history, key=lambda e: e.get("revision", 0))[-2]
+            if target_entry:
+                for c in (target_entry.get("template", {}).get("spec", {}) or {}).get("containers", []) or []:
+                    if c.get("name") and c.get("image"):
+                        old_images[c["name"]] = c["image"]
         for c in containers:
             prev = old_images.get(c["name"])
             if prev:
@@ -4639,8 +5367,21 @@ class FakeK8s:
         return 0
 
     # -- top -------------------------------------------------------------
-    def cmd_top(self, namespace: Optional[str]) -> int:
-        """top pods：给出确定性的资源占用数据。"""
+    def cmd_top(self, namespace: Optional[str] = None, kind: str = "pods") -> int:
+        """top pods / top nodes：给出确定性的资源占用数据。
+
+        数值是模拟的（没有接 metrics-server），但口径与真实 kubectl 对齐：
+        CPU 用毫核（%vm）、内存用 Mi（%vMi，metrics_printer.go printSingleResourceUsage），
+        top nodes 额外给 CPU(%) / MEMORY(%)（用量占可分配资源的百分比，向下取整）。
+        """
+        k = (kind or "pods").lower()
+        if k in ("node", "nodes", "no"):
+            return self._top_nodes()
+        if k in ("pod", "pods", "po"):
+            return self._top_pods(namespace)
+        return self._err("error: 不支持的 top 资源类型：%s" % kind)
+
+    def _top_pods(self, namespace: Optional[str]) -> int:
         ns = namespace or DEFAULT_NAMESPACE
         ns_data = load_namespace(ns)
         pods = ns_data.get("resources", {}).get("pods", {})
@@ -4649,16 +5390,68 @@ class FakeK8s:
             return 0
         self._out("NAME                       CPU(cores)   MEMORY(bytes)")
         for name in sorted(pods):
-            pod = pods[name]
-            mem = 64 * 1024 * 1024
-            for c in pod.get("spec", {}).get("containers", []) or []:
-                limits = (c.get("resources", {}) or {}).get("limits", {}) or {}
-                mem_str = limits.get("memory", "")
-                if mem_str:
-                    mem = _parse_memory(mem_str)
-                    break
-            self._out("%-26s %-12s %s" % (name, "13m", mem))
+            cpu_m, mem_b = _pod_resource_usage(pods[name])
+            self._out("%-26s %-12s %s" % (name, "%dm" % cpu_m, "%dMi" % (mem_b // (1024 * 1024))))
         return 0
+
+    def _top_nodes(self) -> int:
+        # 节点是集群级对象：跨命名空间收集节点，并把落在各节点上的 Pod 用量聚合上去。
+        nodes: Dict[str, Any] = {}
+        for ns in list_namespaces():
+            nodes.update(load_namespace(ns).get("resources", {}).get("nodes", {}))
+        if not nodes:
+            self._out("No resources found")
+            return 0
+        # 每个节点的 Pod 用量（按 spec.nodeName 归属）。
+        per_node: Dict[str, List[int]] = {n: [0, 0] for n in nodes}
+        for ns in list_namespaces():
+            for pod in load_namespace(ns).get("resources", {}).get("pods", {}).values():
+                node_name = pod.get("spec", {}).get("nodeName", "")
+                if node_name in per_node:
+                    cpu_m, mem_b = _pod_resource_usage(pod)
+                    per_node[node_name][0] += cpu_m
+                    per_node[node_name][1] += mem_b
+        self._out("NAME      CPU(cores)   CPU(%)   MEMORY(bytes)   MEMORY(%)")
+        for name in sorted(nodes):
+            node = nodes[name]
+            status = node.get("status", {}) or {}
+            cap = status.get("capacity", {}) or {}
+            alloc = status.get("allocatable", {}) or cap
+            cap_cpu = _parse_cpu(alloc.get("cpu", "8") or "8")
+            cap_mem = _parse_memory(alloc.get("memory", "32Gi") or "32Gi")
+            # 系统开销（kubelet/系统进程）基线：模拟常量，让空闲 Ready 节点也有合理水位。
+            cpu_m = per_node[name][0] + _NODE_BASELINE_CPU_MILLI
+            mem_b = per_node[name][1] + _NODE_BASELINE_MEM_BYTES
+            cpu_pct = int(cpu_m / cap_cpu * 100) if cap_cpu else 0
+            mem_pct = int(mem_b / cap_mem * 100) if cap_mem else 0
+            self._out("%-9s %-12s %-8s %-15s %s" % (
+                name, "%dm" % cpu_m, "%d%%" % cpu_pct,
+                "%dMi" % (mem_b // (1024 * 1024)), "%d%%" % mem_pct))
+        return 0
+
+
+# top 的模拟用量口径。CPU 是确定性常量；内存优先取 request（Pod 通常用在水位
+# 附近），没有 request 时取 limit 的一半，再没有则 64Mi——不把 limit 当用量
+# （那会让健康 Pod 看起来一直顶在限额上）。节点另加一份系统开销基线。
+_NODE_BASELINE_CPU_MILLI = 250
+_NODE_BASELINE_MEM_BYTES = 1024 * 1024 * 1024
+
+
+def _pod_resource_usage(pod: Dict[str, Any]) -> Tuple[int, int]:
+    """返回 Pod 的模拟 (CPU 毫核, 内存字节)。"""
+    cpu_m = 13
+    mem_b = 64 * 1024 * 1024
+    for c in pod.get("spec", {}).get("containers", []) or []:
+        res = c.get("resources", {}) or {}
+        req = res.get("requests", {}) or {}
+        lim = res.get("limits", {}) or {}
+        if req.get("memory"):
+            mem_b = _parse_memory(req["memory"])
+            break
+        if lim.get("memory"):
+            mem_b = _parse_memory(lim["memory"]) // 2
+            break
+    return cpu_m, mem_b
 
 
 def _parse_memory(text: str) -> int:
@@ -4760,6 +5553,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_get.add_argument("kind", help="资源类型，如 pods/deployments/services")
     p_get.add_argument("name", nargs="?", default=None, help="资源名（可选）")
     p_get.add_argument("-l", "--selector", default=None, help="标签选择器")
+    p_get.add_argument("--field-selector", dest="field_selector", default=None,
+                       help="字段选择器（events 支持 reason=X / type=Warning）")
     p_get.add_argument("-o", "--output", default=None, help="输出格式：wide/json/yaml/jsonpath=...")
     p_get.add_argument("--show-labels", dest="show_labels", action="store_true",
                        help="额外显示对象的标签")
@@ -4812,7 +5607,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_rollout = sub.add_parser("rollout", help="滚动更新管理")
     p_rollout.add_argument("subcommand", choices=["undo", "history", "status"], help="子命令")
-    p_rollout.add_argument("target", nargs="?", default=None, help="deployment/NAME")
+    p_rollout.add_argument("target", nargs="?", default=None, help="deployment/NAME 或 deployment NAME")
+    p_rollout.add_argument("name", nargs="?", default=None,
+                           help="资源名（两段式写法 deployment NAME 时使用）")
     p_rollout.add_argument("--to-revision", type=int, default=None, help="回滚到指定版本")
     add_common(p_rollout)
 
@@ -4827,7 +5624,9 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(p_delete)
 
     p_patch = sub.add_parser("patch", help="打补丁")
-    p_patch.add_argument("target", help="deployment/NAME")
+    p_patch.add_argument("target", help="deployment/NAME 或 deployment NAME")
+    p_patch.add_argument("name", nargs="?", default=None,
+                         help="资源名（两段式写法 kind NAME 时使用，如 patch hpa NAME）")
     p_patch.add_argument("-p", "--patch", required=True, help="补丁内容（JSON）")
     p_patch.add_argument("--type", dest="patch_type", default="strategic", help="补丁类型")
     add_common(p_patch)
@@ -4888,7 +5687,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if cmd == "get":
             return cli.cmd_get(
                 args.kind, args.namespace, args.selector, args.output, args.name,
-                args.all_namespaces, getattr(args, "show_labels", False)
+                args.all_namespaces, getattr(args, "show_labels", False),
+                getattr(args, "field_selector", None)
             )
         if cmd == "describe":
             if args.name:
@@ -4928,15 +5728,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 return cli.cmd_set_env(args.target, args.args, args.namespace)
             return cli._err("error: 不支持的 set 子命令：%s" % args.subcommand)
         if cmd == "rollout":
+            # 两段式写法 rollout history deployment NAME 归一成 deployment/NAME。
+            rollout_target = args.target
+            if rollout_target and getattr(args, "name", None) and "/" not in rollout_target:
+                rollout_target = "%s/%s" % (rollout_target, args.name)
             if args.subcommand == "undo":
-                if not args.target:
+                if not rollout_target:
                     return cli._err("error: rollout undo 需要指定 deployment/NAME")
-                return cli.cmd_rollout_undo(args.target, args.namespace, args.to_revision)
+                return cli.cmd_rollout_undo(rollout_target, args.namespace, args.to_revision)
             if args.subcommand == "history":
-                self._out_rollout_history(cli, args.target, args.namespace)
+                _out_rollout_history(cli, rollout_target, args.namespace)
                 return 0
             if args.subcommand == "status":
-                self._out_rollout_status(cli, args.target, args.namespace)
+                _out_rollout_status(cli, rollout_target, args.namespace)
                 return 0
             return cli._err("error: 不支持的 rollout 子命令")
         if cmd == "scale":
@@ -4948,9 +5752,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 patch = json.loads(args.patch)
             except ValueError as exc:
                 return cli._err("error: 补丁不是合法 JSON：%s" % exc)
-            return cli.cmd_patch(args.target, patch, args.namespace, args.patch_type)
+            # 两段式写法 patch hpa NAME 归一成 hpa/NAME（与 game.py 对齐）。
+            patch_target = args.target
+            if getattr(args, "name", None) and "/" not in patch_target:
+                patch_target = "%s/%s" % (patch_target, args.name)
+            return cli.cmd_patch(patch_target, patch, args.namespace, args.patch_type)
         if cmd == "top":
-            return cli.cmd_top(args.namespace)
+            return cli.cmd_top(args.namespace, getattr(args, "kind", "pods"))
         if cmd == "version":
             cli._out("Client Version: v1.31.0-fakek8s")
             return 0
@@ -4968,7 +5776,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 def _out_rollout_history(cli: FakeK8s, target: Optional[str], namespace: Optional[str]) -> None:
-    """rollout history 输出。"""
+    """rollout history 输出：按模板变更历史列出多条 revision。
+
+    真实 kubectl 读带 revision 注解的 ReplicaSet 列表，按 revision 升序输出
+    REVISION / CHANGE-CAUSE 两列（CHANGE-CAUSE 取自 kubernetes.io/change-cause
+    注解，没有则 <none>）。模拟器从 meta 的 revision_history 渲染同样的形态。
+    """
     if not target:
         cli._err("error: rollout history 需要指定 deployment/NAME")
         return
@@ -4976,13 +5789,24 @@ def _out_rollout_history(cli: FakeK8s, target: Optional[str], namespace: Optiona
     ns = namespace or DEFAULT_NAMESPACE
     dep = load_namespace(ns).get("resources", {}).get("deployments", {}).get(name)
     if dep is None:
-        dep = cli._find_in_namespaces("deployments", name)
+        for cand_ns in list_namespaces():
+            cand = load_namespace(cand_ns).get("resources", {}).get("deployments", {}).get(name)
+            if cand is not None:
+                dep, ns = cand, cand_ns
+                break
     if dep is None:
         cli._err('Error from server (NotFound): deployments.apps "%s" not found' % name)
         return
+    history = (load_meta().get("revision_history", {}) or {}).get(_revision_key(ns, name)) or []
+    if not history:
+        # 没有历史记录（旧状态）时退化为当前模板一条 revision 1。
+        change_cause = ((dep.get("metadata", {}) or {}).get("annotations", {}) or {}).get(
+            "kubernetes.io/change-cause", "") or "<none>"
+        history = [{"revision": 1, "change_cause": change_cause}]
     cli._out("deployment.apps/%s" % name)
-    cli._out("REVISION    CHANGE-CAUSE")
-    cli._out("1           <none>")
+    cli._out("%-12s%s" % ("REVISION", "CHANGE-CAUSE"))
+    for entry in sorted(history, key=lambda e: e.get("revision", 0)):
+        cli._out("%-12s%s" % (entry.get("revision", 1), entry.get("change_cause", "<none>") or "<none>"))
 
 
 def _out_rollout_status(cli: FakeK8s, target: Optional[str], namespace: Optional[str]) -> None:

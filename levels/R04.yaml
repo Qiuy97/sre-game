@@ -33,7 +33,7 @@ incident:
   - dr show 显示 RpoMin 为 60，业务承诺的最大数据丢失窗是 1 小时，备份时效超出 48 倍。
   - dr show 显示 RtoMin 为 30，恢复时间目标与备份时效是两个独立指标。
   - dr show 显示 DrillLast 为 2026-09-15，三个月前演练过恢复，恢复能力本身已验证。
-  - dr show 显示 Restored 为 true，订单库当前存活读写正常，风险是潜在的恢复点退化。
+  - dr show 显示 Restored 为 false，未执行过 dr restore 覆盖，生产订单库当前正常运行，风险是潜在的恢复点退化。
   red_herrings:
   - what: 用 dr restore --snapshot 拿最近快照恢复一下，刷新备份状态。
     why_wrong: restore 是拿快照覆盖活库，最近快照是 48 小时前的，恢复等于把 48 小时的订单全部抹掉，制造真实资损。刷新恢复点要用 dr backup --run 生成新备份，restore
@@ -139,8 +139,8 @@ lab:
     description: 订单库迁移后备份任务存储 credential 过期，cron 每次执行失败但无告警，监控只查库存活不查恢复点时效，备份静默停在 48 小时前，超出 RPO 60 分钟承诺
       48 倍。
     applied_where: environment.res.dr 的 backup_age_min，备份任务 credential 与监控盲区
-    expected_symptom: dr show 显示 BackupAgeMin 2880 而 RpoMin 60，订单库 Restored true 健康，恢复点潜在退化。
-  initial_state: 订单库当前健康读写正常，Restored true，最近演练 2026-09-15 测得恢复耗时 22 分钟。备份任务 credential 两天前迁移后过期，最近成功备份停在
+    expected_symptom: dr show 显示 BackupAgeMin 2880 而 RpoMin 60，订单库 Restored false 生产正常（未执行过 restore 覆盖），恢复点潜在退化。
+  initial_state: 订单库当前健康读写正常，Restored false（未执行过 dr restore 覆盖），最近演练 2026-09-15 测得恢复耗时 22 分钟。备份任务 credential 两天前迁移后过期，最近成功备份停在
     48 小时前，BackupAgeMin 2880。RPO 承诺 60 分钟、RTO 承诺 30 分钟。监控只检查库进程存活与磁盘水位，不检查备份时效。checkout/payment/gateway
     应用链健康。
 environment:
@@ -180,7 +180,7 @@ environment:
       rto_min: 30
       backup_age_min: 2880
       drill_last: '2026-09-15'
-      restored: true
+      restored: false
       downtime_min: 22
       restore_downtime: 22
       drill_downtime: 22
@@ -190,7 +190,7 @@ fault:
   params:
     rpo_min: 60
   description: 备份任务 credential 过期静默失败 48 小时，BackupAgeMin 2880 超出 RpoMin 60 达 48 倍，订单库健康但恢复点潜在退化。
-  expected_symptom: dr show 显示 BackupAgeMin 2880、RpoMin 60、Restored true；库健康而恢复点退到 48 小时前。
+  expected_symptom: dr show 显示 BackupAgeMin 2880、RpoMin 60、Restored false；库健康而恢复点退到 48 小时前。
   applied_where: environment.res.dr 的 backup_age_min
 checks:
 - id: diag_backup_age
@@ -227,13 +227,13 @@ checks:
   read: |
     DrillLast 为 2026-09-15，三个月前演练过恢复，DowntimeMin 为 22 落在 RTO 内——恢复能力本身已验证，当前缺口是备份时效不是恢复能力，「需要演练」被裁掉。
   knowledge: [res-restore-drill-rto]
-- id: diag_restored_true
-  description: 诊断依据：订单库当前存活读写正常，风险是潜在恢复点退化而非即时故障
+- id: diag_restored_false
+  description: 诊断依据：Restored 为 false 表示未执行过 restore 覆盖，生产库当前正常运行，风险是潜在恢复点退化而非即时故障
   category: diagnosis
   command: dr show
-  expect: 'contains:"Restored": true'
+  expect: 'contains:"Restored": false'
   read: |
-    Restored 为 true，订单库当前存活读写正常，风险是潜在恢复点退化而非即时故障。诊断链闭合：dr backup --run 立即生成新备份让恢复点归零，不能用 restore 拿旧快照覆盖活库抹掉 48 小时订单，不能用 drill 代替备份，更不能放宽 RPO 让过期备份合规。
+    Restored 为 false，语义是未执行过 dr restore 覆盖，生产订单库当前正常运行；风险是潜在恢复点退化而非即时故障。诊断链闭合：dr backup --run 立即生成新备份让恢复点归零，不能用 restore 拿旧快照覆盖活库抹掉 48 小时订单，不能用 drill 代替备份，更不能放宽 RPO 让过期备份合规。
   knowledge: [res-backup-rpo, obs-symptom-vs-cause]
 - id: fix_backup_fresh
   description: 修复依据：新备份已生成，BackupAgeMin 归零，恢复点回到当前
@@ -256,7 +256,7 @@ scoring:
   diagnosis_correct:
     label: 定位到真实根因
     weight: 40
-    description: 五项诊断类检查的通过比例：备份时效 2880、RPO 60、RTO 30、演练记录在、库当前存活。
+    description: 五项诊断类检查的通过比例：备份时效 2880、RPO 60、RTO 30、演练记录在、生产库正常运行（未执行过 restore 覆盖）。
     from: diagnosis
   fix_applied:
     label: 修复生效
@@ -337,5 +337,5 @@ fix_reasoning:
   why: |
     诊断链闭合：credential 过期让备份静默失败 48 小时，RPO 超标 48 倍而恢复能力已验证。竞争修法：dr restore 刷新——拿 48 小时前快照覆盖活库会抹掉订单制造真实资损，方向完全反了；dr drill 证明备份能用——它测恢复耗时不生成新备份，RPO 仍超标；放宽 RPO 到 3 天——改目标不是修问题，接受多丢 72 倍订单；等下一轮每小时 cron——credential 没修再跑还是失败，等待窗口内最多丢 49 小时订单。dr backup --run 是唯一刷新恢复点的动作。
   read: |
-    fix_command 输出 BackupAgeMin 为 0。验证回到 dr show：BackupAgeMin 归零、RpoMin 仍为 60 未被放宽，DrillLast 仍是 2026-09-15、Restored 仍为 true，恢复能力与生产状态都没有被无谓改动。手动 backup 只是止血，根因跟进单要指向 credential 轮换与按 backup_age 告警，否则下一次迁移还会静默失败。
+    fix_command 输出 BackupAgeMin 为 0。验证回到 dr show：BackupAgeMin 归零、RpoMin 仍为 60 未被放宽，DrillLast 仍是 2026-09-15、Restored 仍为 false（未执行过 restore 覆盖，生产未被触碰），恢复能力与生产状态都没有被无谓改动。手动 backup 只是止血，根因跟进单要指向 credential 轮换与按 backup_age 告警，否则下一次迁移还会静默失败。
   knowledge: [res-backup-rpo]

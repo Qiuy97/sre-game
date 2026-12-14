@@ -86,30 +86,6 @@ checks:
     knowledge:
     - lifecycle-crashloopbackoff
     - troubleshoot-state-branching
-  - id: "z02_exit_code_one"
-    description: "describe 读到死因：Exit Code 1，应用自己退出，不是被杀"
-    category: "diagnosis"
-    command: "kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod"
-    expect: "contains:Exit Code: 1"
-    why: |
-      上一步 events 的 Failed message 说应用以退出码 1 结束，但 message 是集群转述：可能应用自退，要修配置与依赖；也可能被 SIGKILL/SIGTERM 杀，要修资源或探针。Last State 的 Exit Code 与 Reason 是分水岭：1 配 Error 是自退，137 配 OOMKilled 是内存杀，143 是 SIGTERM。
-    read: |
-      Last State: Terminated (Exit Code: 1, Reason: Error)，1 配 Error 确认应用自退，OOM 与探针杀假设裁掉；Ready: False 与表格 0/1 一致。Environment 段只有 PAYMENT_GATEWAY_URL、JAVA_OPTS 等，没有 DATABASE_URL，缺配置成为死因候选。下一步 describe deployment 核对模板 env 段是否真缺这一项。
-    knowledge:
-    - troubleshoot-exit-code-table
-    - cfg-env-vs-volume
-  - id: "z02_env_missing"
-    description: "Environment 段缺 DATABASE_URL：死因的候选解释"
-    category: "diagnosis"
-    command: "kubectl describe deployment checkout-service -n ecommerce-prod"
-    expect: "not_contains:DATABASE_URL"
-    why: |
-      上一步 Last State Exit Code 1、Environment 缺 DATABASE_URL，死因指向配置。但缺项有两种来源：模板根本没写这个 env，要改 Deployment 的 env 段；或写了但 ConfigMap 缺 key 导致引用失效，要改 ConfigMap。describe deployment 的 Pod Template Environment 段是模板原文，判别缺项在哪一层。
-    read: |
-      Pod Template 的 Environment 段列出 PAYMENT_GATEWAY_URL、JAVA_OPTS、SPRING_PROFILES_ACTIVE，始终没有 DATABASE_URL，确认是模板级缺失而非引用失效；Replicas 行 0 ready | 0 available 与表格 0/1 呼应。证据链闭合，进入结算复盘：修法方向是补模板 env，本关只读不修。
-    knowledge:
-    - cfg-env-vs-volume
-    - zero-describe-reading
   - id: "z02_no_image_pull"
     description: "events 无 ErrImagePull：排除拉镜像方向"
     category: "diagnosis"
@@ -118,7 +94,7 @@ checks:
     why: |
       上一步表格 CrashLoopBackOff、READY 0/1，大类是起来又死。但退避只是症状：可能应用进程自己退出，要修配置或代码；也可能探针失败被 kubelet 杀，要修探针。events 的 REASON 与 MESSAGE 记录组件动作：Failed 的 message 给出退出形态，有没有 Unhealthy 区分探针杀，有没有 ErrImagePull 反向排除镜像方向。
     read: |
-      REASON 列只有 BackOff、Failed、Started 三种，没有 ErrImagePull，拉镜像失败假设排除；Failed 的 MESSAGE 是 Error: application exited with exit code 1，指向应用自退。下一步 describe pod 读 Last State 确认退出码。
+      REASON 列只有 BackOff、Failed、Started 三种，没有 ErrImagePull，拉镜像失败假设排除；Failed 的 MESSAGE 是 Error: application exited with exit code 1，指向应用自退。再确认 events 里也没有 FailedScheduling，把调度侧排除做完。
     knowledge:
     - lifecycle-image-pull
     - obs-events-logs
@@ -131,6 +107,30 @@ checks:
       events 里没有 FailedScheduling，OBJECT 列全是 Pod/checkout-service-*，调度侧无异议，资源不足起不来的假设排除；Started 出现过说明容器创建成功，问题在启动之后。下一步 describe pod 的 Last State 段给出退出码分水岭。
     knowledge:
     - zero-events-reading
+  - id: "z02_exit_code_one"
+    description: "describe 读到死因：Exit Code 1，应用自己退出，不是被杀"
+    category: "diagnosis"
+    command: "kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod"
+    expect: "regex:Exit Code:\\s+1\\b"
+    why: |
+      上一步 events 的 Failed message 说应用以退出码 1 结束，但 message 是集群转述：可能应用自退，要修配置与依赖；也可能被 SIGKILL/SIGTERM 杀，要修资源或探针。Last State 的 Exit Code 与 Reason 是分水岭：1 配 Error 是自退，137 配 OOMKilled 是内存杀，143 是 SIGTERM。
+    read: |
+      Last State 段是多行块：Terminated 一行，下面缩进列 Reason: Error、Exit Code: 1，再带 Started/Finished 两个时间戳——1 配 Error 确认应用自退，OOM 与探针杀假设裁掉；当前 State 是 Waiting、Reason CrashLoopBackOff，Ready: False 与表格 0/1 一致。Environment 段只有 PAYMENT_GATEWAY_URL、JAVA_OPTS 等，没有 DATABASE_URL，缺配置成为死因候选。下一步 describe deployment 核对模板 env 段是否真缺这一项。
+    knowledge:
+    - troubleshoot-exit-code-table
+    - cfg-env-vs-volume
+  - id: "z02_env_missing"
+    description: "Environment 段缺 DATABASE_URL：死因的候选解释"
+    category: "diagnosis"
+    command: "kubectl describe deployment checkout-service -n ecommerce-prod"
+    expect: "not_contains:DATABASE_URL"
+    why: |
+      上一步 Last State Exit Code 1、Environment 缺 DATABASE_URL，死因指向配置。但缺项有两种来源：模板根本没写这个 env，要改 Deployment 的 env 段；或写了但 ConfigMap 缺 key 导致引用失效，要改 ConfigMap。describe deployment 的 Pod Template Environment 段是模板原文，判别缺项在哪一层。
+    read: |
+      Pod Template 的 Environment 段列出 PAYMENT_GATEWAY_URL、JAVA_OPTS、SPRING_PROFILES_ACTIVE，始终没有 DATABASE_URL，确认是模板级缺失而非引用失效；Replicas 行 0 ready | 0 available 与表格 0/1 呼应。证据链闭合：退出码 1、模板缺 env、events 无镜像与调度失败，三条互证指向模板缺 DATABASE_URL 这一候选死因。本关只读不修，观察到此收口，进入结算复盘。
+    knowledge:
+    - cfg-env-vs-volume
+    - zero-describe-reading
 scoring:
   diagnosis_correct:
     label: "崩溃现场三层读完整"

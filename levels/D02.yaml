@@ -6,7 +6,7 @@ concept: 超时预算：单次超时要覆盖下游最坏总耗时
 concepts:
 - 读 checkout 单次超时 1000ms 与尝试次数
 - 读 payment 最坏总耗时 4000ms
-- 超时已提到 4500 覆盖下游最坏
+- 单次超时覆盖不了下游最坏，提前放弃制造本可避免的失败
 tags:
 - dep
 - resilience
@@ -19,16 +19,16 @@ incident:
   impact: 配置决策关，无直接损失；超时小于下游最坏总耗时会在下游仍在合法处理时提前放弃，制造本可避免的失败与重试放大。
   sla_deadline_minutes: 30
   symptoms:
-  - 读 checkout 单次超时 1000ms 与尝试次数
-  - 读 payment 最坏总耗时 4000ms
-  - 超时已提到 4500 覆盖下游最坏
+  - dep show --service checkout 显示 TimeoutMs 为 1000、RetryMax 为 1，单次等待只有 1 秒，本层总预算 2000ms。
+  - dep show --service payment 显示 TimeoutMs 为 2000、RetryMax 为 1，WorstTotalMs 为 4000，下游最坏总耗时是上游单次等待的 4 倍。
+  - payment 可能还在第二次尝试上合法处理，checkout 已经放弃并向用户返回失败，本可避免的失败随之产生，checkout 的重试还会再打向 payment。
   red_herrings: []
 briefing:
-  theory: 超时预算有两个边界，缺一个都会制造失败。下界：调用方单次超时 >= 被调方最坏总耗时（被调方单次出向超时 × 其尝试次数）+ 网络余量——小于下游最坏耗时，调用方会在下游仍在合法处理时提前放弃，制造本可避免的失败，自己的重试还会再打向下游形成放大。上界：自己的总预算（尝试次数 × 单次超时）<= 上游给的预算——超了则上游早已放弃，本层还在占线程做无用功。沿链总预算从入口逐层递减，但单次超时上层要覆盖下层最坏情况。还要纠正一个直觉：失败响应到达即释放调用线程，不存在「下游 2 秒失败返回、上游还在干等 3 秒」，等待只发生在响应还没来的时候。本关入口给 checkout 的总预算是 10000ms（含重试），checkout 单次 1000ms 覆盖不了 payment 最坏 2×2000=4000ms，把它提到 4500（4000+500 网络余量），总预算 2×4500=9000 仍在入口预算内。本关隔离超时变量：重试固定为 1，重试预算是 D03 的决策。
+  theory: 超时预算有两个边界，缺一个都会制造失败。下界：调用方单次超时 >= 被调方最坏总耗时（被调方单次出向超时 × 其尝试次数）+ 网络余量——小于下游最坏耗时，调用方会在下游仍在合法处理时提前放弃，制造本可避免的失败，自己的重试还会再打向下游形成放大。上界：自己的总预算（尝试次数 × 单次超时）<= 上游给的预算——超了则上游早已放弃，本层还在占线程做无用功。沿链总预算从入口逐层递减，但单次超时上层要覆盖下层最坏情况。还要纠正一个直觉：失败响应到达即释放调用线程，不存在「下游 2 秒失败返回、上游还在干等 3 秒」，等待只发生在响应还没来的时候。本关入口给 checkout 的总预算是 10000ms（含重试），checkout 单次 1000ms 覆盖不了 payment 最坏 2×2000=4000ms，把它提到 4500（4000+500 网络余量），总预算 2×4500=9000 仍在入口预算内。两个边界夹出的合法区间是 4500-5000ms：低于 4500 覆盖不了下游最坏加余量，高于 5000 总预算 2×单次超出入口 10000ms，4500 是留足余量的标准取值。本关隔离超时变量：重试固定为 1，重试预算是 D03 的决策。
   tools_intro:
   - dep show --service checkout：读单次超时 1000ms 与尝试次数
   - dep show --service payment：读下游最坏总耗时 4000ms
-  - dep show --service checkout：超时已覆盖下游最坏总耗时
+  - dep show --service checkout：验证单次超时是否覆盖下游最坏总耗时
   success_criteria:
   - 决策落状态并通过判据
   mental_model: 懂依赖图与配置策略，不是背命令。
@@ -121,15 +121,15 @@ checks:
     payment 的 TimeoutMs 2000 是单次出向超时，RetryMax 1 意味着最多尝试 2 次，WorstTotalMs 4000 才是最坏总耗时。checkout 只等 1000ms：payment 可能还在第二次尝试上合法处理，checkout 已经放弃并向用户返回失败——提前放弃制造本可避免的失败，checkout 自己的重试还会再打向 payment 放大压力。注意失败响应到达即释放 checkout 线程，不存在「下游已失败返回还在干等」，问题不是等太久而是放弃太早。修复方向：单次超时提到至少 4000+500 网络余量=4500ms，总预算 2×4500=9000 仍在入口 10000ms 内。
   knowledge: [dep-timeout-strategy, res-timeout-budget]
 - id: d02_c2
-  description: 超时已提到 4500 覆盖下游最坏
+  description: 超时已提到合法区间 4500-5000，覆盖下游最坏加余量且总预算在入口内
   category: fix
   command: dep show --service checkout
-  expect: 'contains:"TimeoutMs": 4500,'
+  expect: 'regex:"TimeoutMs": (4[5-9][0-9]{2}|5000),'
 fix_reasoning:
   why: |
     提前放弃已坐实：1000 对 payment 最坏 4000，checkout 在 payment 仍在合法处理时放弃，失败本可避免，重试还会再放大。竞争修法：再降到 500——放弃更早，本可避免的失败更多；提到 10000——单次覆盖了但总预算 2×10000=20000 超出入口 10000，上游已放弃本层还占线程做无用功；只开熔断不动超时——提前放弃的失败照样发生；提到 4500——覆盖 4000+500 余量，总预算 9000 在入口预算内，两个边界都满足。
   read: |
-    dep set 返回 RequestId sim 后，dep show --service checkout 的 TimeoutMs 应从 1000 变 4500，WorstTotalMs 从 2000 变 9000：单次 4500 >= payment 最坏 4000+500 余量，总预算 9000 <= 入口 10000。RetryMax 仍是 1、Circuit 仍是 off：本决策只动超时这一层，重试与熔断留给后续决策。TimeoutMs 没变说明改错了服务或字段；改成小于 4500 的值仍覆盖不了下游最坏。
+    dep set 返回 RequestId sim 后，dep show --service checkout 的 TimeoutMs 应从 1000 提进合法区间 4500-5000（标准答案 4500），WorstTotalMs 从 2000 变为 2×新值（9000-10000）：下界是单次 >= payment 最坏 4000+500 余量=4500，上界是总预算 2×单次 <= 入口 10000 即单次 <= 5000，两个边界夹出合法区间。RetryMax 仍是 1、Circuit 仍是 off：本决策只动超时这一层，重试与熔断留给后续决策。TimeoutMs 没变说明改错了服务或字段；小于 4500 仍覆盖不了下游最坏，大于 5000 则总预算超出入口。
   knowledge: [dep-timeout-strategy, res-timeout-budget]
 scoring:
   diagnosis_correct:

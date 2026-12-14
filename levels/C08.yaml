@@ -342,7 +342,7 @@ scoring:
     label: 未被错误线索误导
     weight: 15
     description: NAT 网关未被重建，原 NatGatewayId 保留，b 区出网未受牵连。
-    from: builtin:red_herring
+    from: no_red_herring
   time_bonus:
     label: 时间奖励
     weight: 15

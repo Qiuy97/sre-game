@@ -18,6 +18,7 @@ tags:
 
 incident:
   title: "product-search 副本数在 2 和 8 之间来回跳，商品搜索成功率忽高忽低"
+  severity: p1
   timeline:
     - "T+00m  电商大促的搜索流量开始进入日常波峰，每 15 分钟一个峰谷，峰时 QPS 8200、谷时 QPS 1400。"
     - "T+04m  搜索服务接入 HPA product-search-hpa，按 CPU 利用率 70% 作为扩缩容目标，minReplicas 2、maxReplicas 10。"
@@ -25,7 +26,7 @@ incident:
     - "T+11m  业务侧反馈：商品搜索接口的 P99 延迟在 3 秒和 800 毫秒之间来回跳，缓存命中率同步出现锯齿。"
     - "T+14m  第一次尝试：值班同学把 CPU 阈值从 70% 调到 50%，想让它更早扩容、少在低位徘徊。抖动没有改善，反而更频繁。"
     - "T+18m  第二次尝试：值班同学手动把副本数 scale 到 8，观察了几分钟，确认副本本身完全健康，不是应用问题。"
-    - "T+22m  第三次尝试：值班同学怀疑是节点资源抢占导致，扩容了三个新节点，抖动依旧。"
+    - "T+22m  第三次尝试：值班同学怀疑是节点资源抢占导致，核对节点监控与事件流——三台节点 CPU 充裕，没有 Evicted 也没有 FailedScheduling，资源抢占假设不成立，抖动依旧。"
     - "T+26m  升级为 P1，大促主会场首页的搜索入口出现明显卡顿，转化率掉了一个百分点。"
     - "T+29m  交接给本关玩家，SLA 为 30 分钟（从交接时刻起算）。"
   impact: "搜索接口在故障期间（监控统计窗口 40 分钟，含交接后的处置时段）出现了 11 次完整的扩缩循环，按每次缩容到 2 副本后需要 90 秒才能重新扩回 8 副本计算，11 × 90 秒 = 990 秒，累计约 16.5 分钟处于容量不足状态；这段时间里商品搜索 P99 延迟最高冲到 3.2 秒，缓存命中率从 94% 掉到 61%，大促主会场首页搜索入口的点击转化率下降 1.1 个百分点，按大促 GMV 折算直接损失约 63 万元；同时频繁的副本增删带来 Elasticsearch 连接数剧烈抖动，触发了两次连接池告警，干扰了另外两个值班同学在排查另一条告警。"
@@ -155,7 +156,7 @@ lab:
       description: "HorizontalPodAutoscaler product-search-hpa 的 spec.behavior.scaleDown.stabilizationWindowSeconds 被设为 30 秒，spec.behavior.scaleUp.stabilizationWindowSeconds 被设为 0 秒。业务流量每 15 分钟一个峰谷，30 秒的缩容观察期无法区分'暂时回落'与'长期走低'，于是每一次缩容都发生在流量即将回升的时点，副本数在 2 与 8 之间反复横跳。"
       applied_where: "hpa product-search-hpa 的 spec.behavior.scaleDown.stabilizationWindowSeconds 与 spec.behavior.scaleUp.stabilizationWindowSeconds"
       expected_symptom: "副本数在 2 和 8 之间反复变化，事件里持续出现 Normal 级别的 ScalingReplicaSet（挂 Deployment）与 SuccessfulRescale（挂 HPA）事件；与此同时所有 Pod 都是 Running、READY 1/1、RESTARTS 0，容器层完全健康，事件流里没有任何 Warning。"
-  initial_state: "集群中 ecommerce-prod 命名空间下运行 checkout-service、payment-service、inventory-service、redis-cache 等组件，全部健康。product-search 的 Deployment 镜像为 registry.internal.ecommerce-prod/product-search:v3.4.0，声明 2 个副本，容器全部 READY 1/1、STATUS Running、RESTARTS 0，Pod 名字是 product-search-1e7393abb-x2k4p 与 product-search-1e7393abb-m9z7q，Service product-search 的端点里有这两个地址。命名空间里存在 HorizontalPodAutoscaler product-search-hpa，scaleTargetRef 指向 Deployment/product-search，minReplicas 2、maxReplicas 10，指标是 CPU 利用率 70%；它的 behavior 段里 scaleUp.stabilizationWindowSeconds 是 0 且配了 Percent 100 与 Pods 4 两条 policy、selectPolicy 为 Max，scaleDown.stabilizationWindowSeconds 只有 30 且只配了 Percent 100 一条 policy、selectPolicy 为 Min。事件流里有多条 Normal 事件：ScalingReplicaSet 挂在 Deployment/product-search 上（message 写着 Scaled down replica set product-search-1e7393abb to 2 一类），SuccessfulRescale 挂在 HPA 上（New size: 2; reason: All metrics below target 一类），除此之外没有任何 Warning 事件。副本数当前停在 2，但监控面板上的副本曲线持续呈锯齿状，搜索接口 P99 延迟在 800 毫秒与 3.2 秒之间来回跳；玩家尚未执行任何变更。"
+  initial_state: "集群中 ecommerce-prod 命名空间下运行 checkout-service、payment-service、inventory-service、redis-cache 等组件，全部健康。product-search 的 Deployment 镜像为 registry.internal.ecommerce-prod/product-search:v3.4.0，声明 2 个副本，容器全部 READY 1/1、STATUS Running、RESTARTS 0，Pod 名字是 product-search-1e7393abb-x2k4p 与 product-search-1e7393abb-m9z7q，Service product-search 的端点里有这两个地址。命名空间里存在 HorizontalPodAutoscaler product-search-hpa，scaleTargetRef 指向 Deployment/product-search，minReplicas 2、maxReplicas 10，指标是 CPU 利用率 70%；它的 behavior 段里 scaleUp.stabilizationWindowSeconds 是 0 且配了 Percent 100 与 Pods 4 两条 policy、selectPolicy 为 Max，scaleDown.stabilizationWindowSeconds 只有 30 且只配了 Percent 100 一条 policy、selectPolicy 为 Min。事件流里有多条 Normal 事件：ScalingReplicaSet 挂在 Deployment/product-search 上（message 写着 Scaled down replica set product-search-1e7393abb to 2 一类），SuccessfulRescale 挂在 HPA 上（New size: 2; reason: All metrics below target 一类），除此之外没有任何 Warning 事件。副本数当前停在 2，但监控面板上的副本曲线持续呈锯齿状，搜索接口 P99 延迟在 800 毫秒与 3.2 秒之间来回跳；玩家尚未执行任何变更。模拟器口径披露：命令行练习环境只物化本关清单里的对象，叙事中的 checkout-service、payment-service、inventory-service、redis-cache 等组件是事故背景（网页版集群底座会物化它们）；AGE 恒为 12m，是固定显示，不对应时间线跨度；集群节点恒为 3 台，监控面板的锯齿曲线与延迟读数是叙事背景，模拟器把副本数定格在当前值、用事件流呈现扩缩历史。"
 fault:
   type: "hpa_thrashing"
   namespace: "ecommerce-prod"
@@ -282,7 +283,7 @@ checks:
     command: "kubectl get hpa product-search-hpa -n ecommerce-prod -o yaml"
     expect: "regex:scaleDown:.*?stabilizationWindowSeconds: ([3-9][0-9][0-9]|[0-9]{4,})"
   - id: "fix_scaling_events_cleared"
-    description: "修复依据：ScalingReplicaSet 与 SuccessfulRescale 事件整体消失，HPA 不再反复改副本数，抖动停止"
+    description: "修复依据：ScalingReplicaSet 与 SuccessfulRescale 事件整体消失，HPA 不再反复改副本数，抖动停止（事件消失是模拟器的教学信号：真实集群里这两类 Normal 事件同样有约 1 小时 TTL，且 HPA 稳定后仍可能留下正常扩缩记录）"
     category: "fix"
     command: "kubectl get events -n ecommerce-prod"
     expect:
@@ -320,7 +321,7 @@ fix_reasoning:
   why: |
     诊断闭合在 scaleDown.stabilizationWindowSeconds 只有 30 秒、短于业务 15 分钟周期。竞争修法：调高 CPU 阈值——只让抖动幅度变小，缩容踩波峰的成因还在，高峰期容量不足风险更大；手动 scale 钉死副本——对抗症状，HPA 下次照样缩，手工值与控制器互相覆盖；换自定义指标——真实有效但属更上层设计调整，不是最小修法；抬高 minReplicas——把容量问题换成成本问题。把 scaleDown 窗口放大到 600 秒（不低于 300）让缩容决策建立在足够长观察期上，是唯一掐断抖动根因的动作。
   read: |
-    patch 输出 horizontalpodautoscalers/product-search-hpa patched。验证读数：describe hpa 的 scaleDown.stabilizationWindowSeconds 变成 600，get hpa -o yaml 里同样写进 600；scaleUp 仍 0、minReplicas 仍 2、averageUtilization 仍 70；events 回到 No resources found，ScalingReplicaSet 与 SuccessfulRescale 消失；Pod 仍全 1/1，Deployment 仍 2 desired | 2 ready | 2 available；镜像仍 v3.4.0。哪个读数没回来，就说明改的不是 HPA 的 behavior 这一层。
+    patch 输出 horizontalpodautoscalers/product-search-hpa patched。验证读数：describe hpa 的 scaleDown.stabilizationWindowSeconds 变成 600，get hpa -o yaml 里同样写进 600；scaleUp 仍 0、minReplicas 仍 2、averageUtilization 仍 70；events 回到 No resources found，ScalingReplicaSet 与 SuccessfulRescale 消失（事件消失是模拟器的教学信号，真实集群事件有约 1 小时 TTL）；Pod 仍全 1/1，Deployment 仍 2 desired | 2 ready | 2 available；镜像仍 v3.4.0。哪个读数没回来，就说明改的不是 HPA 的 behavior 这一层。
   knowledge: [scal-hpa-pdb, k8s-spec-status, troubleshooting-metric-vs-symptom]
 
 hints:

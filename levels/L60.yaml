@@ -40,7 +40,7 @@ briefing:
   - df -h：df 读文件系统水位
   - vmstat 1 2：vmstat 读运行队列与 IO 等待
   - iostat -x 1 2：iostat 读磁盘饱和
-  - ls /proc/3207/fd | wc -l：数进程持有的句柄，对照 /proc/<pid>/limits 的上限
+  - ls /proc/3871/fd | wc -l：数进程持有的句柄，对照 /proc/<pid>/limits 的上限
   - ss -lntp：ss 读监听与连接
   success_criteria:
   - 本栈核心判据各观察到一次
@@ -49,7 +49,7 @@ lab:
   namespace: ecommerce-prod
   manifests: []
   injected_faults: []
-  initial_state: app-node-03 上运行 order-service（Java 进程，pid 3207）。8 核 16G 机器，内存 used 4G、CPU 空闲、磁盘 /data
+  initial_state: app-node-03 上运行 order-service（Java 进程，pid 3871）。8 核 16G 机器，内存 used 4G、CPU 空闲、磁盘 /data
     使用率 61%。order-service 进程持有 42 个句柄（上限 65536），nginx worker 与备份 rsync 各持有几十个，日志里只有正常的订单受理记录。整机无故障，本关把健康基线一次读全。
 environment:
   hosts:
@@ -77,7 +77,7 @@ environment:
       proc_limit: 32768
       proc_count: 412
     processes:
-    - pid: 3207
+    - pid: 3871
       user: app
       cmd: java -jar order-service.jar
       virt_mb: 8192
@@ -108,9 +108,9 @@ environment:
       time: 00:00:22
       fds: 18
     logs:
-    - 'Nov 10 03:12:01 app-node-03 order-service[3207]: INFO  order accepted, orderNo=B20261110000921'
-    - 'Nov 10 03:12:04 app-node-03 order-service[3207]: INFO  order accepted, orderNo=B20261110000922'
-    - 'Nov 10 03:12:07 app-node-03 order-service[3207]: INFO  startup complete, listening on 8080'
+    - 'Nov 10 03:12:01 app-node-03 order-service[3871]: INFO  order accepted, orderNo=B20261110000921'
+    - 'Nov 10 03:12:04 app-node-03 order-service[3871]: INFO  order accepted, orderNo=B20261110000922'
+    - 'Nov 10 03:12:07 app-node-03 order-service[3871]: INFO  startup complete, listening on 8080'
   services:
   - name: order-service
     kind: service
@@ -137,7 +137,7 @@ checks:
   why: |
     巡检第一步读整机算力基线。CPU 高有三种来源，修法各异：用户态计算满（us 高）要查进程，内核态或 IO 等待（sy/wa 高）要查系统调用与磁盘，被虚拟化偷走（st 高）要查宿主机。top 的 %Cpu(s) 各段加 load average 区分这三者，进程表再指认谁在吃 CPU。
   read: |
-    %Cpu(s) 的 us 3.2、sy 0.8、id 95.0、wa 1.0——空闲 95% 是健康基线，IO 等待只有 1%；load average 0.60/0.70/0.80 远低于 8 核，运行队列无积压。进程表里 3207 号 java 的 %CPU 3.0 已是最高的，没有进程独占算力。若 id 趋近 0 且 wa 高，方向转磁盘；若 us 高，按 %CPU 列找那个进程。下一步 free 读内存。
+    %Cpu(s) 的 us 3.2、sy 0.8、id 95.0、wa 1.0——空闲 95% 是健康基线，IO 等待只有 1%；load average 0.60/0.70/0.80 远低于 8 核，运行队列无积压。进程表里 3871 号 java 的 %CPU 3.0 已是最高的，没有进程独占算力。若 id 趋近 0 且 wa 高，方向转磁盘；若 us 高，按 %CPU 列找那个进程。下一步 free 读内存。
   knowledge: [linux-load-average, linux-iowait]
 - id: l60_c1
   description: free 读内存 available
@@ -157,7 +157,7 @@ checks:
   why: |
     磁盘告警先分清哪个挂载点满：根分区满影响系统日志与临时文件，数据分区满影响业务写入，清理与扩容对象完全不同。df -h 的 Use% 与 Mounted on 列给出每个挂载点的块水位；若 Use% 不高却仍写不进文件，是 inode 满，要另用 df -i 判别。
   read: |
-    /dev/sda1 挂 / 与 /dev/sda2 挂 /data 的 Use% 都是 61%，Available 约 40894464 个 1K 块——两个挂载点同水位，离满还远，健康基线。若某行 Use% 到 100%，先看 Mounted on 定哪个分区再决定清日志还是扩容；若 Use% 不高却报 No space left on device，去 df -i 查 inode。下一步 vmstat 读运行队列与 IO 等待。
+    /dev/sda1 挂 / 与 /dev/sda2 挂 /data 的 Use% 都是 61%，df -h 人类可读口径 Size 100G、Used 61G、Avail 39G——两个挂载点同水位，离满还远，健康基线。若某行 Use% 到 100%，先看 Mounted on 定哪个分区再决定清日志还是扩容；若 Use% 不高却报 No space left on device，去 df -i 查 inode。下一步 vmstat 读运行队列与 IO 等待。
   knowledge: [linux-disk-inode]
 - id: l60_c3
   description: vmstat 读运行队列与 IO 等待
@@ -167,7 +167,7 @@ checks:
   why: |
     CPU 空闲不代表系统健康：两种局面都会让接口慢但 top 看着正常——运行队列积压（r 列持续大于核数，CPU 调度不过来）与 IO 等待（wa 高、b 列有进程阻塞在磁盘）。vmstat 的 procs r/b 列与 cpu wa 列区分算不过来与等磁盘，si/so 列暴露换页。
   read: |
-    r=1、b=0——运行队列只有 1，没有进程阻塞在 IO；si/so 都是 0，无换页；us 2、sy 1、id 95、wa 1，与 top 的读数一致。这是健康基线：若 r 持续大于 8（核数）是 CPU 积压，若 b 大于 0 且 wa 高是磁盘拖累。下一步 iostat 读磁盘自身的饱和度。
+    vmstat 1 2 输出 2 报。r=1、b=0——运行队列只有 1，没有进程阻塞在 IO；si/so 都是 0，无换页；us 3、sy 1、id 95、wa 1，是 top 的 3.2/0.8 整数取整，两个工具同源；free 8192、buff 1024、cache 3072，buff 加 cache 等于 free -m 的 buff/cache 4096，内存读数互证。这是健康基线：若 r 持续大于 8（核数）是 CPU 积压，若 b 大于 0 且 wa 高是磁盘拖累。下一步 iostat 读磁盘自身的饱和度。
   knowledge: [linux-load-average, linux-iowait]
 - id: l60_c4
   description: iostat 读磁盘饱和
@@ -182,12 +182,12 @@ checks:
 - id: l60_c6
   description: ls /proc/<pid>/fd 读句柄水位
   category: diagnosis
-  command: ls /proc/3207/fd | wc -l
+  command: ls /proc/3871/fd | wc -l
   expect: contains:42
   why: |
     句柄水位是 CPU/内存/磁盘之外的第四项资源读数：两种局面都会让接口报错但 top 看着正常——句柄泄漏（fd 数单调增长直到撞上进程级 ulimit，open 报 Too many open files）与正常高占用（稳定在某个量级，如连接池）。ls /proc/<pid>/fd 的条目数就是该进程持有的句柄数，对照 /proc/<pid>/limits 的 Max open files 判别是否贴线。
   read: |
-    输出 42——order-service（3207）持有 42 个句柄，cat /proc/3207/limits 的 Max open files 是 65536，占用不到 0.1%，健康基线；同机 nginx 28、rsync 18，都正常。若这个数持续爬向 65536 就是泄漏，用 lsof -p 看打开的是什么。下一步 ss 读监听与连接，收齐主机层最后一项。
+    输出 42——order-service（3871）持有 42 个句柄，cat /proc/3871/limits 的 Max open files 是 65536，占用不到 0.1%，健康基线；同机 nginx 28、rsync 18，都正常。若这个数持续爬向 65536 就是泄漏，用 lsof -p 看打开的是什么。下一步 ss 读监听与连接，收齐主机层最后一项。
   knowledge: [linux-fd-leak, linux-fd-limits]
 - id: l60_c5
   description: ss 读监听与连接
@@ -197,7 +197,7 @@ checks:
   why: |
     最后一步读网络入口基线：服务不可达有两种局面——进程根本没监听（无 LISTEN 行，连接被拒）与监听但积压满（Recv-Q 逼近 Send-Q，新连接被丢）。ss -lntp 的 State、Local Address:Port 与 Recv-Q/Send-Q 列区分这两者，进程列再指认监听者。
   read: |
-    tcp LISTEN 0.0.0.0:8080，Recv-Q 0、Send-Q 128——order-service 端口在全地址监听，accept 队列为空，backlog 上限 128，健康基线。若 8080 没有 LISTEN 行，连接会被拒绝，去查进程；若 Recv-Q 持续贴着 Send-Q，是 accept 队列溢出。七项读数齐了：算力、内存、磁盘、队列、IO、句柄、监听都在健康水位，巡检结算，这份基线留作故障时的对照。
+    tcp LISTEN 0.0.0.0:8080，Recv-Q 0、Send-Q 128，进程列 users:(("java",pid=3871,fd=12))——order-service 端口在全地址监听，监听者就是 3871 号 java 进程，accept 队列为空，backlog 上限 128，健康基线。若 8080 没有 LISTEN 行，连接会被拒绝，去查进程；若 Recv-Q 持续贴着 Send-Q，是 accept 队列溢出。七项读数齐了：算力、内存、磁盘、队列、IO、句柄、监听都在健康水位，巡检结算，这份基线留作故障时的对照。
   knowledge: [net-refused-vs-timeout]
 scoring:
   diagnosis_correct:

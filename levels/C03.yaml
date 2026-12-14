@@ -155,7 +155,7 @@ briefing:
   success_criteria:
   - 能按网络、计算、接入、数据、边缘的顺序说出每层解决什么问题、用什么命令验证
   - 安全组补上 80 入方向规则恢复直连，DescribeSecurityGroupAttribute 可见 PortRange 80/80；知道 CLB 探测绕过安全组
-  - SLB 经虚拟服务器组把监听后端端口与两台后端端口都对齐到 80，RDS 白名单包含应用网段，CDN 回源指向 47.98.12.34
+  - SLB 经虚拟服务器组把监听后端端口与两台后端端口都对齐到 80，RDS 白名单包含 a/b 两个应用网段，CDN 回源指向 47.98.12.34
   - 每层修复后立刻验证再进下一层，不做一次性改完再验证
 lab:
   namespace: ecommerce-prod
@@ -277,6 +277,9 @@ fault:
     sg_port: 80
     backend_port: 80
     whitelist_cidr: 10.0.1.0/24
+    whitelist_cidrs:
+    - 10.0.1.0/24
+    - 10.0.2.0/24
     cdn_origin: 47.98.12.34
   description: 部署链四环缺失：安全组缺 80 入方向规则（断直连）、SLB 后端端口 8080 与应用监听 80 不一致（经 SLB 健检失败）、RDS 白名单只有 127.0.0.1、CDN 回源指向 10.0.9.99。注入器为空操作，环境以不完整状态开局。
   expected_symptom: 全站不可用而 ECS 全部 Running，四层缺陷相互掩盖，需按依赖顺序逐层修复逐层验证。
@@ -350,10 +353,12 @@ checks:
   - 'regex:"ServerId": "i-bp1app01",\s*"Port": "80"'
   - 'regex:"ServerId": "i-bp1app02",\s*"Port": "80"'
 - id: fix_whitelist_cidr
-  description: 修复依据：RDS 白名单已包含应用网段 10.0.1.0/24
+  description: 修复依据：RDS 白名单同时包含两个应用网段 10.0.1.0/24 与 10.0.2.0/24——两台应用分属 a/b 网段，只放行一个网段另一台仍连不上库；写入顺序不影响判定
   category: fix
   command: aliyun rds DescribeDBInstanceAttribute --DBInstanceId rm-bp1order
-  expect: contains:10.0.1.0/24
+  expect:
+  - contains:10.0.1.0/24
+  - contains:10.0.2.0/24
 - id: fix_cdn_origin
   description: 修复依据：CDN 回源已指回源站 SLB 公网地址 47.98.12.34
   category: fix
@@ -368,7 +373,7 @@ scoring:
   fix_applied:
     label: 修复生效
     weight: 30
-    description: 五项修复类检查的通过比例：安全组放行 80、监听后端端口对齐 80、两台后端端口对齐 80、白名单含应用网段、回源指回源站。
+    description: 五项修复类检查的通过比例：安全组放行 80、监听后端端口对齐 80、两台后端端口对齐 80、白名单含两个应用网段、回源指回源站。
     from: fix
 hints:
 - tier: 1

@@ -155,6 +155,64 @@ lab:
     直接设为 100，新定价路径对叠加券订单（约 8%）计算错误，每单平均多让利 3.2 元；对照 flag search-rerank 的 rollout 为 5，运行正常。
 environment:
   release:
+    name: order-service
+    revision: r61
+    baseline_revision: r61
+    canary_revision: r61
+    ready: 10/10
+    up_to_date: '10'
+    available: '10'
+    instance_prefix: order-service-7c9d4f6b8
+    instance_count: 10
+    canary_count: 10
+    canary_weight: 100%
+    canary_replicas: '10'
+    config_hash: a1b2c3
+    instances:
+    - name: order-service-7c9d4f6b8-0
+      revision: r61
+      config_hash: a1b2c3
+    - name: order-service-7c9d4f6b8-1
+      revision: r61
+      config_hash: a1b2c3
+    - name: order-service-7c9d4f6b8-2
+      revision: r61
+      config_hash: a1b2c3
+    - name: order-service-7c9d4f6b8-3
+      revision: r61
+      config_hash: a1b2c3
+    - name: order-service-7c9d4f6b8-4
+      revision: r61
+      config_hash: a1b2c3
+    - name: order-service-7c9d4f6b8-5
+      revision: r61
+      config_hash: a1b2c3
+    - name: order-service-7c9d4f6b8-6
+      revision: r61
+      config_hash: a1b2c3
+    - name: order-service-7c9d4f6b8-7
+      revision: r61
+      config_hash: a1b2c3
+    - name: order-service-7c9d4f6b8-8
+      revision: r61
+      config_hash: a1b2c3
+    - name: order-service-7c9d4f6b8-9
+      revision: r61
+      config_hash: a1b2c3
+    canary_metrics:
+      canary-error-rate: 0.09%
+      baseline-error-rate: 0.09%
+    history:
+    - revision: r60
+      time: '2026-12-03 09:12:03'
+      author: ci-bot
+      message: 'chore: release 3.4.0'
+      config_hash: a1b2c3
+    - revision: r61
+      time: '2026-12-04 14:03:47'
+      author: ops-team
+      message: 'feat: release 3.5.0 (promoted to 100%)'
+      config_hash: a1b2c3
     canary:
       revisions:
         r60:

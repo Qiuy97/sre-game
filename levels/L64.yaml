@@ -7,6 +7,7 @@ concepts:
 - describe 读消费积压
 - describe 读分区与 ISR
 - list 读消费组
+- list 读主题清单
 tags:
 - kafka
 - drill
@@ -23,6 +24,7 @@ incident:
   - describe 读消费积压
   - describe 读分区与 ISR
   - list 读消费组
+  - list 读主题清单
   red_herrings: []
 briefing:
   theory: SRE 负责全链路：ECS/容器/k8s/底层服务都要能读。本关把本栈的核心判据命令一次跑全，每条命令读哪个字段见候选动作释义。健康时读基线，故障时这些读数就是判据。
@@ -30,6 +32,7 @@ briefing:
   - kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor：describe 读消费积压
   - kafka-topics.sh --bootstrap-server kafka-1:9092 --describe --topic order-events：describe 读分区与 ISR
   - kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --list：list 读消费组名清单
+  - kafka-topics.sh --bootstrap-server kafka-1:9092 --list：list 读主题清单
   success_criteria:
   - 本栈核心判据各观察到一次
   mental_model: 全链路每层都有自己的读数与判据。
@@ -38,7 +41,7 @@ lab:
   manifests: []
   injected_faults: []
   initial_state: 订单事件集群 kafka-cluster-01 部署在 kafka-node-01（16 核 64G），order-events 有 6 个分区、副本数 3、min.insync.replicas
-    为 1。消费组 order-processor 有 6 个实例，每个实例各领一个分区，生产速率每秒 1500 条、消费吞吐每秒 1800 条，每个分区的 CURRENT-OFFSET
+    为 2（RF=3 的推荐配置，掉 1 个副本仍可写）。消费组 order-processor 有 6 个实例，每个实例各领一个分区，生产速率每秒 1500 条、消费吞吐每秒 1800 条，每个分区的 CURRENT-OFFSET
     都追平 LOG-END-OFFSET（1400000），LAG 为 0。消费进程在 app-node-03 上活着，CPU 42%、内存正常，broker 日志里的提交记录持续前进。
 environment:
   hosts:
@@ -184,42 +187,42 @@ environment:
           end: 1400000
           lag: 0
           consumer: order-processor-1-abc123
-          host: /10.20.3.11
+          host: /10.20.3.44
           client: order-processor-1
         - partition: 1
           current: 1400000
           end: 1400000
           lag: 0
           consumer: order-processor-2-def456
-          host: /10.20.3.12
+          host: /10.20.3.44
           client: order-processor-2
         - partition: 2
           current: 1400000
           end: 1400000
           lag: 0
           consumer: order-processor-3-ghi789
-          host: /10.20.3.13
+          host: /10.20.3.44
           client: order-processor-3
         - partition: 3
           current: 1400000
           end: 1400000
           lag: 0
           consumer: order-processor-4-jkl012
-          host: /10.20.3.14
+          host: /10.20.3.44
           client: order-processor-4
         - partition: 4
           current: 1400000
           end: 1400000
           lag: 0
           consumer: order-processor-5-mno345
-          host: /10.20.3.15
+          host: /10.20.3.44
           client: order-processor-5
         - partition: 5
           current: 1400000
           end: 1400000
           lag: 0
           consumer: order-processor-6-pqr678
-          host: /10.20.3.16
+          host: /10.20.3.44
           client: order-processor-6
       topics:
       - name: order-events
@@ -252,7 +255,7 @@ environment:
           isr: 1,2,3
         config:
           cleanup.policy: delete
-          min.insync.replicas: '1'
+          min.insync.replicas: '2'
           retention.ms: '604800000'
   - name: order-processor
     kind: service
@@ -279,7 +282,7 @@ checks:
   why: |
     消息层巡检第一步读消费进度：LAG 大不等于故障，两种局面要分清——生产速率突增（消费吞吐正常，峰值过后追平）只需观察，消费能力下降（实例缩容或卡住，LAG 持续扩大）要查消费端。describe 的 CURRENT-OFFSET 对 LOG-END-OFFSET 的差值与 CONSUMER-ID 分配是判别读数。
   read: |
-    order-processor 组 6 个分区的 CURRENT-OFFSET 都等于 LOG-END-OFFSET（1400000），LAG 全 0——消费完全追平生产，健康基线；CONSUMER-ID 从 order-processor-1-abc123 到 order-processor-6-pqr678 各领一个分区，分区有归属不是无人认领。若 LAG 持续涨且 CONSUMER-ID 为空，是分区无消费者，查消费进程与重平衡。下一步 --list 读消费组清单。
+    order-processor 组 6 个分区的 CURRENT-OFFSET 都等于 LOG-END-OFFSET（1400000），LAG 全 0——消费完全追平生产，健康基线；CONSUMER-ID 从 order-processor-1-abc123 到 order-processor-6-pqr678 各领一个分区，分区有归属不是无人认领；HOST 全是 /10.20.3.44（app-node-03 的地址），6 个实例同机部署，与消费进程都在 app-node-03 上的现场一致。若 LAG 持续涨且 CONSUMER-ID 为空，是分区无消费者，查消费进程与重平衡。下一步 --list 读消费组清单。
   knowledge: [kafka-lag, kafka-consumer-rebalance]
 - id: l64_c1
   description: list 读消费组
@@ -289,8 +292,20 @@ checks:
   why: |
     消费组存在性与状态要单独确认：消费停摆有两种局面——组还在但成员空（消费者全下线）要查进程，组本身没了（配置改了组名）则旧组积压无人认领。--list 列出全部消费组名，与 describe 的分配交叉印证，确认组在且有人消费。
   read: |
-    list 输出里 order-processor 组在列——真实 --list 只列组名、没有 LAG 列，LAG 要与 describe 交叉印证：组存在、6 个分区进度追平、无积压。若组不在 list 里但 topic 仍有写入，是消费组名被改或消费者全下线，积压会在旧组名下累积。下一步 topics --list 读主题清单，收齐消息层巡检。
+    list 输出里 order-processor 组在列——真实 --list 只列组名、没有 LAG 列，LAG 要与 describe 交叉印证：组存在、6 个分区进度追平、无积压。若组不在 list 里但 topic 仍有写入，是消费组名被改或消费者全下线，积压会在旧组名下累积。下一步 topics --describe 读分区与 ISR。
   knowledge: [kafka-lag, kafka-consumer-rebalance]
+- id: l64_c3
+  description: describe 读分区与 ISR
+  category: diagnosis
+  command: kafka-topics.sh --bootstrap-server kafka-1:9092 --describe --topic order-events
+  expect:
+  - "contains:PartitionCount: 6"
+  - "contains:Isr: 1,2,3"
+  why: |
+    消费进度正常不代表副本健康：topic 层有两种局面——ISR 与副本集一致（掉副本也能补上）与 ISR 收缩（同步副本掉队，再掉一个就丢数据或拒写）。topics --describe 的 Replicas 对 Isr 是副本健康的判别读数，PartitionCount/ReplicationFactor 核对分区与副本规模。
+  read: |
+    Topic: order-events PartitionCount: 6、ReplicationFactor: 3，6 个分区 Leader 都是 1，Replicas: 1,2,3 且 Isr: 1,2,3——ISR 与副本集完全一致，没有掉队副本，副本层健康基线。若 Isr 收缩到只剩 1 个而 min.insync.replicas=2，写入会被拒绝，方向转 broker 同步而不是消费端。下一步 topics --list 读主题清单，收齐消息层巡检。
+  knowledge: [kafka-replication-min-isr]
 - id: l64_c2
   description: topics list 读主题
   category: diagnosis
@@ -299,13 +314,13 @@ checks:
   why: |
     最后一步读主题存在性：topic 层有两种局面——主题被删或改名（生产端写失败或写到新主题，旧消费组读空）要查生产配置，主题在但分区副本配置变了要查 describe 的 ISR。topics --list 给出当前存在的主题，是生产与消费配置交叉印证的基线。
   read: |
-    topics --list 输出 order-events——主题存在，与消费组订阅的主题名一致，生产与消费在同一主题上。三项读数齐了：消费进度 LAG 0、消费组在列、主题存在，消息层健康基线读全，巡检结算；真实故障里 LAG 持续扩大要先比生产速率与消费吞吐，再查分区分配。
+    topics --list 输出 order-events——主题存在，与消费组订阅的主题名一致，生产与消费在同一主题上。四项读数齐了：消费进度 LAG 0、消费组在列、分区与 ISR 健康、主题存在，消息层健康基线读全，巡检结算；真实故障里 LAG 持续扩大要先比生产速率与消费吞吐，再查分区分配。
   knowledge: [kafka-lag, kafka-replication-min-isr]
 scoring:
   diagnosis_correct:
     label: 本栈判据读全
     weight: 100
-    description: 3 项观察检查。
+    description: 4 项观察检查。
     from: diagnosis
 hints:
 - tier: 1

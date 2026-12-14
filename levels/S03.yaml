@@ -21,7 +21,7 @@ incident:
   title: 大促首晚 11 个 page 没有一个是事故，值班开始无视告警
   timeline:
   - T+00m  大促首晚 20:00 流量爬坡，checkout 集群 CPU 升到 86%，CheckoutCPUHigh 开始 page。
-  - T+06m  一个 Pod 因内存抖动重启一次，累计重启计数达 7 超过阈值 5（计数器自 Pod 启动累计），CheckoutPodRestarts 加入 page 行列。
+  - T+06m  一个 Pod 因内存抖动重启一次，累计重启计数从 5 升到 6、首次越过阈值 5（计数器自 Pod 启动累计，此前一直是 5 未越限），CheckoutPodRestarts 新触发加入 page 行列。
   - T+25m  值班反馈「全是 CPU 告警，分不清哪个是真事故」，值班群开始默认忽略 page。
   - T+30m  30 分钟累计 11 个 page，值班逐个核查，错误率全程 0.0008，用户侧无任何受损。
   - T+35m  复盘确认告警分级设计错误：原因类告警占据 page 通道，交接给本关玩家重做路由分层。
@@ -35,7 +35,7 @@ incident:
   - promql query 'sum(rate(checkout_errors_total[5m])) / sum(rate(checkout_requests_total[5m]))' 返回 0.0008，低于
     SLO 预算错误率 0.001，用户侧没有受损。
   - promql query 'node_cpu_usage_percent' 返回 86，CPU 确实越限，但它是原因信号，高 CPU 与正常错误率并存说明只是余量在被消耗。
-  - promql query 'kube_pod_container_status_restarts_total' 返回 7，该计数器是自 Pod 启动以来的累计重启次数（Pod 重建会归零），>5 判的是累计越限而不是单位时间次数；单次抖动重启不构成用户事故。
+  - promql query 'kube_pod_container_status_restarts_total' 返回 6，该计数器是自 Pod 启动以来的累计重启次数（Pod 重建会归零），T+06m 那次重启把它从 5 推到 6、首次越过阈值 5；>5 判的是累计越限而不是单位时间次数，单次抖动重启不构成用户事故。
   red_herrings:
   - what: 用 amtool silence 把所有告警静默两小时，先安静度过峰值。
     why_wrong: 静默是无差别致盲：症状告警和原因告警一起被捂住，大促峰值期间真实事故将无人知晓。降噪的目标是把原因告警移出 page 通道，同时保住症状告警的叫醒能力，一刀切静默恰好把必须保留的那一半也拆掉了。
@@ -150,7 +150,7 @@ lab:
     applied_where: environment.obs.alerts 中 cause 告警的 severity 与 receiver（设计缺陷态，注入器无操作）
     expected_symptom: amtool alert list 显示 cause 告警 Severity 为 page；同期错误率 0.0008 用户无受损，page 全部为无效升级。
   initial_state: 大促首晚 20:35，checkout-service 峰值爬坡中，当前 QPS 12000。错误率 0.0008 低于预算 0.001，用户无受损；CPU 86%、累计重启计数
-    7、队列深度 1200。五条告警全部 page 到 noc-oncall：两条症状类（错误率、P99）与三条原因类（CPU、重启、队列）。SLO 已定义 target 0.999，容量 32 副本（压测口径单实例 500 QPS）满足峰值加余量。值班群已出现默认忽略
+    6（T+06m 从 5 升上来，首次越限）、队列深度 1200。五条告警全部 page 到 noc-oncall：两条症状类（错误率、P99）与三条原因类（CPU、重启、队列）。SLO 已定义 target 0.999，容量 32 副本（压测口径单实例 500 QPS）满足峰值加余量。值班群已出现默认忽略
     page 的行为。
 environment:
   obs:
@@ -165,7 +165,7 @@ environment:
     metrics:
       sum(rate(checkout_errors_total[5m])) / sum(rate(checkout_requests_total[5m])): '0.0008'
       node_cpu_usage_percent: '86'
-      kube_pod_container_status_restarts_total: '7'
+      kube_pod_container_status_restarts_total: '6'
       order_queue_depth: '1200'
       sum(rate(checkout_requests_total[1m])): '12000'
     alerts:
@@ -232,7 +232,7 @@ checks:
   command: amtool alert list
   expect: "contains:\"Signal\": \"cause\",\n      \"Severity\": \"page\""
   read: |
-    三条 cause 告警的 Severity 全是 page、Receiver 全是 noc-oncall——原因信号占据叫醒通道，这是噪音根源。CPU 86、重启计数 7 这类内部波动被逐个升级成事故响应，30 分钟 11 个 page 全是这种升级。调阈值解决不了：阈值提高后响了照样 page，分级错误原封不动。
+    三条 cause 告警的 Severity 全是 page、Receiver 全是 noc-oncall——原因信号占据叫醒通道，这是噪音根源。CPU 86、重启计数 6 这类内部波动被逐个升级成事故响应，30 分钟 11 个 page 全是这种升级。调阈值解决不了：阈值提高后响了照样 page，分级错误原封不动。
   knowledge: [obs-paging-noise]
 - id: diag_symptom_paging
   description: 诊断依据：symptom 告警也是 page，症状与原因混在同一优先级，真假事故无法区分

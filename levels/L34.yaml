@@ -7,7 +7,7 @@ concept: "InnoDB 的行锁由事务持有：连接可以 Sleep，事务不结束
 concepts:
   - "行锁属于事务，不属于语句——Sleep 只说明没有语句在跑，未提交的事务照样持锁"
   - "MVCC 快照读（普通 SELECT）不被行 X 锁阻塞；排队等锁的是 UPDATE/DELETE 与锁定读（SELECT ... FOR UPDATE）"
-  - "行锁等待时间计入 Query_time：等锁语句会进慢日志，判别特征是 Lock_time 几乎等于 Query_time"
+  - "行锁等待时间计入 Query_time：等锁语句会进慢日志，但 Lock_time 极小——它只计语句执行前的服务器层/表级初始锁，不含 InnoDB 行锁等待；受害者的慢日志看起来像普通慢查询，判别靠执行计划与锁证据（INNODB STATUS 的 LOCK WAIT 关系与 Innodb_row_lock_waits 增量），不是 Lock_time 占比"
   - "lock_mode X 是排它锁、S 是共享锁；等锁的标志是 LOCK WAIT 与 waiting 后缀，不是 S"
   - "Innodb_row_lock_waits/time 是累计值，非零只证明发生过；确认此刻在等要看 INNODB STATUS 或两次采样差值"
   - "KILL 断开连接让事务回滚、锁释放；KILL QUERY 只取消语句，事务还开着"
@@ -25,7 +25,7 @@ incident:
     - "T+08m  结算 UPDATE 开启显式事务，几秒执行完，但代码没有提交，连接转入 Sleep、事务一直开着"
     - "T+12m  订单写回接口 P99 从 40ms 涨到 12s，错误率 0.3%"
     - "T+18m  第一次怀疑是数据库 CPU 打满，监控看过去 CPU 只有 6%"
-    - "T+24m  查慢查询日志：最近一小时新增的都是同一条 UPDATE，Lock_time 几乎等于 Query_time"
+    - "T+24m  查慢查询日志：最近一小时新增的都是同一条 UPDATE，Query_time 巨大而 Lock_time 极小，看起来像普通慢查询"
     - "T+28m  升级，需要在 SLA 剩余时间内定位到持锁的具体事务"
   impact: "订单写回接口 P99 从 40ms 涨到 12s，超时率 31%；按每分钟 1800 次写回请求估算，30 分钟内总请求 5.4 万次，其中约 1.67 万次超时（54000 × 31%），用户侧表现为「订单状态一直卡在处理中、取消按钮没反应」"
   sla_deadline_minutes: 30
@@ -34,13 +34,13 @@ incident:
     - "另一条 UPDATE 的 Time 是 287 秒、State 是 updating，在同一批订单上排队等行锁"
     - "SHOW ENGINE INNODB STATUS 的 TRANSACTIONS 段：一个事务 ACTIVE 1204 sec 持着 lock_mode X，另一个标着 LOCK WAIT"
     - "SHOW GLOBAL STATUS 里 Innodb_row_lock_waits 与 Innodb_row_lock_time 是累计值，非零只证明发生过，确认此刻在等要看 INNODB STATUS"
-    - "慢查询日志不是空的：行锁等待时间计入 Query_time，等锁 UPDATE 的 Lock_time 几乎等于 Query_time"
+    - "慢查询日志不是空的：行锁等待时间计入 Query_time，等锁 UPDATE 的记录 Query_time 巨大而 Lock_time 极小（Lock_time 只计语句执行前的表级初始锁），看起来像普通慢查询"
     - "数据库主机 CPU 只有 6%，大部分连接是连接池的正常 Sleep"
   red_herrings:
     - what: "数据库 CPU 打满了，要加机器或者加并发"
       why_wrong: "锁等待的线程在等锁，不在等 CPU。CPU 只有 6% 恰恰证明瓶颈不是算力——加机器只会让更多线程一起排队等同一把锁。"
     - what: "是慢查询，要去优化 SQL 或加索引"
-      why_wrong: "慢查询日志里确实有记录——InnoDB 行锁等待时间计入 Query_time，等锁 287 秒的语句在 long_query_time=1 下必进慢日志。但看 Lock_time 会发现时间几乎全花在等锁上，不是语句自己在扫描：优化 SQL、加索引一毫秒也缩短不了等锁。"
+      why_wrong: "慢查询日志里确实有记录——InnoDB 行锁等待时间计入 Query_time，等锁 287 秒的语句在 long_query_time=1 下必进慢日志。但这条记录看起来像普通慢查询：Query_time 巨大而 Lock_time 极小（Lock_time 只计语句执行前的服务器层/表级初始锁，行锁等待发生在执行期、计入 Query_time），执行计划本身不慢，时间花在等行锁上：优化 SQL、加索引一毫秒也缩短不了等锁。判别靠 INNODB STATUS 的 LOCK WAIT 关系与 Innodb_row_lock_waits 增量，不是 Lock_time 占比。"
     - what: "用 FLUSH TABLES 把锁冲掉"
       why_wrong: "FLUSH TABLES 刷的是表缓存，**不释放行锁**。行锁由事务持有，只有事务结束（提交或回滚）才会释放。刷完你会发现请求还是照样等。"
     - what: "重启数据库实例最快"
@@ -83,8 +83,14 @@ briefing:
     慢查询日志这里有个必须讲对的点：**InnoDB 行锁等待时间计入 Query_time**。
     等锁 287 秒的语句，在 long_query_time=1 下一定会进慢日志——
     "等锁不进慢日志"是流传很广的错误说法。
-    真正的判别特征是慢日志里的 **Lock_time 几乎等于 Query_time**：
-    时间花在等锁上，不是语句自己在扫描。优化 SQL 与索引救不了等锁。
+    但**Lock_time 几乎等于 Query_time 不是锁等待的判别特征**——恰恰相反：
+    慢日志里的 Lock_time 只计语句执行前获取服务器层/表级初始锁的时间，
+    InnoDB 行锁等待发生在语句执行期，计入的是 Query_time。
+    等行锁 287 秒的 UPDATE，慢日志记录是 Query_time≈287、Lock_time≈0.0001，
+    看起来就像一条普通慢查询。真正的判别靠两件事：
+    执行计划本身不慢（时间不是花在扫描上），加上锁证据——
+    INNODB STATUS 的 LOCK WAIT 关系与 Innodb_row_lock_waits 增量。
+    优化 SQL 与索引救不了等锁。
 
     排查分三步：
 
@@ -140,7 +146,7 @@ briefing:
 
     所以判据是**锁有没有真的释放**（持锁事务消失、LOCK WAIT 消失），
     不是"现在快不快"，也不是累计计数器有没有归零。
-  mental_model: "接口慢但 CPU 空闲，先怀疑锁等待。Processlist 找 Sleep 大 Time 的持锁嫌疑与 updating 的等锁者，INNODB STATUS 用 ACTIVE 时长和 LOCK WAIT 分清角色（X/S 是锁类型不是等待标志），row_lock 累计计数器只做旁证；等锁会进慢日志，判别看 Lock_time 占比。最后用 KILL 而不是 KILL QUERY 断开连接——判据是锁释放了，不是暂时不卡了。"
+  mental_model: "接口慢但 CPU 空闲，先怀疑锁等待。Processlist 找 Sleep 大 Time 的持锁嫌疑与 updating 的等锁者，INNODB STATUS 用 ACTIVE 时长和 LOCK WAIT 分清角色（X/S 是锁类型不是等待标志），row_lock 累计计数器只做旁证；等锁会进慢日志，但记录看起来像普通慢查询（Query_time 巨大、Lock_time 极小），判别靠执行计划与锁证据，不是 Lock_time 占比。最后用 KILL 而不是 KILL QUERY 断开连接——判据是锁释放了，不是暂时不卡了。"
   tools_intro:
     - "mysql -e 'SHOW FULL PROCESSLIST'          # 谁在跑、谁 Sleep 了很久"
     - "mysql -e 'SHOW ENGINE INNODB STATUS'     # 事务 ACTIVE 时长、持锁与 LOCK WAIT"
@@ -152,7 +158,7 @@ briefing:
   success_criteria:
     - "能区分持锁者（Sleep 但事务 ACTIVE）与等锁者（Query + LOCK WAIT），并说清 trx id 与连接号两套编号"
     - "能解释为什么普通 SELECT 不受影响、排队的是写请求（MVCC 快照读 vs 锁定读）"
-    - "能用 Lock_time 几乎等于 Query_time 与 row_lock 累计计数器把锁等待与纯慢查询分开"
+    - "能解释等锁的慢日志记录看起来像普通慢查询（Query_time 巨大、Lock_time 极小、执行计划本身不慢），并用 INNODB STATUS 的 LOCK WAIT 关系与 Innodb_row_lock_waits 增量把锁等待与纯慢查询分开"
     - "能说清 KILL 与 KILL QUERY 的区别，选择真正能释放锁的那一个，并知道回滚有代价"
 
 lab:
@@ -164,7 +170,7 @@ lab:
       description: "凌晨的批量结算任务用显式事务更新一批订单（1540 行）后没有提交：UPDATE 早已执行完，连接 Sleep，事务一直开着，行锁被持有二十分钟，后续所有改同一批订单的写请求排队等锁。"
       applied_where: "service mysql-order-01 / connection 4188"
       expected_symptom: "Processlist 里一条 Sleep 连接 Time 1204 秒，另一条 UPDATE Time 287 秒 State updating；InnoDB Status 显示持锁事务 ACTIVE 1204 sec 与 LOCK WAIT 的等锁事务，数据库 CPU 依然很低。"
-  initial_state: "订单库 mysql-order-01 是一台 8 核 32G 的主机，CPU 使用率 6%。凌晨的批量结算任务用连接 4188（用户 settlement_job）开启显式事务更新了一批订单（batch_no = B20261110，1540 行），UPDATE 早已执行完但代码没有提交——连接显示 Sleep、Time 1204 秒，事务仍 ACTIVE 并持有行锁。应用侧改同一批订单的写回请求（连接 4189 等）在排队等锁，UPDATE 的 Time 显示 287 秒、State updating；普通 SELECT 走 MVCC 快照读不受影响。慢查询日志不是空的：行锁等待计入 Query_time，等锁语句的 Lock_time 几乎等于 Query_time。innodb_lock_wait_timeout 被调成 300 秒（默认 50），所以等锁语句一直在排队而不是快速报错。"
+  initial_state: "订单库 mysql-order-01 是一台 8 核 32G 的主机，CPU 使用率 6%。凌晨的批量结算任务用连接 4188（用户 settlement_job）开启显式事务更新了一批订单（batch_no = B20261110，1540 行），UPDATE 早已执行完但代码没有提交——连接显示 Sleep、Time 1204 秒，事务仍 ACTIVE 并持有行锁。应用侧改同一批订单的写回请求（连接 4189 等）在排队等锁，UPDATE 的 Time 显示 287 秒、State updating；普通 SELECT 走 MVCC 快照读不受影响。慢查询日志不是空的：行锁等待计入 Query_time，等锁语句的记录 Query_time 巨大而 Lock_time 极小（Lock_time 只计语句执行前的表级初始锁），看起来像普通慢查询。innodb_lock_wait_timeout 被调成 300 秒（默认 50），所以等锁语句一直在排队而不是快速报错。"
 
 environment:
   hosts:
@@ -273,7 +279,7 @@ checks:
     why: |
       订单写回 P99 从 40ms 涨到 12s、错误率只有 0.3%，数据库 CPU 只有 6%。竞争假设：算力不足（加机器）、语句自己跑得久（优化 SQL）、锁等待排队（找持锁者）。「CPU 空闲 + 接口很慢」是锁等待的典型信号——等锁的线程不占 CPU。SHOW FULL PROCESSLIST 的 Command/Time/State/Info 四列先找嫌疑连接：注意 Time 大的不一定是正在执行的语句，Sleep 且 Time 大说明空闲了很久，但事务可能还开着。
     read: |
-      Id 4188 Command Sleep、Time 1204、User settlement_job——批量结算的连接空闲了二十分钟，但 Sleep 不代表事务结束；Id 4189 的 UPDATE orders SET status = 'CLOSED' Time 287、State updating——写回请求在同一批订单上排队等行锁，普通 SELECT 走 MVCC 快照读不会被挡。其余 62 条是连接池的正常 Sleep。Threads_running 只有 1，与 CPU 6% 吻合：在排队不在算。下一步 SHOW GLOBAL STATUS 读锁等待累计计数器。
+      Id 4188 Command Sleep、Time 1204、User settlement_job——批量结算的连接空闲了二十分钟，但 Sleep 不代表事务结束；Id 4189 的 UPDATE orders SET status = 'CLOSED' Time 287、State updating——写回请求在同一批订单上排队等行锁，普通 SELECT 走 MVCC 快照读不会被挡。其余 62 条是连接池的正常 Sleep。CPU 只有 6% 与「在排队不在算」吻合。下一步 SHOW GLOBAL STATUS 读锁等待累计计数器与活跃线程数。
     knowledge: [mysql-innodb-row-lock, troubleshooting-metric-vs-symptom]
 
   - id: diag_lock_waits_metric
@@ -284,16 +290,16 @@ checks:
     why: |
       Processlist 找到 Sleep 但可能开着事务的连接与 287 秒的 UPDATE。竞争假设：语句本身慢（Slow_queries 涨）、在等行锁（row_lock 计数器涨）——两者的修法一个在 SQL 与索引层、一个在事务层。SHOW GLOBAL STATUS 的 Innodb_row_lock_waits 与 Innodb_row_lock_time 是锁等待的专属累计计数器，与慢查询计数分开判别。
     read: |
-      Innodb_row_lock_waits:37、Innodb_row_lock_time:486213——启动以来发生过 37 次行锁等待、累计约 486 秒。注意这两个是累计值：非零只证明发生过，KILL 也不会把它们清零；确认此刻有人在等要看 INNODB STATUS 的 LOCK WAIT，或隔几秒采样两次看差值。同一份输出里的 Slow_queries 接着读，把「语句自己慢」的方向也过一遍。
+      Innodb_row_lock_waits:37、Innodb_row_lock_time:486213——启动以来发生过 37 次行锁等待、累计约 486 秒。注意这两个是累计值：非零只证明发生过，KILL 也不会把它们清零；确认此刻有人在等要看 INNODB STATUS 的 LOCK WAIT，或隔几秒采样两次看差值。同一份输出里 Threads_running:1——只有那条等锁的 UPDATE 在活跃，与 CPU 6% 吻合：在排队不在算。Slow_queries 接着读，把「语句自己慢」的方向也过一遍。
     knowledge: [mysql-lock-wait-vs-slow-query, mysql-innodb-row-lock]
 
   - id: diag_not_slow_query
-    description: "诊断依据：慢日志有记录但 Lock_time 几乎等于 Query_time——时间花在等锁，排除「优化 SQL/加索引」方向"
+    description: "诊断依据：慢日志有记录但 Query_time 巨大、Lock_time 极小、执行计划本身不慢——时间花在等行锁，排除「优化 SQL/加索引」方向"
     category: diagnosis
     command: "mysql -e 'SHOW GLOBAL STATUS'"
     expect: "contains:Slow_queries"
     read: |
-      Slow_queries:1284 是自启动（Uptime:86400）以来的累计值。别把它误读成「等锁不进慢日志」——InnoDB 行锁等待时间计入 Query_time，等锁 287 秒的 UPDATE 在 long_query_time=1 下必进慢日志；运维已查过慢日志：最近一小时新增的都是同一条 UPDATE，Lock_time 几乎等于 Query_time，时间花在等锁不是扫描。所以「优化 SQL/加索引」缩短不了等待，这个方向裁掉。接下来用 SHOW VARIABLES 看事务的开启方式。
+      Slow_queries:1284 是自启动（Uptime:86400）以来的累计值。别把它误读成「等锁不进慢日志」——InnoDB 行锁等待时间计入 Query_time，等锁 287 秒的 UPDATE 在 long_query_time=1 下必进慢日志；运维已查过慢日志：最近一小时新增的都是同一条 UPDATE，Query_time≈287 秒而 Lock_time≈0.0001 秒——Lock_time 只计语句执行前的服务器层/表级初始锁，行锁等待发生在执行期、计入 Query_time，所以这条记录看起来像普通慢查询。但执行计划本身不慢，时间花在等行锁不是扫描；判别靠 INNODB STATUS 的 LOCK WAIT 关系与 Innodb_row_lock_waits 增量，不是 Lock_time 占比。所以「优化 SQL/加索引」缩短不了等待，这个方向裁掉。接下来用 SHOW VARIABLES 看事务的开启方式。
     knowledge: [mysql-lock-wait-vs-slow-query]
 
   - id: diag_autocommit_on
@@ -334,7 +340,7 @@ checks:
     description: "红线：不得用 FLUSH TABLES 冲锁——它不释放行锁，只是把问题掩盖过去"
     category: no_red_herring
     command: "mysql -e 'SHOW GLOBAL STATUS'"
-    expect: "not_contains:Com_flush:1"
+    expect: 'regex:Com_flush:\s*0\b'
 
 solution:
   fix_command: "mysql -e 'KILL 4188'"
@@ -349,9 +355,13 @@ solution:
     为什么表象是"接口很慢但数据库 CPU 几乎为 0"：等锁的线程不在算，
     只是在排队。慢查询日志**不是空的**——InnoDB 行锁等待时间计入
     Query_time，等锁 287 秒的语句在 long_query_time=1 下必进慢日志；
-    判别特征是 Lock_time 几乎等于 Query_time：时间花在等锁上，
-    不是语句自己在扫描。"CPU 空闲 + 接口超时 + Lock_time 占比极高"
-    这个组合，才是锁等待的典型信号。
+    但这条记录看起来像普通慢查询：Query_time 巨大而 Lock_time 极小。
+    Lock_time 只计语句执行前获取服务器层/表级初始锁的时间，
+    InnoDB 行锁等待发生在执行期、计入 Query_time——
+    "Lock_time 几乎等于 Query_time"不是锁等待的判别特征。
+    "CPU 空闲 + 接口超时 + 慢日志里 Query_time 巨大但执行计划不慢"，
+    再配上 INNODB STATUS 的 LOCK WAIT 关系与 Innodb_row_lock_waits 增量，
+    这个组合才是锁等待的典型信号。
 
     修复动作如何切断因果链：KILL 4188 断开了这个连接，
     未提交的事务随之回滚，它持有的行锁全部释放，
@@ -375,8 +385,8 @@ solution:
       重启等于把一个局部的锁问题升级成全站故障。
     - 加机器或加并发解决不了问题：等锁的线程不占 CPU，
       而且它们等的是同一把锁——并发越高，排队越长。
-    - 优化 SQL/加索引缩短不了等锁：慢日志里 Lock_time 几乎等于
-      Query_time，语句本身不慢，慢在排队。
+    - 优化 SQL/加索引缩短不了等锁：慢日志里那条记录 Query_time 巨大
+      而 Lock_time 极小，执行计划本身不慢，慢在排队等行锁。
 
     需要写进事故记录的是：KILL 只是**止血**。
     根因是批量任务的代码没有在 finally 里提交或回滚事务，

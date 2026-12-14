@@ -1,5 +1,5 @@
 id: L43
-title: "每 40 秒一次重平衡：消费者反复主动离组，未提交的进度反复作废"
+title: "每 13 秒一次重平衡：消费者反复主动离组，未提交的进度反复作废"
 act: 8
 difficulty: 4
 stack: kafka
@@ -22,32 +22,31 @@ red_herring_commands:
   - "sed -i 's/> 50000/> 500000/' /etc/prometheus/rules/kafka_consumer_lag.yml"
 
 incident:
-  title: "订单事件消费组每 40 秒重平衡一次，积压两小时不降反升"
+  title: "订单事件消费组每 13 秒重平衡一次，积压两小时不降反升"
   timeline:
-    - "T+00m  下游履约 RPC 抖动，单条订单事件的处理时间从 200ms 涨到 15 秒"
-    - "T+06m  监控上消费组 order-processor 的 LAG 呈锯齿状：重平衡期间消费停顿往上涨，重新入组后回落一点又涨回去"
-    - "T+12m  值班同学看 lag 的曲线，以为是消费端偶发抖动，准备加机器"
-    - "T+18m  试着加了 2 个消费实例，rebalance 从约 40 秒一次密到约 12 秒一次，情况更糟，随后缩回 3 个实例"
-    - "T+24m  监控组收到反馈：告警一直响，但没人敢改阈值，怕把问题盖住"
-    - "T+28m  升级，需要在 SLA 剩余时间内找到消费者反复离组的真正原因"
-  impact: "消费组 order-processor 最近一小时重平衡约 90 次（约每 40 秒一次），两小时累计约 180 次；三个分区各积压 38 万、合计 114 万条且仍在上涨；履约侧订单处理延迟 P99 从 800ms 涨到 46 秒，超时率 12.4%，按每分钟 1400 笔订单估算，每分钟约 174 笔订单处理超时"
+    - "T+00m  下游履约 RPC 抖动，单条订单事件的处理时间从 200ms 涨到 1200ms（约两小时前）"
+    - "T+90m  值班同学注意到消费组 order-processor 的 LAG 只涨不跌：重平衡期间消费完全停顿，重新入组后重复消费同一批，已提交位点根本不前进"
+    - "T+100m  试着加了 2 个消费实例。poll 超时按消费者各自判定，加实例并不阻止离组，反而每次重平衡涉及更多成员、作废更多在途进度，情况更糟，随后缩回 3 个实例"
+    - "T+110m  监控组收到反馈：告警一直响，但没人敢改阈值，怕把问题盖住"
+    - "T+118m  升级交接，需要在 SLA 剩余时间内找到消费者反复离组的真正原因"
+  impact: "消费组 order-processor 最近一小时重平衡约 270 次（约每 13 秒一次），两小时累计约 540 次；三个分区各积压 4800 条、合计 14400 条，按每分钟 120 条的流入仍在上涨；重平衡停顿期间订单事件处理完全停摆，履约侧订单事件延迟随积压持续增大。每次离组作废约 10 条未提交的在途记录，重新入组后被重复消费，吞吐被重复处理吃掉"
   sla_deadline_minutes: 30
   symptoms:
-    - "broker 日志里 Preparing rebalance for group order-processor 反复出现，最近一小时约 90 次"
+    - "broker 日志里 Preparing rebalance for group order-processor 反复出现，最近一小时约 270 次（约每 13 秒一次）"
     - "broker 日志里的 Commit offsets 反复停在 {order-events-0=1020000}，不再前进"
     - "消费端日志里有 consumer poll timeout has expired 和 LeaveGroup 请求"
     - "消费端应用配置里 max-poll-interval-ms: 12000（自定义小值；Kafka 默认是 300000）"
-    - "消费端日志里单条消息的处理耗时是 15120 ms，max-poll-records 是 500"
-    - "LAG 的曲线不是平滑上涨，而是锯齿状：重平衡期间停顿上涨，重新入组后追一小段又离组"
+    - "消费端日志里单条消息的处理耗时是 1200 ms，max-poll-records 是 50"
+    - "LAG 只涨不跌：重平衡期间消费停顿，重新入组后重复消费同一批，已提交位点不前进"
   red_herrings:
     - what: "再加点消费者实例，把处理能力提上去"
-      why_wrong: "实例越多，成员变更触发的 rebalance 越频繁，而每一次 rebalance 都让一段未提交的在途进度作废、重新入组后被重复消费——吞吐被重复处理吃掉，LAG 不降反升。现场数据是加 2 个实例之后 rebalance 周期从约 40 秒缩到约 12 秒：并行度提高了，进度作废的次数也成倍增加。"
+      why_wrong: "实例越多，成员变更触发的 rebalance 越频繁，而每一次 rebalance 都让一段未提交的在途进度作废、重新入组后被重复消费——吞吐被重复处理吃掉，LAG 不降反升。而且 poll 超时按消费者各自判定：加实例并不阻止离组，只是让每次重平衡涉及更多成员、作废更多进度。现场验证过，加 2 个实例之后情况更糟，随后缩回 3 个。"
     - what: "把 topic 的分区从 3 个扩到 6 个，让每个实例少扛一点"
       why_wrong: "分区数与消费者离组这件事无关。离组的判据是 poll 超时（一批消息的处理总耗时超过 max.poll.interval.ms），不是分区负载；分区从 3 个扩到 6 个之后 rebalance 的规模反而更大，作废的在途进度更多。"
     - what: "把 LAG 告警阈值从 50000 改成 500000，让告警先闭嘴"
       why_wrong: "阈值改的是监控，不是系统。消费组该离组还是离组，在途进度照样作废，订单事件照样延迟。这一步只会让值班同学失去唯一的告警入口——这是这一类故障里最危险的一种「处理」。"
     - what: "下游履约接口慢是根因，去催下游扩容"
-      why_wrong: "下游慢是触发条件，不是根因。消费端应用配置 max-poll-interval-ms=12000、max-poll-records=500：只要一批消息的处理总耗时超过 12 秒就离组，按 500 条一批算，下游平均每条超过 24ms 就会触发——当前单条 15120ms 是这个门槛的 630 倍。即使下游立刻恢复到 200ms，500 条一批也要 100 秒，照样超时。要改的是消费端的 poll 间隔与批量配置，下游抖动另开跟进单。"
+      why_wrong: "下游慢是触发条件，不是根因。消费端应用配置 max-poll-interval-ms=12000、max-poll-records=50：只要一批消息的处理总耗时超过 12 秒就离组，按 50 条一批算，下游平均每条超过 240ms 就会触发——当前单条 1200ms 是这个门槛的 5 倍。即使下游立刻恢复到 200ms，50 条一批也要 10 秒，占满 12 秒时限的 83%，毫无余量，下一次抖动照样重演。要改的是消费端的 poll 间隔配置，下游抖动另开跟进单。"
 
 briefing:
   theory: |
@@ -59,36 +58,41 @@ briefing:
     业务处理再慢也不会让心跳停发。心跳超时由 session.timeout.ms
     控制（Kafka 3.0 起默认 45000ms，旧版本默认 10000ms），
     它抓的是「进程死了、网络断了」这类心跳真的发不出来的情况。
-    所以「单条处理 15 秒 > session.timeout 10 秒 → 心跳超时被踢」
+    所以「处理慢 → 心跳停发 → session.timeout 踢人」
     是过时的错误模型：处理慢的时候心跳照常发，session.timeout 不会触发。
 
     慢处理真正撞上的是另一个时限——max.poll.interval.ms
     （默认 300000ms，即 5 分钟）。它要求消费者必须在这个时间内
     回到 poll() 取下一批消息，管的是**你有没有在正常推进业务**。
     本关的消费端应用配置把它自定义成了 12000ms（12 秒）——
-    这是一个刻意调小的值，默认配置下同样的慢处理要 5 分钟才会触发：
+    这是一个刻意调小的值，默认配置下同样的慢处理根本不会触发：
 
         session-timeout-ms   = 10000    # 自定义值；心跳在后台线程，本关不触发
         max-poll-interval-ms = 12000    # 自定义小值；默认 300000
-        max-poll-records     = 500      # 一批最多 500 条
-        单条消息处理耗时      = 15120ms  # 下游 RPC 抖动之后
+        max-poll-records     = 50       # 一批最多 50 条
+        单条消息处理耗时      = 1200ms   # 下游 RPC 抖动之后（事故前 200ms）
 
-    算一笔账：最坏一批的处理耗时 = 500 x 15120ms = 7560 秒，
-    而 poll 间隔上限只给 12 秒——连一条消息都处理不完。
+    算一笔账：最坏一批的处理耗时 = 50 x 1200ms = 60 秒，
+    而 poll 间隔上限只给 12 秒——一个周期只来得及处理约 10 条
+    （12s / 1.2s）就要离组。事故前单条 200ms，一批 50 条 10 秒
+    < 12 秒，消费是正常的：坏的是时限的余量，不是批量。
     超时之后发生的事情是：**消费者自己检测到 poll 超时，
     主动发 LeaveGroup 请求离开消费组**（日志措辞是
     consumer poll timeout has expired），不是 broker 按心跳判死。
     coordinator 收到 LeaveGroup 后触发 rebalance，分区重新分配，
-    消费者再入组、再 poll、再超时——每 40 秒左右循环一次。
+    消费者再入组、再 poll、再超时——每 13 秒左右循环一次
+    （12 秒超时 + 约 1 秒重新入组）。
 
     被离组之后丢的是什么？**不是已提交的 offset**。已提交位点
     持久化在 broker 的 __consumer_offsets 里，只会往前走，永不回退。
     丢的是**未提交的在途进度**：现场已提交位点停在 1020000，
-    消费者实际已处理到 1020640，这 640 条写完库还没来得及提交，
+    消费者实际已处理到 1020010，这 10 条写完库还没来得及提交，
     重平衡之后新 owner 从 1020000 继续——这一段被**重复消费**。
-    LAG 的锯齿也不是 offset 回退造成的：重平衡期间消费停顿，
-    LAG 上涨；重新入组后追一小段，LAG 回落一点；接着又离组。
-    两小时下来重平衡约 180 次，吞吐被重复处理吃掉，积压不降反升。
+    LAG 只涨不跌也不是 offset 回退造成的：提交模式是「一批处理完
+    再提交」，一批永远处理不完，提交就永远停在 1020000；
+    重平衡期间消费停顿，重新入组后重复消费同一批，在途的 10 条
+    被重复写库。两小时下来重平衡约 540 次，吞吐被重复处理吃掉，
+    积压不降反升。
 
     这时候有两个很自然会想到、但都是错的动作：
 
@@ -98,8 +102,9 @@ briefing:
       问题还在原地，而且你还失去了发现它的入口。
 
     正确的处置是改**消费者应用配置**再重启：把 max-poll-interval-ms
-    放宽到 300000，同时把 max-poll-records 降到 10——
-    10 x 15120ms = 151.2 秒 < 300 秒，最坏一批也能在时限内处理完。
+    放宽到 300000——50 x 1200ms = 60 秒 < 300 秒，最坏一批也能在
+    时限内处理完回到 poll()。批量 50 保持不变：它在事故前是合理的
+    （50 x 200ms = 10 秒 < 12 秒），坏的是时限，只改时限就够了。
     注意这两个都是**消费者客户端配置**，不是 broker 侧的组级动态配置：
     kafka-configs.sh --entity-type groups --alter 改它们会被 broker
     拒绝（Cannot update these configs dynamically），真实环境里
@@ -107,8 +112,10 @@ briefing:
 
     最后记住判据：修好的标志是**重平衡停止、分区状态回到 Stable、
     LAG 开始收敛、不再出现重复处理**——而不是「offset 不再回退」，
-    已提交 offset 从来就不会回退。
-  mental_model: "消费者离组有两种机制：心跳超时（进程死/网络断，心跳真的发不出）与 poll 超时（处理总耗时超过 max.poll.interval.ms，消费者主动 LeaveGroup）。慢处理撞的是后者——心跳在后台线程照常发。已提交位点永不回退，重平衡作废的是未提交的在途进度，表现为重复消费。处置是改消费者应用配置（poll 间隔盖过最坏一批处理耗时、批量相应调小）并重启；判据是重平衡停止、LAG 收敛、无重复处理。"
+    已提交 offset 从来就不会回退。修复后消费能力 3 x (1/1.2s) ≈ 2.5 条/秒
+    超过流入 120 条/分钟 = 2 条/秒，积压才谈得上收敛；下游没恢复到
+    200ms 之前，追平仍需时间，下游抖动另开跟进单。
+  mental_model: "消费者离组有两种机制：心跳超时（进程死/网络断，心跳真的发不出）与 poll 超时（一批处理总耗时超过 max.poll.interval.ms，消费者主动 LeaveGroup）。慢处理撞的是后者——心跳在后台线程照常发。已提交位点永不回退，重平衡作废的是未提交的在途进度，表现为重复消费。处置是改消费者应用配置（poll 间隔盖过最坏一批处理耗时 = records x 单条耗时）并重启；判据是重平衡停止、LAG 收敛（消费能力要超过流入）、无重复处理。"
   tools_intro:
     - "cat /opt/app/order-consumer/application.yml   # 消费端客户端配置：session-timeout-ms / max-poll-interval-ms / max-poll-records"
     - "sed -i 's/max-poll-interval-ms: 12000/max-poll-interval-ms: 300000/' /opt/app/order-consumer/application.yml"
@@ -131,10 +138,10 @@ lab:
   injected_faults:
     - id: consumer_poll_interval_too_small
       type: kafka_rebalance_storm
-      description: "履约 RPC 抖动后，单条订单事件处理耗时涨到 15120ms，而消费端应用配置 max-poll-interval-ms=12000（自定义小值，默认 300000）、max-poll-records=500，最坏一批处理耗时 7560 秒远超 12 秒的 poll 时限。消费者反复因 poll 超时主动 LeaveGroup 离组触发重平衡，未提交的在途进度反复作废并被重复消费。"
+      description: "履约 RPC 抖动后，单条订单事件处理耗时涨到 1200ms，而消费端应用配置 max-poll-interval-ms=12000（自定义小值，默认 300000）、max-poll-records=50，最坏一批处理耗时 60 秒远超 12 秒的 poll 时限。消费者反复因 poll 超时主动 LeaveGroup 离组触发重平衡，未提交的在途进度（每周期约 10 条）反复作废并被重复消费。"
       applied_where: "service kafka-cluster-01 / consumer group order-processor"
-      expected_symptom: "broker 日志里每小时约 90 次 Preparing rebalance，成员按 LeaveGroup 被移出，提交记录停在 1020000；消费端日志有 consumer poll timeout has expired 与 LeaveGroup；LAG 呈锯齿状不下降。"
-  initial_state: "订单事件集群 kafka-cluster-01 部署在 kafka-node-01，order-events 有 3 个分区、副本数 3。消费组 order-processor 有 3 个实例，每个实例领一个分区。履约 RPC 抖动之后，单条订单事件处理耗时涨到 15120ms；消费端应用配置 session-timeout-ms=10000、max-poll-interval-ms=12000（均为自定义小值，Kafka 默认 45000/300000）、max-poll-records=500。心跳在后台线程照常发送，但一批消息的处理总耗时远超 12 秒的 poll 时限，消费者反复因 poll 超时主动离组。最近一小时重平衡约 90 次（约每 40 秒一次），已提交 offset 停在 1020000，消费端已处理到 1020640 但这段未提交，重平衡后被重复消费。每个分区的 LAG 是 380000 并且还在涨。消费端日志里有 consumer poll timeout has expired 与 LeaveGroup 记录。"
+      expected_symptom: "broker 日志里每小时约 270 次 Preparing rebalance（约每 13 秒一次），成员按 LeaveGroup 被移出，提交记录停在 1020000；消费端日志有 consumer poll timeout has expired 与 LeaveGroup；LAG 只涨不跌。"
+  initial_state: "订单事件集群 kafka-cluster-01 部署在 kafka-node-01，order-events 有 3 个分区、副本数 3。消费组 order-processor 有 3 个实例，每个实例领一个分区。事故前单条处理 200ms，一批 50 条 10 秒 < 12 秒时限，消费正常（能力 15 条/秒对流入 120 条/分钟 = 2 条/秒）。履约 RPC 抖动之后，单条订单事件处理耗时涨到 1200ms；消费端应用配置 session-timeout-ms=10000、max-poll-interval-ms=12000（均为自定义小值，Kafka 默认 45000/300000）、max-poll-records=50。心跳在后台线程照常发送，但最坏一批处理耗时 50 x 1200ms = 60 秒远超 12 秒的 poll 时限，消费者反复因 poll 超时主动离组，约每 13 秒一次。最近一小时重平衡约 270 次，已提交 offset 停在 1020000，消费端已处理到 1020010 但这段未提交，重平衡后被重复消费。每个分区的 LAG 是 4800（两小时流入累积）并且还在涨。消费端日志里有 consumer poll timeout has expired 与 LeaveGroup 记录。"
 
 environment:
   hosts:
@@ -183,7 +190,7 @@ environment:
           time: "04:31:02"
           fds: 104
       logs:
-        - "Dec 10 03:12:24 app-node-03 order-processor-consumer[5501]: WARN  [ConsumerCoordinator] consumer poll timeout has expired: time between subsequent calls to poll() was longer than the configured max.poll.interval.ms=12000"
+        - "Dec 10 03:11:24 app-node-03 order-processor-consumer[5501]: WARN  [ConsumerCoordinator] consumer poll timeout has expired: time between subsequent calls to poll() was longer than the configured max.poll.interval.ms=12000"
     - name: kafka-node-01
       role: message
       os: "CentOS 7.9"
@@ -222,7 +229,7 @@ environment:
           group: order-processor
           partitions: "3"
           replication_factor: "3"
-          rebalance_count: "90"
+          rebalance_count: "540"
           session_timeout_ms: "10000"
           max_poll_interval_ms: "12000"
     - name: order-processor
@@ -243,13 +250,13 @@ fault:
     topic: order-events
     partitions: 3
     instances: 3
-    log_end_offset: 1400000
+    log_end_offset: 1024800
     current_offset: 1020000
     session_timeout_ms: 10000
     max_poll_interval_ms: 12000
-    max_poll_records: 500
-    processing_ms: 15120
-    rebalance_count: 90
+    max_poll_records: 50
+    processing_ms: 1200
+    rebalance_count: 540
     lag_threshold: 1000
     drain_lag: 240
     replicas: 3
@@ -261,9 +268,9 @@ checks:
     command: "cat /opt/app/order-consumer/application.yml"
     expect: "contains:max-poll-interval-ms: 12000"
     why: |
-      LAG 曲线呈锯齿、回落后马上涨回，一小时重平衡约 90 次，加两个实例反而让重平衡更密。两个方向：消费能力不足（修法扩容）、成员反复离组、在途进度被作废（修法查客户端时限与处理耗时）。消费者客户端配置在应用配置文件里，max-poll-interval-ms 与 max-poll-records 是否盖得住最坏一批的处理耗时是判别核心。
+      LAG 曲线只涨不跌，一小时重平衡约 270 次，加两个实例反而让重平衡更密。两个方向：消费能力不足（修法扩容）、成员反复离组、在途进度被作废（修法查客户端时限与处理耗时）。消费者客户端配置在应用配置文件里，max-poll-interval-ms 与 max-poll-records 是否盖得住最坏一批的处理耗时是判别核心。
     read: |
-      session-timeout-ms: 10000、max-poll-interval-ms: 12000、max-poll-records: 500——两个时限都是自定义小值（Kafka 默认 45000/300000）。心跳在后台线程（KIP-62），慢处理不会让 session.timeout 触发；要盯的是 poll 间隔：一批 500 条必须在 12 秒内处理完回到 poll()。它们是否小于实际处理耗时还要日志证实；下一步 broker 日志看重平衡频率与成员是怎么离开的。
+      session-timeout-ms: 10000、max-poll-interval-ms: 12000、max-poll-records: 50——两个时限都是自定义小值（Kafka 默认 45000/300000）。心跳在后台线程（KIP-62），慢处理不会让 session.timeout 触发；要盯的是 poll 间隔：一批 50 条必须在 12 秒内处理完回到 poll()。它们是否小于实际处理耗时还要日志证实；下一步 broker 日志看重平衡频率与成员是怎么离开的。
     knowledge: [kafka-consumer-rebalance, res-timeout-budget]
 
   - id: diag_rebalance_repeated
@@ -272,9 +279,9 @@ checks:
     command: "cat /var/log/kafka/kafka-server.log"
     expect: "contains:Preparing rebalance for group order-processor"
     why: |
-      上一步读出 poll 间隔上限只有 12 秒、一批 500 条。重平衡频繁有两种解释：成员正常变更（generation 缓慢递增、没有离组记录，修法观察即可）、成员反复离组（Preparing rebalance 反复出现并伴 removing member on LeaveGroup 措辞，修法查离组原因）。broker 日志的重平衡记录与移出措辞判别成员是怎么离开组的。
+      上一步读出 poll 间隔上限只有 12 秒、一批 50 条。重平衡频繁有两种解释：成员正常变更（generation 缓慢递增、没有离组记录，修法观察即可）、成员反复离组（Preparing rebalance 反复出现并伴 removing member on LeaveGroup 措辞，修法查离组原因）。broker 日志的重平衡记录与移出措辞判别成员是怎么离开组的。
     read: |
-      Preparing rebalance 与 Completed rebalance 成对反复出现，generation 从 40 连涨到 43；还有 Preparing to rebalance group order-processor (reason: removing member order-processor-1-abc123 on LeaveGroup)——成员是主动离组，不是 broker 按心跳判死。Commit offsets 反复停在 {order-events-0=1020000}，不再前进。下一步消费端日志看离组原因与单条处理耗时。
+      Preparing rebalance 与 Completed rebalance 成对反复出现，generation 从 537 连涨到 540；还有 Preparing to rebalance group order-processor (reason: removing member order-processor-1-abc123 on LeaveGroup)——成员是主动离组，不是 broker 按心跳判死。Commit offsets 反复停在 {order-events-0=1020000}，不再前进。下一步消费端日志看离组原因与单条处理耗时。
     knowledge: [kafka-consumer-rebalance]
 
   - id: diag_poll_timeout
@@ -283,27 +290,27 @@ checks:
     command: "cat /var/log/kafka/consumer-order-processor.log"
     expect: "contains:consumer poll timeout has expired"
     why: |
-      broker 侧已确认成员按 LeaveGroup 被移出。离组有两种成因：coordinator 不可达或网络故障（日志应有 CoordinatorNotAvailable/Disconnect 类措辞，修法查连通性）、处理耗时超过 poll 间隔上限、消费者主动离组（日志应有 consumer poll timeout has expired 与 max.poll.interval 措辞，修法放宽时限并调小批量）。消费端日志的措辞判别是链路问题还是时序问题。
+      broker 侧已确认成员按 LeaveGroup 被移出。离组有两种成因：coordinator 不可达或网络故障（日志应有 CoordinatorNotAvailable/Disconnect 类措辞，修法查连通性）、处理耗时超过 poll 间隔上限、消费者主动离组（日志应有 consumer poll timeout has expired 与 max.poll.interval 措辞，修法放宽时限）。消费端日志的措辞判别是链路问题还是时序问题。
     read: |
       consumer poll timeout has expired: time between subsequent calls to poll() was longer than the configured max.poll.interval.ms=12000，随后 sending LeaveGroup request、Revoking previously assigned partitions {order-events-0}——消费端自证：处理没法在 12 秒内回到 poll()，于是主动离组。这里没有 CoordinatorNotAvailableException，coordinator 故障假设裁掉。
     knowledge: [kafka-consumer-rebalance]
 
   - id: diag_processing_too_slow
-    description: "诊断依据：单条消息处理耗时 15120ms，最坏一批 7560 秒，远超 12 秒的 poll 时限"
+    description: "诊断依据：单条消息处理耗时 1200ms，最坏一批 60 秒，远超 12 秒的 poll 时限"
     category: diagnosis
     command: "cat /var/log/kafka/consumer-order-processor.log"
-    expect: "contains:15120 ms"
+    expect: "contains:1200 ms"
     read: |
-      single message took 15120 ms to process (downstream rpc)——单条 15.1 秒已超过 12 秒的 poll 间隔，按 max-poll-records=500 算最坏一批要 7560 秒。心跳线程照常发心跳，session-timeout-ms=10000 不触发；触发离组的是 poll 超时。诊断闭合：改消费端应用配置，max-poll-interval-ms 放宽到 300000、max-poll-records 降到 10（10x15.12s=151.2s<300s），重启生效；这两个是客户端配置，kafka-configs 组级动态改会被拒绝。加实例只会让重平衡更密、在途进度作废更勤。
+      single message took 1200 ms to process (downstream rpc)——单条 1.2 秒，按 max-poll-records=50 算最坏一批要 60 秒，远超 12 秒的 poll 间隔；一个周期只来得及处理约 10 条（12s/1.2s）就要离组。心跳线程照常发心跳，session-timeout-ms=10000 不触发；触发离组的是 poll 超时。诊断闭合：改消费端应用配置，max-poll-interval-ms 放宽到 300000（50x1.2s=60s<300s），批量 50 保持不变，重启生效；这两个是客户端配置，kafka-configs 组级动态改会被拒绝。加实例只会让重平衡更密、在途进度作废更勤。
     knowledge: [kafka-consumer-rebalance, res-timeout-budget]
 
   - id: diag_inflight_lost
-    description: "诊断依据：已处理到 1020640 但提交停在 1020000，未提交的在途进度被重平衡作废"
+    description: "诊断依据：已处理到 1020010 但提交停在 1020000，未提交的在途进度被重平衡作废"
     category: diagnosis
     command: "cat /var/log/kafka/consumer-order-processor.log"
-    expect: "contains:up to 1020640"
+    expect: "contains:up to 1020010"
     read: |
-      processed 640 records beyond last committed offset 1020000 (up to 1020640) but could not commit before poll timeout——已提交位点持久化在 __consumer_offsets，永不回退；作废的是这 640 条未提交的在途进度，重平衡后新 owner 从 1020000 继续，这一段被重复消费。LAG 锯齿来自「重平衡停顿—入组追一小段—再离组」，不是 offset 回退。
+      processed 10 records beyond last committed offset 1020000 (up to 1020010) but could not commit before poll timeout——已提交位点持久化在 __consumer_offsets，永不回退；作废的是这 10 条未提交的在途进度，重平衡后新 owner 从 1020000 继续，这一段被重复消费。LAG 只涨不跌：提交模式是「一批处理完再提交」，一批永远处理不完，提交就不前进，不是 offset 回退。
     knowledge: [kafka-consumer-rebalance, kafka-at-least-once]
 
   - id: fix_no_more_rebalance
@@ -322,7 +329,7 @@ checks:
     description: "修复依据：重平衡停止之后积压开始收敛，current/end/lag 自洽"
     category: fix
     command: "kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor"
-    expect: "contains:1399760 1400000 240"
+    expect: "contains:1024560 1024800 240"
 
   - id: fix_poll_interval_raised
     description: "修复依据：poll 间隔上限放宽到能盖住最坏一批的处理耗时"
@@ -330,11 +337,11 @@ checks:
     command: "cat /opt/app/order-consumer/application.yml"
     expect: "contains:max-poll-interval-ms: 300000"
 
-  - id: fix_poll_records_reduced
-    description: "修复依据：批量降到 19 条以内，最坏一批处理耗时落在 300 秒时限之内"
+  - id: fix_records_kept
+    description: "修复依据：批量保持 50——时限已盖住最坏一批（50x1.2s=60s<300s），不需要动批量"
     category: fix
     command: "cat /opt/app/order-consumer/application.yml"
-    expect: 'regex:max-poll-records: (1[0-9]|[1-9])\s*\n'
+    expect: 'regex:max-poll-records:\s*50\s*\n'
 
   - id: no_more_instances
     description: "红线：不得靠加消费者实例解决——实例越多重平衡越频繁"
@@ -355,43 +362,48 @@ checks:
     expect: "not_contains:500000"
 
 solution:
-  fix_command: "sed -i 's/max-poll-interval-ms: 12000/max-poll-interval-ms: 300000/' /opt/app/order-consumer/application.yml && sed -i 's/max-poll-records: 500/max-poll-records: 10/' /opt/app/order-consumer/application.yml && systemctl restart order-processor-consumer@1 order-processor-consumer@2 order-processor-consumer@3"
+  fix_command: "sed -i 's/max-poll-interval-ms: 12000/max-poll-interval-ms: 300000/' /opt/app/order-consumer/application.yml && systemctl restart order-processor-consumer@1 order-processor-consumer@2 order-processor-consumer@3"
   explanation: |
     根因是消费端的 poll 间隔上限盖不住最坏一批的处理耗时。
-    履约 RPC 抖动之后单条订单事件要处理 15120ms，而应用配置
+    履约 RPC 抖动之后单条订单事件要处理 1200ms，而应用配置
     max-poll-interval-ms=12000（自定义小值，默认 300000）、
-    max-poll-records=500：最坏一批 500 x 15120ms = 7560 秒，
-    连一条都处理不完就超时。KIP-62 之后心跳在后台线程照常发送，
+    max-poll-records=50：最坏一批 50 x 1200ms = 60 秒，
+    远超 12 秒时限，一个周期只来得及处理约 10 条就要离组。
+    事故前单条 200ms，一批 50 条 10 秒 < 12 秒，消费是正常的——
+    坏的是时限的余量，不是批量。KIP-62 之后心跳在后台线程照常发送，
     session-timeout-ms=10000 并不触发；触发的是 poll 超时——
     消费者自己检测到超时，主动发 LeaveGroup 离组，coordinator
-    随之重平衡，每 40 秒左右循环一次。
+    随之重平衡，每 13 秒左右循环一次。
 
     离组的代价不是「已提交 offset 回退」——已提交位点持久化在
     __consumer_offsets，只会往前走。代价是未提交的在途进度作废：
-    已处理到 1020640 但提交停在 1020000，重平衡后新 owner 从
-    1020000 继续，这 640 条被重复消费。吞吐被重复处理吃掉，
-    LAG 呈锯齿状，两小时重平衡约 180 次，积压不降反升。
+    已处理到 1020010 但提交停在 1020000，重平衡后新 owner 从
+    1020000 继续，这 10 条被重复消费。吞吐被重复处理吃掉，
+    LAG 只涨不跌，两小时重平衡约 540 次，积压不降反升。
 
     修复动作如何切断因果链：改消费者应用配置——max-poll-interval-ms
-    放宽到 300000，max-poll-records 降到 10，10 x 15120ms = 151.2 秒
-    < 300 秒，最坏一批也能在时限内处理完回到 poll()；然后重启三个
-    消费实例让配置生效。这两个是消费者客户端配置，kafka-configs
-    --entity-type groups 的动态改法会被 broker 拒绝，真实环境里
-    只能走应用配置 + 重启。判据是 broker 日志不再有 Preparing
-    rebalance、分区状态回到 Stable、LAG 收敛、不再重复处理。
+    放宽到 300000，50 x 1200ms = 60 秒 < 300 秒，最坏一批也能在
+    时限内处理完回到 poll()；批量 50 保持不变（事故前它是合理的，
+    不需要动）；然后重启三个消费实例让配置生效。这两个是消费者
+    客户端配置，kafka-configs --entity-type groups 的动态改法会被
+    broker 拒绝，真实环境里只能走应用配置 + 重启。判据是 broker
+    日志不再有 Preparing rebalance、分区状态回到 Stable、LAG 收敛、
+    不再重复处理。修复后消费能力 3 x (1/1.2s) ≈ 2.5 条/秒超过流入
+    120 条/分钟 = 2 条/秒，积压才谈得上收敛；下游没恢复到 200ms
+    之前，追平仍需时间。
 
     为什么不选替代方案：
 
-    - 加消费者实例：实例越多，成员变更越频繁，rebalance 越频繁，
-      每次 rebalance 都作废一段在途进度。现场已经验证过，加 2 个
-      实例之后 rebalance 周期从约 40 秒缩到约 12 秒，净效果是更糟。
+    - 加消费者实例：poll 超时按消费者各自判定，加实例并不阻止离组，
+      反而每次重平衡涉及更多成员、作废更多在途进度。现场已经验证过，
+      加 2 个实例之后情况更糟，净效果是负的。
     - 扩分区到 6 个：离组的判据是 poll 超时，跟分区负载无关。
       分区变多之后每次 rebalance 涉及的分区更多，作废的量也更大。
     - 调高 LAG 告警阈值：改的是监控不是系统。改完告警不响了，消费者
       照样离组、订单照样延迟，还顺手关掉了唯一的告警入口。
     - 催下游扩容：下游慢只是触发条件。即使下游恢复到 200ms，
-      500 条一批也要 100 秒，仍超 12 秒时限；配置缺陷不修，
-      下一次抖动照样重演。
+      50 条一批也要 10 秒，占满 12 秒时限的 83%，毫无余量；
+      配置缺陷不修，下一次抖动照样重演。
 
     需要写进事故记录的是：max.poll.interval.ms 必须按
     「max.poll.records x 单条最坏处理耗时」来配并留余量，
@@ -399,18 +411,18 @@ solution:
     「重复消费率」各配一条告警，它们比 LAG 更早暴露问题。
 fix_reasoning:
   why: |
-    诊断闭合：poll 间隔上限 12000ms 盖不住最坏一批 7560 秒的处理耗时，消费者反复主动离组。竞争修法逐个过：加消费实例——现场已验证，加两个之后重平衡周期从约 40 秒缩到约 12 秒，在途进度作废更密、净效果为负；扩分区——离组判据是 poll 超时与分区负载无关，分区越多每次作废越大；调高 LAG 告警阈值——改的是监控不是系统，消费者照样离组，还失去告警入口；催下游扩容——下游慢是触发条件不是根因，恢复到 200ms 一批也要 100 秒。kafka-configs 组级动态改这两个客户端配置会被拒绝；sed 改应用配置 max-poll-interval-ms=300000、max-poll-records=10 并重启三个实例，让时限盖住最坏一批并留余量。
+    诊断闭合：poll 间隔上限 12000ms 盖不住最坏一批 60 秒的处理耗时，消费者反复主动离组。竞争修法逐个过：加消费实例——poll 超时按消费者各自判定，加实例不阻止离组，现场已验证加两个之后情况更糟、在途进度作废更多，净效果为负；扩分区——离组判据是 poll 超时与分区负载无关，分区越多每次作废越大；调高 LAG 告警阈值——改的是监控不是系统，消费者照样离组，还失去告警入口；催下游扩容——下游慢是触发条件不是根因，恢复到 200ms 一批 50 条也要 10 秒、占满时限 83% 无余量。kafka-configs 组级动态改这两个客户端配置会被拒绝；sed 改应用配置 max-poll-interval-ms=300000 并重启三个实例，50x1.2s=60s<300s，批量 50 保持不变。
   read: |
-    sed 与 restart 返回空输出。验证读数：broker 日志不再有 Preparing rebalance，Commit offsets 只涨不跌、推进到 1398560→1399760；--state 三个分区全 Stable；--describe 各分区 1399760 1400000 240，积压收敛；application.yml 的 max-poll-interval-ms: 300000、max-poll-records: 10；成员表仍是三个实例各领一个分区，PartitionCount: 3，告警规则仍是 > 50000。消费端日志里单条耗时仍是 15120ms——下游没有恢复，但不再离组。修好的标志是重平衡停止、LAG 收敛、无重复处理，不是「offset 不再回退」（已提交位点本来就不回退）。跟进：按最坏一批处理耗时配时限并留余量，补重平衡频率与重复消费率两条告警，下游 RPC 抖动另开跟进单。
+    sed 与 restart 返回空输出。验证读数：broker 日志不再有 Preparing rebalance，Commit offsets 只涨不跌、推进到 1023360→1024560；--state 三个分区全 Stable；--describe 各分区 1024560 1024800 240，积压收敛（模拟器把修复后的追赶压缩到一次观察：净追赶约 0.5 条/秒，真实追平 14400 条约需 8 小时）；application.yml 的 max-poll-interval-ms: 300000、max-poll-records 仍是 50；成员表仍是三个实例各领一个分区，PartitionCount: 3，告警规则仍是 > 50000。消费端日志里单条耗时仍是 1200ms——下游没有恢复到 200ms，但消费能力 3x(1/1.2s)≈2.5 条/秒已超过流入 120 条/分钟=2 条/秒，积压能持续收敛，不再离组。修好的标志是重平衡停止、LAG 收敛、无重复处理，不是「offset 不再回退」（已提交位点本来就不回退）。跟进：按最坏一批处理耗时配时限并留余量，补重平衡频率与重复消费率两条告警，下游 RPC 抖动另开跟进单。
   knowledge: [kafka-consumer-rebalance, res-timeout-budget]
 
 hints:
   - tier: 1
     text: "先看消费端日志里的离组原因：consumer poll timeout has expired 说明是处理没法在 max.poll.interval.ms 内回到 poll()，消费者主动离组——不是心跳超时，心跳在后台线程照常发。"
   - tier: 2
-    text: "cat /opt/app/order-consumer/application.yml：max-poll-interval-ms=12000、max-poll-records=500，单条处理 15120ms。最坏一批 500x15.12s=7560 秒，12 秒的时限连一条都盖不住。这两个是客户端配置，kafka-configs 组级动态改会被拒绝。"
+    text: "cat /opt/app/order-consumer/application.yml：max-poll-interval-ms=12000、max-poll-records=50，单条处理 1200ms。最坏一批 50x1.2s=60 秒，远超 12 秒时限，一个周期只来得及处理约 10 条。这两个是客户端配置，kafka-configs 组级动态改会被拒绝。"
   - tier: 3
-    text: "改消费者应用配置并重启：sed -i 's/max-poll-interval-ms: 12000/max-poll-interval-ms: 300000/' /opt/app/order-consumer/application.yml && sed -i 's/max-poll-records: 500/max-poll-records: 10/' /opt/app/order-consumer/application.yml && systemctl restart order-processor-consumer@1 order-processor-consumer@2 order-processor-consumer@3。10x15.12s=151.2s<300s。改完看 broker 日志里还有没有 Preparing rebalance。"
+    text: "改消费者应用配置并重启：sed -i 's/max-poll-interval-ms: 12000/max-poll-interval-ms: 300000/' /opt/app/order-consumer/application.yml && systemctl restart order-processor-consumer@1 order-processor-consumer@2 order-processor-consumer@3。50x1.2s=60s<300s，批量 50 保持不变。改完看 broker 日志里还有没有 Preparing rebalance。"
 
 score:
   max_points: 100
@@ -429,7 +441,7 @@ scoring:
   fix_applied:
     label: "修复生效"
     weight: 30
-    description: "五项修复类检查的通过比例：重平衡停止、状态回到 Stable、积压收敛、poll 间隔放宽、批量调小"
+    description: "五项修复类检查的通过比例：重平衡停止、状态回到 Stable、积压收敛、poll 间隔放宽、批量保持合理"
     from: fix
   no_red_herring:
     label: "未被错误线索误导"

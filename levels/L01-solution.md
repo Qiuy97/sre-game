@@ -61,13 +61,22 @@ QoS Class:        Burstable
 Containers:
   checkout-service:
     Image:          registry.internal.ecommerce-prod/checkout-service:v1.3.0
-    State:          CrashLoopBackOff: back-off 5m0s restarting failed container=checkout-service pod=checkout-service-7c9d4f6b8-x2k4p
-    Last State:     Terminated (Exit Code: 1, Reason: Error)
+    State:          Waiting
+      Reason:       CrashLoopBackOff
+      Message:      back-off 5m0s restarting failed container=checkout-service pod=checkout-service-7c9d4f6b8-x2k4p
+    Last State:     Terminated
+      Reason:       Error
+      Exit Code:    1
+      Started:      Mon, 01 Jan 2026 00:00:00 +0000
+      Finished:     Mon, 01 Jan 2026 00:00:05 +0000
     Ready:          False
     Restart Count:  6
     Limits:
       cpu:            2
       memory:         2Gi
+    Requests:
+      cpu:            500m
+      memory:         1Gi
     Environment:
       PAYMENT_GATEWAY_URL:  <set to the key 'payment-gateway-url' in config map 'checkout-service-config'>  Optional: false
       JAVA_OPTS:  -Xms512m -Xmx1024m

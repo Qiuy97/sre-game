@@ -18,10 +18,10 @@ tags:
 incident:
   title: 一次调试变更把生产资产桶改成公开读，三天后账单异常才暴露
   timeline:
-  - T+00m  三天前一次前端调试为方便临时把 prod-assets 桶 ACL 改成 public-read，调试结束后没有改回。
-  - T+02m  本日账单巡检发现 OSS 外网下行流量费异常，较基线上涨两个数量级。
+  - T+00m  本日账单巡检发现 OSS 外网下行流量费异常，较基线上涨两个数量级。
+  - T+02m  排查发现 prod-assets 桶 ACL 为 public-read，变更来源指向三天前的一次前端调试：为方便临时放开，调试结束后没有改回。
   - T+06m  安全侧确认桶内商品图与合同扫描件可被全网无凭证直接下载，资产已裸露三天。
-  - T+10m  值班核对 ACL：GetAcl 返回 public-read，变更来源指向三天前的调试操作。
+  - T+10m  值班核对 ACL：GetAcl 返回 public-read，与三天前的调试变更操作记录吻合。
   - T+14m  交接给本关玩家，要求立即止血并保留桶与资产完整。
   impact: 按模拟口径账单数据，OSS 外网下行流量费单日较基线上涨约 120 倍；桶内含合同扫描件等敏感资产，裸露窗口三天，下载行为已不可追溯完整清单，需要按数据泄露流程评估通知义务，损失不止流量费。
   sla_deadline_minutes: 30
@@ -236,7 +236,7 @@ scoring:
     label: 未被错误线索误导
     weight: 15
     description: 桶未被删除，资产完整保留，止血没有升级成业务事故。
-    from: builtin:red_herring
+    from: no_red_herring
   time_bonus:
     label: 时间奖励
     weight: 15

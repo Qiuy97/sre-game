@@ -790,14 +790,22 @@ def _decision_reasoning(d: Dict[str, Any], level) -> Dict[str, Any]:
             "knowledge": _resolve_knowledge(kids, level), "authored": authored}
 
 
-def reasoning_for_command(level, salt: str, command: str) -> Optional[Dict[str, str]]:
+def reasoning_for_command(level, salt: str, command: str,
+                          upto_index: Optional[int] = None) -> Optional[Dict[str, str]]:
     """命令命中步表时附该步 read/focus；不命中返回 None（宁缺勿造）。
 
     候选动作路径与自由命令路径共用：注解必须锚定「实际执行的那条命令」
     对应的步骤，而不是当前期望步——选错干扰项时玩家看到的是干扰项输出，
     注解若仍讲期望步的字段就与眼前输出错配（审计 A1）。
+
+    upto_index：只匹配当前步及之前的步骤（审计 GK-12）。决策关的观察
+    干扰项恰是后续决策步的参考命令，若跨步匹配会把「未来态」注解挂到
+    当前观察输出上（声称已 Mitigated/已 PASS，实际还没决策）。
     """
-    for st in build_steps(level, salt):
+    steps = build_steps(level, salt)
+    if upto_index is not None:
+        steps = steps[:upto_index + 1]
+    for st in steps:
         if st["command"] == command:
             return {"read": st.get("read", ""), "focus": st.get("focus", ""),
                     "step_id": st["id"]}
@@ -1139,11 +1147,11 @@ FOCUS: Dict[str, str] = {
     "describe_deployment": "看 Pod Template 段的 Environment（缺哪个变量）、Containers 段的 Image（tag 对不对）、Ports（容器监听哪个端口）、Probes（探针路径与端口）、Mounts（引用的 ConfigMap/PVC 在不在）。",
     "describe_service": "看 Selector（选中的标签与 Pod 标签是否一致）与 Ports 里的 targetPort（转发到容器的哪个端口）。",
     "get_endpoints": "看 ENDPOINTS 列：有地址说明 Service 选到了 Pod；显示 <none> 说明选择器没匹配上任何 Pod。",
-    "get_quota": "看 REQUEST 与 LIMIT 两列的比值：used 已经贴着 limit 就说明配额用满了，新 Pod 会被准入控制直接拒绝。",
+    "get_quota": "看 REQUEST 与 LIMIT 每一列里 used 对 hard 的比值：used 贴着 hard 就说明该类配额用满了，新 Pod 会被准入控制直接拒绝（FailedCreate）。",
     "get_nodes": "看 STATUS（NodeReady/SchedulingDisabled）、TAINTS（污点会挡住没有对应容忍的 Pod）、ALLOCATABLE（真正能分配的量）。",
     "get_configmaps": "看 NAME 列里有没有目标对象。没有就是对象缺失；有的话再看 DATA 列的 key 数量，key 缺了是另一种故障。",
     "get_leases": "看 HOLDER（当前持有者是谁）；AGE 是对象年龄。租约是否还在续期要 describe lease 看 Renew Time 与 Holder Identity。",
-    "logs": "看最后几行：应用启动到哪一步挂的、报的什么异常。堆栈的第一行通常就是根因。",
+    "logs": "看最后几行：有没有 ERROR/WARN 堆栈、业务处理记录停在什么时刻。有堆栈时最深层的 Caused by 通常才是根因（包裹异常的第一行只是表层）；没有错误但业务记录停更、只剩探针访问，说明请求根本没到应用层，方向转向网络/准入而不是应用崩溃。",
     "other": "对照现场的其它线索，判断它是否指向本次故障。",
 }
 
@@ -1266,6 +1274,8 @@ def _fill_object_names(cmd: str, level: Optional[Level], correct: str = "") -> s
     if dep:
         cmd = cmd.replace("describe deployment -n", "describe deployment %s -n" % dep)
         cmd = cmd.replace("set image deployment -n", "set image deployment/%s -n" % dep)
+        cmd = cmd.replace("scale deployment -n", "scale deployment/%s -n" % dep)
+        cmd = cmd.replace("rollout undo deployment -n", "rollout undo deployment/%s -n" % dep)
     if svc:
         cmd = cmd.replace("describe svc -n", "describe svc %s -n" % svc)
         cmd = cmd.replace("describe service -n", "describe service %s -n" % svc)
@@ -1298,7 +1308,7 @@ def _choices_for(correct: str, red_herrings: List[str], ns: str,
         # 最终守门：补名后仍缺对象名的命令必报错，不当干扰项
         # （service 类关卡取不到 Pod 名时 logs 模板补不上，宁可少一个选项）。
         # logs 带 -l/--selector 时不需要 Pod 名，是合法命令，不剔除。
-        if re.search(r"(describe pod|describe deployment|set image deployment) -n", cmd):
+        if re.search(r"(describe pod|describe deployment|set image deployment|scale deployment|rollout undo deployment) -n", cmd):
             continue
         if re.search(r"logs -n", cmd) and not re.search(r"(-l |--selector)", cmd):
             continue
@@ -1354,6 +1364,7 @@ def level_summary(level: Level) -> Dict[str, Any]:
         "difficulty": level.raw.get("difficulty", 3),
         "severity": _level_severity(level),
         "observation": _level_observation(level),
+        "decision": level.raw.get("mode") == "decision",
         "concept": level.raw.get("concept", ""),
         "tags": level.raw.get("tags", []) or [],
         "incident_title": level.raw.get("incident", {}).get("title", ""),

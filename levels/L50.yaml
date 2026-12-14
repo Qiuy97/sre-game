@@ -37,7 +37,7 @@ incident:
   symptoms:
     - "jstack 3871 里 http-nio-8080-exec-131 到 exec-137 全是 RUNNABLE，栈顶都是 java.net.SocketInputStream.socketRead0，往下是 com.ecommerce.order.http.InventoryClient.fetch"
     - "as.sh 3871 dashboard 显示 HTTP 线程池 active 200、queue length 4096（队列已满）、rejected 18432"
-    - "jcmd 3871 PerfCounter.print 显示 java.threads.live = 512，线程数撞到容器上限"
+    - "jcmd 3871 PerfCounter.print 显示 java.threads.live = 512（200 个 HTTP 工作线程 + GC/JIT/监控等后台线程）"
     - "as.sh 3871 thread -b 输出 No most blocking thread found——没有 monitor 持有者，线程是各自独立等下游"
     - "as.sh 3871 sysprop 显示 order.inventory.circuit-breaker.enabled=false、order.inventory.timeout.ms=3000"
     - "CPU 18%、内存 25%、GC 正常、数据库慢查询日志为空"
@@ -70,7 +70,7 @@ briefing:
     打满之后会发生什么？新来的任务拿不到线程，只能**排队**。
     于是：
 
-        线程数撞上限 → 请求在队列里排队 → 等待时间越来越长
+        线程池撞上限（200）→ 请求在队列里排队 → 等待时间越来越长
         → 队列满 → 新的请求被拒绝 → 错误率上升
 
     注意这里的表征：接口**超时**而不是立刻报错。
@@ -227,15 +227,15 @@ fault:
 
 checks:
   - id: diag_thread_count
-    description: "诊断依据：JVM 线程数 512，撞到容器线程上限"
+    description: "诊断依据：JVM 线程数 512，其中 200 个 HTTP 工作线程全部被占住"
     category: diagnosis
     command: "jcmd 3871 PerfCounter.print"
     expect: "contains:java.threads.live = 512"
     why: |
-      下单接口大面积超时、错误率 12.4%，而 CPU 18%、内存 25%、GC 正常、数据库慢查询日志为空。变慢有两种方向：资源或 GC 问题（线程数与 GC 计数应异常，修法查资源）、线程被慢下游占住、池耗尽（线程数应撞上限，修法查线程栈）。PerfCounter.print 的 java.threads.live 与 GC collector 计数判别线程规模与资源方向。
+      下单接口大面积超时、错误率 12.4%，而 CPU 18%、内存 25%、GC 正常、数据库慢查询日志为空。变慢有两种方向：资源或 GC 问题（线程数与 GC 计数应异常，修法查资源）、线程被慢下游占住、池耗尽（线程数应异常偏高，修法查线程栈）。PerfCounter.print 的 java.threads.live 与 GC collector 计数判别线程规模与资源方向。
     read: |
-      java.threads.live = 512、livePeak = 512——线程数撞到容器上限；sun.gc.collector.0/1.invocations 1842/37 是正常水位，GC 方向裁掉。下一步 jstack 看这些线程都在干什么。
-    knowledge: [jvm-thread-pool, linux-pids-limit]
+      java.threads.live = 512、livePeak = 512——其中 200 个是 HTTP 工作线程，其余是 GC/JIT/监控等后台线程；sun.gc.collector.0/1.invocations 1842/37 是正常水位，GC 方向裁掉。下一步 jstack 看这些线程都在干什么。
+    knowledge: [jvm-thread-pool, jvm-slow-dependency]
 
   - id: diag_threads_stuck
     description: "诊断依据：大批线程 RUNNABLE 停在同一个下游调用 InventoryClient.fetch 的 socketRead0 上，线程是被慢下游占住的"
@@ -246,7 +246,7 @@ checks:
       - "contains:java.net.SocketInputStream.socketRead0(Native Method)"
       - "contains:java.lang.Thread.State: RUNNABLE"
     why: |
-      上一步线程数 512 撞上限。线程被占住有两种解释：锁争抢或死锁（栈顶应是 monitor 等待、状态 BLOCKED，修法解锁）、慢下游占住线程（栈顶应是同一个下游调用，修法熔断或超时）。注意阻塞式 socket 读在 jstack 里是 RUNNABLE 不是 WAITING——这是经典陷阱，不能靠" WAITING 多"来判。jstack 的线程状态与栈顶帧判别线程在等什么。
+      上一步线程数 512、其中 200 个 HTTP 工作线程全部被占住。线程被占住有两种解释：锁争抢或死锁（栈顶应是 monitor 等待、状态 BLOCKED，修法解锁）、慢下游占住线程（栈顶应是同一个下游调用，修法熔断或超时）。注意阻塞式 socket 读在 jstack 里是 RUNNABLE 不是 WAITING——这是经典陷阱，不能靠" WAITING 多"来判。jstack 的线程状态与栈顶帧判别线程在等什么。
     read: |
       http-nio-8080-exec-131 到 exec-137 全是 RUNNABLE，栈顶都是 java.net.SocketInputStream.socketRead0，往下是 com.ecommerce.order.http.InventoryClient.fetch(InventoryClient.java:88)——线程在内核里等库存下游的响应（阻塞读标 RUNNABLE），不是锁争抢也不是在烧 CPU。下一步 dashboard 看线程池队列与拒绝水位。
     knowledge: [jvm-thread-pool, jvm-slow-dependency]
@@ -362,7 +362,7 @@ solution:
     队列长度是这类故障最早出现的信号。
 fix_reasoning:
   why: |
-    诊断闭合：库存下游慢（7s>3s 超时）、熔断关闭，200 个线程全被占住、队列 4096 满。竞争修法逐个过：扩线程池 max-size——100/s×3s=300 并发本就超 200，更多线程被慢下游占住，容器线程上限 512 已撞满；扩队列容量——请求排更久的队才失败，用户等得更长；重启进程——起来后请求仍打向慢下游，几分钟重新占满。as.sh sysprop order.inventory.circuit-breaker.enabled true 让熔断跳闸快速失败+降级受理，线程不再被慢下游占住，核心链路保住。
+    诊断闭合：库存下游慢（7s>3s 超时）、熔断关闭，200 个线程全被占住、队列 4096 满。竞争修法逐个过：扩线程池 max-size——100/s×3s=300 并发本就超 200，更多线程被慢下游占住，还多占线程栈内存与下游连接；扩队列容量——请求排更久的队才失败，用户等得更长；重启进程——起来后请求仍打向慢下游，几分钟重新占满。as.sh sysprop order.inventory.circuit-breaker.enabled true 让熔断跳闸快速失败+降级受理，线程不再被慢下游占住，核心链路保住。
   read: |
     sysprop 返回 name: order.inventory.circuit-breaker.enabled value: true oldValue: false。验证读数：dashboard 的 queue length 0、active 从 200 回落到 12、rejected 不再涨，JVM thread count 512→128；jstack 不再有大批线程卡在 InventoryClient.fetch；curl 下单接口走降级受理返回 {"status":"ok","cost_ms":20}；sysprop 的 order.http.pool.max-size 仍是 200、queue.capacity 仍是 4096。若任一读数没回来（队列仍满、线程仍卡在下游），说明熔断没生效。跟进：标定熔断阈值与下游超时预算，按依赖拆线程池做舱壁隔离。
   knowledge: [res-circuit-breaker, jvm-thread-pool, res-bulkhead-isolation]

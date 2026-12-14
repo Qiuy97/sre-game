@@ -127,9 +127,6 @@ SYMPTOM_CLASS = {
 # 所以这里宁可多写几条规则，也不要用宽泛的关键词去猜。
 _OBS_RULES: List[Tuple[str, str]] = [
     # --- 排除性判据优先 ---
-    # 这些判据的作用是"划掉一层可能"（Pod 层、事件层、调度层）。
-    # 它们常常含"崩溃""重启"字样，必须排在其它规则前面，
-    # 否则会被 crash 规则抢走、给出错误的下一步。
     ("没有任何异常", "exclude"),
     ("没有 killing", "exclude"),
     ("没有 failedscheduling", "exclude"),
@@ -142,9 +139,23 @@ _OBS_RULES: List[Tuple[str, str]] = [
     ("holder identity", "coordination"),
     ("租约", "coordination"),
     ("leader", "coordination"),
+    # 退出码先于 137/oom：描述「退出码 143…被强杀(137)」是对比，主体是退出码
+    ("退出码", "crash"),
     ("exit code", "crash"),
+    # 准入/配额先于调度：「准入阶段…而不是调度阶段」主体是配额（FailedCreate）
+    ("准入", "quota"),
+    ("failedcreate", "quota"),
+    ("配额", "quota"),
+    ("quota", "quota"),
+    # 环境变量先于 endpoint：「环境变量里查不到 XXX_ENDPOINT」主体是缺 env
+    ("环境变量", "config"),
+    ("configmap", "config"),
+    ("secret", "config"),
+    ("env", "config"),
     ("oom", "oom"),
     ("137", "oom"),
+    ("insufficient memory", "oom"),
+    ("memory", "oom"),
     ("内存", "oom"),
     ("errimagepull", "image_pull"),
     ("imagepullbackoff", "image_pull"),
@@ -155,16 +166,10 @@ _OBS_RULES: List[Tuple[str, str]] = [
     ("unhealthy", "probe"),
     ("failedscheduling", "pending"),
     ("调度", "pending"),
-    ("配额", "quota"),
-    ("quota", "quota"),
     ("端点", "no_endpoint"),
     ("endpoint", "no_endpoint"),
     ("selector", "no_endpoint"),
     ("标签", "no_endpoint"),
-    ("configmap", "config"),
-    ("secret", "config"),
-    ("env", "config"),
-    ("环境变量", "config"),
     ("dns", "dns"),
     ("解析", "dns"),
     ("resolv", "dns"),
@@ -180,6 +185,9 @@ def _classify_observation(text: str) -> str:
     目的是把"下一步该做什么"对上去。
     """
     t = (text or "").lower()
+    # 先剥掉对比/否定子句（审计 GK-13）：「而不是调度阶段」「不是 137」
+    # 里的词是被排除的对象，不能拿来归类，否则下一步指向错误分支。
+    t = re.sub(r"(而不是|不是|并非)[^，。；,;、]*", "", t)
     for kw, cls in _OBS_RULES:
         if kw in t:
             return cls
@@ -358,11 +366,14 @@ def _trim_yaml(doc: Dict[str, Any], max_lines: int = 46) -> str:
                         lines.append("            %s:" % side)
                         for k, v in r[side].items():
                             lines.append("              %s: %s" % (k, v))
-        if tmpl.get("volumeMounts"):
-            lines.append("      volumeMounts:")
-            for vm in tmpl["volumeMounts"]:
-                lines.append("        - name: %s" % vm.get("name"))
-                lines.append("          mountPath: %s" % vm.get("mountPath"))
+            # volumeMounts 在 container 级（审计 GK-17：原先从 template.spec
+            # 级读，恒为空，证据层静默丢挂载点）。
+            vms = c.get("volumeMounts") or []
+            if vms:
+                lines.append("          volumeMounts:")
+                for vm in vms:
+                    lines.append("            - name: %s" % vm.get("name"))
+                    lines.append("              mountPath: %s" % vm.get("mountPath"))
         if tmpl.get("volumes"):
             lines.append("      volumes:")
             for v in tmpl["volumes"]:
@@ -427,6 +438,7 @@ def deep_briefing(level: Any) -> Dict[str, Any]:
         "difficulty": level.raw.get("difficulty", 3),
         "severity": levels_api._level_severity(level),
         "observation": levels_api._level_observation(level),
+        "decision": level.raw.get("mode") == "decision",
         "title": level.title,
         "concept": doc.get("concept", ""),
         "concepts": concept_list(level),

@@ -1006,6 +1006,41 @@ def _broker_log(svc: Dict[str, Any]) -> List[str]:
     for group in _groups(svc):
         name = group.get("group")
         storms = int(group.get("rebalance_count") or 0)
+        if group.get("storm"):
+            # poll 超时（~12s）+ 重新入组（~1s）：重平衡周期约 13 秒。
+            # 日志按时间序输出：LeaveGroup 在它触发的重平衡之前，
+            # 提交记录在重新入组之后（离组后提交会失败，不会成功）。
+            ev = []
+            for i in range(min(storms, 4)):
+                t = 11 * 60 + 12 + i * 13
+                ev.append((t, 0,
+                           "Dec 10 03:%02d:%02d kafka-node-01 kafka-server[1234]: "
+                           "INFO [GroupCoordinator] Preparing rebalance for group %s"
+                           % (t // 60, t % 60, name)))
+                ev.append((t + 2, 1,
+                           "Dec 10 03:%02d:%02d kafka-node-01 kafka-server[1234]: "
+                           "INFO [GroupCoordinator] Completed rebalance for group %s "
+                           "with generation %d"
+                           % ((t + 2) // 60, (t + 2) % 60, name, storms - 3 + i)))
+            ev.append((11 * 60 + 24, 2,
+                       "Dec 10 03:11:24 kafka-node-01 kafka-server[1234]: "
+                       "INFO [GroupCoordinator] Preparing to rebalance group %s "
+                       "(reason: removing member %s-1-%s on LeaveGroup)"
+                       % (name, name, _SUFFIXES[0])))
+            for part in _served(group)[:2]:
+                current = int(part.get("current") or 0)
+                topic = str(group.get("topic") or "")
+                for sec, stamp in ((11 * 60 + 28, "03:11:28"),
+                                   (11 * 60 + 41, "03:11:41")):
+                    ev.append((sec, 3,
+                               "Dec 10 %s kafka-node-01 kafka-server[1234]: "
+                               "INFO [Consumer client id=%s] Commit offsets "
+                               "{%s-%s=%s} to broker 1"
+                               % (stamp, part.get("client"), topic,
+                                  part.get("partition"), current)))
+            ev.sort(key=lambda x: (x[0], x[1]))
+            lines.extend(text for _, _, text in ev)
+            continue
         for i in range(min(storms, 4)):
             lines.append("Dec 10 03:1%d:%02d kafka-node-01 kafka-server[1234]: "
                          "INFO [GroupCoordinator] Preparing rebalance for group %s"
@@ -1013,11 +1048,6 @@ def _broker_log(svc: Dict[str, Any]) -> List[str]:
             lines.append("Dec 10 03:1%d:%02d kafka-node-01 kafka-server[1234]: "
                          "INFO [GroupCoordinator] Completed rebalance for group %s "
                          "with generation %d" % (1 + i, 14 + i * 7, name, 40 + i))
-        if group.get("storm"):
-            lines.append("Dec 10 03:12:26 kafka-node-01 kafka-server[1234]: "
-                         "INFO [GroupCoordinator] Preparing to rebalance group %s "
-                         "(reason: removing member %s-1-%s on LeaveGroup)"
-                         % (name, name, _SUFFIXES[0]))
         for part in _served(group)[:2]:
             current = int(part.get("current") or 0)
             topic = str(group.get("topic") or "")
@@ -1026,15 +1056,13 @@ def _broker_log(svc: Dict[str, Any]) -> List[str]:
                 # 提交已推进到 current——已提交位点只往前走，不会回退
                 trail = [int(group.get("crash_offset") or current), current]
                 stamps = ["03:12:39", "03:14:09"]
-            elif group.get("storm"):
-                # poll 超时反复离组：每次重平衡后新 owner 从同一个已提交
-                # 位点继续，提交记录反复停在同一个 offset，不再前进。
-                # 已提交位点持久化在 __consumer_offsets，不会回退；
-                # 作废的是未提交的在途进度（见消费端日志）。
-                trail = [current, current]
-                stamps = ["03:12:45", "03:13:25"]
             else:
-                trail = [max(current - 1200, 0), current]
+                # 提交增量按「总吞吐 / 分区数」折算到每个分区，避免把单分区
+                # 增量误读成总吞吐（L42 单实例 300/s 扛 6 分区，每分区 50/s）。
+                rate = int((svc.get("metrics") or {}).get("consumer_rate") or 0)
+                nparts = len(_partitions(group)) or 1
+                delta = (rate * 4 // nparts) if rate else 1200
+                trail = [max(current - delta, 0), current]
                 stamps = ["03:12:41", "03:12:45"]
             for offset, stamp in zip(trail, stamps):
                 lines.append("Dec 10 %s kafka-node-01 kafka-server[1234]: "
@@ -1062,43 +1090,59 @@ def _consumer_log(svc: Dict[str, Any]) -> List[str]:
                      "[ConsumerCoordinator] Assigned partitions [%s] to member %s"
                      % (name, parts, member["consumer"]))
     processing = int(group.get("processing_ms") or 0)
+    storm = bool(group.get("storm"))
     if processing >= 1000:
-        lines.append("Dec 10 03:12:24 app-node-03 %s-consumer[5501]: WARN  "
+        stamp = "03:11:20" if storm else "03:12:24"
+        lines.append("Dec 10 %s app-node-03 %s-consumer[5501]: WARN  "
                      "[Consumer] single message took %d ms to process "
-                     "(downstream rpc)" % (name, processing))
-    if not group.get("crashed"):
-        for part in _served(group):
-            lines.append("Dec 10 03:12:41 app-node-03 %s-consumer[5501]: INFO  "
-                         "[Consumer] Commit succeeded {%s-%s=%s}"
-                         % (name, group.get("topic"), part.get("partition"),
-                            part.get("current")))
-    if group.get("storm"):
+                     "(downstream rpc)" % (stamp, name, processing))
+    if storm:
         # KIP-62 之后心跳在后台线程，慢处理不会让心跳停发；
         # 触发离组的是 poll 超时：处理耗时超过了 max.poll.interval.ms，
         # 消费者**主动**发 LeaveGroup，不是 broker 按心跳判死。
+        # 时间线与 broker 日志对齐：超时 03:11:24 → 离组 → 入组 03:11:27。
         interval = int(group.get("max_poll_interval_ms") or 300000)
-        lines.append("Dec 10 03:12:24 app-node-03 %s-consumer[5501]: WARN  "
+        lines.append("Dec 10 03:11:24 app-node-03 %s-consumer[5501]: WARN  "
                      "[ConsumerCoordinator] consumer poll timeout has expired: "
                      "time between subsequent calls to poll() was longer than "
                      "the configured max.poll.interval.ms=%d" % (name, interval))
-        lines.append("Dec 10 03:12:26 app-node-03 %s-consumer[5501]: INFO  "
+        lines.append("Dec 10 03:11:24 app-node-03 %s-consumer[5501]: INFO  "
                      "[AbstractCoordinator] Member %s-1-%s sending LeaveGroup "
                      "request to the coordinator due to consumer poll timeout "
                      "has expired"
                      % (name, name, _SUFFIXES[0]))
-        lines.append("Dec 10 03:12:26 app-node-03 %s-consumer[5501]: INFO  "
+        lines.append("Dec 10 03:11:24 app-node-03 %s-consumer[5501]: INFO  "
                      "[ConsumerCoordinator] Revoking previously assigned partitions "
                      "{%s-0}" % (name, group.get("topic")))
         served = _served(group)
         if served:
             committed = int(served[0].get("current") or 0)
-            lines.append("Dec 10 03:12:26 app-node-03 %s-consumer[5501]: WARN  "
-                         "[DbWriter] processed 640 records beyond last committed "
-                         "offset %d (up to %d) but could not commit before poll "
-                         "timeout; these records will be re-delivered after "
-                         "rebalance" % (name, committed, committed + 640))
-        lines.append("Dec 10 03:12:27 app-node-03 %s-consumer[5501]: INFO  "
+            records = max(int(group.get("max_poll_records") or 1), 1)
+            # 一个 poll 周期内来得及处理完的条数 = 时限 / 单条耗时，
+            # 不超过一批的上限；这些写完库但没提交的在途进度会被作废。
+            inflight = min(records, interval // processing) if processing > 0 else 0
+            if inflight > 0:
+                lines.append("Dec 10 03:11:24 app-node-03 %s-consumer[5501]: WARN  "
+                             "[DbWriter] processed %d records beyond last committed "
+                             "offset %d (up to %d) but could not commit before poll "
+                             "timeout; these records will be re-delivered after "
+                             "rebalance"
+                             % (name, inflight, committed, committed + inflight))
+            else:
+                lines.append("Dec 10 03:11:24 app-node-03 %s-consumer[5501]: WARN  "
+                             "[DbWriter] fetched %d records but processed 0 before "
+                             "poll timeout; the whole batch will be re-delivered "
+                             "after rebalance" % (name, records))
+        lines.append("Dec 10 03:11:27 app-node-03 %s-consumer[5501]: INFO  "
                      "[ConsumerCoordinator] (Re-)joining group %s" % (name, name))
+    if not group.get("crashed"):
+        # 提交记录在入组之后：离组后提交会收 UNKNOWN_MEMBER_ID，不会成功。
+        stamp = "03:11:28" if storm else "03:12:41"
+        for part in _served(group):
+            lines.append("Dec 10 %s app-node-03 %s-consumer[5501]: INFO  "
+                         "[Consumer] Commit succeeded {%s-%s=%s}"
+                         % (stamp, name, group.get("topic"), part.get("partition"),
+                            part.get("current")))
     if group.get("crashed"):
         # 内核 memcg OOM kill（SIGKILL）：进程没机会抛 Java 异常，
         # 日志停在写库途中，紧接着是重启记录。两次崩溃对应
@@ -1137,9 +1181,13 @@ def _consumer_log(svc: Dict[str, Any]) -> List[str]:
                      "batch size %s"
                      % (name, group.get("write_rate"), group.get("db_pool_size"),
                         group.get("max_poll_records")))
-        lines.append("Dec 10 03:12:45 app-node-03 %s-consumer[5501]: WARN  "
-                     "[DbWriter] connection pool exhausted, waited 4200ms for a "
-                     "free connection" % name)
+        # 连接池耗尽只在「池总需求仍超数据库上限」时渲染：修复缩池后
+        # （3 实例 x 20 = 60 < 150）不再耗尽，不能修复后仍报 exhausted。
+        pool_total = int(group.get("db_pool_size") or 0) * int(group.get("instances") or 1)
+        if pool_total > 150:
+            lines.append("Dec 10 03:12:45 app-node-03 %s-consumer[5501]: WARN  "
+                         "[DbWriter] connection pool exhausted, waited 4200ms for a "
+                         "free connection" % name)
     return lines
 
 

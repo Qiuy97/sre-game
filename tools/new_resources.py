@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, List
 
 import fakek8s
@@ -186,11 +187,21 @@ def _selector_text(sel: Dict[str, Any]) -> str:
 
 
 def _pdb_percent(value: Any, base: int) -> int:
-    """把 PDB 的百分比写法换算成副本数（向下取整，与控制器一致）。"""
+    """把 PDB 的百分比写法换算成副本数（向上取整，与控制器一致）。
+
+    真实 PDB 控制器（pkg/controller/disruption/disruption.go）对
+    minAvailable 与 maxUnavailable 的百分比都调用
+    intstr.GetScaledValueFromIntOrPercent(..., roundUp=true)：
+      - minAvailable 百分比向上取整，可用性下限更严格
+        （3 副本的 50% 是 2 而不是 1）；
+      - maxUnavailable 百分比同样向上取整，desiredHealthy =
+        当前健康数 - 取整后的 maxUnavailable。
+    向下取整会在边界水位上算错（把 50% 的 3 副本算成只需保 1 个）。
+    """
     text = str(value).strip()
     if text.endswith("%"):
         try:
-            return int(base * float(text[:-1]) / 100.0)
+            return int(math.ceil(base * float(text[:-1]) / 100.0))
         except ValueError:
             return 0
     try:

@@ -18,6 +18,7 @@ tags:
 
 incident:
   title: "checkout-service 每次发布都出现 502 尖峰，平均每个发布窗口丢掉 37 笔订单"
+  severity: p1
   timeline:
     - "T+00m  交易链路开始一轮常规发布，checkout-service 从 v1.2.4 滚动更新到 v1.3.0。"
     - "T+02m  发布开始后第一分钟内，网关侧 502 比例冲到 34%，集中在被替换的那批旧副本上。"
@@ -29,7 +30,7 @@ incident:
     - "T+23m  升级为 P1：每一次发布都切一刀，而回滚也切，说明问题不在版本而在停机方式。"
     - "T+26m  网关团队统计发现，过去 24 小时累计 11 次发布共造成约 407 笔订单提交失败（平均每次 37 笔）。"
     - "T+29m  交接给本关玩家，SLA 为 30 分钟（从交接时刻起算）。"
-  impact: "过去 24 小时内 11 次发布，每次发布窗口平均持续 40 秒、平均丢失 37 笔订单提交，累计约 407 笔订单提交失败，占同期订单提交总量的 0.31%；直接 GMV 损失按客单价 260 元估算约 10.6 万元，但真正的代价在后面——每次发布都切一刀意味着团队已经把发布窗口做成了高风险操作，一个下午不敢发三次版，迭代节奏被拖慢；而回滚同样触发这个故障，等于在故障时失去了最常用的止血手段，值班同学被迫改成手工扩容临时副本来规避，风险进一步升高。"
+  impact: "过去 24 小时内 11 次发布，每次发布窗口平均持续 40 秒、平均丢失 37 笔订单提交，累计约 407 笔订单提交失败，占同期订单提交总量的 0.31%；直接 GMV 损失按客单价 260 元估算约 10.6 万元（各关事故相互独立，客单价为本关业务口径），但真正的代价在后面——每次发布都切一刀意味着团队已经把发布窗口做成了高风险操作，一个下午不敢发三次版，迭代节奏被拖慢；而回滚同样触发这个故障，等于在故障时失去了最常用的止血手段，值班同学被迫改成手工扩容临时副本来规避，风险进一步升高。"
   sla_deadline_minutes: 30
   symptoms:
     - "kubectl get events -n ecommerce-prod 里有三条 Warning 级别的 Unhealthy 事件，MESSAGE 列写的是 Readiness probe failed: connection refused during termination，对象分别是三个 checkout-service 副本。披露：during termination 这个限定词是模拟器加的教学辅助，真实 kubelet 的消息是 Readiness probe failed: Get \"http://...\": dial tcp ...: connect: connection refused，没有这个后缀；生产上靠事件时间与发布窗口对齐来判断。"
@@ -40,6 +41,7 @@ incident:
     - "kubectl get pods -n ecommerce-prod -l app=checkout-service 的表格里三个副本全是 READY 1/1、STATUS Running、RESTARTS 0，没有任何一个副本崩溃或重启。"
     - "kubectl get events -n ecommerce-prod 里没有 ErrImagePull、没有 CrashLoopBackOff、没有 OOMKilling、没有 FailedScheduling，容器层面从来没有出过问题。"
     - "发布期间网关侧观测到的特征是：502 而不是 503，且只出现在发布窗口内；被中断的请求里有相当一部分是已经开始处理、但还没返回的订单提交。"
+    - "kubectl logs checkout-service-7c9d4f6b8-x2k4p -n ecommerce-prod 会看到 received SIGTERM, shutting down 与 shutdown complete, in-flight requests not drained：这段终止记录语义上属于上一个实例（发布时被替换的旧副本），真实集群里要用 kubectl logs --previous 查看，当前实例（Running 1/1）的日志是正常的；模拟器没有区分 previous 与当前实例，把终止记录渲染进了当前日志，读日志时按上一实例的归属理解。"
   red_herrings:
     - what: "看到 502 就怀疑是网关或 Service 的问题，准备去改 Ingress 路由规则或者 Service 的端口配置。"
       why_wrong: "502 的语义是“上游连接被建立过但没能完成响应”，503 才是“根本没有可用后端”。而当前 Service 的端点始终是满的（三个副本全程 READY 1/1），Ingress 路由也从未变过。更关键的判据是时间分布：502 严格集中在发布窗口内，平时完全没有——一个配置错误不会只在发布那一刻发作。这一关的现象是“发布时才有问题”，这个条件本身就把范围缩到了发布流程。"
@@ -160,7 +162,7 @@ lab:
       description: "checkout-service 的 Deployment 模板没有配置任何 preStop 钩子，且 terminationGracePeriodSeconds 只有 30 秒的默认值。发布时 SIGTERM 在流量尚未从负载均衡摘除时就发出，应用收到 SIGTERM 立刻退出、不等在途请求，请求被切断，客户端看到 502；30 秒的总预算也覆盖不了'钩子等待 + 最慢请求 + 富余'。"
       applied_where: "deployment checkout-service 的 spec.template.spec.terminationGracePeriodSeconds 与 spec.template.spec.containers[0].lifecycle.preStop"
       expected_symptom: "事件里出现 Warning 级别的 Unhealthy，message 为 Readiness probe failed: connection refused during termination（during termination 是模拟器加的教学辅助，真实 kubelet 消息无此后缀）；Deployment 模板的 terminationGracePeriodSeconds 是 30 且没有 lifecycle 字段；与此同时 Pod 全部 READY 1/1、Running、RESTARTS 0，容器层没有任何崩溃。"
-  initial_state: "集群中 ecommerce-prod 命名空间下运行 payment-service、inventory-service、redis-cache 等组件，全部健康。checkout-service 的 Deployment 镜像为 registry.internal.ecommerce-prod/checkout-service:v1.3.0，声明 3 个副本，模板的 terminationGracePeriodSeconds 是 30（默认值），容器没有配置任何 lifecycle/preStop 钩子；三个副本 Pod 全部 READY 1/1、STATUS Running、RESTARTS 0，Pod 名字分别是 checkout-service-7c9d4f6b8-b3v8t、checkout-service-7c9d4f6b8-m9z7q、checkout-service-7c9d4f6b8-x2k4p；Service checkout-service 的端点里有这三个地址，全程都是满的。事件流里有三条 Warning 级别的 Unhealthy，message 都是 Readiness probe failed: connection refused during termination（during termination 是模拟器加的教学辅助，真实消息无此后缀），分别挂在三个副本上；除此之外没有任何 ErrImagePull、CrashLoopBackOff、OOMKilling 或 FailedScheduling 记录。发布窗口内网关侧 502 比例冲到 34% 到 41%，且回滚到 v1.2.4 的那次发布同样出现 502 尖峰；玩家尚未执行任何变更。"
+  initial_state: "集群中 ecommerce-prod 命名空间下运行 payment-service、inventory-service、redis-cache 等组件，全部健康。checkout-service 的 Deployment 镜像为 registry.internal.ecommerce-prod/checkout-service:v1.3.0，声明 3 个副本，模板的 terminationGracePeriodSeconds 是 30（默认值），容器没有配置任何 lifecycle/preStop 钩子；三个副本 Pod 全部 READY 1/1、STATUS Running、RESTARTS 0，Pod 名字分别是 checkout-service-7c9d4f6b8-b3v8t、checkout-service-7c9d4f6b8-m9z7q、checkout-service-7c9d4f6b8-x2k4p；Service checkout-service 的端点里有这三个地址，全程都是满的。事件流里有三条 Warning 级别的 Unhealthy，message 都是 Readiness probe failed: connection refused during termination（during termination 是模拟器加的教学辅助，真实消息无此后缀），分别挂在三个副本上；除此之外没有任何 ErrImagePull、CrashLoopBackOff、OOMKilling 或 FailedScheduling 记录。发布窗口内网关侧 502 比例冲到 34% 到 41%，且回滚到 v1.2.4 的那次发布同样出现 502 尖峰；玩家尚未执行任何变更。模拟器口径披露：命令行练习环境只物化本关清单里的对象，叙事中的 payment-service、inventory-service、redis-cache 等组件是事故背景（网页版集群底座会物化它们）；AGE 恒为 12m，是固定显示，不对应时间线跨度；模板变更后 Pod 就地更新（Pod 名与 AGE 不变），真实集群会滚动派生新 Pod；SIGTERM 终止日志被渲染进当前实例日志，语义上属于上一实例（--previous）。"
 fault:
   type: "graceful_termination_failed"
   namespace: "ecommerce-prod"
@@ -299,7 +301,7 @@ checks:
       - "contains:preStop"
       - "regex:terminationGracePeriodSeconds: ([6-9][0-9]|[1-9][0-9]{2,})"
   - id: "fix_termination_events_cleared"
-    description: "修复依据：停机期间的 Unhealthy 事件（模拟器教学渲染）整体消失，说明旧副本在退出时不再出现探针连不上的状况"
+    description: "修复依据：停机期间的 Unhealthy 事件（模拟器教学渲染）整体消失，说明旧副本在退出时不再出现探针连不上的状况（事件消失是模拟器的教学信号：真实集群事件有约 1 小时 TTL，不会因故障修复立即消失）"
     category: "fix"
     command: "kubectl get events -n ecommerce-prod"
     expect: "not_contains:during termination"
@@ -330,7 +332,7 @@ fix_reasoning:
   why: |
     诊断闭合在模板既无 preStop 钩子、terminationGracePeriodSeconds 又只有 30。竞争修法：只调大宽限期——应用收到 SIGTERM 就不管在途请求，多给时间它也不用，且流量还没摘净；只加 preStop 钩子——钩子耗时占用宽限期预算，sleep 15 而总预算 30，SIGTERM 发出时只剩 15 秒清理时间，慢请求照样被 SIGKILL；改滚动更新策略——只降低同时不可用副本数，治不了单副本退出时切请求；调大 limits 或回滚——故障在终止期不在运行期，RESTARTS 0 且回滚同样 502。两样一起上（preStop ["sleep","15"] 加宽限期 90）是唯一覆盖完整终止时序的修法。
   read: |
-    patch 输出 deployment.apps/checkout-service patched。验证读数：get deployment -o yaml 里 terminationGracePeriodSeconds 变成 90，容器出现 lifecycle.preStop.exec.command ["sleep", "15"]，两项同时成立；events 回到 No resources found，during termination 的 Unhealthy（教学渲染）消失；Pod 仍全 1/1 Running，Replicas 仍 3 ready | 3 available；镜像仍 v1.3.0、Service selector 仍 app=checkout-service。哪个读数没回来，就说明改的不是模板的停机配置这一层。
+    patch 输出 deployment.apps/checkout-service patched。验证读数：get deployment -o yaml 里 terminationGracePeriodSeconds 变成 90，容器出现 lifecycle.preStop.exec.command ["sleep", "15"]，两项同时成立；events 回到 No resources found，during termination 的 Unhealthy（教学渲染）消失（事件消失是模拟器的教学信号，真实集群事件有约 1 小时 TTL）；Pod 仍全 1/1 Running，Replicas 仍 3 ready | 3 available；镜像仍 v1.3.0、Service selector 仍 app=checkout-service。哪个读数没回来，就说明改的不是模板的停机配置这一层。
   knowledge: [release-rollout, probe-liveness-readiness, troubleshoot-exit-code-table]
 
 hints:

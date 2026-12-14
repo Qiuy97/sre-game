@@ -291,7 +291,7 @@ scoring:
     label: 未被错误线索误导
     weight: 15
     description: 节点池未被删除重建，原 NodepoolId 保留，存量负载未受牵连。
-    from: builtin:red_herring
+    from: no_red_herring
   time_bonus:
     label: 时间奖励
     weight: 15

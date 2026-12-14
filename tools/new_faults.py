@@ -32,9 +32,18 @@ HPA 抖动（副本反复扩缩，流量一会儿好一会儿坏）、
 
 from __future__ import annotations
 
+import datetime
+import math
 from typing import Any, Dict, List, Tuple
 
 import fakek8s
+
+
+# 模拟当前日期（YYYY-MM-DD）。fakek8s 只暴露了 SIM_EPOCH（unix 秒），
+# 没有 SIM_EPOCH_DATE 常量；这里从 SIM_EPOCH 推导，保持与模拟器时钟一致。
+# 二期可由 fakek8s 统一暴露 SIM_EPOCH_DATE 后改为直接引用。
+SIM_EPOCH_DATE = datetime.datetime.fromtimestamp(
+    fakek8s.SIM_EPOCH, tz=datetime.timezone.utc).strftime("%Y-%m-%d")
 
 
 # ---------------------------------------------------------------------
@@ -97,7 +106,11 @@ def is_resolved(cfg: Dict[str, Any], ns_data: Dict[str, Any]) -> Tuple[bool, str
                     return True, "NetworkPolicy %s 已放行目标流量" % target
         return False, "NetworkPolicy %s 仍未放行目标端口" % target
 
-    # ---- Ingress：后端 Service 必须真的能选到 Pod ------------------
+    # ---- Ingress：每条路径的后端 Service 都必须真的能选到 Pod ----------
+    # 判据必须落在**全部路径**上，不能"任一路径能选到 Pod 就算修好"：
+    # 故障态里 /api -> shop-api 本来就是健康的，若按"任一"判定，
+    # 玩家对 shop-api 做一次无关的 scale 就会把故障态清除，
+    # 而真正断掉的 /promotion 仍指向不存在的 Service。
     if ftype == "ingress_no_backend":
         ing_name = cfg.get("target_ingress") or ""
         ing = ns_data.get("resources", {}).get("ingresses", {}).get(ing_name)
@@ -107,22 +120,28 @@ def is_resolved(cfg: Dict[str, Any], ns_data: Dict[str, Any]) -> Tuple[bool, str
         rules = spec.get("rules", []) or []
         services = ns_data.get("resources", {}).get("services", {})
         pods = ns_data.get("resources", {}).get("pods", {})
-        for rule in rules:
-            http = rule.get("http", {}) or {}
-            for path in http.get("paths", []) or []:
-                backend = (path.get("backend", {}) or {}).get("service", {}) or {}
-                svc_name = backend.get("name", "")
-                svc = services.get(svc_name)
-                if svc is None:
-                    continue
-                sel = (svc.get("spec", {}) or {}).get("selector") or {}
-                matched = [p for p in pods.values()
-                           if fakek8s.match_labels(
-                               (p.get("metadata", {}) or {}).get("labels", {}) or {},
-                               fakek8s._selector_to_string(sel))]
-                if matched:
-                    return True, "Ingress %s 的后端 %s 已能选到 Pod" % (ing_name, svc_name)
-        return False, "Ingress %s 的后端仍然选不到任何 Pod" % ing_name
+        paths = [path
+                 for rule in rules
+                 for path in ((rule.get("http", {}) or {}).get("paths", []) or [])]
+        if not paths:
+            return False, "Ingress %s 没有声明任何路径，无法判定" % ing_name
+        for path in paths:
+            path_name = path.get("path", "") or "/"
+            backend = (path.get("backend", {}) or {}).get("service", {}) or {}
+            svc_name = backend.get("name", "")
+            svc = services.get(svc_name)
+            if svc is None:
+                return False, "Ingress %s 路径 %s 的后端 Service %s 不存在" % (
+                    ing_name, path_name, svc_name or "<空>")
+            sel = (svc.get("spec", {}) or {}).get("selector") or {}
+            matched = [p for p in pods.values()
+                       if fakek8s.match_labels(
+                           (p.get("metadata", {}) or {}).get("labels", {}) or {},
+                           fakek8s._selector_to_string(sel))]
+            if not matched:
+                return False, "Ingress %s 路径 %s 的后端 %s 仍选不到任何 Pod" % (
+                    ing_name, path_name, svc_name)
+        return True, "Ingress %s 的每条路径后端都能选到 Pod" % ing_name
 
     # ---- PDB：预算必须重新放行至少一个驱逐 --------------------------
     # 两条等价修法都要认：
@@ -144,7 +163,11 @@ def is_resolved(cfg: Dict[str, Any], ns_data: Dict[str, Any]) -> Tuple[bool, str
             text = str(value).strip()
             if text.endswith("%"):
                 try:
-                    return int(base * float(text[:-1]) / 100.0)
+                    # 真实 PDB 控制器对百分比用 GetScaledValueFromIntOrPercent
+                    # 的 roundUp=true：minAvailable 与 maxUnavailable 的百分比
+                    # 换算都向上取整（minAvailable 取整后更严格，maxUnavailable
+                    # 取整后 desiredHealthy 更低）。向下取整会算错边界水位。
+                    return int(math.ceil(base * float(text[:-1]) / 100.0))
                 except ValueError:
                     return 0
             try:
@@ -243,9 +266,12 @@ def is_resolved(cfg: Dict[str, Any], ns_data: Dict[str, Any]) -> Tuple[bool, str
         # 模拟里用 not_after 字段表达有效期
         meta = secret.get("metadata", {}) or {}
         expires = meta.get("annotations", {}).get("kubernetes.io/tls-expiry", "")
-        if expires and str(expires) > str(fakek8s.SIM_EPOCH_DATE):
+        if not expires:
+            return False, "Secret %s 没有声明证书有效期，无法判定" % sec_name
+        if str(expires) > SIM_EPOCH_DATE:
             return True, "Secret %s 的证书有效期已延到 %s" % (sec_name, expires)
-        return False, "Secret %s 的证书仍在有效期内（%s）" % (sec_name, expires or "未知")
+        return False, "Secret %s 的证书已过期（有效期 %s，不晚于模拟当前日期 %s）" % (
+            sec_name, expires, SIM_EPOCH_DATE)
 
     return False, "未知故障类型：%s" % ftype
 
@@ -296,11 +322,15 @@ def event_lines(cfg: Dict[str, Any], pod_name: str,
             "message": "Cannot evict pod as it would violate the pod's disruption budget",
         })
     elif ftype == "affinity_unsatisfiable":
+        # 真实调度器的措辞带节点计数后缀与 affinity/selector 并列：
+        # "0/3 nodes are available: 3 node(s) didn't match Pod's node affinity/selector."
+        # （kube-scheduler nodeaffinity 插件的 ErrReasonPod，事件框架按原因统计节点数）。
+        node_count = cfg.get("node_count", 3)
         out.append({
             "type": "Warning", "reason": "FailedScheduling",
             "involvedObject": obj("Pod", pod_name),
-            "message": "0/%s nodes are available: node(s) didn't match Pod's node affinity" % (
-                cfg.get("node_count", 3)),
+            "message": "0/%s nodes are available: %s node(s) didn't match Pod's node affinity/selector." % (
+                node_count, node_count),
         })
     elif ftype == "hpa_thrashing":
         # 真实集群里两类事件各挂各的对象：
@@ -376,6 +406,12 @@ def log_lines(cfg: Dict[str, Any], pod_name: str) -> List[str]:
         # 本关应用的死法是"收到 SIGTERM 就退，不等在途请求"：
         # 请求在 SIGTERM 那一刻被切断，不是宽限期耗尽后被 SIGKILL。
         # 另一种死法（应用不响应 SIGTERM、宽限期耗尽被 SIGKILL）不在本关发生。
+        #
+        # 保真度披露：这段 SIGTERM/shutdown 记录语义上属于**上一个实例**
+        # （发布时被替换的旧副本），真实集群里要用 kubectl logs --previous
+        # 才能看到，当前实例（Running 1/1）的日志是正常的。模拟器没有按
+        # previous/当前区分渲染（log_lines 不接收 previous 参数），把终止
+        # 记录渲染进了当前日志；关卡文本（L19 symptoms）必须披露这一点。
         out.append("[%s] INFO  received SIGTERM, shutting down" % now(-30))
         out.append("[%s] WARN  still processing %d in-flight requests" % (
             now(-29), cfg.get("in_flight_requests", 12)))

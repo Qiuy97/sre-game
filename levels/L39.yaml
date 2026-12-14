@@ -75,8 +75,9 @@ briefing:
     - **allkeys-lru**：对全部 key（不管有没有 TTL）淘汰**最久未使用**的。
       LRU 本身是保护热数据的——刚被读过的 key 最不容易被踢。
       这一关的问题出在**容量**：报表 key 一个吃掉 1.5G（实例的 75%），
-      剩下约 476M 装不下商品详情的工作集。刚被淘汰的 key 马上又被需要，
-      于是出现一个恶性循环：
+      maxmemory 减去它只剩 512M 可用容量，而现存其它缓存数据约 476M
+      已把这点空间几乎占满——商品详情的工作套装不下。
+      刚被淘汰的 key 马上又被需要，于是出现一个恶性循环：
       内存紧张 → 开始淘汰 → 工作集装不下、温 key 也被踢 → 命中率下降 →
       回源变多 → 更多数据被写进缓存 → 内存更紧张 → 淘汰更多。
       命中率从 92% 掉到 31% 就是这么来的——不是 LRU「不区分冷热」，
@@ -261,17 +262,6 @@ checks:
       used_memory:2109731839、maxmemory:2147483648——水位已到上限的 98%，几乎没有余量，maxmemory_policy:allkeys-lru。越过上限 Redis 就按策略踢 key，命中率塌方的来源大概率在这。下一步 INFO stats 看淘汰是否正在发生、有没有伤到命中率。
     knowledge: [redis-eviction-policy]
 
-  - id: diag_policy_allkeys_lru
-    description: "诊断依据：淘汰策略是 allkeys-lru，对全部 key 淘汰最久未使用的"
-    category: diagnosis
-    command: "redis-cli CONFIG GET maxmemory maxmemory-policy"
-    expect: "contains:allkeys-lru"
-    why: |
-      1.5G 的报表 key 已定位。淘汰策略决定踢谁：volatile-lru 只踢带 TTL 的 key，allkeys-lru 对全部 key 淘汰最久未使用的——LRU 保护刚被读过的 key，但容量装不下工作集时温 key 也会被踢。CONFIG GET maxmemory maxmemory-policy 的返回判别命中率塌方的机制，也排除「改成 noeviction 就不踢」这条歧路。
-    read: |
-      maxmemory 2147483648、maxmemory-policy 返回 allkeys-lru——淘汰最久未使用的 key，刚被读过的最不容易被踢；热数据被踢是因为报表 key 吃掉 75% 内存、剩余空间装不下工作集，这是容量问题而不是「LRU 不区分冷热」。下一步 TTL 看那个报表 key 会不会自己过期——决定它是会收缩还是只会继续涨。
-    knowledge: [redis-eviction-policy]
-
   - id: diag_evicted_keys_rising
     description: "诊断依据：evicted_keys 不为零且在涨，说明此刻确实在淘汰"
     category: diagnosis
@@ -301,6 +291,17 @@ checks:
     read: |
       最大的 key 是 report:sku:daily:20261110，type: set、length: 8400000 members——840 万个成员；bytes: 1610612736 是模拟器辅助列（真实 --bigkeys 只报元素数，字节数来自 MEMORY USAGE），一个 key 占 1.5G，是 2G 实例的 75%，每日报表任务把全量 SKU 统计写进了一个 set。下一步 CONFIG GET 确认淘汰策略，看它踢的是谁。
     knowledge: [redis-bigkey, redis-eviction-policy]
+
+  - id: diag_policy_allkeys_lru
+    description: "诊断依据：淘汰策略是 allkeys-lru，对全部 key 淘汰最久未使用的"
+    category: diagnosis
+    command: "redis-cli CONFIG GET maxmemory maxmemory-policy"
+    expect: "contains:allkeys-lru"
+    why: |
+      1.5G 的报表 key 已定位。淘汰策略决定踢谁：volatile-lru 只踢带 TTL 的 key，allkeys-lru 对全部 key 淘汰最久未使用的——LRU 保护刚被读过的 key，但容量装不下工作集时温 key 也会被踢。CONFIG GET maxmemory maxmemory-policy 的返回判别命中率塌方的机制，也排除「改成 noeviction 就不踢」这条歧路。
+    read: |
+      maxmemory 2147483648、maxmemory-policy 返回 allkeys-lru——淘汰最久未使用的 key，刚被读过的最不容易被踢；热数据被踢是因为报表 key 吃掉 75% 内存、剩余空间装不下工作集，这是容量问题而不是「LRU 不区分冷热」。下一步 TTL 看那个报表 key 会不会自己过期——决定它是会收缩还是只会继续涨。
+    knowledge: [redis-eviction-policy]
 
   - id: diag_hog_key_no_ttl
     description: "诊断依据：这个 key 的 TTL 是 -1，它永远不会自己过期"
@@ -336,7 +337,7 @@ checks:
     category: no_red_herring
     command: "redis-cli CONFIG GET maxmemory maxmemory-policy"
     expect:
-      - "contains:2147483648"
+      - 'regex:maxmemory\n2147483648\b'
       - "contains:allkeys-lru"
 
 solution:
@@ -347,7 +348,8 @@ solution:
     成员从 800 万涨到 840 万，体积涨到 1610612736 字节（1.5G），
     它一个人就占了整台实例内存的 75%。剩下的 476M 是正常的缓存数据。
 
-    used_memory 顶到 2109731839，越过 2G 的 maxmemory 之后，
+    used_memory 顶到 2109731839，已达 2G maxmemory 的 98%，
+    淘汰已经被触发（evicted_keys 18426 且还在涨）：
     Redis 按 allkeys-lru 开始淘汰 key。这个策略淘汰的是最久未使用的 key，
     刚被读过的 key 最不容易被踢——但剩余空间装不下商品详情的工作集，
     刚被淘汰的 key 马上又被需要，温 key 也被踢，命中率从 92% 掉到 31%，
@@ -413,7 +415,7 @@ scoring:
   diagnosis_correct:
     label: "定位到真实根因"
     weight: 40
-    description: "六项诊断类检查的通过比例：内存水位、淘汰策略、淘汰计数、命中率、吃内存的 key、它没有 TTL"
+    description: "六项诊断类检查的通过比例：内存水位、淘汰计数、命中率、吃内存的 key、淘汰策略、它没有 TTL"
     from: diagnosis
   fix_applied:
     label: "修复生效"

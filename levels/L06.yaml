@@ -29,13 +29,13 @@ incident:
     扣款回调成功率从 99.9% 跌到 71%，约 1.2 万笔扣款请求失败或重试。
     支付网关的重试放大了下游压力，形成失败放大回路；
     订单侧出现"已扣款但订单未确认"的不一致，需要按对账文件做冲正，
-    涉及金额按客单价估算约 96 万元。
+    涉及金额按客单价估算约 96 万元（各关事故相互独立，客单价为本关业务口径）。
   sla_deadline_minutes: 35
   symptoms:
-    - "kubectl get pods -n ecommerce-prod -l app=payment-service 显示两个副本都是 CrashLoopBackOff，RESTARTS 为 6，AGE 明显小于 Deployment 的发布时间"
-    - "kubectl describe pod 显示 Last State 是 Terminated (Exit Code: 143, Reason: Error)"
+    - "kubectl get pods -n ecommerce-prod -l app=payment-service 显示两个副本都是 CrashLoopBackOff，RESTARTS 为 6（AGE 恒为 12m，是模拟器固定显示）"
+    - "kubectl describe pod 显示 Last State 是 Terminated 多行块（Reason: Error、Exit Code: 143）"
     - "kubectl get events -n ecommerce-prod 里有 Unhealthy 事件，Message 是 Liveness probe failed: HTTP probe failed with statuscode: 404（探测路径不存在，应用仍在监听）"
-    - "事件里还有 Killing 事件，Message 是 Container app failed liveness probe, will be restarted"
+    - "事件里还有 Killing 事件，Message 是 Container payment-service failed liveness probe, will be restarted"
     - "kubectl logs <pod> -n ecommerce-prod --previous 显示应用本身启动正常、全是正常业务请求日志，没有任何异常堆栈——被杀的是一个健康的应用"
     - "节点内存使用率 43%，没有 memory pressure 事件，也没有 OOMKilled 的记录"
     - "kubectl describe deployment payment-service 显示 livenessProbe 的 httpGet path 是 /healthz"
@@ -126,7 +126,8 @@ briefing:
     最后补一个容易踩的坑：修好探针之后要观察 Pod 的 READY 变成 1/1、
     RESTARTS 不再增长，而不是以为改完立刻生效。
     探针本身要等 initialDelaySeconds 加一个探测周期才会第一次执行，
-    所以旧 Pod 会先死一次、新 Pod 才会稳定下来。
+    所以真实集群里旧 Pod 会先死一次、新 Pod 才会稳定下来
+    （模拟器简化为就地更新，Pod 名不变、RESTARTS 归零重新计数）。
 
   mental_model: "先分清是哪类探针在动：liveness 杀进程（退出码 143），readiness 摘流量（不重启）。liveness 的语义是'死了才杀'，所以阈值必须保守，高峰期过载交给 readiness 处理。"
   tools_intro:
@@ -156,7 +157,7 @@ lab:
     - id: "liveness_probe_failure"
       description: "payment-service 的 livenessProbe 的 httpGet path 是 /healthz，应用没有这个路径，探测每次返回 404；kubelet 判定容器已死并发 SIGTERM 重启，退出码 143，Pod 进入 CrashLoopBackOff。"
       applied_where: "deployment.spec.template.spec.containers[0].livenessProbe.httpGet.path"
-      expected_symptom: "两个副本都是 CrashLoopBackOff，RESTARTS 为 6；describe pod 显示 Last State 是 Terminated (Exit Code: 143, Reason: Error)；事件里有 Unhealthy（Liveness probe failed: HTTP probe failed with statuscode: 404）与 Killing（failed liveness probe, will be restarted）；--previous 日志显示应用启动正常、全是业务请求日志，没有异常堆栈；节点内存水位 43%，无 memory pressure 事件。"
+      expected_symptom: "两个副本都是 CrashLoopBackOff，RESTARTS 为 6；describe pod 显示 Last State 是 Terminated 多行块（Reason: Error、Exit Code: 143）；事件里有 Unhealthy（Liveness probe failed: HTTP probe failed with statuscode: 404）与 Killing（failed liveness probe, will be restarted）；--previous 日志显示应用启动正常、全是业务请求日志，没有异常堆栈；节点内存水位 43%，无 memory pressure 事件。"
   initial_state: >
     ecommerce-prod 命名空间下运行着 payment-service 的 Deployment（2 副本）、
     同名的 ClusterIP Service、payment-service-config ConfigMap，
@@ -165,6 +166,7 @@ lab:
     Service 端点为空。
     节点内存使用率 43%，没有 memory pressure 事件，也没有 FailedScheduling。
     玩家尚未执行任何变更操作。
+    模拟器口径披露：命令行练习环境只物化本关清单里的对象，叙事中的 checkout-service、order-service 等其它组件是事故背景（网页版集群底座会物化它们）；AGE 恒为 12m，是固定显示，不对应时间线跨度；节点内存水位是叙事背景；模板变更后 Pod 就地更新（Pod 名与 AGE 不变、RESTARTS 归零重新计数），真实集群会滚动派生新 Pod。
 fault:
   type: "liveness_probe_failure"
   namespace: "ecommerce-prod"
@@ -176,7 +178,7 @@ fault:
   exit_code: 143
   restart_count: 6
   description: "payment-service 的 livenessProbe 的 httpGet path 是 /healthz，应用没有这个路径，探测每次返回 404；kubelet 判定容器已死并发 SIGTERM 重启，退出码 143，Pod 进入 CrashLoopBackOff。"
-  expected_symptom: "两个副本都是 CrashLoopBackOff，RESTARTS 为 6；describe pod 显示 Last State 是 Terminated (Exit Code: 143, Reason: Error)；事件里有 Unhealthy 与 Killing；日志显示应用启动正常。"
+  expected_symptom: "两个副本都是 CrashLoopBackOff，RESTARTS 为 6；describe pod 显示 Last State 是 Terminated 多行块（Reason: Error、Exit Code: 143）；事件里有 Unhealthy 与 Killing；日志显示应用启动正常。"
   applied_where: "deployment.spec.template.spec.containers[0].livenessProbe.httpGet.path"
 
 checks:
@@ -195,11 +197,11 @@ checks:
     description: "诊断依据：退出码是 143，对应 SIGTERM，是 kubelet 主动终止而不是应用崩溃(1)或被强杀(137)"
     category: "diagnosis"
     command: "kubectl describe pod payment-service-73968694d-m9z7q -n ecommerce-prod"
-    expect: "contains:Exit Code: 143"
+    expect: "regex:Exit Code:\\s+143\\b"
     why: |
       上一步 Unhealthy 加 Killing 指向 liveness 探针。竞争假设：内存超限被杀（137 加 OOMKilled，调 limits）、应用崩溃（1，修代码）、探针 SIGTERM（143，修探针）。describe pod 的 Last State 用 Exit Code 与 Reason 做最终裁决，Liveness Probe 段同时给出探测路径与阈值。
     read: |
-      Last State 一行是 Terminated (Exit Code: 143, Reason: Error)——143=128+15 对应 SIGTERM，是 kubelet 主动终止，137 内存与 1 应用崩溃排除。Liveness Probe 段探测 /healthz (port 8080)，而 Readiness Probe 是 /actuator/health/readiness——存活路径与 actuator 风格不一致，嫌疑集中到路径本身。下一步 describe deployment 确认模板里的探针配置。
+      Last State 段是 Terminated 多行块（Reason: Error、Exit Code: 143）——143=128+15 对应 SIGTERM，是 kubelet 主动终止，137 内存与 1 应用崩溃排除。Liveness Probe 段探测 /healthz (port 8080)，而 Readiness Probe 是 /actuator/health/readiness——存活路径与 actuator 风格不一致，嫌疑集中到路径本身。下一步 describe deployment 确认模板里的探针配置。
     knowledge: [troubleshoot-exit-code-table, zero-describe-reading, probe-liveness-readiness]
   - id: "diag_unhealthy_event"
     description: "诊断依据：事件里有 Unhealthy，写明是 liveness 探测失败"
@@ -252,7 +254,7 @@ checks:
     command: "kubectl get endpoints payment-service -n ecommerce-prod"
     expect: "not_contains:<none>"
   - id: "fix_no_unhealthy_event"
-    description: "事件里不再有探针失败与 Killing 的记录"
+    description: "事件里不再有探针失败与 Killing 的记录（事件消失是模拟器的教学信号：真实集群事件有约 1 小时 TTL，不会因故障修复立即消失）"
     category: "fix"
     command: "kubectl get events -n ecommerce-prod"
     expect: "not_contains:Liveness probe failed"
@@ -286,9 +288,10 @@ solution:
     高峰期的过载应该交给 readiness 处理：让实例退出流量轮转，
     而不是把它杀掉。
 
-    另一个必须记住的边界：改探针路径属于 Pod 模板变更，会触发滚动重建，
-    新 Pod 的 RESTARTS 从 0 起算；要观察的是新 Pod 的 RESTARTS 不再增长。
-    旧 Pod 的 restartCount 是累计值，不会就地归零，它随旧 Pod 一起被替换掉。
+    另一个必须记住的边界：改探针路径属于 Pod 模板变更。真实集群里这会触发滚动重建，
+    新 Pod 的 RESTARTS 从 0 起算，旧 Pod 的 restartCount 是累计值、不会就地归零，
+    它随旧 Pod 一起被替换掉。模拟器把这一过程简化为就地更新：
+    Pod 名与 AGE 不变，RESTARTS 归零重新计数——要观察的是 RESTARTS 不再增长。
   lesson: >
     退出码 143 = SIGTERM = kubelet 主动杀的，137 = 被 SIGKILL（查内存限额），
     1 = 应用自己失败。这三个数字是排障的分水岭。
@@ -300,12 +303,12 @@ fix_reasoning:
   why: |
     诊断链闭合：liveness 探测 /healthz 不存在，kubelet 周期性 SIGTERM 活着的进程。竞争修法：调大 timeoutSeconds 或 failureThreshold——路径不存在，探测永远失败，只是把被杀时间点往后推，还破坏了 liveness 死了才杀的保守语义；扩副本到 6——新副本带同样的错误路径，副本越多被杀次数越多，重启风暴更强；调大 limits.memory——退出码是 143 不是 137，内存不是死因。patch livenessProbe 把路径改对是唯一治本动作，高峰过载应交给 readiness 摘流量而不是 liveness 杀进程。
   read: |
-    fix_command 输出 deployment.apps/payment-service patched。验证读数：describe deployment 的 Liveness Probe 路径变为 /actuator/health/liveness (port 8080)，Replicas 变为 2 ready | 2 available；get pods 显示两个副本 1/1、Running、RESTARTS 为 0；get endpoints 的 ENDPOINTS 列填上两个带 :8080 的后端地址；get events 输出 No resources found，Unhealthy 与 Killing 消失。若 RESTARTS 仍在涨，说明路径仍与应用实际接口不符。
+    fix_command 输出 deployment.apps/payment-service patched。验证读数：describe deployment 的 Liveness Probe 路径变为 /actuator/health/liveness (port 8080)，Replicas 变为 2 ready | 2 available；get pods 显示两个副本 1/1、Running、RESTARTS 为 0；get endpoints 的 ENDPOINTS 列填上两个带 :8080 的后端地址；get events 输出 No resources found，Unhealthy 与 Killing 消失（事件消失是模拟器的教学信号，真实集群事件有约 1 小时 TTL）。若 RESTARTS 仍在涨，说明路径仍与应用实际接口不符。
   knowledge: [probe-liveness-readiness, troubleshoot-exit-code-table, lifecycle-crashloopbackoff]
 
 hints:
   - tier: 1
-    text: "先看退出码。describe pod 里 Last State 那个括号里的数字是 143，不是 137 也不是 1。143 = 128+15 对应 SIGTERM，是 kubelet 主动发出去的终止信号。再看 kubectl get events -n ecommerce-prod，Unhealthy 和 Killing 这两个 Reason 会告诉你是谁动的手。"
+    text: "先看退出码。describe pod 里 Last State 多行块的 Exit Code 是 143，不是 137 也不是 1。143 = 128+15 对应 SIGTERM，是 kubelet 主动发出去的终止信号。再看 kubectl get events -n ecommerce-prod，Unhealthy 和 Killing 这两个 Reason 会告诉你是谁动的手。"
   - tier: 2
     text: "既然是探针杀的，就去对比探针配置与应用实际提供的接口。kubectl describe deployment payment-service -n ecommerce-prod 能看到 livenessProbe 的 httpGet path；再去 ConfigMap 里看 management.endpoints.web.exposure.include，或者直接在容器里 curl 一下那个路径看返回码。"
   - tier: 3

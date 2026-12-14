@@ -20,6 +20,7 @@ tags:
 
 incident:
   title: "订单接口发布流水线卡在'等待驱逐旧副本'，节点维护窗口眼看要超时"
+  severity: p2
   timeline:
     - "T+00m  电商大促前一周，运维团队为电商核心服务统一配置 PodDisruptionBudget，保障节点维护期间每个服务至少有 N 个副本可用。"
     - "T+00m  order-api-pdb 被配置为 minAvailable: 3，而 order-api 的 Deployment 恰好也是 3 副本。"
@@ -32,7 +33,7 @@ incident:
     - "T+22m  在 kubectl get pdb 里看到 order-api-pdb 的 MIN AVAILABLE 是 3、ALLOWED DISRUPTIONS 是 0；对照 coupon-service-pdb 的 MAX UNAVAILABLE 是 1、ALLOWED DISRUPTIONS 是 1。"
     - "T+25m  基础设施团队把这次节点维护窗口从 2 小时压缩到 40 分钟，大促封网时间只剩 3 小时。"
     - "T+29m  交接给本关玩家，SLA 为 30 分钟（从交接时刻起算）。"
-  impact: "order-api 的 v5.1.0 发布流水线卡在第一步无法推进，修复版本无法上线，大促前的容量与稳定性优化全部延后；同一时间基础设施团队有 11 个节点的固件升级排空作业全部挂起，预计影响 11 个节点上的其它工作负载调度。按发布窗口估算，本次阻塞直接导致大促前的一次全链路压测与 2 项容量优化无法执行，涉及的下游改造约需 4 人日。更隐蔽的是风险在于后续：节点固件升级被迫中止后，这批节点的操作系统版本将落后于其余节点两个安全补丁周期。"
+  impact: "order-api 的 v5.1.0 发布流水线卡在第一步无法推进，修复版本无法上线，大促前的容量与稳定性优化全部延后；同一时间基础设施团队对集群 3 个节点的固件升级排空作业全部挂起，预计影响这 3 个节点上的其它工作负载调度。按发布窗口估算，本次阻塞直接导致大促前的一次全链路压测与 2 项容量优化无法执行，涉及的下游改造约需 4 人日。更隐蔽的是风险在于后续：节点固件升级被迫中止后，这批节点的操作系统版本将落后于其余节点两个安全补丁周期。业务侧当前完全正常，受损的是变更流程与维护窗口，定级 P2。"
   sla_deadline_minutes: 30
   symptoms:
     - "kubectl get pods -n ecommerce-prod 的表格里 order-api 三个副本与 coupon-service 三个副本全部是 READY 1/1、STATUS Running、RESTARTS 0。"
@@ -163,7 +164,7 @@ lab:
       description: "order-api-pdb 的 minAvailable 被写成 3，与 order-api Deployment 的副本数完全相等，导致 disruptionsAllowed 恒为 0。节点排空的 drain 与自研发布流水线显式发起的 Eviction 请求全部被 Eviction API 以 429 拒绝，发布流水线卡在等待驱逐旧副本这一步。原生 Deployment 滚动更新不走 Eviction，不受这条预算影响。"
       applied_where: "poddisruptionbudget/order-api-pdb 的 spec.minAvailable"
       expected_symptom: "order-api 三个副本全部 Running、READY 1/1、RESTARTS 0，Deployment 显示 3 desired | 3 updated | 3 total | 3 ready | 3 available，Endpoints 有三个后端地址；PDB 表格里 order-api-pdb 的 MIN AVAILABLE 是 3、ALLOWED DISRUPTIONS 是 0，对照组 coupon-service-pdb 的 MAX UNAVAILABLE 是 1、ALLOWED DISRUPTIONS 是 1；事件流里出现三条 EvictionBlocked 警告（模拟器把 429 拒绝渲染成的教学信号），消息是 Cannot evict pod as it would violate the pod's disruption budget。"
-  initial_state: "集群中 ecommerce-prod 命名空间下运行 order-api（3 副本）、coupon-service（3 副本）以及其它电商组件。order-api 与 coupon-service 的 Pod 全部是 READY 1/1、STATUS Running、RESTARTS 0、AGE 12m；Deployment order-api 显示 Replicas 为 3 desired | 3 updated | 3 total | 3 ready | 3 available；Service order-api 的 Endpoints 列有三个后端地址、端口都是 8080；命名空间里有两条 PodDisruptionBudget，get pdb 表格（NAME/MIN AVAILABLE/MAX UNAVAILABLE/ALLOWED DISRUPTIONS/AGE）里 order-api-pdb 的 MIN AVAILABLE 是 3、ALLOWED DISRUPTIONS 是 0，coupon-service-pdb 用的是 maxUnavailable: 1 写法（MIN AVAILABLE 列显示 N/A）、ALLOWED DISRUPTIONS 是 1；事件流里有三条 EvictionBlocked 警告（模拟器把 Eviction API 429 拒绝渲染成的教学信号），消息是 Cannot evict pod as it would violate the pod's disruption budget；order-api 的 v5.1.0 自研发布流水线（显式走 Eviction API）停在等待驱逐旧副本，基础设施团队有 11 个节点的排空作业挂起；玩家尚未执行任何变更。"
+  initial_state: "集群中 ecommerce-prod 命名空间下运行 order-api（3 副本）、coupon-service（3 副本）以及其它电商组件。order-api 与 coupon-service 的 Pod 全部是 READY 1/1、STATUS Running、RESTARTS 0、AGE 12m；Deployment order-api 显示 Replicas 为 3 desired | 3 updated | 3 total | 3 ready | 3 available；Service order-api 的 Endpoints 列有三个后端地址、端口都是 8080；命名空间里有两条 PodDisruptionBudget，get pdb 表格（NAME/MIN AVAILABLE/MAX UNAVAILABLE/ALLOWED DISRUPTIONS/AGE）里 order-api-pdb 的 MIN AVAILABLE 是 3、ALLOWED DISRUPTIONS 是 0，coupon-service-pdb 用的是 maxUnavailable: 1 写法（MIN AVAILABLE 列显示 N/A）、ALLOWED DISRUPTIONS 是 1；事件流里有三条 EvictionBlocked 警告（模拟器把 Eviction API 429 拒绝渲染成的教学信号），消息是 Cannot evict pod as it would violate the pod's disruption budget；order-api 的 v5.1.0 自研发布流水线（显式走 Eviction API）停在等待驱逐旧副本，基础设施团队对集群 3 个节点的排空作业挂起；玩家尚未执行任何变更。模拟器口径披露：命令行练习环境只物化本关清单里的对象（order-api、coupon-service 与两条 PDB），叙事中的其它电商组件是事故背景（网页版集群底座会物化它们）；AGE 恒为 12m，是固定显示，不对应时间线跨度；集群节点恒为 3 台，发布流水线与 drain 作业是叙事背景，模拟器不渲染 Eviction API 调用本身。"
 
 fault:
   type: "pdb_blocks_eviction"
@@ -290,7 +291,7 @@ checks:
     expect:
       - "contains:app: order-api"
   - id: "fix_eviction_event_gone"
-    description: "修复依据：EvictionBlocked 警告（模拟器渲染的 429 拒绝）消失，驱逐不再被这条预算拒绝"
+    description: "修复依据：EvictionBlocked 警告（模拟器渲染的 429 拒绝）消失，驱逐不再被这条预算拒绝（事件消失是模拟器的教学信号：真实集群里这不是 Event，且事件有约 1 小时 TTL）"
     category: "fix"
     command: "kubectl get events -n ecommerce-prod"
     expect:
@@ -333,7 +334,7 @@ solution:
   explanation: |
     根因是可用性预算的值写错了，跟 order-api 这个应用本身没有任何关系。order-api-pdb 的 minAvailable 被写成 3，而 order-api 的 Deployment 恰好也是 3 副本，于是 disruptionsAllowed = 当前健康副本数 3 - minAvailable 3 = 0。
 
-    这条 PDB 表面上写着"订单接口至少保住 3 个副本"，但它没意识到集群里总共就只有 3 个副本——守住 3 个的结果是 0 个能被驱逐。这是一句自相矛盾的约束：它想保护的东西正是它不允许动的全部。任何走 Eviction API 的请求都会被预算以 429 拒绝：节点排空的 drain、本关自研发布流水线显式发起的"驱逐旧副本"。拒绝的响应体写着 Cannot evict pod as it would violate the pod's disruption budget（模拟器把它渲染成事件流里的 EvictionBlocked 警告；真实集群没有这个 Event，证据在 drain 报错与发布工具日志里）。于是发布流水线卡在"等待驱逐旧副本"这一步，基础设施团队 11 个节点的排空作业也一起挂起。要特别说明：Deployment 原生滚动更新直接 DELETE Pod、不走 Eviction API，PDB 从来不拦它——"PDB 卡滚更"是错误说法，本关被卡的是显式走 Eviction 的自研流水线。
+    这条 PDB 表面上写着"订单接口至少保住 3 个副本"，但它没意识到集群里总共就只有 3 个副本——守住 3 个的结果是 0 个能被驱逐。这是一句自相矛盾的约束：它想保护的东西正是它不允许动的全部。任何走 Eviction API 的请求都会被预算以 429 拒绝：节点排空的 drain、本关自研发布流水线显式发起的"驱逐旧副本"。拒绝的响应体写着 Cannot evict pod as it would violate the pod's disruption budget（模拟器把它渲染成事件流里的 EvictionBlocked 警告；真实集群没有这个 Event，证据在 drain 报错与发布工具日志里）。于是发布流水线卡在"等待驱逐旧副本"这一步，基础设施团队对集群 3 个节点的排空作业也一起挂起。要特别说明：Deployment 原生滚动更新直接 DELETE Pod、不走 Eviction API，PDB 从来不拦它——"PDB 卡滚更"是错误说法，本关被卡的是显式走 Eviction 的自研流水线。
 
     修复动作是把 minAvailable 从 3 调到 2。可以执行 kubectl apply -f lab/manifests/L16/pdb-fixed.yaml -n ecommerce-prod，也可以执行 kubectl patch poddisruptionbudget/order-api-pdb -n ecommerce-prod -p '{"spec":{"minAvailable":2}}'。改完之后预算的语义变成"任意时刻至少保住 2 个副本在线"，3 副本时正好允许同时驱逐 1 个——驱逐能通过，发布流水线能往下走，同时可用性承诺从"3 个都在"变成"至少 2 个在"，这是 3 副本部署下真实可兑现的水位。
 
@@ -355,7 +356,7 @@ fix_reasoning:
   why: |
     诊断闭合在 minAvailable: 3 等于 3 副本、disruptionsAllowed 恒 0。竞争修法：删 PDB——节点排空可一次干掉 3 副本，订单接口真实降级，拆安全带换能开动；扩副本到 5——用资源规模掩盖配置错误，违反大促冻结，且 minAvailable 是绝对值不会跟着副本数变；改 Deployment 的 rollingUpdate.maxUnavailable——方向就不对，原生滚更直接 DELETE Pod 不走 Eviction、本来就不被 PDB 拦，改它救不了显式走 Eviction 的自研流水线，drain 也仍被同一条 PDB 卡住。把 minAvailable 调到 2（或等价改 maxUnavailable: 1）是唯一既放行驱逐又保住可用性下限的修法。
   read: |
-    apply 输出 poddisruptionbudget/order-api-pdb configured。验证读数：get pdb 里 order-api-pdb 的 MIN AVAILABLE 降到 2、ALLOWED DISRUPTIONS 变成 1；describe 的 minAvailable: 2、maxUnavailable: null，Status 段 disruptionsAllowed: 1，selector 仍 app: order-api；events 回到 No resources found，EvictionBlocked（429 拒绝的教学渲染）消失；Deployment 副本仍 3 desired | 3 ready | 3 available，Pod 仍全 1/1；coupon-service-pdb 仍 maxUnavailable: 1、ALLOWED DISRUPTIONS 仍 1、镜像仍 v5.1.0、滚动更新参数未动。哪个读数没回来，就说明改的不是预算这一层。
+    apply 输出 poddisruptionbudget/order-api-pdb configured。验证读数：get pdb 里 order-api-pdb 的 MIN AVAILABLE 降到 2、ALLOWED DISRUPTIONS 变成 1；describe 的 minAvailable: 2、maxUnavailable: null，Status 段 disruptionsAllowed: 1，selector 仍 app: order-api；events 回到 No resources found，EvictionBlocked（429 拒绝的教学渲染）消失（真实集群里这条证据在 drain/发布工具的 429 报错里，且事件有约 1 小时 TTL）；Deployment 副本仍 3 desired | 3 ready | 3 available，Pod 仍全 1/1；coupon-service-pdb 仍 maxUnavailable: 1、ALLOWED DISRUPTIONS 仍 1、镜像仍 v5.1.0、滚动更新参数未动。哪个读数没回来，就说明改的不是预算这一层。
   knowledge: [scal-hpa-pdb, obj-deployment-replicaset, ic-mitigation-first]
 
 hints:

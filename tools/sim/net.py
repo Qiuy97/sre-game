@@ -107,21 +107,50 @@ NET_DIRS = (
 # 网关把请求转给哪个上游时，超时阈值是多少（毫秒）
 GATEWAY_TIMEOUT_MS = 30000
 
-# 证书 PEM 的 base64 体（示意）。真实 pem 是纯 base64，cat 看不到日期；
-# 有效期要用 openssl x509 -noout -dates 解析，元数据存在 cert_files 里。
-_CERT_B64 = ("MIIDXTCCAkWgAwIBAgIJAKr1MA0GCSqGSIb3DQEBCwUAMBMxGTAXBgNVBAMM\n"
-             "c2hvcC5pbnRlcm5hbDAeFw0yNTExMTkwMzE0MDdaFw0yNjExMTkwMzE0MDda\n"
-             "MBMxGTAXBgNVBAMMc2hvcC5pbnRlcm5hbDCCASIwDQYJKoZIhvcNAQEBBQAD\n"
-             "ggEPADCCAQoCggEBAL7x9c2Vn4mKq3sT8Rf5J1aQwZ0bN6yH4pLmDvCkE9rS\n"
-             "tUvWxYzA1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0u1v2w3x4y5z6\n"
-             "A7B8C9D0E1F2G3H4I5J6K7L8M9N0O1P2Q3R4S5T6U7V8W9X0Y1Z2a3b4c5d6\n"
-             "e7f8g9h0i1j2k3l4m5n6o7p8q9r0s1t2u3v4w5x6y7z8A9B0C1D2E3F4G5H6\n"
-             "I7J8K9L0M1N2O3P4Q5R6S7T8U9V0W1X2Y3Z4a5b6c7d8e9f0g1h2i3j4k5l6\n"
-             "m7n8o9p0q1r2s3t4u5v6w7x8y9z0AgMBAAGjUDBOMB0GA1UdDgQWBBT7x9c2\n"
-             "Vn4mKq3sT8Rf5J1aQwZ0bDAfBgNVHSMEGDAWgBT7x9c2Vn4mKq3sT8Rf5J1a\n"
-             "QwZ0bDAMBgNVHRMEBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBAQAv7x9c2Vn4m\n"
-             "Kq3sT8Rf5J1aQwZ0bN6yH4pLmDvCkE9rStUvWxYzA1b2c3d4e5f6g7h8i9j0\n"
-             "k1l2m3n4o5p6q7r8s9t0u1v2w3x4y5z6A7B8C9D0E1F2G3H4I5J6K7L8M9N0")
+# 证书 PEM 的 base64 体：本机 openssl 生成的真实自签证书（CN=shop.internal），
+# 可被 openssl x509 直接解析。健康证书有效期 2026-03-08 至 2027-03-08，
+# 与 tls 元数据的 not_before/not_after 一致；过期场景那张有效期
+# 2025-11-19 至 2026-11-19，与 net_tls_expired 注入的元数据一致。
+# cat 看到的仍是纯 base64，日期要用 openssl x509 -noout -dates 解析。
+_CERT_B64 = (
+    "MIIDETCCAfmgAwIBAgIUOCGnoUqpJTfT8tb5p3wJd4i6VkcwDQYJKoZIhvcNAQEL\n"
+    "BQAwGDEWMBQGA1UEAwwNc2hvcC5pbnRlcm5hbDAeFw0yNjAzMDgwMzE0MDdaFw0y\n"
+    "NzAzMDgwMzE0MDdaMBgxFjAUBgNVBAMMDXNob3AuaW50ZXJuYWwwggEiMA0GCSqG\n"
+    "SIb3DQEBAQUAA4IBDwAwggEKAoIBAQDVV/7TYVuVy2YxbyK6wkttmRpsjfx7zfli\n"
+    "g7DO+NWsR2Nc1ZxyVPzRS4P4qdMo8MHGlL31n6NvXPwsRrWxPJiGaM5xtkhTFeGw\n"
+    "qS33s8decZzMLe1jfKGwisRCckpm/UFaGqZfiPiljTqn3zWvIN0s2ofiULuqtPf3\n"
+    "OwGU1c9xRhRrA0UVIU2uLuVCehgiHFp9X+lJR7lr408XrwXqMm4MxW8d+gEKZSor\n"
+    "98WcOo/xFcSFT8Sb0Vu9Un6zXcHy8nBIHYXVnwKBGVwJGqebySEHb4y/sfBTr8VE\n"
+    "PG3/kcHv3UKcCzi1wU+VcYdnS5IfNwt0e5ZpuL2EQozCLKGlVo+JAgMBAAGjUzBR\n"
+    "MB0GA1UdDgQWBBTyP4gkm8MR7TweiT9BrOik+qR5vjAfBgNVHSMEGDAWgBTyP4gk\n"
+    "m8MR7TweiT9BrOik+qR5vjAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUA\n"
+    "A4IBAQBXAT1xqkmZZskMiUhhLgeFvokvD/Myj8+FVnwoFuCS7PWdjS2R8Su1LlKo\n"
+    "2+R8AJsmdGbkWRnFsb3BiLgo+VJMdDyYt/WIWZ6UuFApOYtfHQmvBHHioRXZr6eb\n"
+    "mCUAIfaY8Jt41IAzycD5r2RLEeFCplzcwDissaBt6B+h+uaNnUeHTqG6q/qLvXVg\n"
+    "ObZzKJuQ9/WMaQQU0LnOSF4tePvAlV5nwxYXOrjtrAX7Iwrhssdj+LQecavkRnJD\n"
+    "wawwZLVkj0TRF/9SaceAjdR6GciC9s3H91WEHvMPwq4c6gKBq3nh/0P8EyZJAe9V\n"
+    "OmPNlxNDOcJOZvlYHPLNP/mlLV5Q"
+)
+
+_CERT_EXPIRED_B64 = (
+    "MIIDETCCAfmgAwIBAgIUFW726bV1j91EcJW6dGPB+wTzIkwwDQYJKoZIhvcNAQEL\n"
+    "BQAwGDEWMBQGA1UEAwwNc2hvcC5pbnRlcm5hbDAeFw0yNTExMTkwMzE0MDdaFw0y\n"
+    "NjExMTkwMzE0MDdaMBgxFjAUBgNVBAMMDXNob3AuaW50ZXJuYWwwggEiMA0GCSqG\n"
+    "SIb3DQEBAQUAA4IBDwAwggEKAoIBAQCmvJMBJhyAGwalkAIC2QCbd0f6nOfyn0Qm\n"
+    "f8XcKyNDf104Ye3PQ64VA/klpZ8LsL6eeaZWKbgMv6Mc2JnkzBudIt94uGKm1prd\n"
+    "+taJvKz444lcnMisovETypsEpQcpRv/EEPshtU904sYLIBXY0OtogZu2UoPqZkzA\n"
+    "ewPAWiuBhzmEx5S01Qyvu+eGyj9XasPCai4paj/umHtPfAimA8VFvWQuPZzNKLQi\n"
+    "lpttMsFUXX0cRP2PfsgXGrxS2I9HpgOG0rt5QKapLIvNzoMsMQbkpG7fYIFo6YEd\n"
+    "FnF5n2aTajHGqzr/Y46DBZIO0c0IErxjHZYj7pGb6Q8XI4yDk+jJAgMBAAGjUzBR\n"
+    "MB0GA1UdDgQWBBRcXOABfUmSnFzZnBD+5FlTdRxKVjAfBgNVHSMEGDAWgBRcXOAB\n"
+    "fUmSnFzZnBD+5FlTdRxKVjAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUA\n"
+    "A4IBAQAnMxq4ZX2ZTn+bMBW1EFc2sI724tcDZ4WXwJoioe94J3G3kxWaQcOx6iqA\n"
+    "zJ7osk5Ilx0vLzw4SUoaDwMvjTwJ484JWcE/ZkheHfRZ1ZjCsofOmu/NVD7X9EJu\n"
+    "giUElR/DNOdIbOer5BvWKtrY4OpsSCubMEUN2pe0pPUxuJ4qdemBeM9xjFq9ttBP\n"
+    "VhNHEYZJ2U+eWFoNTw/vUTn0k3C5CzunYEXNOpBMW6Ghac7rWjbV9tf6QR4JGxRF\n"
+    "Q/z8JY78ebYVdol893N2scGLIJ+HL+kAEtqZpp3Yuclzo3emDrtllN6bODJSYMfi\n"
+    "RbyrbzBgHQfIoIEvlRLL4j+S684F"
+)
 
 
 def net_of(host: Dict[str, Any]) -> Dict[str, Any]:
@@ -269,6 +298,20 @@ class NetSystem:
     def _host_by_name(self, world: Dict[str, Any], name: str) -> Dict[str, Any]:
         return (world.get("hosts") or {}).get(name, {})
 
+    def _server_unreachable_kind(self, world: Dict[str, Any], server: str) -> str:
+        """这台 nameserver 不通的性质：refused 还是 timeout。
+
+        主机活着但 UDP 53 闭合时，内核回 ICMP port unreachable，
+        dig 的 connected UDP socket 立刻收到 ECONNREFUSED，报
+        connection refused；只有主机消失或包被静默丢掉（安全组 DROP）
+        才会等满 +timeout 报 connection timed out。
+        世界里能按 IP 找到的主机视为活着——进程死不等于主机死
+        （权威 CoreDNS 起不来那台，sshd 还在跑）。
+        """
+        if self._host_by_ip(world, server):
+            return "refused"
+        return "timeout"
+
     def _cat_path(self, argv: List[str]) -> str:
         for arg in argv[1:]:
             if arg.startswith("-"):
@@ -338,10 +381,12 @@ class NetSystem:
                  host: Optional[Dict[str, Any]] = None) -> Tuple[str, str, int]:
         """dig：DNS 查询。
 
-        三种状态要分得清：
+        四种状态要分得清：
             NOERROR + 答案 + 慢   → 解析慢（服务器能答，只是慢）
             SERVFAIL  + 没答案    → 解析失败（权威区出问题）
-            connection timed out  → 这台 nameserver 本身不通
+            connection refused    → 主机活着但 53 没人听（内核回 ICMP
+                                    port unreachable，dig 立刻收到拒绝）
+            connection timed out  → 主机消失或包被静默丢掉（没有回音）
         """
         host = self._host_of(world, host)
         net = net_of(host)
@@ -374,15 +419,23 @@ class NetSystem:
         if explicit:
             server = explicit
             if server in unreachable:
+                if self._server_unreachable_kind(world, server) == "refused":
+                    return (";; connection refused; no servers could be reached\n",
+                            "", 9)
                 return (";; connection timed out; no servers could be reached\n",
                         "", 9)
             query_ms = fast_ms
         else:
             server = nameservers[0] if nameservers else "10.96.0.10"
             if server in unreachable:
-                # 第一台不通：dig 先等满自己的 +timeout，再问下一台
-                query_ms = dig_timeout * 1000 + fast_ms
                 rest = [ns for ns in nameservers[1:] if ns not in unreachable]
+                if self._server_unreachable_kind(world, server) == "refused":
+                    # 主机活着、53 闭合：ICMP port unreachable 立刻回来，
+                    # dig 不用等超时就能换下一台
+                    query_ms = fast_ms
+                else:
+                    # 主机消失/丢包：dig 先等满自己的 +timeout，再问下一台
+                    query_ms = dig_timeout * 1000 + fast_ms
                 server = rest[0] if rest else nameservers[0]
             else:
                 query_ms = fast_ms
@@ -453,6 +506,8 @@ class NetSystem:
         answers = dict(dns.get("answers") or {})
         server = explicit or (nameservers[0] if nameservers else "10.96.0.10")
         if server in unreachable:
+            if self._server_unreachable_kind(world, server) == "refused":
+                return (";; connection refused; no servers could be reached\n", "", 9)
             return (";; connection timed out; no servers could be reached\n", "", 9)
         if not zone_loaded:
             return ("Server:\t\t%s\nAddress:\t%s#53\n\n** server can't find %s: SERVFAIL\n"
@@ -495,6 +550,7 @@ class NetSystem:
             target = arg
         ip = str(net.get("peer_ip") or "10.20.3.44")
         lines = []
+        times: List[float] = []
         dropped = 0
         # 每 N 个丢一个：N = 100 / 丢包率，这样丢包率与 ss 里的重传率对得上
         every = max(int(round(100.0 / max(loss, 1))), 1)
@@ -502,15 +558,29 @@ class NetSystem:
             if loss and i % every == 0:
                 dropped += 1
                 continue
+            times.append(delay)
             lines.append("64 bytes from %s: icmp_seq=%d ttl=64 time=%.3f ms"
                          % (ip, i + 1, delay))
         pct = dropped * 100 // max(count, 1)
+        # mdev 是样本的标准差：min=avg=max（所有样本同值）时必为 0，
+        # 不能硬编码一个非零抖动——那与「零丢包且延迟恒定」自相矛盾。
+        if times:
+            avg = sum(times) / len(times)
+            mdev = (sum((t - avg) ** 2 for t in times) / len(times)) ** 0.5
+            rtt_min, rtt_max = min(times), max(times)
+        else:
+            avg = mdev = rtt_min = rtt_max = 0.0
+        # ping 默认每秒发一个包：统计行的 time 是首包发出到末包回复的
+        # 墙钟时长，count 个包约 (count-1)*1000ms，再加末包的往返时延。
+        # 10 个包约 9000ms，不是 3003ms。
+        total_ms = (count - 1) * 1000 + (int(round(delay)) if count > 1 else 0)
         lines += [
             "",
             "--- %s ping statistics ---" % target,
-            "%d packets transmitted, %d received, %d%% packet loss, time 3003ms"
-            % (count, count - dropped, pct),
-            "rtt min/avg/max/mdev = %.3f/%.3f/%.3f/0.045 ms" % (delay, delay, delay),
+            "%d packets transmitted, %d received, %d%% packet loss, time %dms"
+            % (count, count - dropped, pct, total_ms),
+            "rtt min/avg/max/mdev = %.3f/%.3f/%.3f/%.3f ms"
+            % (rtt_min, avg, rtt_max, mdev),
         ]
         return "\n".join(lines), "", 0
 
@@ -868,7 +938,7 @@ class NetSystem:
             " 0 s:%s" % subject,
             "   i:%s" % issuer,
             "-----BEGIN CERTIFICATE-----",
-            _CERT_B64,
+            (_CERT_EXPIRED_B64 if expired else _CERT_B64),
             "-----END CERTIFICATE-----",
             "subject=%s" % subject,
             "issuer=%s" % issuer,
@@ -948,19 +1018,26 @@ class NetSystem:
                 host: Optional[Dict[str, Any]] = None) -> Tuple[str, str, int]:
         """ss：真实的连接表形态（LISTEN/ESTAB 行），不造汇总指标。
 
-        每台上游的连接数用 `ss -tanp | grep -c <ip:port>` 数出来，
-        重传率用 nstat 的 TcpRetransSegs/TcpOutSegs 算——ss 本身
-        不输出 "upstream pool" / p99 / TcpExt retrans% 这类行。
+        -l（--listening）只列 LISTEN 行——真实 ss 的行为；
+        -a / -tanp 才同时给 ESTAB。每台上游的连接数用
+        `ss -tanp | grep -c <ip:port>` 数出来，重传率用 nstat 的
+        TcpRetransSegs/TcpOutSegs 算——ss 本身不输出
+        "upstream pool" / p99 / TcpExt retrans% 这类行。
         """
         host = self._host_of(world, host)
         net = net_of(host)
         listen = list(net.get("listen_ports") or [])
         ip = str(net.get("ip") or "10.20.3.11")
+        listen_only = "--listening" in argv or any(
+            a.startswith("-") and not a.startswith("--") and "l" in a[1:]
+            for a in argv[1:])
         rows = ["Netid  State      Recv-Q   Send-Q     Local Address:Port      "
                 "Peer Address:Port"]
         for port in listen:
             rows.append("tcp    LISTEN     0        128        %s:%-15d 0.0.0.0:*"
                         % (ip, port))
+        if listen_only:
+            return ("\n".join(rows), "", 0)
         pool = net.get("pool") or []
         if pool:
             counts = self._pool_counts(world, net)
@@ -1018,7 +1095,9 @@ class NetSystem:
         """上游池里每台实例上的连接数。
 
         卡住的那台会把连接堆起来：请求挂在那里不回，连接数只涨不掉，
-        其它实例的请求秒回，连接很快被回收。
+        其它实例的请求秒回，连接很快被回收。恢复之后回到健康基线：
+        挂起的连接随重启的进程消失，每台只剩 keepalive 空闲连接——
+        不是把故障态的总量守恒均分（那会把挂起连接算到健康实例头上）。
         """
         pool = list(net.get("pool") or [])
         total = int(net.get("pool_total_estab") or 238)
@@ -1027,10 +1106,8 @@ class NetSystem:
         stuck = [name for name in pool
                  if net_of(self._host_by_name(world, name)).get("stuck")]
         if not stuck:
-            base = total // len(pool)
-            counts = {name: base for name in pool}
-            counts[pool[-1]] = total - base * (len(pool) - 1)
-            return counts
+            healthy = int(net.get("pool_healthy_estab") or 26)
+            return {name: healthy for name in pool}
         counts = {}
         stuck_share = int(round(total * 0.78))
         others = [name for name in pool if name not in stuck]
@@ -1355,7 +1432,7 @@ class NetSystem:
             cert_files = net.setdefault("cert_files", {})
             meta = cert_files.get(src) or {
                 "expired": False, "not_after": "Mar  8 03:14:07 2027 GMT",
-                "not_before": "Dec 10 03:12:44 2026 GMT",
+                "not_before": "Mar  8 03:14:07 2026 GMT",
                 "issuer": "CN=shop.internal, O=Ecommerce, C=CN",
                 "subject": "CN=shop.internal",
             }
@@ -1630,7 +1707,7 @@ def _setup_common(world: Dict[str, Any], host: Dict[str, Any],
     tls = net.setdefault("tls", {})
     tls.setdefault("expired", False)
     tls.setdefault("not_after", "Mar  8 03:14:07 2027 GMT")
-    tls.setdefault("not_before", "Dec 10 03:12:44 2026 GMT")
+    tls.setdefault("not_before", "Mar  8 03:14:07 2026 GMT")
     tls.setdefault("issuer", "CN=shop.internal, O=Ecommerce, C=CN")
     tls.setdefault("subject", "CN=shop.internal")
     tls.setdefault("san", ["shop.internal", "*.internal.ecommerce-prod"])
@@ -1640,7 +1717,7 @@ def _setup_common(world: Dict[str, Any], host: Dict[str, Any],
     cert_files.setdefault(net["cert_path"], {
         "expired": False,
         "not_after": "Mar  8 03:14:07 2027 GMT",
-        "not_before": "Dec 10 03:12:44 2026 GMT",
+        "not_before": "Mar  8 03:14:07 2026 GMT",
         "issuer": tls["issuer"], "subject": tls["subject"],
     })
     # 健康的 DNS 底子：域名解析到网关自己的地址。故障注入器会按需覆盖。
@@ -1666,6 +1743,20 @@ def _setup_common(world: Dict[str, Any], host: Dict[str, Any],
         "pid": int(params.get("gateway_pid") or 3312),
         "desc": "Nginx HTTP Server",
     })
+    # 本机若有 Java 应用进程，把它登记成对应的 systemd 单元：
+    # 「不得重启应用」的红线盯的是真正的应用 pid，不是 nginx。
+    for proc in host.get("processes") or []:
+        cmd = str(proc.get("cmd") or "")
+        if ".jar" in cmd:
+            svc_names = list(host.get("services") or [])
+            unit_name = str(svc_names[0]) if svc_names else "app"
+            units.setdefault(unit_name, {
+                "active": True,
+                "since": "Wed 2026-11-04 08:12:33 CST",
+                "pid": int(proc.get("pid") or 0),
+                "desc": "Java Application (%s)" % cmd.split()[-1],
+            })
+            break
     files = files_of(host)
     files.setdefault("/etc/hosts", _hosts_file(params))
     files.setdefault("/etc/resolv.conf", _resolv_conf(["10.96.0.10"], params))
@@ -1733,7 +1824,7 @@ def _inject_502(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
         slow_net["listen_ports"] = [int(params.get("slow_upstream_port") or 8080)]
         slow_net["latency_ms"] = int(params.get("slow_upstream_latency_ms") or 31000)
         slow_net["p99_ms"] = int(params.get("slow_upstream_latency_ms") or 31000)
-    # 网关的错误日志：今天的 502 与昨晚那条 504 摆在一起对照
+    # 网关的错误日志：今天同时段的 502 与 504 摆在一起对照
     files = files_of(host)
     files["/var/log/nginx/error.log"] = _error_log(params)
     files["/var/log/nginx/access.log"] = _access_log(params)
@@ -1791,7 +1882,7 @@ def _inject_tls(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     files = files_of(host)
     cert_path = str(params.get("cert_path") or "/etc/nginx/ssl/shop.internal.pem")
     net["cert_path"] = cert_path
-    files[cert_path] = _cert_pem()
+    files[cert_path] = _cert_pem(expired=True)
     cert_files = net.setdefault("cert_files", {})
     cert_files[cert_path] = {
         "expired": True, "not_after": tls["not_after"],
@@ -1803,7 +1894,7 @@ def _inject_tls(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
         files[new_path] = _cert_pem()
         cert_files[new_path] = {
             "expired": False, "not_after": "Mar  8 03:14:07 2027 GMT",
-            "not_before": "Dec 10 03:12:44 2026 GMT",
+            "not_before": "Mar  8 03:14:07 2026 GMT",
             "issuer": tls["issuer"], "subject": tls["subject"],
         }
     # 证书过期是握手层故障：握手失败的请求进不了 access.log（那里只有
@@ -1845,7 +1936,14 @@ def _inject_dns_slow(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     dns["answers"] = dict(params.get("answers") or {"shop.internal": "10.20.3.44"})
     dns["ttl"] = int(params.get("ttl") or 300)
     dns["fast_ms"] = int(params.get("fast_ms") or 3)
-    dns["slow_ms"] = int(params.get("slow_ms") or 1003)
+    # 应用 getaddrinfo 的读数：resolv.conf 是 ndots:2 + search，
+    # shop.internal 只有 1 个点，先拼 search 域查一轮（NXDOMAIN），
+    # 再按绝对名查一轮——两轮都按顺序先等死地址 timeout:1（1000ms），
+    # 所以应用耗时 ≈ 2 × (1000 + fast_ms) = 2006ms，不是单轮的 1003。
+    # dig 默认不走 search 域、只查一轮，用自己的 +timeout=5 → 5003ms。
+    rounds = int(params.get("resolver_rounds") or 2)
+    per_round = 1000 + dns["fast_ms"]
+    dns["slow_ms"] = int(params.get("slow_ms") or rounds * per_round)
     dns["zone"] = str(params.get("zone") or "internal.ecommerce-prod")
     dns["authoritative_name"] = str(params.get("authoritative_name")
                                     or "ns1.internal.ecommerce-prod")
@@ -1853,18 +1951,27 @@ def _inject_dns_slow(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     dns["zone_loaded"] = True
     files = files_of(host)
     files["/etc/resolv.conf"] = _resolv_conf(nameservers, params)
-    # 应用侧解析器的日志：第一台 nameserver 超时、退到下一台，这一轮花了多久
+    # 应用侧解析器的日志：两轮查询（search 域 + 绝对名），每轮都是
+    # 第一台 nameserver 超时 1000ms、退到下一台再花 fast_ms 应答。
     dead = dns["unreachable"][0] if dns["unreachable"] else ""
     rest = [ns for ns in nameservers if ns != dead]
+    fallback = rest[0] if rest else ""
+    search = str(params.get("search") or "internal.ecommerce-prod")
     files["/var/log/shop-gateway/gateway.log"] = (
+        "2026-12-10 03:12:40 WARN  [resolver] query shop.internal.%s timed out on "
+        "nameserver %s after 1000ms, falling back to %s\n"
+        "2026-12-10 03:12:41 INFO  [resolver] query shop.internal.%s answered by %s "
+        "in %dms (NXDOMAIN, search domain)\n"
         "2026-12-10 03:12:41 WARN  [resolver] query shop.internal timed out on "
         "nameserver %s after 1000ms, falling back to %s\n"
         "2026-12-10 03:12:42 INFO  [resolver] query shop.internal answered by %s "
         "in %dms\n"
+        "2026-12-10 03:12:42 INFO  [resolver] getaddrinfo shop.internal total %dms "
+        "(2 rounds: search domain + absolute name)\n"
         "2026-12-10 03:13:12 WARN  [resolver] query shop.internal timed out on "
         "nameserver %s after 1000ms, falling back to %s\n"
-        % (dead, rest[0] if rest else "", rest[0] if rest else "",
-           int(params.get("slow_ms") or 1003), dead, rest[0] if rest else ""))
+        % (search, dead, fallback, search, fallback, per_round,
+           dead, fallback, fallback, per_round, dns["slow_ms"], dead, fallback))
 
 
 @faults.register_injector("net_dns_fail")
@@ -1875,7 +1982,11 @@ def _inject_dns_fail(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     zone 服务（不会 SERVFAIL）；只有重启后启动时无 SOA 才直接起不来。
     所以现场是：清理任务截断 zone 文件并重启了权威 CoreDNS → 权威起不来
     → 本机与另一台递归器都是 forward 到这台权威的转发器 → 上游不可达
-    → 转发器返回 SERVFAIL（不携带 SOA）。直接问权威则是连接超时。
+    → 转发器返回 SERVFAIL（不携带 SOA）。直接问权威则是 connection
+    refused：权威主机活着（sshd 还在），UDP 53 闭合，内核回 ICMP
+    port unreachable——转发器因此立刻知道上游不可达，3ms 就回
+    SERVFAIL，与直接问权威的立即 refused 自洽。若权威主机整个消失
+    （包被静默丢掉），直接问才会是 connection timed out。
     """
     params = fault.get("params") or {}
     host = world.get("hosts", {}).get(str(fault.get("target") or ""))
@@ -1989,6 +2100,9 @@ def _inject_load_imbalance(fault: Dict[str, Any], world: Dict[str, Any]) -> None
     net["pool_name"] = str(params.get("pool_name") or "order-api")
     net["pool_port"] = int(params.get("port") or 8080)
     net["pool_total_estab"] = int(params.get("total_estab") or 238)
+    # 健康基线：每台实例的 keepalive 空闲连接数。恢复后池子回到这个
+    # 水位，而不是把故障态的 238 条守恒均分。
+    net["pool_healthy_estab"] = int(params.get("healthy_estab") or 26)
     net["proxy_read_timeout_ms"] = int(params.get("proxy_read_timeout_ms")
                                        or GATEWAY_TIMEOUT_MS)
     stuck_host = str(params.get("stuck_host") or pool[0])
@@ -2357,12 +2471,15 @@ def _zone_file(params: Dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _cert_pem() -> str:
+def _cert_pem(expired: bool = False) -> str:
     """磁盘上的证书文件：纯 base64 PEM，cat 看不到日期。
 
     有效期要用 openssl x509 -noout -dates 解析（元数据在 cert_files）。
+    PEM 本体是真实可解析的自签证书，日期与元数据一致：
+    过期场景那张 2025-11-19 至 2026-11-19，健康那张 2026-03-08 至 2027-03-08。
     """
-    return ("-----BEGIN CERTIFICATE-----\n" + _CERT_B64 +
+    body = _CERT_EXPIRED_B64 if expired else _CERT_B64
+    return ("-----BEGIN CERTIFICATE-----\n" + body +
             "\n-----END CERTIFICATE-----\n")
 
 
@@ -2421,7 +2538,7 @@ def _error_log(params: Dict[str, Any]) -> str:
     slow_path = str(params.get("slow_upstream_path") or "/inventory/api")
     if slow_ip:
         lines.append(
-            "2026/12/09 22:14:02 [error] 8811#8811: *9 upstream timed out "
+            "2026/12/10 03:12:02 [error] 8811#8811: *9 upstream timed out "
             "(110: Connection timed out) while reading response header from upstream, "
             "client: 10.20.3.91, server: shop.internal, request: \"GET %s HTTP/1.1\", "
             "upstream: \"http://%s:8080%s\", host: \"shop.internal\""
@@ -2435,10 +2552,9 @@ def _error_log(params: Dict[str, Any]) -> str:
             "client: 10.20.3.66, server: shop.internal, request: \"GET /order/api HTTP/1.1\", "
             "upstream: \"http://%s:8080/order/api\", host: \"shop.internal\""
             % ips[stuck])
-    lines.append(
-        "2026/12/09 21:02:18 [warn] 8811#8811: *7 upstream server temporarily "
-        "disabled while connecting to upstream, upstream: \"http://%s:8080%s\""
-        % (up_ip or "10.20.3.44", up_path))
+    # 注意：server 行写的是 max_fails=0（被动健康检查被显式关掉），
+    # 所以这里不可能出现 "upstream server temporarily disabled" 的 warn——
+    # 那条 warn 只在被动检查开着、上游被临时摘除时才会打。
     return "\n".join(lines) + "\n"
 
 
@@ -2459,7 +2575,7 @@ def _access_log(params: Dict[str, Any]) -> str:
     slow_path = str(params.get("slow_upstream_path") or "/inventory/api")
     if slow_ip:
         lines.append(
-            "10.20.3.91 - - [09/Dec/2026:22:14:02 +0800] \"GET %s HTTP/1.1\" "
+            "10.20.3.91 - - [10/Dec/2026:03:12:02 +0800] \"GET %s HTTP/1.1\" "
             "504 157 30.011 \"-\" \"Java/1.8.0_281\" rt=30.012 "
             "upstream=\"http://%s:8080%s\" status=504" % (slow_path, slow_ip, slow_path))
     ips = params.get("ips") or {}
@@ -2473,25 +2589,58 @@ def _access_log(params: Dict[str, Any]) -> str:
 
 
 def _nginx_conf(params: Dict[str, Any]) -> str:
+    """按关卡拓扑渲染 nginx.conf：上游块与 location 跟故障现场一致。
+
+    502/504 对照关：订单上游只有 upstream_ip 一台，库存是 slow_upstream_ip，
+    两个 upstream 块、两个 location；负载不均关：order-api 池按 pool/ips
+    渲染；没有声明拓扑的现场回落到默认三台池。max_fails=0 关闭被动健康
+    检查——所以错误日志里不可能出现 upstream server temporarily disabled。
+    """
     timeout = int(params.get("proxy_read_timeout_ms") or GATEWAY_TIMEOUT_MS) // 1000
-    return ("user nginx;\n"
-            "worker_processes auto;\n"
-            "error_log /var/log/nginx/error.log warn;\n"
-            "http {\n"
-            "    upstream order-api {\n"
-            "        server 10.20.3.44:8080 max_fails=0;\n"
-            "        server 10.20.3.45:8080 max_fails=0;\n"
-            "        server 10.20.3.46:8080 max_fails=0;\n"
-            "    }\n"
-            "    server {\n"
-            "        listen 443 ssl;\n"
-            "        ssl_certificate /etc/nginx/ssl/shop.internal.pem;\n"
-            "        location /order/api {\n"
-            "            proxy_pass http://order-api;\n"
-            "            proxy_read_timeout %ds;\n"
-            "        }\n"
-            "    }\n"
-            "}\n" % timeout)
+    ips = params.get("ips") or {}
+    # (upstream 块名, server 行列表, location 路径)
+    blocks: List[Tuple[str, List[str], str]] = []
+    if params.get("pool"):
+        port = int(params.get("port") or 8080)
+        servers = ["        server %s:%d max_fails=0;" % (ips.get(n, n), port)
+                   for n in params["pool"]]
+        blocks.append(("order-api", servers, "/order/api"))
+    elif params.get("upstream_ip"):
+        up_port = int(params.get("upstream_port") or 8080)
+        blocks.append(("order-api",
+                       ["        server %s:%d max_fails=0;"
+                        % (params["upstream_ip"], up_port)],
+                       str(params.get("upstream_path") or "/order/api")))
+        if params.get("slow_upstream_ip"):
+            slow_port = int(params.get("slow_upstream_port") or 8080)
+            blocks.append(("inventory-api",
+                           ["        server %s:%d max_fails=0;"
+                            % (params["slow_upstream_ip"], slow_port)],
+                           str(params.get("slow_upstream_path") or "/inventory/api")))
+    else:
+        blocks.append(("order-api",
+                       ["        server 10.20.3.44:8080 max_fails=0;",
+                        "        server 10.20.3.45:8080 max_fails=0;",
+                        "        server 10.20.3.46:8080 max_fails=0;"],
+                       "/order/api"))
+    lines = ["user nginx;",
+             "worker_processes auto;",
+             "error_log /var/log/nginx/error.log warn;",
+             "http {"]
+    for name, servers, _path in blocks:
+        lines.append("    upstream %s {" % name)
+        lines.extend(servers)
+        lines.append("    }")
+    lines += ["    server {",
+              "        listen 443 ssl;",
+              "        ssl_certificate /etc/nginx/ssl/shop.internal.pem;"]
+    for name, _servers, path in blocks:
+        lines += ["        location %s {" % path,
+                  "            proxy_pass http://%s;" % name,
+                  "            proxy_read_timeout %ds;" % timeout,
+                  "        }"]
+    lines += ["    }", "}", ""]
+    return "\n".join(lines)
 
 
 def _routes_table(params: Dict[str, Any]) -> List[Dict[str, Any]]:

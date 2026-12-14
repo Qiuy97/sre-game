@@ -583,6 +583,8 @@ async function loadLevels() {
 }
 
 function sevOf(lv) {
+  // 决策关（架构/混沌/机制）没有告警级别，单独标记（审计 GK-15）。
+  if (lv && lv.decision) return 'dec';
   // 告警级别以关卡叙事声明为准（incident.severity → API severity 字段），
   // 难度推导只是兜底（审计 A5：L01 叙事 P1→P0，难度 2 却推导出 P2 非核心）。
   const sev = lv && (lv.severity || (lv.incident && lv.incident.severity));
@@ -1108,7 +1110,10 @@ async function refreshCluster() {
     b.textContent = impact.root_cause;
     box.appendChild(b);
     if ((impact.direct_impact || []).length) {
-      box.appendChild(document.createTextNode('　直接依赖它的：' + impact.direct_impact.join('、')));
+      box.appendChild(document.createTextNode('　直接依赖它的（受影响）：' + impact.direct_impact.join('、')));
+    }
+    if ((impact.depends_on || []).length) {
+      box.appendChild(document.createTextNode('　它依赖的上游：' + impact.depends_on.join('、')));
     }
     if ((impact.indirect_impact || []).length) {
       box.appendChild(document.createTextNode('　间接受影响：' + impact.indirect_impact.join('、')));
@@ -1266,8 +1271,11 @@ function runRecoverySequence() {
   setTimeout(() => {
     const d = new Date();
     const stamp = pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
-    const obs = !state.lossRate || state.lossRate.kind === 'none';
-    const msg = obs
+    const dec = !!(state.brief && state.brief.decision);
+    const obs = !dec && (!state.lossRate || state.lossRate.kind === 'none');
+    const msg = dec
+      ? '【决策通报】' + stamp + ' 决策链走完，终态按原则验收。'
+      : obs
       ? '【观察通报】' + stamp + ' 现场读数已读完整，本关为观察训练，不执行修复。'
       : '【恢复通报】' + stamp + ' ' + (impact.root_cause || state.brief.id) + ' 副本就绪，链路恢复，影响时长 ' +
         mmss(state.finalElapsed).replace(':', ' 分 ') + ' 秒。';
@@ -1455,12 +1463,13 @@ function finishPlay() {
   const fields = $('reviewFields');
   fields.innerHTML = '';
   const obs = !!(state.brief && state.brief.observation);
+  const dec = !!(state.brief && state.brief.decision);
   const sev = sevOf(state.brief || { difficulty: 3 });
   const rows = [
-    [obs ? '训练类型' : '故障等级', obs ? '观察训练（无故障）' : sev.toUpperCase(),
-      obs ? '训练用时' : '影响时长', mmss(elapsed)],
+    [dec ? '训练类型' : (obs ? '训练类型' : '故障等级'), dec ? '决策训练（无故障告警）' : (obs ? '观察训练（无故障）' : sev.toUpperCase()),
+      (obs || dec) ? '训练用时' : '影响时长', mmss(elapsed)],
     ['影响面', '直接 ' + (impact.direct_impact || []).length + ' 服务 · 间接 ' + (impact.indirect_impact || []).length + ' 服务',
-      '资损估算', state.lossRate && state.lossRate.kind === 'money' ? fmtMoney(loss) : (state.lossRate && state.lossRate.kind === 'orders' ? Math.floor(loss) + ' 笔' : '—（观察关）')],
+      '资损估算', dec ? '—（决策关）' : (state.lossRate && state.lossRate.kind === 'money' ? fmtMoney(loss) : (state.lossRate && state.lossRate.kind === 'orders' ? Math.floor(loss) + ' 笔' : '—（观察关）'))],
     [obs ? '训练目标' : '根因分类',
       (obs ? (state.brief && state.brief.concept) : (review.root_cause || (state.brief && state.brief.concept))) || '—',
       '处置评级', grade + '（' + score.total + '/' + score.max + '）'],
@@ -2370,15 +2379,17 @@ function renderTermContext() {
 function renderPagerPanel(b, inc) {
   const p = $('pagerPanel');
   p.innerHTML = '';
-  p.appendChild(el('h2', 'panel-title', b.observation ? '训练通知' : '你收到的告警'));
+  p.appendChild(el('h2', 'panel-title', b.decision ? '决策训练' : (b.observation ? '训练通知' : '你收到的告警')));
   const lvSummary = state.levels.find((l) => l.id === b.id) || b;
-  const sevText = b.observation ? '观察训练（无故障告警）'
+  const sevText = b.decision ? '架构评审 / 混沌演练 / 机制建设（无告警压力）'
+    : b.observation ? '观察训练（无故障告警）'
     : ({ p0: 'P0（核心链路不可用）', p1: 'P1（核心链路降级）', p2: 'P2（非核心链路异常）' })[sevOf(lvSummary)];
   const items = [
-    [b.observation ? '训练类型' : '告警级别', sevText],
+    [b.decision ? '训练类型' : (b.observation ? '训练类型' : '告警级别'), sevText],
     ['值班角色', '电商 SRE 值班'],
-    ['通知渠道', '企业微信告警群 + 电话'],
-    ['处置要求', b.observation
+    ['通知渠道', b.decision ? '评审会议 / 演练指挥群' : '企业微信告警群 + 电话'],
+    ['处置要求', b.decision ? '按原则完成决策链，终态按 rubric 验收'
+      : b.observation
       ? (inc.sla_deadline_minutes || 30) + ' 分钟内完成全部观察读数'
       : (inc.sla_deadline_minutes || 30) + ' 分钟内恢复，否则升级到技术负责人'],
   ];

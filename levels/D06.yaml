@@ -5,8 +5,8 @@ difficulty: 3
 concept: 可观测性设计：每个故障模式要有告警
 concepts:
 - 读当前告警覆盖缺口
-- payment 超时告警已补
-- 线程池饱和告警已补
+- payment 超时无专项告警
+- 线程池饱和无专项告警
 tags:
 - dep
 - resilience
@@ -19,16 +19,16 @@ incident:
   impact: 配置决策关，无直接损失；决策错误会在依赖挂掉时放大成级联。
   sla_deadline_minutes: 30
   symptoms:
-  - 读当前告警覆盖缺口
-  - payment 超时告警已补
-  - 线程池饱和告警已补
+  - dep obs --show 显示 Metrics 只有 error_rate 与 latency_p99，Alerts 只有 error_rate_high 一条。
+  - payment 超时与线程池饱和两类故障模式在 Alerts 列表里都没有对应条目，这两类故障坏了没人知道。
+  - 通用错误率告警定位不到具体故障模式，覆盖缺口要按故障模式清单逐条核对。
   red_herrings: []
 briefing:
   theory: 可观测性不是装监控，是「每个故障模式都有对应指标与告警」。payment 超时要有 payment_timeout 告警、线程池占满要有 pool_saturation 告警；缺一个就是「坏了没人知道」。本关补两条告警覆盖缺口。
   tools_intro:
   - dep obs --show：读当前告警覆盖缺口
-  - dep obs --show：payment 超时告警已补
-  - dep obs --show：线程池饱和告警已补
+  - dep obs --show：验证 payment 超时告警是否已补
+  - dep obs --show：验证线程池饱和告警是否已补
   success_criteria:
   - 决策落状态并通过判据
   mental_model: 懂依赖图与配置策略，不是背命令。

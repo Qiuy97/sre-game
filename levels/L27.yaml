@@ -31,7 +31,7 @@ incident:
     - "T+18m  试着把网关超时从 30 秒调到 300 秒：库存接口不再报 504 但每个请求挂满 31 秒才返回，订单 502 一条没少，意识到是掩盖不是修复，把超时改了回去"
     - "T+24m  怀疑是 DNS 或者网络抖动，dig 与 ping 都正常"
     - "T+28m  升级到二线，需要在 SLA 剩余时间内把两条线分开定位到具体上游"
-  impact: "下单接口 502 错误率 41%（总提交约 1500 笔/分钟，约 615 笔/分钟无法提交）；库存查询接口 504 超时率 12%（总查询约 1500 次/分钟，约 180 次/分钟超时，30 分钟约 5400 次）；用户侧表现为「点提交后一直转圈」，两条线根因相反须分开处置"
+  impact: "下单接口 502 错误率 41%（总提交约 1500 笔/分钟，约 615 笔/分钟无法提交）；库存查询接口 504 超时率 100%（上游固定慢到 31 秒、超过网关 30 秒阈值，总查询约 1500 次/分钟全部挂满 30 秒被判超时，30 分钟约 4.5 万次）；用户侧表现为「点提交后一直转圈」，两条线根因相反须分开处置"
   sla_deadline_minutes: 30
   symptoms:
     - "curl -i https://shop.internal/order/api 返回 HTTP/1.1 502 Bad Gateway"
@@ -283,7 +283,7 @@ checks:
     why: |
       nc 已给出两台上游一拒一通，但探测是此刻的快照，要与网关在请求时刻记下的失败原文互证——日志若指向别的 upstream 地址或别的 errno，说明查错了对象。竞争假设：订单线连接被拒（111，修进程）、库存线读响应超时（110，修耗时）。error.log 每行的 errno 与 upstream 字段按地址分组，正好判别这两条线各自的失败性质。
     read: |
-      两条 connect() failed (111: Connection refused) 的 upstream 都是 http://10.20.3.44:8080/order/api，另一条 upstream timed out (110: Connection timed out) 的 upstream 是 .55 的 inventory——与两次 nc 结果完全对上，还有一条 upstream server temporarily disabled 的 warn 指向 .44。诊断闭合：订单线根因是 app-node-03 上 order-api 没起来，处置选 ssh app-node-03 systemctl start order-api；重启网关与调大超时都不触及这一层，库存的 504 要另线跟进。
+      两条 connect() failed (111: Connection refused) 的 upstream 都是 http://10.20.3.44:8080/order/api，另一条 upstream timed out (110: Connection timed out) 的 upstream 是 .55 的 inventory——与两次 nc 结果完全对上。日志里没有 upstream server temporarily disabled 的 warn，这与配置自洽：server 行写了 max_fails=0，被动健康检查被显式关掉，上游不会被临时摘除。诊断闭合：订单线根因是 app-node-03 上 order-api 没起来，处置选 ssh app-node-03 systemctl start order-api；重启网关与调大超时都不触及这一层，库存的 504 要另线跟进。
     knowledge: [net-502-vs-504, zero-corroboration]
 
   - id: diag_upstream_refused

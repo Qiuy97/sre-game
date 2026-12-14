@@ -153,6 +153,64 @@ lab:
     为 off，promoted 为 false。峰值 2400 QPS，灰度批次约 240 QPS。
 environment:
   release:
+    name: checkout-service
+    revision: r41
+    baseline_revision: r41
+    canary_revision: r42
+    ready: 10/10
+    up_to_date: '10'
+    available: '10'
+    instance_prefix: checkout-service-6f8b9c7d5
+    instance_count: 10
+    canary_count: 1
+    canary_weight: 10%
+    canary_replicas: '1'
+    config_hash: a1b2c3
+    instances:
+    - name: checkout-service-6f8b9c7d5-0
+      revision: r41
+      config_hash: a1b2c3
+    - name: checkout-service-6f8b9c7d5-1
+      revision: r41
+      config_hash: a1b2c3
+    - name: checkout-service-6f8b9c7d5-2
+      revision: r41
+      config_hash: a1b2c3
+    - name: checkout-service-6f8b9c7d5-3
+      revision: r41
+      config_hash: a1b2c3
+    - name: checkout-service-6f8b9c7d5-4
+      revision: r41
+      config_hash: a1b2c3
+    - name: checkout-service-6f8b9c7d5-5
+      revision: r41
+      config_hash: a1b2c3
+    - name: checkout-service-6f8b9c7d5-6
+      revision: r41
+      config_hash: a1b2c3
+    - name: checkout-service-6f8b9c7d5-7
+      revision: r41
+      config_hash: a1b2c3
+    - name: checkout-service-6f8b9c7d5-8
+      revision: r41
+      config_hash: a1b2c3
+    - name: checkout-service-6f8b9c7d5-9
+      revision: r42
+      config_hash: a1b2c3
+    canary_metrics:
+      canary-error-rate: 1.2%
+      baseline-error-rate: 0.08%
+    history:
+    - revision: r41
+      time: '2026-12-10 09:12:03'
+      author: ci-bot
+      message: 'chore: release checkout-service 3.4.0 (baseline)'
+      config_hash: a1b2c3
+    - revision: r42
+      time: '2026-12-10 14:03:47'
+      author: ops-team
+      message: 'feat: canary revision r42 rollout 10%'
+      config_hash: a1b2c3
     canary:
       revisions:
         r41:

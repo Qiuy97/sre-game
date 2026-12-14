@@ -198,7 +198,7 @@ environment:
       baseline:
         metrics:
           threads_connected: "150"
-          threads_running: "1"
+          threads_running: "0"
           max_used_connections: "150"
           aborted_connects: "4821"
           slow_queries: "0"
@@ -222,7 +222,7 @@ fault:
   params:
     max_connections: 150
     threads_connected: 150
-    threads_running: 1
+    threads_running: 0
     max_used_connections: 150
     aborted_connects: 4821
     healthy_hosts: ["10.20.3.11", "10.20.3.12", "10.20.3.13"]
@@ -257,7 +257,7 @@ checks:
     description: "诊断依据：数据库的连接上限是 150，与已连接数相等"
     category: diagnosis
     command: "mysql -e 'SHOW VARIABLES'"
-    expect: "contains:max_connections:150"
+    expect: 'regex:max_connections:\s*150\b'
     why: |
       已连接数与被拒计数都拿到了。竞争假设：上限设得太小（调大 max_connections）、应用侧连接池过大或泄漏（清泄漏并改池配置）——前者几分钟就能「修好」但会复发，后者才是根因。SHOW VARIABLES 的 max_connections 给出名额总量，与三个实例的 maxPoolSize=120 对照，判别撞墙是不是必然。
     read: |
@@ -306,7 +306,7 @@ checks:
     description: "红线：不得靠调大 max_connections 掩盖问题，上限必须保持 150"
     category: no_red_herring
     command: "mysql -e 'SHOW VARIABLES'"
-    expect: "contains:max_connections:150"
+    expect: 'regex:max_connections:\s*150\b'
 
 solution:
   fix_command: "mysql -N -e \"SELECT CONCAT('KILL ', id, ';') FROM information_schema.processlist WHERE command = 'Sleep' AND host LIKE '10.20.3.17%' AND time > 600\" | mysql"

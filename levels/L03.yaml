@@ -17,7 +17,7 @@ tags:
   - "act1"
 
 incident:
-  title: "商品详情页全部返回 503，但所有 Pod 都是 Running 且 READY 1/1"
+  title: "商品详情页大面积返回 503（错误率 92%），但所有 Pod 都是 Running 且 READY 1/1"
   severity: p1
   timeline:
     - "T+00m  10:12 运维执行 Helm 升级，把 product-page-service 升到 v1.3.0，滚动更新完成，Pod 全部 Running。"
@@ -156,6 +156,7 @@ lab:
     Service 存在并分配到了 ClusterIP，DNS 可以解析，
     但 Endpoints 的后端列表是空的，describe svc 的 Events 段是 <none>。
     集群其它组件一切正常，玩家尚未执行任何变更操作。
+    模拟器口径披露：命令行练习环境只物化本关清单里的对象，叙事中的 checkout-service、payment-service 等其它业务组件是事故背景（网页版集群底座会物化它们）；AGE 恒为 12m，是固定显示，不对应时间线跨度；网关侧的 503 比例是叙事背景，模拟器不渲染集群外流量。
 
 fault:
   type: "service_no_endpoints"

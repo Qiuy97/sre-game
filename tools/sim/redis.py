@@ -48,6 +48,25 @@ def _human_bytes(value: int) -> str:
     return "%.2fT" % size
 
 
+def _key_alive(detail: Dict[str, Any], key: str) -> bool:
+    """key 此刻是否存在：keys 表优先，bigkey 兜底必须同步删除/清空状态。
+
+    UNLINK/DEL 之后 bigkey 兜底不能再报它存在；FLUSHALL 之后所有兜底
+    都失效——否则 EXISTS/MEMORY USAGE/TYPE/--bigkeys 会互相否定。
+    删除后又 SET 重建的 key 以 keys 表为准，重新算存在。
+    """
+    keys = detail.get("keys") or {}
+    if key in keys:
+        return True
+    if key and key == str(detail.get("bigkey_name") or ""):
+        if detail.get("flushed"):
+            return False
+        if key in (detail.get("deleted_keys") or []):
+            return False
+        return True
+    return False
+
+
 class RedisSystem:
     """Redis 客户端相关的命令。"""
 
@@ -163,11 +182,15 @@ class RedisSystem:
             return self._memory_usage(inst, rest), "", 0
         if sub == "KEYS":
             # KEYS * 是生产禁用命令，返回很慢也是灾难的信号
+            if detail.get("flushed"):
+                return ("warning: KEYS is O(N) and blocks the event loop\n"
+                        "(empty array)\n", "", 0)
             return ("warning: KEYS is O(N) and blocks the event loop\n"
                     "1) \"user:1001:profile\"\n2) \"user:1002:profile\"\n", "", 0)
         if sub == "TYPE":
+            # 不存在的 key 真实返回 none，不是兜底猜一个类型
             return ("%s\n" % self._key_field(detail, self._key_arg(rest), "type",
-                                              "hash")), "", 0
+                                              "none")), "", 0
         if sub == "OBJECT":
             # OBJECT ENCODING <key>
             return ("%s\n" % self._encoding(detail, self._key_arg(rest))), "", 0
@@ -176,24 +199,21 @@ class RedisSystem:
                                                  -2))), "", 0
         if sub == "EXISTS":
             key = self._key_arg(rest)
-            keys = detail.get("keys") or {}
-            # key 存在与有没有 TTL 是两回事：没有 TTL 的 key 也存在
-            exists = 1 if key in keys else 0
-            deleted = detail.get("deleted_keys") or []
-            if (not exists and key == str(detail.get("bigkey_name") or "")
-                    and key not in deleted):
-                exists = 1
-            return ("%d\n" % exists, "", 0)
+            # key 存在与有没有 TTL 是两回事：没有 TTL 的 key 也存在；
+            # 删除/清空之后兜底必须同步，FLUSHALL 后不能反而报 1
+            return ("%d\n" % (1 if _key_alive(detail, key) else 0), "", 0)
         if sub == "HLEN":
             return ("%d\n" % int(self._key_field(detail, self._key_arg(rest),
-                                                 "length", 1200000))), "", 0
+                                                 "length", 0))), "", 0
         if sub == "LLEN":
             return ("%d\n" % int(self._key_field(detail, self._key_arg(rest),
-                                                 "length", 1200000))), "", 0
+                                                 "length", 0))), "", 0
         if sub == "SMEMBERS":
             # SMEMBERS 只作用于 set；对 hash 键真实 Redis 立刻返回 WRONGTYPE，
             # 不可能慢——大集合的全量读取会阻塞事件循环，慢日志里能看到它
             key = self._key_arg(rest)
+            if not _key_alive(detail, key):
+                return ("(empty array)\n", "", 0)
             ktype = str(self._key_field(detail, key, "type", "set"))
             if ktype != "set":
                 return ("", "WRONGTYPE Operation against a key holding "
@@ -205,6 +225,8 @@ class RedisSystem:
             # HGETALL 把 hash 的全部 field/value 一次性拉回客户端，
             # 百万 field 的大 key 会阻塞事件循环几百毫秒
             key = self._key_arg(rest)
+            if not _key_alive(detail, key):
+                return ("(empty array)\n", "", 0)
             ktype = str(self._key_field(detail, key, "type", "hash"))
             if ktype != "hash":
                 return ("", "WRONGTYPE Operation against a key holding "
@@ -327,22 +349,34 @@ class RedisSystem:
         return "\n".join("%s %s" % (k, v) for k, v in items)
 
     def _slowlog(self, inst: Dict[str, Any]) -> str:
+        """SLOWLOG GET：新条目在前，每条六个字段。
+
+        真实 redis-cli 的条目形状：id、Unix 时间戳、耗时（微秒）、
+        命令参数数组、客户端地址、客户端名字。世界时间是 2026-11-10，
+        时间戳由注入器写入，不在这里硬编码。
+        """
         detail = inst.get("detail") or {}
         entries = list(detail.get("slowlog") or [])
         if not entries:
             # 健康基线：没有超过 slowlog-log-slower-than 阈值的命令。
             # 真实 redis-cli 对空慢日志返回 (empty array)。
             return "(empty array)\n"
-        lines = ["1) 1) (integer) %d" % entries[0].get("id", 1),
-                 "   2) %s" % entries[0].get("time", "0"),
-                 "   3) %d" % entries[0].get("duration_us", 0),
-                 "   4) 1) \"%s\"" % entries[0].get("cmd", "")]
-        for e in entries[1:]:
-            lines.append("2) 1) (integer) %d" % e.get("id", 2))
-            lines.append("   2) %s" % e.get("time", "0"))
-            lines.append("   3) %d" % e.get("duration_us", 0))
-            lines.append("   4) 1) \"%s\"" % e.get("cmd", ""))
-        return "\n".join(lines)
+        entries.sort(key=lambda e: int(e.get("id") or 0), reverse=True)
+        lines: List[str] = []
+        for pos, e in enumerate(entries, 1):
+            lines.append("%d) 1) (integer) %d" % (pos, e.get("id", pos)))
+            lines.append("   2) (integer) %s" % e.get("time", "0"))
+            lines.append("   3) (integer) %d" % e.get("duration_us", 0))
+            args = str(e.get("cmd", "")).split()
+            if args:
+                lines.append("   4) 1) \"%s\"" % args[0])
+                for i, a in enumerate(args[1:], 2):
+                    lines.append("      %d) \"%s\"" % (i, a))
+            else:
+                lines.append("   4) (empty array)")
+            lines.append("   5) \"%s\"" % e.get("client_addr", "10.20.3.11:52330"))
+            lines.append("   6) \"%s\"" % e.get("client_name", ""))
+        return "\n".join(lines) + "\n"
 
     def _client(self, inst: Dict[str, Any], world: Dict[str, Any],
                 argv: List[str]) -> Tuple[str, str, int]:
@@ -440,6 +474,9 @@ class RedisSystem:
         detail = inst.get("detail") or {}
         # argv = ["USAGE", "<key>"]
         key = self._key_arg(argv[1:])
+        # 不存在的 key 真实返回 (nil)：删掉之后不能再报它占着内存
+        if not _key_alive(detail, key):
+            return "(nil)\n"
         size = int(self._key_field(detail, key, "bytes", 1024))
         return "(integer) %d\n" % size
 
@@ -453,24 +490,34 @@ class RedisSystem:
         # list 报 items），不报字节数；字节数要用 MEMORY USAGE 量。
         unit = {"hash": "fields", "set": "members", "list": "items",
                 "zset": "members", "string": "bytes"}.get(ktype, "elements")
-        lines = ["# Biggest keys found so far",
-                 "# 注意: 真实 redis-cli --bigkeys 只报元素数(%s)，不报字节数；"
-                 "下面的 bytes 列是模拟器辅助显示，生产用 MEMORY USAGE 量字节"
-                 % unit,
-                 "[" + name + "]",
-                 "  type: %s" % ktype,
-                 "  length: %d %s" % (length, unit),
-                 "  bytes: %d" % size,
-                 "",
-                 "Key percent overhead is 0.00%",
-                 "Average biggest key length is 0 with a length of 0",
-                 ""]
+        lines = ["# Biggest keys found so far"]
+        if _key_alive(detail, name):
+            lines.extend([
+                "# 注意: 真实 redis-cli --bigkeys 只报元素数(%s)，不报字节数；"
+                "下面的 bytes 列是模拟器辅助显示，生产用 MEMORY USAGE 量字节"
+                % unit,
+                "[" + name + "]",
+                "  type: %s" % ktype,
+                "  length: %d %s" % (length, unit),
+                "  bytes: %d" % size,
+            ])
+        else:
+            # 大 key 已被删除/清空：扫描结果里不能再列它
+            lines.append("# 未扫出大 key（最大 key 已被处理或库已清空）")
+        lines.extend([
+            "",
+            "Key percent overhead is 0.00%",
+            "Average biggest key length is 0 with a length of 0",
+            ""])
         return "\n".join(lines)
 
     def _scan(self, inst: Dict[str, Any], argv: List[str]) -> str:
         detail = inst.get("detail") or {}
         keys = list((detail.get("keys") or {}).keys())
-        if not keys:
+        big = str(detail.get("bigkey_name") or "")
+        if big and _key_alive(detail, big) and big not in keys:
+            keys.append(big)
+        if not keys and "keys" not in detail and not detail.get("flushed"):
             keys = ["product:1001:detail", "report:sku:daily:20261110",
                     "user:1001:profile", "user:1002:profile"]
         lines = ["0"]
@@ -545,9 +592,12 @@ class RedisSystem:
                 return ("(nil)\n", "", 0)
         entry = {"type": "string", "ttl": ttl, "bytes": len(value) + 64,
                  "value": value}
+        is_new = key not in keys
         keys[key] = entry
         detail["keys"] = keys
-        metrics["db_size"] = str(int(metrics.get("db_size") or 0) + 1)
+        # 覆盖已存在的 key 不改变 keyspace 数量，只有新 key 才 +1
+        if is_new:
+            metrics["db_size"] = str(int(metrics.get("db_size") or 0) + 1)
         # 热点 key 被重建之后，回源到数据库的请求就少了
         hot = str(detail.get("hot_key") or "")
         if hot and key == hot:
@@ -611,6 +661,10 @@ class RedisSystem:
 
     def _key_field(self, detail: Dict[str, Any], key: str, field: str,
                    default: Any) -> Any:
+        # 删除/清空之后所有兜底失效：不存在的 key 一律返回默认值
+        # （TTL=-2、type=none、length=0），不能继续报 bigkey 的旧读数
+        if not _key_alive(detail, key):
+            return default
         keys = detail.get("keys") or {}
         entry = keys.get(key)
         if isinstance(entry, dict) and field in entry:
@@ -624,6 +678,8 @@ class RedisSystem:
         return default
 
     def _encoding(self, detail: Dict[str, Any], key: str) -> str:
+        if not _key_alive(detail, key):
+            return "(nil)"
         kind = str(self._key_field(detail, key, "type", "string"))
         return {"hash": "hashtable", "list": "quicklist", "set": "intset",
                 "string": "embstr", "zset": "skiplist"}.get(kind, "embstr")
@@ -686,13 +742,18 @@ def _inject_bigkey(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     read_cmd = {"hash": "HGETALL %s", "set": "SMEMBERS %s",
                 "list": "LRANGE %s 0 -1", "zset": "ZRANGE %s 0 -1"}.get(
                     detail["bigkey_type"], "HGETALL %s")
+    # 慢日志时间戳落在世界时间 2026-11-10（UTC）：
+    # HGETALL 全量读在前（03:12:14），预热任务的同步 DEL 在后（03:12:44），
+    # id 递增；SLOWLOG GET 渲染时新条目在前，所以 DEL 排第一。
     detail["slowlog"] = [
-        {"id": 1, "time": "1731210000",
-         "duration_us": int(params.get("slowlog_us") or 812000),
-         "cmd": "DEL %s" % detail["bigkey_name"]},
-        {"id": 2, "time": "1731210030",
+        {"id": 1, "time": "1794280334",
          "duration_us": int(params.get("slowlog_us2") or 645000),
-         "cmd": read_cmd % detail["bigkey_name"]},
+         "cmd": read_cmd % detail["bigkey_name"],
+         "client_addr": "10.20.3.11:52401", "client_name": ""},
+        {"id": 2, "time": "1794280364",
+         "duration_us": int(params.get("slowlog_us") or 812000),
+         "cmd": "DEL %s" % detail["bigkey_name"],
+         "client_addr": "10.20.3.11:52330", "client_name": ""},
     ]
     used = int(params.get("used_memory") or 1073741824)
     detail["after_used_memory"] = str(int(params.get("after_used_memory")

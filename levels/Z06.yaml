@@ -23,7 +23,7 @@ incident:
   sla_deadline_minutes: 30
   symptoms:
   - get events 输出 No resources found（本模拟集群健康时无事件）。
-  - logs 有连续的业务请求日志（request handled GET /api/orders 200）。
+  - logs 第一行是启动 INFO（app started, listening on port 8080），随后是连续的业务请求日志（request handled GET /api/checkout/submit 200）。
   red_herrings: []
 briefing:
   theory: '排查有两种叙述，视角不同、信号不同。
@@ -94,7 +94,7 @@ checks:
   why: |
     上一步 events 为空，集群侧叙述无异常。但应用层有两种可能：请求处理正常，基线成立；或应用在静默报错，events 看不到，要按 ERROR 行定位。logs 是应用自述，--tail=20 只取最近若干行，用请求日志的状态码与耗时判别业务是否健康。
   read: |
-    request handled GET /api/orders 200 连续出现，状态码 200、耗时毫秒级，应用自述健康。真实集群日志常混着缓存刷新/健康检查这类无关 INFO，要自己滤出 ERROR 与启动失败行；本关健康基线只有请求处理行，没有噪声也没有启动 INFO。两种叙述读完，进入结算复盘：events 定集群动作并做排除，logs 定应用自述，崩溃死因去 --previous 找。
+    第一行是启动 INFO：app started, listening on port 8080；随后 request handled GET /api/checkout/submit 200 连续出现，状态码 200、耗时 12ms 起逐行递增，应用自述健康。真实集群日志常混着缓存刷新/健康检查这类无关 INFO，要自己滤出 ERROR 与启动失败行；本关健康基线只有启动行与请求处理行，没有 ERROR 也没有噪声。两种叙述读完，进入结算复盘：events 定集群动作并做排除，logs 定应用自述，崩溃死因去 --previous 找。
   knowledge:
   - zero-logs-reading
   - obs-events-logs

@@ -6,7 +6,7 @@ concept: "对象自己没问题时查周边：endpoints 看流量路径、config
 concepts:
   - "get endpoints 看 Service 选中的后端地址（<none> = 没选中）"
   - "get configmap -o yaml 看配置 key 在不在"
-  - "get resourcequota 看 USED/HARD 配额余量"
+  - "get resourcequota 看 REQUEST/LIMIT 列里各资源的 used/hard 配额余量"
   - "get nodes 看执行侧 Ready 与可分配量"
 tags:
   - "kubectl"
@@ -25,7 +25,7 @@ incident:
   symptoms:
     - "get endpoints checkout-service 有地址（非 <none>）。"
     - "get configmap checkout-service-config -o yaml 有 database-url key。"
-    - "get resourcequota 的 USED 低于 HARD。"
+    - "get resourcequota 的 REQUEST/LIMIT 列里各资源 used 都低于 hard。"
     - "get nodes 全 Ready。"
   red_herrings: []
 briefing:
@@ -38,7 +38,8 @@ briefing:
     kubectl get configmap <name> -n ecommerce-prod -o yaml：配置源。data 里的 key 在不在、
     值对不对。Pod 的 Environment 段缺项时，来这里对照是「对象缺失」还是「key 缺失」。
 
-    kubectl get resourcequota -n ecommerce-prod：配额。REQUEST/LIMIT/PODS 各列给 used / hard；触顶时新 Pod 建不出来
+    kubectl get resourcequota -n ecommerce-prod：配额。NAME/AGE/REQUEST/LIMIT 四列，
+    REQUEST 与 LIMIT 单元格按「资源名: used/hard」逐项列出（pods 这类计数配额并入 REQUEST）；触顶时新 Pod 建不出来
     （FailedCreate），与节点容量是两层独立限制。
 
     kubectl get nodes：执行侧。STATUS Ready 与否；describe node 看 Allocatable 与
@@ -87,30 +88,18 @@ checks:
     knowledge:
     - net-service-endpoints
   - id: "z07_quota"
-    description: "resourcequota 有对象且 USED 低于 HARD：配额有余量"
+    description: "resourcequota 有对象且各资源 used 低于 hard：配额有余量"
     category: "diagnosis"
     command: "kubectl get resourcequota -n ecommerce-prod"
     expect:
     - "contains:ecommerce-prod-quota"
-    - "contains:0 / 8"
+    - "contains:requests.cpu: 0/8"
     why: |
-      上一步 endpoints 有地址，流量路径通。配额是另一层独立限制：可能命名空间没设 ResourceQuota、新 Pod 不受准入约束；也可能设了且已触顶，新 Pod 会被准入控制直接拒绝（FailedCreate），要查配额。get resourcequota 的 REQUEST/LIMIT/PODS 三列各给 used / hard，判别有没有余量。
+      上一步 endpoints 有地址，流量路径通。配额是另一层独立限制：可能命名空间没设 ResourceQuota、新 Pod 不受准入约束；也可能设了且已触顶，新 Pod 会被准入控制直接拒绝（FailedCreate），要查配额。get resourcequota 的 NAME/AGE/REQUEST/LIMIT 四列里，REQUEST 与 LIMIT 单元格按「资源名: used/hard」逐项列出（pods 这类计数配额并入 REQUEST 列），判别有没有余量。
     read: |
-      ecommerce-prod-quota 行 REQUEST 0 / 8、LIMIT 0 / 16、PODS 0 / 40，used 都低于 hard，配额充足，新 Pod 不会被准入拒绝。触顶时这里会显示 used 贴着 hard、RS 报 FailedCreate exceeded quota。下一步 get nodes 看执行侧，节点容量与配额是两层独立限制。
+      ecommerce-prod-quota 行 AGE 12m，REQUEST 列 pods: 0/40, requests.cpu: 0/8，LIMIT 列 limits.cpu: 0/16——每个资源的 used 都低于 hard，配额充足，新 Pod 不会被准入拒绝。触顶时这里会显示 used 贴着 hard、RS 报 FailedCreate exceeded quota。下一步 get nodes 看执行侧，节点容量与配额是两层独立限制。
     knowledge:
     - sched-pending-quota
-  - id: "z07_configmap"
-    description: "configmap 有 database-url key"
-    category: "diagnosis"
-    command: "kubectl get configmap checkout-service-config -n ecommerce-prod -o yaml"
-    expect: "contains:database-url"
-    why: |
-      上一步节点 Ready，执行侧无异常。Pod 的 Environment 缺项时配置源有两种可能：ConfigMap 对象缺失，要重建对象；或对象在但 key 缺，要补 key。get configmap -o yaml 展开 data 段，一次判别对象与 key 两层；表格的 DATA 列只给条数不给 key 名。
-    read: |
-      在 items 里找到 checkout-service-config 的 data 段：database-url key 在，值是 mysql:// 连接串，另有 payment-gateway-url、feature-flags.yaml、log-level。周边四表认全，进入结算复盘：endpoints 管流量、quota 管配额、nodes 管执行、configmap 管配置源。
-    knowledge:
-    - zero-configmap-secret
-    - cfg-env-vs-volume
   - id: "z07_nodes"
     description: "nodes 全 Ready"
     category: "diagnosis"
@@ -122,6 +111,18 @@ checks:
       node-1 STATUS Ready，本关执行侧只有这一台节点，没有 NotReady 或 SchedulingDisabled。下一步 get configmap -o yaml 读配置源，确认 key 在不在。
     knowledge:
     - troubleshoot-node-conditions
+  - id: "z07_configmap"
+    description: "configmap 有 database-url key"
+    category: "diagnosis"
+    command: "kubectl get configmap checkout-service-config -n ecommerce-prod -o yaml"
+    expect: "contains:database-url"
+    why: |
+      上一步节点 Ready，执行侧无异常。Pod 的 Environment 缺项时配置源有两种可能：ConfigMap 对象缺失，要重建对象；或对象在但 key 缺，要补 key。get configmap -o yaml 展开 data 段，一次判别对象与 key 两层；表格的 DATA 列只给条数不给 key 名。
+    read: |
+      指定名字取单个对象时 -o yaml 顶层直接是这个 ConfigMap 本身（不再包 items 列表）：顶层 data 段里 database-url key 在，值是 mysql:// 连接串，另有 payment-gateway-url、feature-flags.yaml、log-level。周边四表认全，进入结算复盘：endpoints 管流量、quota 管配额、nodes 管执行、configmap 管配置源。
+    knowledge:
+    - zero-configmap-secret
+    - cfg-env-vs-volume
 scoring:
   diagnosis_correct:
     label: "周边四表认全"
@@ -132,7 +133,7 @@ hints:
   - tier: 1
     text: "依次跑 get endpoints / get configmap -o yaml / get resourcequota / get nodes。"
   - tier: 2
-    text: "endpoints 看流量路径、configmap 看配置 key、quota 看 USED/HARD、nodes 看 Ready 与账本。"
+    text: "endpoints 看流量路径、configmap 看配置 key、quota 看 REQUEST/LIMIT 列的 used/hard、nodes 看 Ready 与账本。"
 solution:
   fix_command: ""
   explanation: "命令练习关，无修复动作。"

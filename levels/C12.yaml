@@ -31,17 +31,17 @@ incident:
   - aliyun ess DescribeScalingGroups 显示 asg-bp1web 的 LifecycleState 为 Active，伸缩组本身启用中。
   - 同一命令显示 MinSize 2、MaxSize 8、DesiredCapacity 4，数量配置正常，扩容动作确实被触发。
   - aliyun ecs DescribeInstances 显示存量实例 Status 均为 Running，存量健康而新实例失败。
-  - 新实例启动日志停在旧版本应用的初始化阶段，依赖的新版配置项不存在，进程退出。
+  - 新实例启动日志停在旧版本应用的初始化阶段，配置中心已下发新版格式的配置，旧版应用解析不了，进程退出。
   red_herrings:
   - what: 伸缩组数量配置不对，调大 MaxSize 或 DesiredCapacity 再扩一次。
     why_wrong: 数量配置正常且扩容已触发，失败发生在创建之后的启动阶段。改 Min/Max/Desired 只改变扩多少台，新实例仍按同一份旧镜像配置创建，扩十台失败十台。数量参数与形态参数是两层，改数量不碰形态。
   - what: 镜像不可用，等镜像恢复。
-    why_wrong: 旧镜像 m-bp1appv2-old 是存在的自定义镜像，实例能创建出来，失败在启动阶段：旧版本应用读不到新版依赖的配置项而退出。若镜像
+    why_wrong: 旧镜像 m-bp1appv2-old 是存在的自定义镜像，实例能创建出来，失败在启动阶段：配置中心已升级到新版格式，旧版本应用解析不了而退出。若镜像
       ID 不存在或不可用，伸缩创建会在创建阶段直接报 InvalidImageId.NotFound 类错误、实例根本建不出来，与启动后退出是两个阶段。
   - what: 手动 RunInstances 用新镜像补几台，先把峰值扛过去。
     why_wrong: 手动补容量能临时止血，但绕过了弹性机制：伸缩配置里的旧镜像还在，下一次自动扩容照样失败，而且手动实例不在伸缩组管理内，缩容时不会被回收，成本与一致性都失控。止血可以做，但根因修复必须是改伸缩配置。
   - what: 存量实例也有问题，重启存量实例释放资源。
-    why_wrong: 存量实例全部 Running 且业务正常，它们用的是创建时的新镜像，与伸缩配置里的旧镜像无关。重启存量不改变伸缩配置，还主动中断正常业务，把容量缺口扩大成服务中断。
+    why_wrong: 存量实例全部 Running 且业务正常，它们创建时用的也是旧镜像，但应用发布时已原地升级到当前版本，与伸缩配置里仍指着的旧镜像无关。重启存量不改变伸缩配置，还主动中断正常业务，把容量缺口扩大成服务中断。
 briefing:
   theory: '弹性伸缩把数量和形态分成两个对象管理。伸缩组管数量：
 
@@ -62,11 +62,11 @@ briefing:
 
     本关的故障形态因此非常固定：存量实例全绿，新实例起不来。
 
-    存量实例是之前用正确镜像创建的，运行正常；
+    存量实例创建时用的也是旧镜像，但应用发布时已原地升级到当前版本，
 
-    新实例按伸缩配置里的 m-bp1appv2-old 创建，
+    运行正常；新实例按伸缩配置里的 m-bp1appv2-old 创建，
 
-    旧版本应用读不到新版依赖的配置项，启动阶段进程退出。
+    配置中心已下发新版格式的配置，旧版本应用解析不了，启动阶段进程退出。
 
     差异不在运行期而在创建时刻用的配置，所以排查方向是
 
@@ -109,9 +109,9 @@ briefing:
 
     手动实例还脱离伸缩组管理，缩容不回收。
 
-    为什么重启存量错误：存量用的是正确镜像，
+    为什么重启存量错误：存量应用已原地升级到当前版本，
 
-    重启不改变配置还中断正常业务。
+    重启不改变伸缩配置还中断正常业务。
 
 
     流程教训：应用镜像版本升级的变更清单必须包含
@@ -224,7 +224,7 @@ checks:
   why: |
     上一步存量 Running。三种可能：伸缩组数量配置问题（调 Max 或 Desired）、配置镜像旧（ModifyScalingConfiguration）、手动 RunInstances 补几台（绕过弹性）。DescribeScalingConfigurations 的 ImageId 对照当前版本判别。
   read: |
-    ScalingConfigurationId asc-bp1webcfg，ImageId m-bp1appv2-old，InstanceType ecs.c7.xlarge。规格与磁盘没问题，镜像是上个版本，新实例用旧应用启动因缺新版配置项退出。下一步 DescribeScalingGroups 排除数量与启用状态问题。
+    ScalingConfigurationId asc-bp1webcfg，ImageId m-bp1appv2-old，InstanceType ecs.c7.xlarge。规格与磁盘没问题，镜像是上个版本，新实例用旧应用启动，因解析不了配置中心的新版格式配置而退出。下一步 DescribeScalingGroups 排除数量与启用状态问题。
   knowledge: [cloud-fault-ess-iops, release-config-drift]
 - id: diag_group_active
   description: 诊断依据：伸缩组 LifecycleState Active，弹性机制启用中，排除伸缩组停用方向
@@ -291,7 +291,7 @@ scoring:
     label: 未被错误线索误导
     weight: 15
     description: 伸缩组数量参数未被改动，MinSize 保持 2，没有用数量操作掩盖形态缺陷。
-    from: builtin:red_herring
+    from: no_red_herring
   time_bonus:
     label: 时间奖励
     weight: 15
@@ -311,12 +311,12 @@ solution:
 
     ImageId 仍为 m-bp1appv2-old。弹性伸缩按伸缩配置创建新实例，
 
-    旧版本应用读不到新版依赖的配置项，启动阶段进程退出，
+    配置中心已下发新版格式的配置，旧版本应用解析不了，启动阶段进程退出，
 
     健康检查不通过，无法挂载 SLB，自动扩容形式上运行实际全部失败。
 
 
-    为什么存量全绿掩盖了缺陷：存量实例是之前用正确镜像创建的，
+    为什么存量全绿掩盖了缺陷：存量实例在应用发布时已原地升级到当前版本，
 
     运行正常；缺陷只在扩容时刻按配置创建新实例才暴露。
 

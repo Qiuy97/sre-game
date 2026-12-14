@@ -19,13 +19,13 @@ tags:
 incident:
   title: 新业务上线前的资源采购清单，四个决策全部照着最便宜的选
   timeline:
-  - T+00m  新业务立项，运维拿到一份采购草案：应用用 t6 突发性能实例，订单库用共享型 mysql.n2.small.1c，磁盘全选 PL0，SLB 按固定带宽 1Mbps 计费。
+  - T+00m  新业务立项，运维拿到一份采购草案：应用用 t6 突发性能实例，订单库用共享型 mysql.n2.small.1c，自建数据库主机的 ECS 磁盘全选 PL0，SLB 按固定带宽 1Mbps 计费。
   - T+06m  评审发现草案的选型依据只有一条：月价最低。
   - T+12m  压测预演：t6 实例积分耗尽后 CPU 被锁在基线，应用 P99 从 80ms 涨到 2s。
-  - T+18m  数据库预演：PL0 磁盘 IOPS 触顶，慢查询堆积而 CPU 空闲。
+  - T+18m  自建数据库主机预演：PL0 磁盘 IOPS 触顶，慢查询堆积而 CPU 空闲。
   - T+24m  接入预演：1Mbps 固定带宽在促销峰值被直接打满，超出部分全部丢包。
   - T+28m  草案被打回，交接给本关玩家，要求按判据重新完成整套采购。
-  impact: 按模拟口径压测预演：t6 积分耗尽后应用吞吐跌到基线的 20%，PL0 磁盘下数据库 P99 从 15ms 涨到 900ms，1Mbps 带宽在峰值 8Mbps 需求下丢包率 87%。若按草案上线，促销当天整条链路不可用，损失不是省下的采购差价能覆盖的。
+  impact: 按模拟口径压测预演：t6 积分耗尽后应用吞吐跌到基线（正常算力的 20%，模拟口径），PL0 磁盘下自建数据库 P99 从 15ms 涨到 900ms，1Mbps 带宽在峰值 8Mbps 需求下丢包率 87%。若按草案上线，促销当天整条链路不可用，损失不是省下的采购差价能覆盖的。
   sla_deadline_minutes: 30
   symptoms:
   - aliyun ecs DescribePrice --InstanceType ecs.t6-c1m1.large --PriceUnit Month 的 TradePrice 确实最低，但 t
@@ -98,7 +98,19 @@ briefing:
 
     因为瓶颈在存储队列不在算力。数据库主机的系统盘和数据盘至少 PL1 起步，
 
-    这个决策在 RunInstances 的 --SystemDisk.PerformanceLevel 参数里一次做对。
+    这个决策在 RunInstances 的 --SystemDisk.PerformanceLevel 参数里一次做对，
+
+    容量也要同时显式指定（--SystemDisk.Size 500）：IOPS 公式与容量挂钩，
+
+    不指定容量时默认 100GB，PL1 的上限就只有 6800，预演口径的 26800 拿不到。
+
+    这里要分清两个产品的存储参数：订单库走 RDS 托管，存储性能由
+
+    DBInstanceStorageType（cloud_essd / cloud_essd2 / cloud_essd3 等）
+
+    与存储容量决定，没有 ECS 云盘那样的 PL0 档位可选；
+
+    本关的 PL 决策落在自建报表/分析库主机（r7 内存型）的 ESSD 系统盘上。
 
 
     第四个决策是 SLB 带宽计费。按固定带宽计费买的是一个硬上限，
@@ -126,7 +138,7 @@ briefing:
   - 'aliyun ecs DescribePrice --InstanceType ecs.c7.xlarge --PriceUnit Month    # 计算型月价，与 t6 对比差价'
   - 'aliyun ecs RunInstances --InstanceType ecs.c7.xlarge --ImageId m-bp1appv3 --SecurityGroupId sg-bp1web
     --VSwitchId vsw-bp1a --InstanceChargeType PostPaid --SystemDisk.Category cloud_essd --SystemDisk.PerformanceLevel
-    PL1 --Amount 2    # 应用实例：c 系 + 按量 + PL1'
+    PL1 --SystemDisk.Size 500 --Amount 2    # 应用实例：c 系 + 按量 + PL1 500GB'
   - 'aliyun rds CreateDBInstance --Engine MySQL --EngineVersion 8.0 --DBInstanceClass mysql.x4.large.2c
     --Category HighAvailability --ZoneId cn-hangzhou-a --ZoneIdSlave1 cn-hangzhou-b    # 订单库：独享型 + 高可用跨区'
   - 'aliyun slb CreateLoadBalancer --AddressType internet --LoadBalancerSpec slb.s2.small --InternetChargeType
@@ -134,8 +146,8 @@ briefing:
   - 'aliyun bssopenapi DescribeInstanceBill --BillingCycle 2026-12    # 账单核对：SubscriptionType 区分按量与包年包月'
   success_criteria:
   - 能解释 t 系积分机制为什么不适合生产核心链路，并选 c 系创建应用实例
-  - 能按负载曲线说明按量与包年包月的适用边界，新业务弹性部分选按量
-  - 订单库选独享型 mysql.x4.large.2c 高可用版，数据库主机磁盘选 PL1，能说出 PL0 与 PL1 的 IOPS 上限差异
+  - 能按负载曲线说明按量与包年包月的适用边界，新业务弹性部分（应用实例）选按量，DescribeInstances 可验证 InstanceChargeType
+  - 订单库选独享型 mysql.x4.large.2c 高可用版，自建数据库主机（r7）磁盘选 PL1 且容量显式 500GB，能说出 PL0 与 PL1 的 IOPS 上限差异
   - SLB 选按流量计费，能解释固定带宽硬上限在突发流量下的丢包后果
 lab:
   namespace: ecommerce-prod
@@ -143,12 +155,13 @@ lab:
   injected_faults:
   - id: procurement_draft_wrong
     type: cloud_procurement_wrong
-    description: 采购草案四项全错：应用 t6 突发性能、订单库共享型 mysql.n2.small.1c、磁盘 PL0、SLB 固定带宽 1Mbps。环境以空资源开局，错误停留在草案层，玩家按判据完成正确采购。
+    description: 采购草案四项全错：应用 t6 突发性能、订单库共享型 mysql.n2.small.1c、自建数据库主机磁盘 PL0、SLB 固定带宽 1Mbps。环境以空资源开局，错误停留在草案层，玩家按判据完成正确采购。
     applied_where: 采购清单：ecs 实例族 / rds 规格 / 磁盘 PerformanceLevel / slb InternetChargeType
     expected_symptom: 压测预演中 t6 积分耗尽 CPU 锁基线、PL0 磁盘 IOPS 触顶慢查询堆积、1Mbps 带宽峰值丢包；DescribeInstances 与 DescribeDBInstances
       为空。
   initial_state: 地域 cn-hangzhou，网络底座已就绪：vpc-bp1prod（10.0.0.0/16）、vsw-bp1a（cn-hangzhou-a，10.0.1.0/24）、vsw-bp1b（cn-hangzhou-b，10.0.2.0/24）、安全组
-    sg-bp1web 与 sg-bp1db。计算、数据库、接入资源均未创建。采购草案为 t6 应用 + 共享型数据库 + PL0 磁盘 + 1Mbps 固定带宽，已被评审打回。
+    sg-bp1web 与 sg-bp1db。计算、数据库、接入资源均未创建。数据库分两个角色：订单库走 RDS 托管，报表/分析库自建在 ECS 上（r7 内存型主机，吃内存且随机 IO 密集），本关的磁盘
+    PL 决策指自建主机的 ESSD 云盘。采购草案为 t6 应用 + 共享型数据库 + PL0 磁盘 + 1Mbps 固定带宽，已被评审打回。
 environment:
   cloud:
     region: cn-hangzhou
@@ -196,10 +209,12 @@ fault:
   type: cloud_procurement_wrong
   params:
     app_family: ecs.c7.xlarge
+    app_billing: PostPaid
     db_spec: mysql.x4.large.2c
+    db_family: ecs.r7.xlarge
     db_disk_pl: PL1
     slb_charge_type: paybytraffic
-  description: 采购草案四项全错，环境以空资源开局，注入器为空操作。玩家需按判据创建：c7 应用实例、独享型高可用 RDS、PL1 磁盘的数据库主机、按流量计费 SLB。
+  description: 采购草案四项全错，环境以空资源开局，注入器为空操作。玩家需按判据创建：c7 按量付费应用实例、独享型高可用 RDS 订单库、PL1 磁盘的自建数据库主机（r7）、按流量计费 SLB。
   expected_symptom: 草案形态在压测预演中全面失效：积分耗尽锁基线、IOPS 触顶、带宽丢包；正确采购后四项判据逐一可验证。
   applied_where: ecs RunInstances 选型 / rds CreateDBInstance 选型 / 磁盘 PerformanceLevel / slb CreateLoadBalancer
     计费参数
@@ -225,14 +240,14 @@ checks:
     TradePrice 642.0，约为 t6 的 7.8 倍。差价买的是持续稳定的 CPU 而非更多核，压测预演里积分耗尽后 P99 从 80ms 涨到 2s 证明核心链路不能用 t 系。下一步拿 r7 内存型报价，数据库主机是另一种形态。
   knowledge: [cloud-proc-family, cloud-proc-billing]
 - id: diag_price_r7
-  description: 诊断依据：拿到 r7 内存型的月价，数据库主机吃内存，形态与 c 系不同
+  description: 诊断依据：拿到 r7 内存型的月价，自建数据库主机吃内存，形态与 c 系不同
   category: diagnosis
   command: aliyun ecs DescribePrice --InstanceType ecs.r7.xlarge --PriceUnit Month
   expect: contains:"TradePrice"
   why: |
-    上一步 c7 月价 642.0。数据库主机两种选法：沿用 c 系计算型（算力优先）、选 r 系内存型（1:8 内存比，缓冲池吃内存）。DescribePrice 的 r7 报价决定内存形态的采购成本。
+    上一步 c7 月价 642.0。自建数据库主机（报表/分析库，订单库已定 RDS 托管）两种选法：沿用 c 系计算型（算力优先）、选 r 系内存型（1:8 内存比，缓冲池吃内存）。DescribePrice 的 r7 报价决定内存形态的采购成本。
   read: |
-    TradePrice 826.0，比 c7 每月贵 184，换的是数据库需要的内存形态。三种报价齐了，下一步确认资源现状：草案若没落地就能一次按判据创建，无需迁移。
+    TradePrice 826.0，比 c7 每月贵 184，换的是自建数据库需要的内存形态。三种报价齐了，下一步确认资源现状：草案若没落地就能一次按判据创建，无需迁移。
   knowledge: [cloud-proc-family, cloud-proc-cost-traps]
 - id: diag_no_instances
   description: 诊断依据：实例列表为空，选型错误还停留在草案层，没有既成事实要迁移
@@ -252,7 +267,7 @@ checks:
   why: |
     上一步 SLB 列表为空。RDS 两种现状：共享型 n2 已创建（改独享要迁移）、为空（直接 CreateDBInstance 独享加高可用跨区）。DescribeDBInstances 判别，同时确认磁盘 PL 决策点在 RunInstances 参数。
   read: |
-    TotalCount 0，DBInstance 列表为空。三类资源均未创建，诊断闭合：草案四项全错但都没落地，零迁移成本。修复按序创建 c7 按量 PL1 两台、r7 PL1 数据库主机、mysql.x4.large.2c HighAvailability 跨区、paybytraffic SLB。
+    TotalCount 0，DBInstance 列表为空。三类资源均未创建，诊断闭合：草案四项全错但都没落地，零迁移成本。修复按序创建 c7 按量 PL1 两台、r7 PL1 自建数据库主机（报表/分析库）、mysql.x4.large.2c HighAvailability 跨区、paybytraffic SLB。
   knowledge: [cloud-proc-billing, cloud-deploy-order]
 - id: diag_no_slb
   description: 诊断依据：SLB 列表为空，固定带宽草案没有落地，计费方式可以在创建时一次定对
@@ -269,15 +284,21 @@ checks:
   category: fix
   command: aliyun ecs DescribeInstances
   expect: 'contains:"InstanceType": "ecs.c7.xlarge"'
+- id: fix_app_billing
+  description: 修复依据：应用实例（弹性部分）按量付费创建，InstanceChargeType 为 PostPaid，新业务负载未知保留随时调整的权利
+  category: fix
+  command: aliyun ecs DescribeInstances
+  expect: 'regex:"InstanceType": "ecs.c7.xlarge",\s*"InstanceChargeType": "PostPaid"'
 - id: fix_db_spec
   description: 修复依据：订单库已按独享型 mysql.x4.large.2c 高可用版创建
   category: fix
   command: aliyun rds DescribeDBInstances
   expect: 'contains:"DBInstanceClass": "mysql.x4.large.2c"'
 - id: fix_disk_pl
-  description: 修复依据：数据库主机磁盘为 PL1，IOPS 上限不再是 PL0 的 7800
+  description: 修复依据：自建数据库主机 ecs.r7.xlarge（按参考创建顺序为 i-bp1app03）的系统盘为 PL1，500GB 下 IOPS 上限 26800 不再是 PL0 的 7800；按
+    InstanceId 过滤锁定数据库主机的盘，应用盘 PL1 不能替它过关
   category: fix
-  command: aliyun ecs DescribeDisks
+  command: aliyun ecs DescribeDisks --InstanceId i-bp1app03
   expect: 'contains:"PerformanceLevel": "PL1"'
 - id: fix_slb_charge
   description: 修复依据：SLB 按流量计费创建，带宽可以弹到峰值而不是被 1Mbps 掐死
@@ -293,7 +314,7 @@ scoring:
   fix_applied:
     label: 修复生效
     weight: 30
-    description: 四项修复类检查的通过比例：c7 应用实例、独享型 RDS、PL1 磁盘、按流量计费 SLB 全部按判据创建。
+    description: 五项修复类检查的通过比例：c7 应用实例、应用按量付费、独享型 RDS、数据库主机（r7）PL1 磁盘、按流量计费 SLB 全部按判据创建。
     from: fix
 hints:
 - tier: 1
@@ -301,24 +322,24 @@ hints:
 - tier: 2
   text: 用 DescribePrice 对比 t6 与 c7 的月价，差价就是持续算力的价格。四个决策相互独立：实例族看负载形态，计费看负载曲线，磁盘 PL 看 IO 类型，带宽计费看流量形状。
 - tier: 3
-  text: 按顺序创建：RunInstances 选 ecs.c7.xlarge 按量付费 PL1 系统盘起两台应用；再 RunInstances 选 ecs.r7.xlarge PL1 起数据库主机；CreateDBInstance
+  text: 按顺序创建：RunInstances 选 ecs.c7.xlarge 按量付费 PL1 系统盘 500GB 起两台应用；再 RunInstances 选 ecs.r7.xlarge PL1 500GB 起自建数据库主机（报表/分析库）；CreateDBInstance
     选 mysql.x4.large.2c HighAvailability 主备跨区；最后 CreateLoadBalancer 选 paybytraffic。
 solution:
   fix_command: aliyun ecs RunInstances --InstanceType ecs.c7.xlarge --ImageId m-bp1appv3 --SecurityGroupId
     sg-bp1web --VSwitchId vsw-bp1a --InstanceChargeType PostPaid --SystemDisk.Category cloud_essd --SystemDisk.PerformanceLevel
-    PL1 --Amount 2 && aliyun ecs RunInstances --InstanceType ecs.r7.xlarge --ImageId m-bp1dbv3 --SecurityGroupId
-    sg-bp1db --VSwitchId vsw-bp1a --InstanceChargeType PostPaid --SystemDisk.Category cloud_essd --SystemDisk.PerformanceLevel
-    PL1 --Amount 1 && aliyun rds CreateDBInstance --Engine MySQL --EngineVersion 8.0 --DBInstanceClass
-    mysql.x4.large.2c --Category HighAvailability --ZoneId cn-hangzhou-a --ZoneIdSlave1 cn-hangzhou-b
-    && aliyun slb CreateLoadBalancer --AddressType internet --LoadBalancerSpec slb.s2.small --InternetChargeType
-    paybytraffic
+    PL1 --SystemDisk.Size 500 --Amount 2 && aliyun ecs RunInstances --InstanceType ecs.r7.xlarge --ImageId
+    m-bp1dbv3 --SecurityGroupId sg-bp1db --VSwitchId vsw-bp1a --InstanceChargeType PostPaid --SystemDisk.Category
+    cloud_essd --SystemDisk.PerformanceLevel PL1 --SystemDisk.Size 500 --Amount 1 && aliyun rds CreateDBInstance
+    --Engine MySQL --EngineVersion 8.0 --DBInstanceClass mysql.x4.large.2c --Category HighAvailability
+    --ZoneId cn-hangzhou-a --ZoneIdSlave1 cn-hangzhou-b && aliyun slb CreateLoadBalancer --AddressType
+    internet --LoadBalancerSpec slb.s2.small --InternetChargeType paybytraffic
   fix_sequence:
   - aliyun ecs RunInstances --InstanceType ecs.c7.xlarge --ImageId m-bp1appv3 --SecurityGroupId sg-bp1web
     --VSwitchId vsw-bp1a --InstanceChargeType PostPaid --SystemDisk.Category cloud_essd --SystemDisk.PerformanceLevel
-    PL1 --Amount 2
+    PL1 --SystemDisk.Size 500 --Amount 2
   - aliyun ecs RunInstances --InstanceType ecs.r7.xlarge --ImageId m-bp1dbv3 --SecurityGroupId sg-bp1db
     --VSwitchId vsw-bp1a --InstanceChargeType PostPaid --SystemDisk.Category cloud_essd --SystemDisk.PerformanceLevel
-    PL1 --Amount 1
+    PL1 --SystemDisk.Size 500 --Amount 1
   - aliyun rds CreateDBInstance --Engine MySQL --EngineVersion 8.0 --DBInstanceClass mysql.x4.large.2c
     --Category HighAvailability --ZoneId cn-hangzhou-a --ZoneIdSlave1 cn-hangzhou-b
   - aliyun slb CreateLoadBalancer --AddressType internet --LoadBalancerSpec slb.s2.small --InternetChargeType
@@ -330,21 +351,29 @@ solution:
 
     修复按依赖顺序完成四次创建。第一步创建应用实例：ecs.c7.xlarge 计算型，
 
-    按量付费，PL1 系统盘，两台。c 系提供持续稳定的 CPU，不会进入积分耗尽状态；
+    按量付费，PL1 系统盘 500GB，两台。c 系提供持续稳定的 CPU，不会进入积分耗尽状态；
 
     新业务负载曲线未知，按量付费保留随时调整的权利。
 
-    第二步创建数据库主机：ecs.r7.xlarge 内存型，系统盘同样 PL1。
+    第二步创建自建数据库主机（报表/分析库）：ecs.r7.xlarge 内存型，
 
-    数据库吃内存，r 系 1:8 的 CPU 内存比是对的形态；
+    系统盘同样 PL1 且容量显式 500GB。数据库吃内存，r 系 1:8 的 CPU 内存比是对的形态；
 
     PL1 把 IOPS 上限从 PL0 的 7800 提到 500GB 容量下的 26800（官方公式口径），
 
-    随机 IO 不再触顶。第三步创建订单库 RDS：mysql.x4.large.2c 独享型，
+    随机 IO 不再触顶；不显式指定容量时默认 100GB，PL1 上限只有 6800，预演口径就对不上。
+
+    第三步创建订单库 RDS：mysql.x4.large.2c 独享型，
 
     HighAvailability 且主备跨可用区。独享型 CPU 不与邻居争抢，
 
     共享型 n2 的便宜是拿性能确定性换的，订单库不能接受。
+
+    订单库与自建主机是两个角色：RDS 托管在线订单库，自建 r7 主机跑报表/分析库；
+
+    RDS 的存储性能由 DBInstanceStorageType 与存储容量决定，
+
+    与本关 ECS 云盘的 PL 参数是两个产品的两回事。
 
     第四步创建 SLB：按流量计费。电商流量是突发形状，
 
@@ -362,9 +391,11 @@ solution:
     是把未知负载曲线变成沉没成本。
 
 
-    验收判据四项各自可查：DescribeInstances 有 ecs.c7.xlarge，
+    验收判据五项各自可查：DescribeInstances 有 ecs.c7.xlarge 且
 
-    DescribeDBInstances 有 mysql.x4.large.2c，DescribeDisks 有 PL1，
+    InstanceChargeType 为 PostPaid，DescribeDBInstances 有 mysql.x4.large.2c，
+
+    DescribeDisks --InstanceId i-bp1app03 显示数据库主机盘 PL1，
 
     DescribeLoadBalancers 有 paybytraffic。上线后用 DescribeInstanceBill
 
@@ -376,5 +407,5 @@ fix_reasoning:
   why: |
     竞争修法逐个过：先买 t6 不够再升配，把形态错误当容量错误，升配要停机迁移；磁盘加容量不换 PL，突破不了 PL0 的 IOPS 天花板；全部包年包月锁折扣，把未知负载曲线变成沉没成本；固定带宽控账单，峰值直接丢包。四次创建各按判据选形态才治本。
   read: |
-    fix_command 四段输出：RunInstances 返回 InstanceIdSets 含 i-bp1app01、i-bp1app02 与 i-bp1app03，CreateDBInstance 与 CreateLoadBalancer 各返回新资源 ID。验证读数：DescribeInstances 有 ecs.c7.xlarge 两台与 ecs.r7.xlarge 一台、InstanceChargeType PostPaid，DescribeDisks PerformanceLevel PL1，DescribeDBInstances DBInstanceClass mysql.x4.large.2c Category HighAvailability ZoneIdSlave1 cn-hangzhou-b，DescribeLoadBalancers InternetChargeType paybytraffic。四项各自可查，缺一说明某项决策没做对。
+    fix_command 四段输出：RunInstances 返回 InstanceIdSets 含 i-bp1app01、i-bp1app02 与 i-bp1app03，CreateDBInstance 与 CreateLoadBalancer 各返回新资源 ID。验证读数：DescribeInstances 有 ecs.c7.xlarge 两台与 ecs.r7.xlarge 一台、应用实例 InstanceChargeType PostPaid，DescribeDisks --InstanceId i-bp1app03 显示数据库主机盘 PerformanceLevel PL1 Size 500（IOPS 26800），DescribeDBInstances DBInstanceClass mysql.x4.large.2c Category HighAvailability ZoneIdSlave1 cn-hangzhou-b，DescribeLoadBalancers InternetChargeType paybytraffic。五项各自可查，缺一说明某项决策没做对。
   knowledge: [cloud-proc-family, cloud-proc-billing, cloud-proc-disk-bandwidth]

@@ -583,9 +583,9 @@ CLOUD_COMMON_CHOICES: Dict[str, List[str]] = {
 }
 
 CLOUD_FOCUS: Dict[str, str] = {
-    "instances": "看 InstanceType 实例族、InstanceChargeType 计费方式、ZoneId 可用区",
+    "instances": "看 Status 是否 Running（计算层健康判别）；InstanceType 实例族、ZoneId 可用区供定位",
     "sg": "看 Permissions 里有没有目标端口的 ingress accept 规则",
-    "slb": "看 ListenerPortAndProtocol 的 BackendServerPort 与 BackendServer 的 Port 是否等于应用端口",
+    "slb": "DescribeLoadBalancers 看 LoadBalancerStatus 是否 active；DescribeLoadBalancerAttribute 看 ListenerPortAndProtocol 的 BackendServerPort 与 BackendServer 的 Port 是否等于应用端口",
     "rds": "看 SecurityIPList 含不含应用网段、Category 与 ZoneIdSlave1 是否主备跨区",
     "vpc": "看 VSwitch 的 ZoneId 分布与 CidrBlock 规划",
     "snat": "看 SnatTableEntry 的 SourceVSwitchId 覆盖哪些网段",
@@ -728,25 +728,25 @@ RES_COMMANDS = ("res", "dr")
 RES_DIAGNOSIS_ORDER = [("cascade", 10), ("show", 20), ("drshow", 30), ("other", 90)]
 RES_FIX_ORDER = [("set", 10), ("backup", 20), ("restore", 30), ("drill", 40), ("other", 90)]
 RES_COMMON_CHOICES = {
-    "cascade": ["res cascade --trace", "res show --service checkout-service", "res show --service payment-service"],
-    "show": ["res show --service checkout-service", "res cascade --trace", "res show --service payment-service"],
+    "cascade": ["res cascade --trace", "res show --service checkout", "res show --service payment"],
+    "show": ["res show --service checkout", "res cascade --trace", "res show --service payment"],
     "drshow": ["dr show", "dr backup --run", "dr drill --run"],
 }
 RES_FOCUS = {
     "cascade": "看 AmplifiedTimeoutMs 与 RetryAmplification：超时与重试沿依赖链放大",
-    "show": "看 TimeoutMs 是否覆盖下游最坏总耗时（WorstTotalMs=单次超时×尝试次数）、RetryMax、Fallback、Bulkhead",
+    "show": "看 TimeoutMs 与 RetryMax：单次超时要覆盖直接下游最坏总耗时（下游单次超时×尝试次数，下游配置需另读 res show 或 res cascade），再看 CircuitBreaker、Fallback、RateLimit、Bulkhead",
     "drshow": "看 BackupAgeMin 对照 RpoMin、DowntimeMin 对照 RtoMin、DrillLast 有无",
     "other": "看配置与判据的差",
 }
 RES_TITLES = {"cascade": "算级联放大", "show": "看韧性配置", "drshow": "看备份与演练状态"}
 RES_MUTATING = ("res set", "dr backup", "dr restore", "dr drill")
 RES_REPAIR_ALTERNATIVES = {
-    "set": ["res set --service checkout-service --retry-max 3 --timeout-ms 5000", "res set --service checkout-service --circuit-breaker off"],
+    "set": ["res set --service checkout --retry-max 3 --timeout-ms 5000", "res set --service checkout --circuit-breaker off"],
     "backup": ["dr show", "dr restore --snapshot snap-old"],
     "drill": ["dr show", "dr backup --run"],
 }
-RES_FALLBACK_DISTRACTORS = ["res set --service checkout-service --retry-max 3 --timeout-ms 5000",
-                            "res set --service checkout-service --circuit-breaker off",
+RES_FALLBACK_DISTRACTORS = ["res set --service checkout --retry-max 3 --timeout-ms 5000",
+                            "res set --service checkout --circuit-breaker off",
                             "dr restore --snapshot snap-old"]
 
 
@@ -794,7 +794,7 @@ ARCH_COMMON_CHOICES = {
     "decide": ["arch decide --id zone --pick multi-az-2", "arch show --design", "arch verify"],
 }
 ARCH_FOCUS = {
-    "show": "看 Constraints 的预算/QPS/SLA 与 Catalog 各选项的 cost_wan/zones/capacity_kqps",
+    "show": "看 Constraints 的预算/QPS/SLA；各选项的 cost_wan/zones/capacity_kqps 在候选动作 label 与 arch decide 输出里",
     "verify": "看逐原则结论行：PASS/FAIL p_budget p_isolation p_capacity p_degradation p_data",
     "decide": "看 TotalCostWan 与预算的差、选项属性带来的原则覆盖",
     "other": "看约束与决策的差",
@@ -858,7 +858,7 @@ MECH_FOCUS = {
     "show": "看 Baseline/Targets/Budget/UpkeepBudget 与 Catalog 各机制的 cost/upkeep/axis/effect",
     "build": "看 Spent 与预算的差：超预算会被拒绝",
     "report": "看两季度稳态推演：NoisePct/MttrMin/FalsePosPct 与逐目标 PASS/FAIL、mech_balance 单轴≤2",
-    "quarter": "看季度推进后的稳态指标与环比",
+    "quarter": "看季度推进后的稳态指标 NoisePct/MttrMin/FalsePosPct",
     "other": "看组合与目标的差",
 }
 MECH_TITLES = {"show": "读基线与机制目录", "build": "投治理机制", "remove": "撤机制",

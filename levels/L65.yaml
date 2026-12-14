@@ -100,7 +100,7 @@ checks:
   why: |
     运行时巡检第一步读 GC 基线：接口慢有两种 GC 形态——Young GC 过频（YGC 差值大，分配速率高）要查对象创建，Full GC 反复回收不动（FGC 涨且 O 列居高不下）要查堆泄漏。jstat -gcutil 必须采两次算差值：单次快照只是累计数，看不出频率。
   read: |
-    两次采样 FGC 都是 37、FGCT 都是 41.80——差值为零，采样期间没有新的 Full GC（37 是进程启动以来的累计值，不是当前频率）；YGC 1842→1843、YGCT 每次只涨 0.01 秒，是正常年轻代回收；O 列 29.7→30.0，老年代健康波动。若 FGC 差值大于 0 且 O 列回收后仍贴近 100，才是堆压力或泄漏信号。下一步 jcmd 读堆占用明细。
+    两次采样 FGC 都是 37、FGCT 都是 41.80——差值为零，采样期间没有新的 Full GC（37 是进程启动以来的累计值，不是当前频率）；YGC 1842→1843、YGCT 每次只涨 0.01 秒，是正常年轻代回收；O 列 29.7→30.0，老年代健康波动；M 94.7、CCS 90.9，与 jcmd GC.heap_info 的 Metaspace used 184320K/committed 194560K、class space used 40960K/committed 45056K 是同一份百分比（M=used/committed×100），两个工具同源互证。若 FGC 差值大于 0 且 O 列回收后仍贴近 100，才是堆压力或泄漏信号。下一步 jcmd 读堆占用明细。
   knowledge: [jvm-gc-frequency]
 - id: l65_c1
   description: jstack 读线程状态

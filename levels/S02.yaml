@@ -153,6 +153,21 @@ briefing:
     余额，两者不要混。
 
 
+    还要交代窗口结构的来历：T-7 评审定义的是 windows 1h,6h 与
+
+    policy freeze（见 S01），备战期一次临时降噪改配把 windows 退回
+
+    3d 单窗口，policy 在大促封网期临时放宽为 page（封网期没有非必要
+
+    变更，门禁的拦变更动作被换成立即叫醒，评审决议大促后恢复 freeze
+
+    尚未落地）。快烧检测盲区正是这次改配引入的：评审早已论证双窗口
+
+    是检测能力的基础，临时改配绕过了这个结论。本关修复只重建窗口
+
+    结构，policy 保持大促期的 page 口径、target 保持 0.999。
+
+
     修复动作是 slo set 重建窗口为 1h,6h，同时保持 target 0.999 与
 
     policy page 不变：target 是承诺不能为告警灵敏度让路，policy page
@@ -192,8 +207,10 @@ lab:
     expected_symptom: slo show 的 Windows 仅 3d；slo burn --window 1h 显示 BurnRate 5.0 但无对应短窗口告警；slo burn --window 3d 仅 0.53，错误率 0.005
       持续而 page 沉默。
   initial_state: 大促进行中，checkout-service 峰值 12000 QPS。下游支付通道超时导致错误率从 0.0004 升至 0.005，交接时已持续 2 小时。SLO 已定义：target
-    0.999、policy page，但 windows 只有 3d 一项。瞬时烧录率 5.0，3d 窗口均值被稀释到 0.53，30 天预算按瞬时速度 6 天烧完。容量 32 副本、压测口径单实例 500 QPS、余量 30%。值班靠人工巡检在
-    T+90m 才发现异常。
+    0.999、policy page，但 windows 只有 3d 一项。这套配置不是评审原样产出：T-7 评审定义的是 windows 1h,6h 与 policy freeze（见 S01），T-6/T-5
+    的容量评审沿用的也是这套口径（见 S04/S05）；备战期一次临时降噪改配把 windows 退回 3d 单窗口（把双窗口告警误当噪音源，打算大促后再恢复），预算政策则在大促封网期从
+    freeze 临时放宽为 page——封网期本就没有非必要变更，freeze 门禁的拦变更动作被换成立即叫醒通报，评审决议大促后恢复 freeze，尚未落地。瞬时烧录率 5.0，3d 窗口均值被稀释到
+    0.53，30 天预算按瞬时速度 6 天烧完。容量 32 副本、大促压测口径单实例 500 QPS、余量 30%（T-5 压测定稿，见 S05）。值班靠人工巡检在 T+90m 才发现异常。
 environment:
   obs:
     slo:

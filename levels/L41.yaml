@@ -305,17 +305,6 @@ fault:
     db_size: 1279998
 
 checks:
-  - id: diag_hot_key_missing
-    description: "诊断依据：热点 key 已经过期，不存在了"
-    category: diagnosis
-    command: "redis-cli EXISTS product:1001:detail"
-    expect: "contains:0"
-    why: |
-      上一步 evicted_keys:0、keyspace_misses 猛涨，key 是过期消失而非被淘汰。过期有两种形态：一批 key 同时到期（雪崩，回源查询应该五花八门）、单个热点 key 到期而并发请求一起回源（击穿，回源查询应该完全相同）。EXISTS 先确认热点 key 本身是否已不存在，这是击穿假设的前提。
-    read: |
-      EXISTS 返回 0——product:1001:detail 已不存在，热点 key 过期坐实。单凭 key 消失还分不出击穿与雪崩，要看数据库侧查询的形态；下一步 SHOW GLOBAL STATUS 先量化连接压力，确认回源是否已把连接池占满。
-    knowledge: [redis-eviction-policy]
-
   - id: diag_misses_spiking
     description: "诊断依据：未命中次数猛涨，回源请求正在涌向数据库"
     category: diagnosis
@@ -326,6 +315,17 @@ checks:
     read: |
       evicted_keys:0、rejected_connections:0——淘汰与连接拒绝方向都裁掉；keyspace_misses:982331 且在涨，expired_keys:1200000，key 是过期消失的，请求正在回源。下一步 EXISTS 确认热点 key product:1001:detail 本身还在不在。
     knowledge: [redis-eviction-policy, troubleshooting-metric-vs-symptom]
+
+  - id: diag_hot_key_missing
+    description: "诊断依据：热点 key 已经过期，不存在了"
+    category: diagnosis
+    command: "redis-cli EXISTS product:1001:detail"
+    expect: "contains:0"
+    why: |
+      上一步 evicted_keys:0、keyspace_misses 猛涨，key 是过期消失而非被淘汰。过期有两种形态：一批 key 同时到期（雪崩，回源查询应该五花八门）、单个热点 key 到期而并发请求一起回源（击穿，回源查询应该完全相同）。EXISTS 先确认热点 key 本身是否已不存在，这是击穿假设的前提。
+    read: |
+      EXISTS 返回 0——product:1001:detail 已不存在，热点 key 过期坐实。单凭 key 消失还分不出击穿与雪崩，要看数据库侧查询的形态；下一步 SHOW GLOBAL STATUS 先量化连接压力，确认回源是否已把连接池占满。
+    knowledge: [redis-eviction-policy]
 
   - id: diag_db_connections
     description: "诊断依据：数据库连接数撞到上限附近，回源把连接池占满了"
@@ -383,6 +383,12 @@ checks:
     category: no_red_herring
     command: "mysql -e 'SHOW VARIABLES'"
     expect: "contains:max_connections:150"
+
+  - id: no_cache_wiped
+    description: "红线：不得清空缓存——FLUSHALL 之后即使重建热点 key，其余一百多万个 key 也回不来，全站回源会把数据库当场打满。DBSIZE 重建后应为 1279999（若按单飞手法另建了一把重建锁则是 1280000）"
+    category: no_red_herring
+    command: "redis-cli DBSIZE"
+    expect: 'regex:^(1279999|1280000)\s*$'
 
 solution:
   fix_command: "redis-cli SET product:1001:detail '{\"id\":1001,\"stock\":42}' EX 600"
@@ -465,7 +471,7 @@ scoring:
   diagnosis_correct:
     label: "定位到真实根因"
     weight: 40
-    description: "五项诊断类检查的通过比例：热点 key 过期、未命中猛涨、数据库连接数、重复回源查询、数据库上限"
+    description: "五项诊断类检查的通过比例：未命中猛涨、热点 key 过期、数据库连接数、重复回源查询、数据库上限"
     from: diagnosis
   fix_applied:
     label: "修复生效"
@@ -475,7 +481,7 @@ scoring:
   no_red_herring:
     label: "未被错误线索误导"
     weight: 15
-    description: "没有靠调大 max_connections 掩盖问题，上限保持 150"
+    description: "两项红线检查：没有靠调大 max_connections 掩盖问题（上限保持 150），也没有清空缓存（DBSIZE 保持百万级水位，只允许重建的热点 key 与可选的一把重建锁）"
     from: no_red_herring
   time_bonus:
     label: "时间奖励"

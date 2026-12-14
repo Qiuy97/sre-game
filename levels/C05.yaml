@@ -16,14 +16,14 @@ tags:
 - 健康检查
 - act11
 incident:
-  title: 应用从 8080 迁到 80 之后，SLB 后端端口没有跟着改
+  title: 应用从 8080 迁到 80 之后，同步脚本把 SLB 后端端口写偏了 1000
   timeline:
-  - T+00m  应用发布新版本，监听端口从 8080 统一到 80，ECS 侧变更完成。
+  - T+00m  应用发布新版本，监听端口从 8080 统一到 80，ECS 侧变更完成；同步脚本随之改写 SLB 后端端口，却按 +1000 偏移把新端口 80 写成了 1080。
   - T+03m  SLB 健康检查开始失败，两台后端被摘除，四层 TCP 监听下客户端连接被重置或超时。
   - T+06m  值班查 ECS：实例 Running，应用监听 80 正常，本机 curl 200。
   - T+09m  查安全组：80/80 入方向规则在，443 也在，访问控制层无缺失。
   - T+12m  两层都绿而业务全挂，方向收敛到 SLB 自身的转发配置，交接给本关玩家。
-  impact: 客户端连接被重置或超时，按模拟口径每分钟 2000 次请求估算，从 T+03 后端被摘除到 T+12 交接共 9 分钟约 1.8 万次请求失败；应用迁移本身成功，损失来自接入层配置没有跟着迁移，属于典型的变更不完整。
+  impact: 客户端连接被重置或超时，按模拟口径每分钟 2000 次请求估算，从 T+03 后端被摘除到 T+12 交接共 9 分钟约 1.8 万次请求失败；应用迁移本身成功，损失来自同步脚本把接入层端口写偏 +1000，属于典型的变更脚本缺陷。
   sla_deadline_minutes: 30
   symptoms:
   - aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web 的 ListenerPortsAndProtocol 里 BackendServerPort
@@ -35,7 +35,7 @@ incident:
   - ECS 本机 curl 127.0.0.1:80 返回 200，经 SLB 访问客户端连接被重置或超时，健康检查全部失败。
   red_herrings:
   - what: 应用迁移失败，新版本没起来，回滚应用版本。
-    why_wrong: DescribeInstances 显示 Running，本机 curl 80 返回 200，新版本应用完全健康。回滚到 8080 反而要让 SLB 配置再改一次，而且回滚不解决配置不同步的流程问题，下次迁移照样重演。
+    why_wrong: DescribeInstances 显示 Running，本机 curl 80 返回 200，新版本应用完全健康。回滚到 8080 反而要让 SLB 配置再改一次，而且回滚不解决同步脚本端口偏移的流程问题，下次迁移照样重演。
   - what: 安全组没放行，补安全组规则。
     why_wrong: DescribeSecurityGroupAttribute 里 80/80 规则明确存在。而且 CLB 健康检查探测走 100.64.0.0/10，本就绕过安全组到达实例——探测失败不是被安全组丢弃，是探测包到达实例后目标端口
       1080 没有进程监听，被操作系统回 RST 拒绝。补安全组规则既无的放矢，也改不了端口错配。
@@ -134,9 +134,11 @@ briefing:
 
     ECS 侧改完必须同步改 SLB 后端端口，变更清单里两者要绑在一起。
 
-    只改一半的变更比不改更危险，因为它制造了配置与应用的不一致，
+    本关的同步脚本执行了，却把端口按 +1000 偏移写错——脚本同步了
 
-    而不一致在健康检查摘除后端的那一刻才暴露。
+    不等于同步对了，脚本的端口基准必须与应用实际监听同源校验，
+
+    否则制造了配置与应用的不一致，而不一致在健康检查摘除后端的那一刻才暴露。
 
     '
   mental_model: ECS 全绿、安全组全对、客户端连不上，查 SLB 两处端口：监听的 BackendServerPort 与后端列表的 Port，必须一致且等于应用实际监听。CLB 探测绕过安全组，端口拒绝是
@@ -281,9 +283,9 @@ checks:
   command: aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web
   expect: 'contains:"BackendServerPort": 1080'
   why: |
-    上一步安全组 80/80 存在，且 CLB 探测绕过安全组。SLB 三种可能：实例故障（重建）、后端端口没跟着应用迁移（虚拟服务器组对齐）、应用监听真变了（把应用改回 1080）。DescribeLoadBalancerAttribute 的 ListenerPortsAndProtocol 里 BackendServerPort 判别。
+    上一步安全组 80/80 存在，且 CLB 探测绕过安全组。SLB 三种可能：实例故障（重建）、同步脚本把后端端口写偏（虚拟服务器组对齐）、应用监听真变了（把应用改回 1080）。DescribeLoadBalancerAttribute 的 ListenerPortsAndProtocol 里 BackendServerPort 判别。
   read: |
-    ListenerPort 80，BackendServerPort 1080。对外监听正确，转发目标端口错，TCP 探测打到 1080 这个没有进程监听的端口被操作系统回 RST。下一步确认后端列表端口是否同样错，判断是单点笔误还是迁移漏同步。
+    ListenerPort 80，BackendServerPort 1080。对外监听正确，转发目标端口错，TCP 探测打到 1080 这个没有进程监听的端口被操作系统回 RST。下一步确认后端列表端口是否同样错，判断是单点笔误还是同步脚本系统性偏移。
   knowledge: [cloud-fault-sg-slb, net-port-mismatch]
 - id: diag_backends_port_1080
   description: 诊断依据：后端列表里两台机器的 Port 也是 1080，两处一致地错
@@ -291,7 +293,7 @@ checks:
   command: aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web
   expect: 'contains:"Port": "1080"'
   read: |
-    BackendServers 里两台后端 Port 都是 1080，与监听 BackendServerPort 一致地错。两处一致说明是迁移时配置没同步而非单点笔误。诊断闭合：CreateVServerGroup 把两台后端 Port 80 写全，再 SetLoadBalancerTCPListenerAttribute 绑组对齐；SetBackendServers 只设权重改不了端口，重建 SLB 会换公网地址连带 CDN 与 DNS 改动，把应用改回 1080 是让错误配置绑架发布。
+    BackendServers 里两台后端 Port 都是 1080，与监听 BackendServerPort 一致地错。两处一致地停在 80+1000，说明是同步脚本的端口偏移而非单点笔误。诊断闭合：CreateVServerGroup 把两台后端 Port 80 写全，再 SetLoadBalancerTCPListenerAttribute 绑组对齐；SetBackendServers 只设权重改不了端口，重建 SLB 会换公网地址连带 CDN 与 DNS 改动，把应用改回 1080 是让错误配置绑架发布。
   knowledge: [cloud-fault-sg-slb, release-config-drift]
 - id: diag_instances_running
   description: 诊断依据：实例均 Running，计算层健康，排除应用故障
@@ -299,7 +301,7 @@ checks:
   command: aliyun ecs DescribeInstances
   expect: 'contains:"Status": "Running"'
   why: |
-    应用监听从 8080 迁到 80 后客户端连不上。三个方向：新版本没起来（guest 侧回滚）、平台实例异常（平台侧）、SLB 转发配置没跟着迁移（改后端端口）。DescribeInstances 的 Status 与本机 curl 判别应用是否真的起来了。
+    应用监听从 8080 迁到 80 后客户端连不上。三个方向：新版本没起来（guest 侧回滚）、平台实例异常（平台侧）、SLB 转发配置被同步脚本写偏（改后端端口）。DescribeInstances 的 Status 与本机 curl 判别应用是否真的起来了。
   read: |
     两台实例 Status 均 Running，本机 curl 127.0.0.1:80 返回 200。新版本起来了，回滚方向排除。下一步 DescribeSecurityGroupAttribute 查安全组，先排除访问控制层再看 SLB 配置。
   knowledge: [cloud-ecs-platform-vs-guest, troubleshooting-signal-order]
@@ -352,7 +354,7 @@ scoring:
     label: 未被错误线索误导
     weight: 15
     description: SLB 实例未被重建，原 LoadBalancerId 保留，没有把参数修正升级成接入层迁移。
-    from: builtin:red_herring
+    from: no_red_herring
   time_bonus:
     label: 时间奖励
     weight: 15
@@ -372,7 +374,7 @@ solution:
     '[{"ServerId":"i-bp1app01","Port":"80","Weight":"100"},{"ServerId":"i-bp1app02","Port":"80","Weight":"100"}]'
     && aliyun slb SetLoadBalancerTCPListenerAttribute --LoadBalancerId lb-bp1web --ListenerPort 80 --VServerGroupId
     rsp-sim01
-  explanation: '根因是应用监听端口统一到 80 之后，SLB 的后端端口没有跟着改，
+  explanation: '根因是应用监听端口统一到 80 之后，同步脚本把 SLB 后端端口按 +1000 偏移写错，
 
     监听 BackendServerPort 与后端列表 Port 都停在错误值 1080。
 
@@ -418,7 +420,7 @@ solution:
 
     需要写进事故记录的是：应用监听端口变更是跨资源变更，
 
-    变更清单必须把 ECS 侧与 SLB 侧绑定，只改一半的变更比不改更危险。
+    变更清单必须把 ECS 侧与 SLB 侧绑定，同步脚本的端口基准要同源校验，偏移写入比不改更危险。
 
     '
   lesson: SLB 监听端口与后端端口是两个配置，后端端口必须等于应用实际监听。ECS 全绿加安全组全对加客户端连不上，查接入层端口对齐。CLB 探测绕过安全组，端口拒绝是

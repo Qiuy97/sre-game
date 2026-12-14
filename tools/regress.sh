@@ -181,7 +181,7 @@ run_level L34 \
   'mysql -e '\''KILL 4188'\'''
 run_level L56 \
   'deployctl events' \
-  'mvn dependency:tree' \
+  'mvn dependency:tree -Dverbose' \
   'deployctl runtime' \
   'cat /opt/app/config/application.yml' \
   'deployctl schema' \
@@ -245,7 +245,7 @@ run_level L31 \
   'ssh app-node-03 systemctl start payment-service'
 run_level L32 \
   'curl -sS http://10.20.3.44:8080/health' \
-  'curl -sS http://10.20.3.44:8080/order/api' \
+  'curl -sS --max-time 30 http://10.20.3.44:8080/order/api' \
   'curl -sS http://10.20.3.45:8080/order/api' \
   'ss -tanp | grep -c 10.20.3.44:8080' \
   'ss -tanp | grep -c 10.20.3.45:8080' \
@@ -269,7 +269,7 @@ run_level L21 \
   'cat /var/log/app/search-service.log' \
   'kill -9 4470'
 run_level L22 \
-  'df' \
+  'df -h' \
   'df -i' \
   'dmesg' \
   'cat /var/log/app/order-service.log' \
@@ -291,8 +291,8 @@ run_level L24 \
   'cat /opt/payment-gateway/start.sh' \
   'sed -i '\''s/ulimit -n 4096/ulimit -n 65536/'\'' /opt/payment-gateway/start.sh && systemctl restart payment-gateway'
 run_level L25 \
-  'cat /sys/fs/cgroup/pids.max' \
-  'cat /sys/fs/cgroup/pids.current' \
+  'cat /sys/fs/cgroup/system.slice/pids.max' \
+  'cat /sys/fs/cgroup/system.slice/pids.current' \
   'cat /proc/loadavg' \
   'cat /var/log/app/order-service.log' \
   'free -m' \
@@ -315,7 +315,7 @@ run_level L43 \
   'cat /opt/app/order-consumer/application.yml' \
   'cat /var/log/kafka/kafka-server.log' \
   'cat /var/log/kafka/consumer-order-processor.log' \
-  'sed -i '\''s/max-poll-interval-ms: 12000/max-poll-interval-ms: 300000/'\'' /opt/app/order-consumer/application.yml && sed -i '\''s/max-poll-records: 500/max-poll-records: 10/'\'' /opt/app/order-consumer/application.yml && systemctl restart order-processor-consumer@1 order-processor-consumer@2 order-processor-consumer@3'
+  'sed -i '\''s/max-poll-interval-ms: 12000/max-poll-interval-ms: 300000/'\'' /opt/app/order-consumer/application.yml && systemctl restart order-processor-consumer@1 order-processor-consumer@2 order-processor-consumer@3'
 run_level L44 \
   'kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor' \
   'kafka-run-class.sh kafka.tools.GetOffsetShell --broker-list kafka-1:9092 --topic order-events --time -1' \
@@ -328,18 +328,18 @@ run_level L45 \
   'dmesg | grep -i '\''killed process'\''' \
   'mysql -h mysql-order-01 -e "DELETE o1 FROM orders o1 INNER JOIN orders o2 ON o1.order_no = o2.order_no AND o1.kafka_offset = o2.kafka_offset AND o1.id > o2.id" && mysql -h mysql-order-01 -e "ALTER TABLE orders ADD UNIQUE KEY uk_order_no (order_no)" && sed -i '\''s/write-mode: insert/write-mode: upsert/'\'' /opt/app/order-consumer/application.yml && systemctl restart order-processor-consumer@1 order-processor-consumer@2 order-processor-consumer@3'
 run_level L46 \
+  'kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor' \
   'mysql -h mysql-order-01 -e '\''SHOW GLOBAL STATUS'\''' \
   'mysql -h mysql-order-01 -e '\''SHOW VARIABLES'\''' \
   'mysql -h mysql-order-01 -e '\''SHOW FULL PROCESSLIST'\''' \
   'cat /var/log/kafka/consumer-order-processor.log' \
-  'kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor' \
   'sed -i '\''s/maximum-pool-size: 200/maximum-pool-size: 20/'\'' /opt/app/order-consumer/application.yml && systemctl restart order-processor-consumer@1 order-processor-consumer@2 order-processor-consumer@3'
 run_level L47 \
-  'cat /var/log/kafka/producer-order-producer.log' \
-  'kafka-run-class.sh kafka.tools.GetOffsetShell --broker-list kafka-1:9092 --topic order-events --time -1' \
-  'cat /var/log/kafka/kafka-server.log' \
   'kafka-topics.sh --bootstrap-server kafka-1:9092 --describe --topic order-events' \
   'kafka-configs.sh --bootstrap-server kafka-1:9092 --describe --entity-type topics --entity-name order-events' \
+  'kafka-run-class.sh kafka.tools.GetOffsetShell --broker-list kafka-1:9092 --topic order-events --time -1' \
+  'cat /var/log/kafka/producer-order-producer.log' \
+  'cat /var/log/kafka/kafka-server.log' \
   'cat /opt/app/order-producer/application.yml' \
   'kafka-configs.sh --bootstrap-server kafka-1:9092 --entity-type topics --entity-name order-events --alter --add-config min.insync.replicas=2 && sed -i '\''s/acks: 1/acks: -1/'\'' /opt/app/order-producer/application.yml && systemctl restart order-producer'
 run_level L48 \
@@ -413,9 +413,9 @@ run_level L38 \
   'redis-cli UNLINK wechat:user:followers:8823'
 run_level L39 \
   'redis-cli INFO memory' \
-  'redis-cli CONFIG GET maxmemory maxmemory-policy' \
   'redis-cli INFO stats' \
   'redis-cli --bigkeys' \
+  'redis-cli CONFIG GET maxmemory maxmemory-policy' \
   'redis-cli TTL report:sku:daily:20261110' \
   'redis-cli UNLINK report:sku:daily:20261110'
 run_level L40 \
@@ -425,8 +425,8 @@ run_level L40 \
   'redis-cli CLIENT LIST' \
   'redis-cli CLIENT KILL USER app-cache'
 run_level L41 \
-  'redis-cli EXISTS product:1001:detail' \
   'redis-cli INFO stats' \
+  'redis-cli EXISTS product:1001:detail' \
   'mysql -e '\''SHOW GLOBAL STATUS'\''' \
   'mysql -e '\''SHOW FULL PROCESSLIST'\''' \
   'mysql -e '\''SHOW VARIABLES'\''' \
@@ -438,22 +438,22 @@ run_level L55 \
   'deployctl rollback 11'
 run_level Z01 \
   'kubectl get pods -n ecommerce-prod -l app=checkout-service' \
-  'kubectl get endpoints checkout-service -n ecommerce-prod' \
-  'kubectl describe deployment checkout-service -n ecommerce-prod' \
-  'kubectl get nodes' \
   'kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod' \
+  'kubectl describe deployment checkout-service -n ecommerce-prod' \
+  'kubectl get endpoints checkout-service -n ecommerce-prod' \
+  'kubectl get nodes' \
   'kubectl exec checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod -- curl -s localhost:8080/actuator/health/readiness'
 run_level Z02 \
   'kubectl get pods -n ecommerce-prod -l app=checkout-service' \
+  'kubectl get events -n ecommerce-prod' \
   'kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod' \
-  'kubectl describe deployment checkout-service -n ecommerce-prod' \
-  'kubectl get events -n ecommerce-prod'
+  'kubectl describe deployment checkout-service -n ecommerce-prod'
 run_level Z03 \
   'kubectl get pods -n ecommerce-prod -l app=product-page-service' \
-  'kubectl get service product-page-service -n ecommerce-prod' \
-  'kubectl get endpoints product-page-service -n ecommerce-prod' \
+  'kubectl get pods -n ecommerce-prod -l app=product-page-service --show-labels' \
   'kubectl describe service product-page-service -n ecommerce-prod' \
-  'kubectl get pods -n ecommerce-prod -l app=product-page-service --show-labels'
+  'kubectl get endpoints product-page-service -n ecommerce-prod' \
+  'kubectl get service product-page-service -n ecommerce-prod'
 run_level C01 \
   'aliyun vpc DescribeVSwitches' \
   'aliyun ecs DescribeInstances' \
@@ -468,7 +468,7 @@ run_level C02 \
   'aliyun ecs DescribeInstances' \
   'aliyun rds DescribeDBInstances' \
   'aliyun slb DescribeLoadBalancers' \
-  'aliyun ecs RunInstances --InstanceType ecs.c7.xlarge --ImageId m-bp1appv3 --SecurityGroupId sg-bp1web --VSwitchId vsw-bp1a --InstanceChargeType PostPaid --SystemDisk.Category cloud_essd --SystemDisk.PerformanceLevel PL1 --Amount 2 && aliyun ecs RunInstances --InstanceType ecs.r7.xlarge --ImageId m-bp1dbv3 --SecurityGroupId sg-bp1db --VSwitchId vsw-bp1a --InstanceChargeType PostPaid --SystemDisk.Category cloud_essd --SystemDisk.PerformanceLevel PL1 --Amount 1 && aliyun rds CreateDBInstance --Engine MySQL --EngineVersion 8.0 --DBInstanceClass mysql.x4.large.2c --Category HighAvailability --ZoneId cn-hangzhou-a --ZoneIdSlave1 cn-hangzhou-b && aliyun slb CreateLoadBalancer --AddressType internet --LoadBalancerSpec slb.s2.small --InternetChargeType paybytraffic'
+  'aliyun ecs RunInstances --InstanceType ecs.c7.xlarge --ImageId m-bp1appv3 --SecurityGroupId sg-bp1web --VSwitchId vsw-bp1a --InstanceChargeType PostPaid --SystemDisk.Category cloud_essd --SystemDisk.PerformanceLevel PL1 --SystemDisk.Size 500 --Amount 2 && aliyun ecs RunInstances --InstanceType ecs.r7.xlarge --ImageId m-bp1dbv3 --SecurityGroupId sg-bp1db --VSwitchId vsw-bp1a --InstanceChargeType PostPaid --SystemDisk.Category cloud_essd --SystemDisk.PerformanceLevel PL1 --SystemDisk.Size 500 --Amount 1 && aliyun rds CreateDBInstance --Engine MySQL --EngineVersion 8.0 --DBInstanceClass mysql.x4.large.2c --Category HighAvailability --ZoneId cn-hangzhou-a --ZoneIdSlave1 cn-hangzhou-b && aliyun slb CreateLoadBalancer --AddressType internet --LoadBalancerSpec slb.s2.small --InternetChargeType paybytraffic'
 run_level C03 \
   'aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web' \
   'aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web' \
@@ -615,9 +615,9 @@ run_level E04 \
   'runbook execute --id rb-scale-order --dry-run'
 run_level Z04 \
   'kubectl get pods -n ecommerce-prod' \
+  'kubectl get pods -n ecommerce-prod -o wide' \
   'kubectl get deployments -n ecommerce-prod' \
-  'kubectl get svc -n ecommerce-prod' \
-  'kubectl get pods -n ecommerce-prod -o wide'
+  'kubectl get svc -n ecommerce-prod'
 run_level Z05 \
   'kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod' \
   'kubectl describe deployment checkout-service -n ecommerce-prod'
@@ -627,30 +627,31 @@ run_level Z06 \
 run_level Z07 \
   'kubectl get endpoints checkout-service -n ecommerce-prod' \
   'kubectl get resourcequota -n ecommerce-prod' \
-  'kubectl get configmap checkout-service-config -n ecommerce-prod -o yaml' \
-  'kubectl get nodes'
+  'kubectl get nodes' \
+  'kubectl get configmap checkout-service-config -n ecommerce-prod -o yaml'
 run_level Z08 \
+  'kubectl get pods -n ecommerce-prod --show-labels' \
   'kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod' \
-  'kubectl get rs -n ecommerce-prod' \
   'kubectl describe svc checkout-service -n ecommerce-prod' \
-  'kubectl get pods -n ecommerce-prod --show-labels'
+  'kubectl get rs -n ecommerce-prod'
 run_level Z09 \
-  'kubectl describe node node-1' \
   'kubectl get pods -n ecommerce-prod -l app=checkout-service' \
+  'kubectl get endpoints checkout-service -n ecommerce-prod' \
   'kubectl get configmap checkout-service-config -n ecommerce-prod -o yaml' \
-  'kubectl get endpoints checkout-service -n ecommerce-prod'
+  'kubectl describe node node-1'
 run_level L60 \
   'top -bn1' \
   'free -m' \
   'df -h' \
   'vmstat 1 2' \
   'iostat -x 1 2' \
-  'ls /proc/3207/fd | wc -l' \
+  'ls /proc/3871/fd | wc -l' \
   'ss -lntp'
 run_level L61 \
   'dig shop.internal' \
   'nslookup shop.internal' \
   'openssl s_client -connect shop.internal:443' \
+  'curl -s -o /dev/null -w '\''%{http_code}'\'' http://shop.internal/api/orders' \
   'ping -c 2 shop.internal'
 run_level L62 \
   'mysql -e '\''SHOW FULL PROCESSLIST'\''' \
@@ -665,6 +666,7 @@ run_level L63 \
 run_level L64 \
   'kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor' \
   'kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --list' \
+  'kafka-topics.sh --bootstrap-server kafka-1:9092 --describe --topic order-events' \
   'kafka-topics.sh --bootstrap-server kafka-1:9092 --list'
 run_level L65 \
   'jstat -gcutil 3871 1000 2' \
@@ -706,8 +708,8 @@ run_level D07 \
   'dep show --service checkout' \
   'dep set --service checkout --timeout-ms 4500 --retry-max 1 --circuit on --fallback cached'
 run_level K01 \
-  'kubectl get rs -n ecommerce-prod' \
   'kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod' \
+  'kubectl get rs -n ecommerce-prod' \
   'kubectl delete pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod'
 run_level K02 \
   'kubectl describe deployment checkout-service -n ecommerce-prod' \

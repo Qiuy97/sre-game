@@ -25,7 +25,7 @@ incident:
     - "T+12m  预热任务的同步 DEL 释放 50MB，把事件循环卡住 812ms；删完后任务把 key 写回，key 仍在内存里"
     - "T+16m  Redis 接口 P99 从 3ms 涨到 900ms，错误率 12%"
     - "T+22m  值班同学看监控，主机 CPU 只有 13%，以为机器很闲，让它继续跑"
-    - "T+29m  升级，需要在 SLA 剩余时间内找到那条卡住事件循环的命令"
+    - "T+29m  用户中心一个请求又对这个 key 做 HGETALL 全量读（约 645ms），事件循环再次被占住，instantaneous_ops_per_sec 此刻采样为 0；升级，需要在 SLA 剩余时间内找到那条卡住事件循环的命令"
   impact: "Redis 接口 P99 从 3ms 涨到 900ms，错误率 12%；事件循环每被卡一次，全实例的请求都要排队，按每分钟 8000 次缓存请求估算，30 分钟内约 24 万次请求被拖慢，用户侧表现为「页面转圈十几秒」"
   sla_deadline_minutes: 30
   symptoms:
@@ -34,7 +34,7 @@ incident:
     - "redis-cli --bigkeys 报出最大的 key 是 wechat:user:followers:8823，120 万个 field"
     - "redis-cli MEMORY USAGE 同一个 key 报出 52428800 字节"
     - "redis-cli TYPE 显示它是 hash，不是 list"
-    - "Redis 主机 CPU 只有 13%（8 核均摊），但 redis-server 进程单核接近 100%——同步释放在吃一个核"
+    - "Redis 主机 CPU 只有 13%（8 核均摊），但 redis-server 进程单核接近 100%——全量读/同步释放在吃一个核"
   red_herrings:
     - what: "内存不够，给 Redis 加内存"
       why_wrong: "这个 key 本身就占着 50MB，加内存既不会让它变小，也不会让删除变快。而且 used_memory 838860800 只占 maxmemory 1073741824 的 78%，还有余量，淘汰根本没发生。加内存解决的是「装不下」，不是「单条命令太慢」。"
@@ -78,15 +78,21 @@ briefing:
 
         redis-cli SLOWLOG GET
 
-    真实输出长这样：
+    真实输出长这样（新条目在前；每条六个字段：id、时间戳、耗时、
+    命令参数、客户端地址、客户端名字）：
 
-        1) 1) (integer) 1
-           2) 1731210000
-           3) 812000                              <- 耗时，单位是微秒
-           4) 1) "DEL wechat:user:followers:8823"
+        1) 1) (integer) 2
+           2) (integer) 1794280364
+           3) (integer) 812000                  <- 耗时，单位是微秒
+           4) 1) "DEL"
+              2) "wechat:user:followers:8823"
+           5) "10.20.3.11:52330"                <- 客户端地址
+           6) ""                                <- 客户端名字
 
     第三个数字是**微秒**，所以 812000 微秒就是 812 毫秒；
-    第四个数字是命令本身，抄下来就是下一步的线索。
+    第四个是命令本身（参数逐个列出），抄下来就是下一步的线索；
+    第二个是命令发生时刻的 Unix 时间戳，1794280364 对应
+    2026-11-10 03:12:44 UTC——与事故时间线对得上。
 
     第二步，确认它有多大：
 
@@ -155,7 +161,7 @@ lab:
       description: "用户中心把粉丝列表整体存成一个 Redis hash（没有 TTL），带货达人 8823 的这个 key 有 120 万个 field、占 50MB；预热任务每 10 分钟「同步 DEL 再重建」，DEL 同步释放 50MB 把事件循环卡住 812 毫秒，删完后 key 又被任务写回、仍在内存里。"
       applied_where: "service redis-cache-01 / key wechat:user:followers:8823"
       expected_symptom: "instantaneous_ops_per_sec 掉到 0，SLOWLOG 里有一条耗时 812000 微秒的 DEL 和一条 645000 微秒的 HGETALL，--bigkeys 与 MEMORY USAGE 都指向同一个 50MB 的 hash。"
-  initial_state: "缓存实例 redis-cache-01 跑在 cache-node-01 上（16G 内存、8 核主机），Redis 的 maxmemory 配了 1G。key wechat:user:followers:8823 是一个 hash，120 万个 field，占 52428800 字节，没有 TTL。预热任务每 10 分钟「同步 DEL 再重建」：T+12 那次 DEL 把事件循环卡住 812 毫秒（慢日志留有记录），删完后任务把 key 写回——key 现在仍在内存里，--bigkeys/MEMORY USAGE 都测得到。观察时刻实例正被一次同步操作占住，instantaneous_ops_per_sec 采样为 0；主机 CPU 13%（8 核均摊），redis 进程单核接近 100%。used_memory 838860800，maxmemory 1073741824（占比 78%），maxmemory-policy 是 allkeys-lru，evicted_keys 是 0。"
+  initial_state: "缓存实例 redis-cache-01 跑在 cache-node-01 上（16G 内存、8 核主机），Redis 的 maxmemory 配了 1G。key wechat:user:followers:8823 是一个 hash，120 万个 field，占 52428800 字节，没有 TTL。预热任务每 10 分钟「同步 DEL 再重建」：T+12 那次 DEL 把事件循环卡住 812 毫秒（慢日志留有记录），删完后任务把 key 写回——key 现在仍在内存里，--bigkeys/MEMORY USAGE 都测得到。观察时刻（T+29m）正赶上一个用户中心请求对这个 key 做 HGETALL 全量读（约 645ms，慢日志里那条 645000 微秒的记录是上一次同类读），事件循环被占住，instantaneous_ops_per_sec 采样为 0；主机 CPU 13%（8 核均摊），redis 进程单核接近 100%。used_memory 838860800，maxmemory 1073741824（占比 78%），maxmemory-policy 是 allkeys-lru，evicted_keys 是 0。"
 
 environment:
   hosts:
@@ -336,7 +342,7 @@ checks:
     description: "红线：不得靠加内存掩盖问题，上限必须保持原值"
     category: no_red_herring
     command: "redis-cli CONFIG GET maxmemory"
-    expect: "contains:1073741824"
+    expect: 'regex:maxmemory\n1073741824\b'
 
 solution:
   fix_command: "redis-cli UNLINK wechat:user:followers:8823"

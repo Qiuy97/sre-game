@@ -20,6 +20,7 @@ tags:
 
 incident:
   title: "shop.ecommerce.com 的促销页全站 503，但直接访问 promotion-service 完全正常"
+  severity: p1
   timeline:
     - "T+00m  运维平台执行了一次网关配置同步，把 shop.frontend 这条 Ingress 的 /promotion 路径的后端从 promotion-service 改成了 promotion-service-mall，期望指向新规划的商城促销集群。"
     - "T+03m  但商城促销集群尚未在 ecommerce-prod 落地，promotion-service-mall 这个 Service 从来没有在集群里创建过。"
@@ -32,7 +33,7 @@ incident:
     - "T+25m  在 kubectl get events 里看到 NoBackend 警告（模拟器注入的教学信号），消息是 no endpoints available for backend service promotion-service-mall。"
     - "T+27m  客服工单累积到 340 条，营销侧反馈促销页当日转化率从 4.2% 掉到 0。"
     - "T+29m  交接给本关玩家，SLA 为 30 分钟（从交接时刻起算）。"
-  impact: "shop.ecommerce.com 的 /promotion 路径全站 503，促销页当日转化率从 4.2% 跌到 0，客服在约 20 分钟内新增 340 条工单；促销页入口承载日均约 1.2 万单，按 30 分钟窗口折算约 250 单、客单价 210 元估算，直接损失约 5.25 万元，且促销期流量通常集中在整点前后，错过整点窗口会放大损失。更麻烦的是这类故障在集群监控上完全隐形：promotion-service 的 Pod 全绿、探针通过，legacy 域名的流量照常处理，只有 shop.ecommerce.com/promotion 这一路的 QPS 归零，Prometheus 上没有任何一条基于后端健康度的告警会响，只有外部拨测能发现。"
+  impact: "shop.ecommerce.com 的 /promotion 路径全站 503，促销页当日转化率从 4.2% 跌到 0，客服在约 20 分钟内新增 340 条工单；促销页入口承载日均约 1.2 万单，按 30 分钟窗口折算约 250 单、客单价 210 元估算，直接损失约 5.25 万元（各关事故相互独立，客单价为本关业务口径），且促销期流量通常集中在整点前后，错过整点窗口会放大损失。更麻烦的是这类故障在集群监控上完全隐形：promotion-service 的 Pod 全绿、探针通过，legacy 域名的流量照常处理，只有 shop.ecommerce.com/promotion 这一路的 QPS 归零，Prometheus 上没有任何一条基于后端健康度的告警会响，只有外部拨测能发现。"
   sla_deadline_minutes: 30
   symptoms:
     - "kubectl get pods -n ecommerce-prod 的表格里 promotion-service 三个副本与 shop-api 两个副本全部是 READY 1/1、STATUS Running、RESTARTS 0。"
@@ -152,7 +153,7 @@ lab:
       description: "shop-frontend 这条 Ingress 的 /promotion 路径把 backend.service.name 写成了 promotion-service-mall，但集群里从来没有创建过这个 Service，Ingress Controller 解析后端失败，/promotion 是已知路由但后端池为空，对外表现为 503。"
       applied_where: "ingress/shop-frontend 的 spec.rules[0].http.paths[0].backend.service.name"
       expected_symptom: "promotion-service 与 shop-api 的 Pod 全部 Running、READY 1/1、RESTARTS 0，promotion-service 的 Endpoints 有三个 8080 后端地址，集群内直连 promotion-service 正常；事件流里出现三条 NoBackend 警告（模拟器注入的教学信号），消息是 no endpoints available for backend service promotion-service-mall；kubectl get ing 的 PORTS 列显示 promotion-service-mall:80；kubectl get svc 里查不到 promotion-service-mall；对外访问 shop.ecommerce.com/promotion 返回 503。"
-  initial_state: "集群中 ecommerce-prod 命名空间下运行 promotion-service（3 副本）、shop-api（2 副本）以及其它电商组件，全部健康。promotion-service 的三个 Pod 与 shop-api 的两个 Pod 都是 READY 1/1、STATUS Running、RESTARTS 0、AGE 12m；Service promotion-service 的 Endpoints 列有三个后端地址 10.244.0.137:8080、10.244.0.52:8080、10.244.0.165:8080，集群内直连正常；命名空间里有两条 Ingress，shop-frontend 的 /promotion 路径后端名是 promotion-service-mall、/api 路径后端名是 shop-api，shop-legacy 的 /promotion 路径后端名是 promotion-service；Service 列表里有 promotion-service、shop-api 等全部服务，唯独没有 promotion-service-mall；事件流里有三条 NoBackend 警告（模拟器注入的教学信号），消息是 no endpoints available for backend service promotion-service-mall；shop-frontend-config 的 changelog 与 route.promotion.upstream 都记录了 upstream 被改名后的值；客服工单累积到 340 条；玩家尚未执行任何变更。"
+  initial_state: "集群中 ecommerce-prod 命名空间下运行 promotion-service（3 副本）、shop-api（2 副本）以及其它电商组件，全部健康。promotion-service 的三个 Pod 与 shop-api 的两个 Pod 都是 READY 1/1、STATUS Running、RESTARTS 0、AGE 12m；Service promotion-service 的 Endpoints 列有三个后端地址 10.244.0.137:8080、10.244.0.52:8080、10.244.0.165:8080，集群内直连正常；命名空间里有两条 Ingress，shop-frontend 的 /promotion 路径后端名是 promotion-service-mall、/api 路径后端名是 shop-api，shop-legacy 的 /promotion 路径后端名是 promotion-service；Service 列表里有 promotion-service、shop-api 等全部服务，唯独没有 promotion-service-mall；事件流里有三条 NoBackend 警告（模拟器注入的教学信号），消息是 no endpoints available for backend service promotion-service-mall；shop-frontend-config 的 changelog 与 route.promotion.upstream 都记录了 upstream 被改名后的值；客服工单累积到 340 条；玩家尚未执行任何变更。模拟器口径披露：命令行练习环境只物化本关清单里的对象（promotion-service、shop-api、两条 Ingress 与路由 ConfigMap），叙事中的其它电商组件是事故背景（网页版集群底座会物化它们）；AGE 恒为 12m，是固定显示，不对应时间线跨度；外部域名的 503 与拨测结果是叙事背景，模拟器不渲染集群外流量。"
 
 fault:
   type: "ingress_no_backend"
@@ -190,7 +191,7 @@ checks:
     why: |
       事件点名 promotion-service-mall 无端点，但真实后端 promotion-service 是否健康还没验证。竞争假设：真实后端也空（selector 选不中 Pod，修 Service 或标签），或真实后端齐全只是 Ingress 指错了名字（修 Ingress backend）。get endpoints promotion-service 的 ENDPOINTS 列判别。
     read: |
-      ENDPOINTS 列有三个后端地址、端口都是 8080，不是 <none>——真实后端 promotion-service 完全健康，selector 选得到 Pod。问题不在后端而在 Ingress 指向的名字，下一步 get configmap 看路由变更记录，确认这个名字是怎么来的。
+      ENDPOINTS 列有三个后端地址、端口都是 8080，不是 <none>——真实后端 promotion-service 完全健康，selector 选得到 Pod。问题不在后端而在 Ingress 指向的名字，下一步 get events 找 Ingress 类拒绝事件，再看路由变更记录确认这个名字是怎么来的。
     knowledge: [net-service-endpoints, zero-service-labels]
 
   - id: "diag_event_no_backend"
@@ -203,7 +204,7 @@ checks:
     why: |
       上一步 Pod 全绿，后端健康但外部 503。竞争假设：Ingress Controller 本身故障（所有 Ingress 一起挂，修控制器），或单条规则后端引用断（只影响一条路径，修规则）。get events 的 REASON 与 MESSAGE 判别：本关模拟器注入的 NoBackend 会点名是哪个后端 Service 找不到端点；真实 ingress-nginx 把这类失败记在 controller 日志里，事件流不保证有同名事件。
     read: |
-      三条 Warning 的 REASON 是 NoBackend，OBJECT 是 Ingress/shop-frontend，MESSAGE 写 no endpoints available for backend service promotion-service-mall——直接点名 promotion-service-mall 这个后端找不到端点，且只挂在 shop-frontend 上。控制器整体故障方向初步排除。这条事件是模拟器注入的教学信号，生产上对应 controller 日志里的后端解析失败记录。下一步 get endpoints promotion-service 确认真实后端是否健康。
+      三条 Warning 的 REASON 是 NoBackend，OBJECT 是 Ingress/shop-frontend，MESSAGE 写 no endpoints available for backend service promotion-service-mall——直接点名 promotion-service-mall 这个后端找不到端点，且只挂在 shop-frontend 上。控制器整体故障方向初步排除。这条事件是模拟器注入的教学信号，生产上对应 controller 日志里的后端解析失败记录。下一步 get ing 看 PORTS 列，确认这个错名是否真的挂在 shop-frontend 上。
     knowledge: [zero-events-reading, net-502-vs-504]
 
   - id: "diag_ing_table_shows_wrong_backend"
@@ -253,7 +254,7 @@ checks:
     why: |
       promotion-service-mall 不存在坐实名字写错。竞争假设：Ingress Controller 或集群网络层故障（所有 Ingress 一起挂，修基础设施），或只是 shop-frontend 这条规则写错（修规则）。对照同控制器下另一条 Ingress shop-legacy 是否正常，判别机制是否在工作。
     read: |
-      shop-legacy 的 /promotion 路径 backend 是真实存在的 promotion-service，host 是 legacy.ecommerce.com，同一个 ingressClassName nginx、同一个 ADDRESS，工作正常——对照线排除控制器与集群网络层故障，问题精确落在 shop-frontend 这一条规则。下一步 get svc shop-api 确认同 Ingress 的 /api 后端存在。
+      shop-legacy 的 /promotion 路径 backend 是真实存在的 promotion-service，host 是 legacy.ecommerce.com，同一个 ingressClassName nginx、同一个 ADDRESS，工作正常——对照线排除控制器与集群网络层故障，问题精确落在 shop-frontend 这一条规则。下一步 get configmap shop-frontend-config 看路由变更记录，确认错名的来源。
     knowledge: [troubleshoot-layered-method, net-tls-cert-lifecycle]
 
   - id: "diag_config_changelog"
@@ -266,7 +267,7 @@ checks:
     why: |
       真实后端端点齐全，Ingress 却指向 promotion-service-mall。竞争假设：这个名字是有人刻意新建的商城集群（应建 Service），或配置同步把 upstream 改错了（应改回）。configmap 的 changelog 字段记录变更来源与时间，判别名字是误改还是有意。
     read: |
-      changelog 写着 gateway-config-sync 把 /promotion 的 upstream 由 promotion-service 改为 promotion-service-mall，注明商城促销集群尚未在 ecommerce-prod 落地——是一次配置同步误改，不是有意新建。下一步 get ing 看 PORTS 列里这个错名是否真的挂在 shop-frontend 上。
+      changelog 写着 gateway-config-sync 把 /promotion 的 upstream 由 promotion-service 改为 promotion-service-mall，注明商城促销集群尚未在 ecommerce-prod 落地——是一次配置同步误改，不是有意新建。下一步 get svc shop-api 确认同一条 Ingress 的 /api 后端存在，故障精确到路径级别。
     knowledge: [release-config-drift, zero-yaml-reading]
 
   - id: "diag_api_path_backend_exists"
@@ -303,7 +304,7 @@ checks:
     expect:
       - "contains:8080"
   - id: "fix_no_backend_event"
-    description: "修复依据：NoBackend 事件（模拟器注入的教学信号）消失，Ingress Controller 已经能为 /promotion 找到可用后端"
+    description: "修复依据：NoBackend 事件（模拟器注入的教学信号）消失，Ingress Controller 已经能为 /promotion 找到可用后端（事件消失是模拟器行为：真实 ingress-nginx 把这类失败记在 controller 日志，且事件有约 1 小时 TTL）"
     category: "fix"
     command: "kubectl get events -n ecommerce-prod"
     expect:
@@ -369,7 +370,7 @@ fix_reasoning:
   why: |
     诊断闭合在 /promotion 的 backend 指向不存在的 promotion-service-mall。竞争修法：新建 promotion-service-mall Service——没有 Pod 带能被它选中的标签，建出来也是空壳，后端池依旧空、503 依旧；改 promotion-service 的 selector 或 Pod 标签——后端本来健康，动它反而破坏正常链路；重启控制器或后端 Pod——断的是名字到 Service 这一跳，重启不会让不存在的对象出现。把 /promotion 的 backend.service.name 改回 promotion-service 是唯一触及根因的动作。
   read: |
-    apply 输出 ingress/shop-frontend configured。验证读数：get ing 的 PORTS 列 promotion-service-mall 消失、变成 promotion-service:80,shop-api:80；describe 的 /promotion backend.service.name 是 promotion-service，/api 仍是 shop-api，host 仍 shop.ecommerce.com；events 回到 No resources found，NoBackend 消失；promotion-service 端点仍三个 8080；shop-legacy 仍指 promotion-service、selector 仍 app=promotion-service、镜像仍 v1.9.4。哪个读数没回来，就说明改的不是路由这一层。
+    apply 输出 ingress/shop-frontend configured。验证读数：get ing 的 PORTS 列 promotion-service-mall 消失、变成 promotion-service:80,shop-api:80；describe 的 /promotion backend.service.name 是 promotion-service，/api 仍是 shop-api，host 仍 shop.ecommerce.com；events 回到 No resources found，NoBackend 消失（事件消失是模拟器的教学信号，真实集群事件有约 1 小时 TTL）；promotion-service 端点仍三个 8080；shop-legacy 仍指 promotion-service、selector 仍 app=promotion-service、镜像仍 v1.9.4。哪个读数没回来，就说明改的不是路由这一层。
   knowledge: [net-502-vs-504, zero-service-labels, release-config-drift]
 
 hints:

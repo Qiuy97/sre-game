@@ -25,13 +25,13 @@ incident:
     - "T+11m  第二次尝试：怀疑订单库 order-db 整体故障，查询 order-service 与 inventory-service 均正常。"
     - "T+17m  升级为 P0，支付回调超时已经导致部分订单状态停在待支付，需要人工对账冲正。"
     - "T+21m  交接给本关玩家，SLA 为 30 分钟。"
-  impact: "支付回调成功率跌至 0，支付网关侧每分钟约 210 笔扣款请求超时，订单状态大量滞留在待支付环节；用户侧表现为下单后一直停在支付中，超时订单触发自动取消，造成重复下单与库存占用，按客单价与重复下单率估算，30 分钟内直接损失约 15 万元，且需要人工对账冲正已扣未发货的订单。"
+  impact: "支付回调成功率跌至 0，支付网关侧每分钟约 210 笔扣款请求超时，订单状态大量滞留在待支付环节；用户侧表现为下单后一直停在支付中，超时订单触发自动取消，造成重复下单与库存占用，按客单价与重复下单率估算，30 分钟内直接损失约 15 万元（各关事故相互独立，客单价为本关业务口径），且需要人工对账冲正已扣未发货的订单。"
   sla_deadline_minutes: 30
   symptoms:
     - "kubectl get pods -n ecommerce-prod -l app=payment-service 两个副本都是 READY 0/1、STATUS CrashLoopBackOff、RESTARTS 6、AGE 12m。"
-    - "kubectl describe pod payment-service-73968694d-m9z7q -n ecommerce-prod 显示 State 为 CrashLoopBackOff，Last State 是 Terminated (Exit Code: 2, Reason: Error)，Restart Count 为 6，Environment 段没有 DNS_RESOLVER_CONF。"
+    - "kubectl describe pod payment-service-73968694d-m9z7q -n ecommerce-prod 显示 State 为 CrashLoopBackOff，Last State 是 Terminated 多行块（Reason: Error、Exit Code: 2），Restart Count 为 6，Environment 段没有 DNS_RESOLVER_CONF。"
     - "kubectl logs payment-service-73968694d-m9z7q -n ecommerce-prod --tail=30 的内容是 INFO resolving upstream order-db.ecommerce-prod.svc.cluster.local，随后 WARN DNS_RESOLVER_CONF not set, falling back to resolver 223.5.5.5，再 ERROR failed to resolve upstream address (lookup order-db.ecommerce-prod.svc.cluster.local: no such host)，最后 ERROR retrying in 5s，没有任何业务请求日志。"
-    - "kubectl get events -n ecommerce-prod 只有 Failed 事件，消息是 failed to resolve upstream address (lookup order-db.ecommerce-prod.svc.cluster.local: no such host)，没有 ErrImagePull、FailedScheduling 或探针失败事件。"
+    - "kubectl get events -n ecommerce-prod 有 BackOff、Failed、Started 三类事件（CrashLoop 现场三件套），Failed 的消息是 failed to resolve upstream address (lookup order-db.ecommerce-prod.svc.cluster.local: no such host)，没有 ErrImagePull、FailedScheduling 或探针失败事件。"
     - "kubectl get svc order-db -n ecommerce-prod 显示 order-db 这个 Service 存在且有 ClusterIP——名字在集群里是存在的。"
     - "kubectl exec payment-service-73968694d-m9z7q -n ecommerce-prod -- cat /etc/resolv.conf 能看到 nameserver 10.96.0.10 与 search ecommerce-prod.svc.cluster.local svc.cluster.local cluster.local，说明 Pod 侧的 DNS 配置本身是正常的。"
   red_herrings:
@@ -99,7 +99,7 @@ lab:
       description: "payment-service 启动时需要用 DNS_RESOLVER_CONF 指定的集群解析器解析 order-db 的地址，缺少 DNS_RESOLVER_CONF 使应用回退到公共解析器 223.5.5.5，集群内名字在公共 DNS 上不存在，返回 NXDOMAIN，进程以退出码 2 结束。"
       applied_where: "deployment.spec.template.spec.containers[0].env"
       expected_symptom: "Pod 反复进入 CrashLoopBackOff，READY 恒为 0/1，RESTARTS 累积到 6，status.lastState.terminated.exitCode 为 2，reason 为 Error，当前容器日志出现 falling back to resolver 223.5.5.5 与 failed to resolve upstream address (no such host)，Service 端点为空导致支付回调超时。"
-  initial_state: "集群中 ecommerce-prod 命名空间下运行 checkout-service、payment-service、order-service、inventory-service、redis-cache 等组件，除 payment-service 外全部健康。payment-service 的 Deployment 镜像为 registry.internal.ecommerce-prod/payment-service:v2.1.0，2 个副本 Pod 均为 READY 0/1、STATUS CrashLoopBackOff、RESTARTS 6、AGE 12m；Pod 的 resolv.conf 中 nameserver 为 10.96.0.10、search 域为 ecommerce-prod.svc.cluster.local svc.cluster.local cluster.local，配置本身正常；order-db 这个 Service 存在且有 ClusterIP；容器环境变量中没有 DNS_RESOLVER_CONF，日志显示回退到公共解析器 223.5.5.5；事件流里只有 Failed 记录，没有镜像拉取失败、调度失败或探针失败事件；支付网关侧每分钟约 210 笔扣款请求超时；玩家尚未执行任何变更。"
+  initial_state: "集群中 ecommerce-prod 命名空间下运行 checkout-service、payment-service、order-service、inventory-service、redis-cache 等组件，除 payment-service 外全部健康。payment-service 的 Deployment 镜像为 registry.internal.ecommerce-prod/payment-service:v2.1.0，2 个副本 Pod 均为 READY 0/1、STATUS CrashLoopBackOff、RESTARTS 6、AGE 12m；Pod 的 resolv.conf 中 nameserver 为 10.96.0.10、search 域为 ecommerce-prod.svc.cluster.local svc.cluster.local cluster.local，配置本身正常；order-db 这个 Service 存在且有 ClusterIP；容器环境变量中没有 DNS_RESOLVER_CONF，日志显示回退到公共解析器 223.5.5.5；事件流里有 BackOff、Failed、Started 三类记录（Failed 写明 no such host），没有镜像拉取失败、调度失败或探针失败事件；支付网关侧每分钟约 210 笔扣款请求超时；玩家尚未执行任何变更。模拟器口径披露：命令行练习环境只物化本关清单里的对象，叙事中的 checkout-service、order-service、inventory-service、redis-cache 等组件是事故背景（网页版集群底座会物化它们）；AGE 恒为 12m，是固定显示，不对应时间线跨度（T+21 交接时 Pod 表格仍显示 12m）；模板变更后 Pod 就地更新（Pod 名与 AGE 不变、RESTARTS 重新计数），真实集群会滚动派生新 Pod。"
 fault:
   type: "dns_failure"
   namespace: "ecommerce-prod"
@@ -132,17 +132,17 @@ checks:
     why: |
       上一步确认 CrashLoopBackOff。竞争假设：镜像拉取失败（应有 ErrImagePull）、调度失败（FailedScheduling）、应用启动期解析失败（Failed 事件含 resolve/no such host）。get events 的 MESSAGE 判别失败发生在哪一段。
     read: |
-      事件只有 Failed，MESSAGE 是 failed to resolve upstream address (lookup order-db.ecommerce-prod.svc.cluster.local: no such host)——失败在解析集群内服务名这一步，请求根本没发出去，外部网关与数据库实例两个方向排除。下一步 describe pod 读退出码与 Environment。
+      事件的 Failed 行 MESSAGE 是 failed to resolve upstream address (lookup order-db.ecommerce-prod.svc.cluster.local: no such host)——失败在解析集群内服务名这一步，请求根本没发出去，外部网关与数据库实例两个方向排除；同批还有 BackOff（退避重启）与 Started（启动容器）记录，构成 CrashLoop 三件套。下一步 describe pod 读退出码与 Environment。
     knowledge: [net-dns-resolution, zero-events-reading]
   - id: "diag_exit_code_is_two"
     description: "诊断依据：上一次退出的 exit code 是 2，指向调用方式或参数不合法这一类失败，而不是应用自身的通用错误 1"
     category: "diagnosis"
     command: "kubectl describe pod payment-service-73968694d-m9z7q -n ecommerce-prod"
-    expect: "contains:Exit Code: 2"
+    expect: "regex:Exit Code:\\s+2\\b"
     why: |
       事件指向解析失败。竞争假设：应用内部抛异常（exit 1，读堆栈）、被杀（137/143）、配置参数不合法（exit 2）。describe pod 的 Last State 退出码判别失败类型。
     read: |
-      Last State 一行是 Terminated (Exit Code: 2, Reason: Error)——2 指向调用方式或参数不合法这一类失败，不是应用通用错误 1，更不是被杀的 137/143；排查方向定在配置参数而不是应用堆栈。
+      Last State 段是 Terminated 多行块（Reason: Error、Exit Code: 2）——2 指向调用方式或参数不合法这一类失败，不是应用通用错误 1，更不是被杀的 137/143；排查方向定在配置参数而不是应用堆栈。
     knowledge: [troubleshoot-exit-code-table]
   - id: "diag_resolver_conf_absent"
     description: "诊断依据：容器环境变量里查不到 DNS_RESOLVER_CONF，应用解析器配置缺失"
@@ -213,7 +213,7 @@ checks:
     expect: "contains:v2.1.0"
 solution:
   fix_command: "kubectl set env deployment/payment-service -n ecommerce-prod DNS_RESOLVER_CONF=10.96.0.10"
-  explanation: "根因是 payment-service 的 Deployment 模板缺少 DNS_RESOLVER_CONF。应用启动时本该用这个配置项指定的集群解析器（10.96.0.10）去解析 order-db 的地址，配置缺失后应用回退到镜像里默认的公共解析器 223.5.5.5，拿集群内名字 order-db.ecommerce-prod.svc.cluster.local 去问公共 DNS，得到 NXDOMAIN（no such host）——这个名字在公共 DNS 树上确实不存在，但在集群里是存在的（get svc order-db 能看到它、有 ClusterIP）。进程以退出码 2 结束，kubelet 反复重启后进入 CrashLoopBackOff，两个副本始终无法就绪，Service 端点因此为空，支付回调全部超时。把 DNS_RESOLVER_CONF 补成集群 DNS 的地址 10.96.0.10 之后，Pod 模板变更触发 ReplicaSet 创建新 Pod，新 Pod 读取到正确配置后走集群 DNS 解析 order-db 成功，正常启动，副本恢复就绪，Service 端点重新填充，支付回调恢复。选择补配置而不是回滚镜像，是因为 exit code 2 与 no such host 指向的是配置层面的解析失败，v2.1.0 的代码在这条链路上没有问题，回滚只会让同样缺失的环境变量在新版本里重现。需要说明的是，kubectl set env 只更新 Deployment 的模板，Pod 必须重建后才会拿到新环境变量，因此修复之后应观察新 Pod 的 READY 列变为 1/1，而不是期待原地 Pod 立刻变化。"
+  explanation: "根因是 payment-service 的 Deployment 模板缺少 DNS_RESOLVER_CONF。应用启动时本该用这个配置项指定的集群解析器（10.96.0.10）去解析 order-db 的地址，配置缺失后应用回退到镜像里默认的公共解析器 223.5.5.5，拿集群内名字 order-db.ecommerce-prod.svc.cluster.local 去问公共 DNS，得到 NXDOMAIN（no such host）——这个名字在公共 DNS 树上确实不存在，但在集群里是存在的（get svc order-db 能看到它、有 ClusterIP）。进程以退出码 2 结束，kubelet 反复重启后进入 CrashLoopBackOff，两个副本始终无法就绪，Service 端点因此为空，支付回调全部超时。把 DNS_RESOLVER_CONF 补成集群 DNS 的地址 10.96.0.10 之后，Pod 模板变更触发 ReplicaSet 创建新 Pod，新 Pod 读取到正确配置后走集群 DNS 解析 order-db 成功，正常启动，副本恢复就绪，Service 端点重新填充，支付回调恢复。选择补配置而不是回滚镜像，是因为 exit code 2 与 no such host 指向的是配置层面的解析失败，v2.1.0 的代码在这条链路上没有问题，回滚只会让同样缺失的环境变量在新版本里重现。需要说明的是，kubectl set env 只更新 Deployment 的模板，真实集群里 Pod 必须重建后才会拿到新环境变量，因此修复之后应观察新 Pod 的 READY 列变为 1/1，而不是期待原地 Pod 立刻变化；模拟器把这一过程简化为就地更新现有 Pod（Pod 名与 AGE 不变、RESTARTS 重新计数），观察 READY 变 1/1 即可。"
 fix_reasoning:
   why: |
     诊断链闭合：名字存在（get svc order-db）、Pod 侧 resolv.conf 完好（exec cat）、应用却因缺 DNS_RESOLVER_CONF 回退到公共解析器 223.5.5.5，集群内名字在公共 DNS 上 NXDOMAIN，exit 2 退出。竞争修法：回滚镜像——v2.1.0 代码在这条链路上没变，回滚后新 Pod 读到的仍是同一份缺变量的 env；反复重启 Pod——故障是确定性的，每次重启走同一条代码路径必然同样失败；改 CoreDNS 的 ConfigMap——Pod 侧 resolv.conf 完好、其它服务正常，集群 DNS 没有故障。kubectl set env 把 DNS_RESOLVER_CONF 补成 10.96.0.10 写回模板，触发重建后新 Pod 才拿到配置，是治本动作。
@@ -227,7 +227,7 @@ hints:
   - tier: 2
     text: "用 kubectl logs 找到失败时正在解析的名字和回退用的解析器（falling back to resolver），用 kubectl describe pod 看 Environment 里缺了哪个变量、exit code 是几。注意 exit code 2 与 1 指向完全不同的排查方向，no such host 是解析器应答名字不存在而非连不上。"
   - tier: 3
-    text: "payment-service 启动时要用 DNS_RESOLVER_CONF 指定的集群解析器去解析 order-db，这个变量当前没有注入到容器里，应用回退到了公共解析器 223.5.5.5。把 DNS_RESOLVER_CONF 补成集群 DNS 的地址 10.96.0.10，用 kubectl set env deployment/payment-service -n ecommerce-prod DNS_RESOLVER_CONF=10.96.0.10，Pod 会重建并正常启动。"
+    text: "payment-service 启动时要用 DNS_RESOLVER_CONF 指定的集群解析器去解析 order-db，这个变量当前没有注入到容器里，应用回退到了公共解析器 223.5.5.5。把 DNS_RESOLVER_CONF 补成集群 DNS 的地址 10.96.0.10，用 kubectl set env deployment/payment-service -n ecommerce-prod DNS_RESOLVER_CONF=10.96.0.10，真实集群里 Pod 会重建并正常启动（模拟器简化为就地更新），观察 READY 变 1/1。"
 score:
   max_points: 100
   breakdown:

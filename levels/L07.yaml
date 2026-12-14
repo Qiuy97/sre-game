@@ -28,12 +28,12 @@ incident:
     - "T+21m  升级为 P0，SLA 40 分钟。"
   impact: >
     订单提交成功率跌到 29%，19 分钟内约 3.4 万笔订单提交失败。
-    促销窗口内的订单损失按客单价估算约 27 万元，
+    促销窗口内的订单损失按客单价估算约 27 万元（各关事故相互独立，客单价为本关业务口径），
     且已扣款未落库的订单持续累积，需要后续按对账文件冲正。
   sla_deadline_minutes: 40
   symptoms:
     - "kubectl get pods -n ecommerce-prod -l app=checkout-service 显示两个副本都是 CrashLoopBackOff，RESTARTS 为 6"
-    - "kubectl describe pod 显示 Last State 是 Terminated (Exit Code: 137, Reason: OOMKilled)"
+    - "kubectl describe pod 显示 Last State 是 Terminated 多行块（Reason: OOMKilled、Exit Code: 137）"
     - "kubectl get events -n ecommerce-prod 里有 OOMKilling 事件，Message 是 Memory cgroup out of memory: Killed process"
     - "事件里还有 Failed 事件，写明 Error: exit code 137"
     - "kubectl describe deployment checkout-service 显示容器 limits.memory 是 1Gi"
@@ -119,7 +119,8 @@ briefing:
 
     修复之后要注意两件事。
     一是改 limits 会触发 Pod 重建（Pod 模板变更），
-    重建期间会有短暂容量下降，要观察新 Pod 的 READY 变成 1/1。
+    重建期间会有短暂容量下降，要观察新 Pod 的 READY 变成 1/1
+    （模拟器简化为就地更新现有 Pod：Pod 名与 AGE 不变、RESTARTS 归零重新计数）。
     二是**光调 limits 只是止血**。
     真正要问的是"为什么促销流量下内存用量会涨到这个量"——
     是不是有连接池没设上限、是不是缓存没有容量边界、
@@ -161,7 +162,7 @@ lab:
     - id: "oom_killed"
       description: "checkout-service 的容器 limits.memory 是 1Gi，实际运行需要约 1.6Gi（堆 1Gi + 元空间 + 线程栈 + 直接内存），促销流量下触到 cgroup 限额，内核 SIGKILL 进程，Pod 变成 OOMKilled 并反复重启。"
       applied_where: "deployment.spec.template.spec.containers[0].resources.limits.memory"
-      expected_symptom: "两个副本都是 CrashLoopBackOff，RESTARTS 为 6；describe pod 显示 Last State 是 Terminated (Exit Code: 137, Reason: OOMKilled)；事件里有 OOMKilling（Memory cgroup out of memory: Killed process）与 Failed（Error: exit code 137）；describe deployment 显示 limits.memory 是 1Gi；节点内存水位 43% 且无 memory pressure 事件；日志里是正常业务日志无异常堆栈。"
+      expected_symptom: "两个副本都是 CrashLoopBackOff，RESTARTS 为 6；describe pod 显示 Last State 是 Terminated 多行块（Reason: OOMKilled、Exit Code: 137）；事件里有 OOMKilling（Memory cgroup out of memory: Killed process）与 Failed（Error: exit code 137）；describe deployment 显示 limits.memory 是 1Gi；节点内存水位 43% 且无 memory pressure 事件；日志里是正常业务日志无异常堆栈。"
   initial_state: >
     ecommerce-prod 命名空间下运行着 checkout-service 的 Deployment（2 副本）、
     同名的 ClusterIP Service、checkout-service-config ConfigMap，
@@ -170,6 +171,7 @@ lab:
     Service 端点为空。
     节点内存水位 43%，没有任何 memory pressure 事件。
     玩家尚未执行任何变更操作。
+    模拟器口径披露：命令行练习环境只物化本关清单里的对象，叙事中的 payment-service、order-service 等其它组件是事故背景（网页版集群底座会物化它们）；AGE 恒为 12m，是固定显示，不对应时间线跨度；节点内存水位是叙事背景；模板变更后 Pod 就地更新（Pod 名与 AGE 不变、RESTARTS 归零重新计数），真实集群会滚动派生新 Pod。
 fault:
   type: "oom_killed"
   namespace: "ecommerce-prod"
@@ -179,7 +181,7 @@ fault:
   restart_count: 6
   exit_code: 137
   description: "checkout-service 的容器 limits.memory 是 1Gi，实际运行需要约 1.6Gi，促销流量下触到 cgroup 限额被内核 SIGKILL。"
-  expected_symptom: "两个副本 CrashLoopBackOff，Last State 是 Terminated (Exit Code: 137, Reason: OOMKilled)，事件里有 OOMKilling 与 Failed exit code 137。"
+  expected_symptom: "两个副本 CrashLoopBackOff，Last State 是 Terminated 多行块（Reason: OOMKilled、Exit Code: 137），事件里有 OOMKilling 与 Failed exit code 137。"
   applied_where: "deployment.spec.template.spec.containers[0].resources.limits.memory"
 
 checks:
@@ -198,17 +200,17 @@ checks:
     description: "诊断依据：reason 是 OOMKilled，容器是被内存限额杀的，不是应用自己崩的"
     category: "diagnosis"
     command: "kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod"
-    expect: "contains:Reason: OOMKilled"
+    expect: "regex:Reason:\\s+OOMKilled"
     why: |
       上一步 OOMKilling 事件指向 cgroup 超限。竞争假设：容器内存限额相对需求太小（OOMKilled，抬 limits）、应用内存泄漏（翻堆转储与 GC 日志，修代码）、探针杀进程（143，修探针）。describe pod 的 Last State Reason 与 Exit Code 是裁决字段，Limits 与 JAVA_OPTS 段给出限额与堆上限的对比。
     read: |
-      Last State 一行是 Terminated (Exit Code: 137, Reason: OOMKilled)——Reason 明写 OOMKilled，容器是被内存限额杀的，不是应用崩溃也不是探针；进程被 SIGKILL，JVM 没机会抛 OutOfMemoryError，日志里没有异常堆栈是预期现象，翻堆转储的方向排除。
+      Last State 段是 Terminated 多行块（Reason: OOMKilled、Exit Code: 137）——Reason 明写 OOMKilled，容器是被内存限额杀的，不是应用崩溃也不是探针；进程被 SIGKILL，JVM 没机会抛 OutOfMemoryError，日志里没有异常堆栈是预期现象，翻堆转储的方向排除。
     knowledge: [lifecycle-oomkilled, troubleshoot-exit-code-table]
   - id: "diag_exit_code_137"
     description: "诊断依据：退出码 137 对应 SIGKILL，是被内核 OOM killer 杀的标志"
     category: "diagnosis"
     command: "kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod"
-    expect: "contains:Exit Code: 137"
+    expect: "regex:Exit Code:\\s+137\\b"
     read: |
       Exit Code: 137 = 128+9 对应 SIGKILL；Limits 段 memory 1Gi，而 JAVA_OPTS 是 -Xms512m -Xmx1024m——堆上限恰好等于容器限额，元空间、线程栈、直接内存这些堆外开销没有任何余量。下一步 describe deployment 确认模板里的 limits，修复要落在模板层。
     knowledge: [sched-resource-requests, jvm-offheap-leak]
@@ -263,7 +265,7 @@ checks:
     command: "kubectl get endpoints checkout-service -n ecommerce-prod"
     expect: "not_contains:<none>"
   - id: "fix_no_oom_event"
-    description: "事件里不再有 OOMKilling"
+    description: "事件里不再有 OOMKilling（事件消失是模拟器的教学信号：真实集群事件有约 1 小时 TTL，不会因故障修复立即消失）"
     category: "fix"
     command: "kubectl get events -n ecommerce-prod"
     expect: "not_contains:Memory cgroup out of memory"
@@ -281,7 +283,8 @@ solution:
     不是"内存没问题"的证据——两者是不同的量。
 
     修复是把 limits.memory 提高到 2Gi，给堆外内存留出余量。
-    改 Pod 模板会触发重建，所以要观察新 Pod 的 READY 变成 1/1 而不是期待原地 Pod 变化。
+    真实集群里改 Pod 模板会触发重建，所以要观察新 Pod 的 READY 变成 1/1 而不是期待原地 Pod 变化；
+    模拟器简化为就地更新（Pod 名与 AGE 不变、RESTARTS 归零重新计数），观察 READY 变 1/1 即可。
 
     这里要点明一个容易绝对化的判断：调小 -Xmx 到限额的 50-75% 本身是标准缓解手段，
     但本关堆的真实需求就是 1Gi，把堆压到低于需求只会把 cgroup OOM 换成堆内 OOM/Full GC 风暴，
@@ -305,12 +308,12 @@ fix_reasoning:
   why: |
     诊断链闭合：limits.memory 1Gi 小于真实需求约 1.6Gi，促销流量下 cgroup 超限 SIGKILL。竞争修法：调小 -Xmx——降到限额 50-75% 本是标准缓解，但本关堆需求就是 1Gi，压到低于需求只会把 cgroup OOM 换成堆内 Full GC/OOM，没消除压力；扩到 4 副本——每个新副本带同样的 1Gi 限额，同样流量下同样被杀，扩容已被证明无效；查应用泄漏——日志无 OutOfMemoryError，进程是被内核杀的而不是 JVM 抛异常，且限额确实小于需求。patch limits.memory 到 2Gi 给堆外留余量是治本止血；止完血还要追问促销期用量为什么涨到 1.6Gi。
   read: |
-    fix_command 输出 deployment.apps/checkout-service patched。验证读数：describe deployment 的 Limits memory 变为 2Gi，Replicas 变为 2 ready | 2 available；get pods 两行转为 1/1 Running、RESTARTS 为 0；get endpoints 能取到两个带 :8080 的后端地址；get events 输出 No resources found，OOMKilling 消失。若 RESTARTS 仍增长，说明限额仍覆盖不了真实用量，要回头查内存为什么涨。
+    fix_command 输出 deployment.apps/checkout-service patched。验证读数：describe deployment 的 Limits memory 变为 2Gi，Replicas 变为 2 ready | 2 available；get pods 两行转为 1/1 Running、RESTARTS 为 0；get endpoints 能取到两个带 :8080 的后端地址；get events 输出 No resources found，OOMKilling 消失（事件消失是模拟器的教学信号，真实集群事件有约 1 小时 TTL）。若 RESTARTS 仍增长，说明限额仍覆盖不了真实用量，要回头查内存为什么涨。
   knowledge: [sched-resource-requests, lifecycle-oomkilled, jvm-offheap-leak]
 
 hints:
   - tier: 1
-    text: "先看 describe pod 里 Last State 那个括号的 reason 与 exit code。OOMKilled 和 137 这两个字段放在一起，指向的就是容器的内存限额。再注意节点水位 43% 且没有 memory pressure 事件——这两条是在排除节点因素，别读反了。"
+    text: "先看 describe pod 里 Last State 多行块的 Reason 与 Exit Code。OOMKilled 和 137 这两个字段放在一起，指向的就是容器的内存限额。再注意节点水位 43% 且没有 memory pressure 事件——这两条是在排除节点因素，别读反了。"
   - tier: 2
     text: "接着去看限额本身：kubectl describe deployment checkout-service -n ecommerce-prod 里的 Limits 段。把容器的 limits.memory 和 JAVA_OPTS 里的 -Xmx 对照着看——容器内存不只有堆，还有元空间、线程栈和直接内存。算一算真实需求是多少，再看限额给了多少。"
   - tier: 3

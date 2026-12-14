@@ -6,7 +6,7 @@ stack: release
 concept: "依赖升级的破坏力不在代码变了，而在运行时真正加载的那份依赖、配置声明的版本、库里数据实际使用的格式这三者可能互相对不上；对不上时报的是解码异常，不是业务异常"
 concepts:
   - "声明的依赖版本、运行时加载的版本、数据使用的格式版本是三件事，必须两两对齐"
-  - "Maven nearest-wins 调解后同一 GA 在依赖树里只有一个版本，被调解掉的那份标 omitted for conflict；但打包产物可能因构建缓存或 shade 插件混入旧 jar，运行时加载的与 POM 声明的不一致"
+  - "Maven nearest-wins 调解后同一 GA 在依赖树里只有一个版本，被调解掉的那份标 omitted for conflict（只在 -Dverbose 输出里可见，裸 tree 不输出 omitted 行）；但打包产物可能因构建缓存或 shade 插件混入旧 jar，运行时加载的与 POM 声明的不一致"
   - "解码异常说明这一方不认识那种数据格式，与业务逻辑算错是两类方向完全不同的问题"
   - "依赖冲突的处置动作是锁定版本重新打包，重启、加资源、整体回滚都切不断因果链"
 tags:
@@ -36,7 +36,7 @@ incident:
   sla_deadline_minutes: 35
   symptoms:
     - "deployctl events 里报的是 IncompatibleModelVersionException，不是业务异常"
-    - "mvn dependency:tree 调解后 common-model 只有 2.9.0 一份，verbose 行显示 2.4.1 被 omitted for conflict"
+    - "mvn dependency:tree 调解后 common-model 只有 2.9.0 一份；mvn dependency:tree -Dverbose 的全量树里 2.4.1 被 omitted for conflict（裸 tree 不输出 omitted 行）"
     - "deployctl runtime 显示 BOOT-INF/lib 里打包的是 common-model-2.4.1.jar，运行时真正加载的是 2.4.1"
     - "cat /opt/app/config/application.yml 里声明的 model-version 是 2.9.0"
     - "deployctl schema 显示 order 表里的数据已经按 2.9.0 格式写入"
@@ -92,8 +92,8 @@ briefing:
     所以这一类故障的排查顺序是：
 
         第一步，看报错类型：解码异常，方向就是版本而不是业务
-        第二步，mvn dependency:tree：确认调解后的声明版本，
-               verbose 里被 omit 的那份不会进产物
+        第二步，mvn dependency:tree -Dverbose：确认调解后的声明版本，
+               verbose 里被 omit 的那份不会进产物（裸 tree 不输出 omitted 行）
         第三步，deployctl runtime：确认产物里真正打包、真正加载的是哪一份
         第四步，cat 配置与 deployctl schema：把声明版本与数据版本一起拿来对齐
         第五步，deployctl history：确认是哪一次变更引入的
@@ -109,10 +109,11 @@ briefing:
         - 整体回滚：回滚只切回上一版应用，那一版带的是老依赖，
           而数据已经是新格式，回滚之后依然读不出来；
           何况冲突的是哪个依赖还没确认，回滚是在赌
-  mental_model: "解码异常先当版本问题处理：mvn dependency:tree 看调解后的声明版本（同一 GA 只有一个，被调解掉的标 omitted for conflict），deployctl runtime 看产物里真正打包加载的是哪一份，再把配置声明的版本和库里数据的格式版本一起对齐，三者对齐才算修好。"
+  mental_model: "解码异常先当版本问题处理：mvn dependency:tree -Dverbose 看调解后的声明版本（同一 GA 只有一个，被调解掉的标 omitted for conflict；裸 tree 不输出 omitted 行），deployctl runtime 看产物里真正打包加载的是哪一份，再把配置声明的版本和库里数据的格式版本一起对齐，三者对齐才算修好。"
   tools_intro:
     - "deployctl events                 # 最近的事件流与错误率"
-    - "mvn dependency:tree               # 依赖树，调解后同一 GA 只有一个版本"
+    - "mvn dependency:tree               # 依赖树，调解后同一 GA 只有一个版本（不输出 omitted 行）"
+    - "mvn dependency:tree -Dverbose     # 全量依赖树：omitted for conflict 行只在 verbose 里可见"
     - "deployctl runtime                 # 产物里真正打包、运行时真正加载的是哪一份"
     - "cat /opt/app/config/application.yml  # 配置声明的 model-version"
     - "deployctl schema                  # 库里数据用的格式版本"
@@ -191,6 +192,7 @@ fault:
     model_version: "2.9.0"
     data_model_version: "2.9.0"
     error_rate: "4.7%"
+    restart_count: 3
 
 checks:
   - id: diag_decode_error
@@ -201,20 +203,20 @@ checks:
     why: |
       错误率从 0.2% 跳到 4.7%，这次发布只动了 common-model 版本号，业务代码一行没改，资源水位全正常。错误率跳升有两个方向：业务逻辑缺陷要修代码；数据格式与依赖版本对不上要对齐版本。events 的 MESSAGE 异常类型是第一道判别：解码异常与业务异常指向完全不同的修复层。
     read: |
-      1842 次错误全是 IncompatibleModelVersionException，消息写明 payload model-version 2.9.0 cannot be decoded by runtime common-model 2.4.1——解码器不认识数据格式，业务逻辑方向裁掉。异常已点名两个版本，下一步 deployctl runtime 确认运行时真正加载的是哪一份。
+      1842 次错误全是 IncompatibleModelVersionException，消息写明 payload model-version 2.9.0 cannot be decoded by runtime common-model 2.4.1——解码器不认识数据格式，业务逻辑方向裁掉。异常已点名两个版本，下一步 mvn dependency:tree -Dverbose 确认调解后的声明版本，再对照产物里真正加载的是哪一份。
     knowledge: [release-dependency-conflict]
 
   - id: diag_tree_mediated
-    description: "诊断依据：依赖树调解后 common-model 只有 2.9.0 一份，旧版本被 omitted for conflict"
+    description: "诊断依据：依赖树调解后 common-model 只有 2.9.0 一份，verbose 全量树里旧版本被 omitted for conflict"
     category: diagnosis
-    command: "mvn dependency:tree"
+    command: "mvn dependency:tree -Dverbose"
     expect:
       - "contains:common-model:jar:2.9.0:compile"
       - "contains:omitted for conflict"
     why: |
-      产物里加载的是 2.4.1，还要确认 POM 声明层到底是哪个版本：Maven nearest-wins 调解后同一 GA 只有一个版本，被调解掉的那份标 omitted for conflict，不会两份同时生效。dependency:tree 的正常行给出调解后的唯一版本，verbose 的 omitted 行给出被排除的来源，两者一起说明声明层是干净的 2.9.0，与产物层的 2.4.1 对照即可把冲突定位在打包层。
+      异常消息点名运行时是 2.4.1，还要确认 POM 声明层到底是哪个版本：Maven nearest-wins 调解后同一 GA 只有一个版本，被调解掉的那份标 omitted for conflict，不会两份同时生效。dependency:tree -Dverbose 的正常行给出调解后的唯一版本，omitted 行给出被排除的来源（裸 tree 会过滤 omitted 行，看不到被调解掉的那份），两者一起说明声明层是干净的 2.9.0，与产物层的 2.4.1 对照即可把冲突定位在打包层。
     read: |
-      依赖树里 common-model:jar:2.9.0:compile 是调解后的唯一版本，platform-boot-starter:4.2.0 之下那行 (common-model:jar:2.4.1:runtime - omitted for conflict with 2.9.0) 说明传递带入的旧版本已被 Maven 排除——声明层是干净的 2.9.0，不存在两份同时生效。这与前面 runtime 看到的产物 2.4.1 对照，冲突坐实在打包层而非调解层。下一步 cat 配置确认声明值，凑齐三版本对照。
+      verbose 全量树里 common-model:jar:2.9.0:compile 是调解后的唯一版本，platform-boot-starter:4.2.0 之下那行 (common-model:jar:2.4.1:runtime - omitted for conflict with 2.9.0) 说明传递带入的旧版本已被 Maven 排除——声明层是干净的 2.9.0，不存在两份同时生效。这与异常消息点名的运行时 2.4.1 对照，落差在打包产物层而非调解层。下一步 deployctl runtime 确认产物里真正打包、真正加载的是哪一份。
     knowledge: [release-dependency-conflict]
 
   - id: diag_runtime_old
@@ -225,7 +227,7 @@ checks:
     why: |
       依赖树声明的是 2.9.0，但 POM 里写什么与进程加载什么是两件事：真加载了 2.4.1 说明冲突在打包产物里（构建缓存或 shade 插件混入旧 jar），要锁版本重新打包；加载的其实是 2.9.0 则问题在数据侧，要查谁写入了新格式。runtime 的 classpath 清单与 effective 行判别这两种局面。
     read: |
-      classpath 里 BOOT-INF/lib 只有一份 common-model jar，却是 common-model-2.4.1.jar，effective: com.ecommerce:common-model:2.4.1——每个 GA 只有一份 jar，但打包进来的是旧 artifact（构建缓存命中旧版本）。异常消息里 payload 是 2.9.0、runtime 是 2.4.1，产物里这份旧 jar 就是解码失败的根源。下一步 schema 看库里数据实际用的格式，定修复方向。
+      classpath 里 BOOT-INF/lib 只有一份 common-model jar，却是 common-model-2.4.1.jar，effective: com.ecommerce:common-model:2.4.1——每个 GA 只有一份 jar，但打包进来的是旧 artifact（构建缓存命中旧版本）。异常消息里 payload 是 2.9.0、runtime 是 2.4.1，产物里这份旧 jar 就是解码失败的根源。下一步 cat 配置与 deployctl schema，把声明版本与数据格式一起拿来对齐。
     knowledge: [release-dependency-conflict]
 
   - id: diag_declared_new
@@ -234,9 +236,9 @@ checks:
     command: "cat /opt/app/config/application.yml"
     expect: "contains:model-version: 2.9.0"
     why: |
-      最后一环是对齐声明版本：配置也写 2.4.1 说明升级只改了依赖没改配置，要改配置；配置写 2.9.0 说明三个版本里只有运行时掉队，锁依赖重新打包即可。cat application.yml 的 model-version 行给出配置中心的当前声明值，凑齐三版本对照的最后一个数。
+      对齐声明版本：配置也写 2.4.1 说明升级只改了依赖没改配置，要改配置；配置写 2.9.0 说明三个版本里只有运行时掉队，锁依赖重新打包即可。cat application.yml 的 model-version 行给出配置中心的当前声明值。
     read: |
-      cat 输出 order 段下 model-version: 2.9.0——配置声明与数据格式都是 2.9.0，只有运行时 2.4.1 掉队，三版本对照完成。诊断链闭合：fix 选 deployctl pin-dependency com.ecommerce:common-model:2.9.0 锁定版本并重新打包，让产物里只剩锁定的那份；重启、回滚、扩容都触及不到这一层。
+      cat 输出 order 段下 model-version: 2.9.0——配置声明与异常里的 payload 版本一致，只有运行时 2.4.1 掉队。下一步 deployctl schema 确认库里数据实际用的格式，凑齐三版本对照。
     knowledge: [release-dependency-conflict]
 
   - id: diag_data_format
@@ -258,7 +260,7 @@ checks:
     why: |
       三个版本里运行时与数据已确认对不上，还要找到变更来源才能定修复落点：CI 升级引入的要锁依赖重新打包，手工改配置引起的要改回配置。history 的 REVISION 与 MESSAGE 列把最近变更排成时间线，revision 13 的变更内容就是判别证据。
     read: |
-      revision 13 是 ci-bot 的 feat: bump common-model to 2.9.0，上一条 revision 12 是 chore: bump common-model to 2.4.1——冲突正是这次 CI 依赖升级引入的，业务代码没动。升级改了声明却没能把产物里的旧 jar 换掉。下一步 mvn dependency:tree 看调解后的声明版本，确认声明层与产物层的落差。
+      revision 13 是 ci-bot 的 feat: bump common-model to 2.9.0，上一条 revision 12 是 chore: bump common-model to 2.4.1——冲突正是这次 CI 依赖升级引入的，业务代码没动。升级改了声明却没能把产物里的旧 jar 换掉。三版本对照完成：声明 2.9.0、数据 2.9.0、运行时 2.4.1。诊断链闭合：fix 选 deployctl pin-dependency com.ecommerce:common-model:2.9.0 锁定版本并强制重新打包，让产物里只剩锁定的那份；重启、回滚、扩容都触及不到这一层。
     knowledge: [release-dependency-conflict, cicd-pipeline-design]
 
   - id: fix_runtime_aligned
@@ -270,7 +272,7 @@ checks:
   - id: fix_single_version
     description: "修复依据：产物与依赖树里只剩锁定的 2.9.0，旧 jar 被重新打包排除掉了"
     category: fix
-    command: "mvn dependency:tree"
+    command: "mvn dependency:tree -Dverbose"
     expect: "not_contains:2.4.1"
 
   - id: fix_no_decode_error
@@ -296,7 +298,8 @@ solution:
   explanation: |
     根因是**打包产物与 POM 声明不一致**：CI 在 revision 13 把 common-model
     从 2.4.1 升到 2.9.0，Maven nearest-wins 调解后依赖树里只有 2.9.0 一份
-    （platform-boot-starter 传递带入的 2.4.1 被 omitted for conflict）。
+    （platform-boot-starter 传递带入的 2.4.1 被 omitted for conflict，
+    -Dverbose 的全量树里可见）。
     但 fat jar 构建时命中了缓存里的旧 artifact，BOOT-INF/lib 里打包的
     仍是 common-model-2.4.1.jar，运行时真正加载的还是 2.4.1，
     而配置声明的 model-version 是 2.9.0，库里 18.4 万行运价快照
@@ -334,13 +337,13 @@ fix_reasoning:
   why: |
     根因是 fat jar 构建命中缓存里的旧 artifact，产物里打包的是 2.4.1，而依赖树调解后声明的是 2.9.0。竞争修法：重启——旧 jar 写在产物里，重启后加载的还是同一份 2.4.1；整体回滚到 revision 12——那一版带的就是 2.4.1，数据已是 2.9.0 格式，回滚后照样读不出；扩容到 6 实例——每个实例按同样比例报错。pin-dependency 锁定 2.9.0 并强制重新打包，产物里只剩锁定的那份，三个版本重新对齐。
   read: |
-    fix_command 输出 dependency pinned to com.ecommerce:common-model:2.9.0, artifact rebuilt。验证读数：runtime 的 classpath 只剩 common-model-2.9.0.jar，effective 变为 2.9.0；dependency:tree 里不再有 2.4.1（omitted 行也被重新打包排除）；events 的 error-rate: 0.0%、revision 13 归因 0 (0.0%)；status 仍是 revision=13、instances: 3、restarts: 0——没回滚没扩容没重启。若 effective 仍不是 2.9.0，说明重新打包没有真正替换产物里的旧 jar。
+    fix_command 输出 dependency pinned to com.ecommerce:common-model:2.9.0, artifact rebuilt。验证读数：runtime 的 classpath 只剩 common-model-2.9.0.jar，effective 变为 2.9.0；dependency:tree -Dverbose 里不再有 2.4.1（omitted 行也被重新打包排除）；events 的 error-rate: 0.0%、revision 13 归因 0 (0.0%)；status 仍是 revision=13、instances: 3、restarts: 3（事故时间线 T+24m 已重启过三实例，排查期间没有新增重启）——没回滚没扩容。若 effective 仍不是 2.9.0，说明重新打包没有真正替换产物里的旧 jar。
   knowledge: [release-dependency-conflict, release-rollback-boundary, cicd-pipeline-design]
 hints:
   - tier: 1
     text: "报错是 IncompatibleModelVersionException，不是业务异常。解码类报错说明这一方不认识那种数据格式，先别查业务逻辑，去查版本。"
   - tier: 2
-    text: "mvn dependency:tree 看调解后的声明版本（同一 GA 只有一个，被调解掉的标 omitted for conflict），deployctl runtime 看产物里真正打包加载的是哪一份。声明 2.9.0、产物里却是 2.4.1，就是打包层冲突。"
+    text: "mvn dependency:tree -Dverbose 看调解后的声明版本（同一 GA 只有一个，被调解掉的标 omitted for conflict；裸 tree 不输出 omitted 行），deployctl runtime 看产物里真正打包加载的是哪一份。声明 2.9.0、产物里却是 2.4.1，就是打包层冲突。"
   - tier: 3
     text: "运行时加载 2.4.1、配置声明 2.9.0、库里数据也是 2.9.0 格式。修复要用 deployctl pin-dependency com.ecommerce:common-model:2.9.0 把版本锁定并强制重新打包，产物里只剩锁定的那份。"
 score:

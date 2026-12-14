@@ -204,14 +204,15 @@ class LinuxSystem:
             "MiB Mem : %8d total, %8d free, %8d used, %8d buff/cache"
             % (mem_total, mem_free, mem_used, mem_cache),
             "",
-            "    PID USER      PR  NI    VIRT    RES    SHR S  %%CPU  %%MEM     TIME+ COMMAND",
+            "    PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND",
         ]
         for proc in _processes(host):
             lines.append(
-                "%6d %-9s %3d  0  %8d %7d %6d S  %5.1f  %5.1f   0:12.34 %s"
+                "%6d %-9s %3d  0  %8d %7d %6d S  %5.1f  %5.1f %9s %s"
                 % (proc["pid"], proc["user"], proc.get("nice", 0),
                    proc["virt_mb"], proc["rss_mb"], proc["shr_mb"],
-                   proc["cpu_pct"], proc["mem_pct"], proc["cmd"]))
+                   proc["cpu_pct"], proc["mem_pct"],
+                   _top_time(proc.get("time")), proc["cmd"]))
         return "\n".join(lines), "", 0
 
     def _cmd_free(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
@@ -227,7 +228,6 @@ class LinuxSystem:
 
     def _cmd_vmstat(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
         host = self._host(argv, world)
-        cores = max(int(host.get("cpu_cores") or 1), 1)
         iowait = int(host.get("iowait_pct") or 0)
         cpu = int(host.get("cpu_used_pct") or 0)
         load = host.get("load") or [0, 0, 0]
@@ -235,21 +235,35 @@ class LinuxSystem:
         runq = int(round(load[0]))
         # si/so 是 swap 换入换出，非零说明在换页
         swapping = int(host.get("swap_used_mb") or 0) > 0
+        # CPU 各列与 top/mpstat 同源：us=cpu*0.8、sy=cpu*0.2（vmstat 按
+        # 整数渲染，四舍五入后 us+sy 仍等于 cpu），id+wa 补足 100，
+        # 五列之和恒为 100，三个工具讲的是同一台机器的同一份 CPU 账。
+        us = int(round(cpu * 0.8))
+        sy = cpu - us
+        idle = max(100 - cpu - iowait, 0)
+        # 内存列与 free -m 同源（_mem_view）：free 是扣掉 buff/cache 的
+        # 真实空闲，buff+cache 等于 free 的 buff/cache 列，两处读数互证。
+        _total, _used, mem_free, mem_cache, _avail = _mem_view(host)
+        buff = mem_cache // 4
+        cache = mem_cache - buff
+        # vmstat [interval [count]]：count 缺省 1（单次快照），
+        # `vmstat 1 2` 输出 2 报，与真实 vmstat 的采样语义一致。
+        nums = [int(a) for a in argv[1:] if a.isdigit()]
+        count = nums[1] if len(nums) > 1 else 1
+        count = max(1, min(count, 10))
         lines = [
             "procs -----------memory---------- ---swap-- -----io---- -system-- ------cpu-----",
             " r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st",
         ]
-        for _ in range(3):
+        for _ in range(count):
             lines.append(
                 "%2d %2d %6d %6d %5d %6d %4d %4d %5d %5d %4d %4d %2d %2d %2d %2d %2d"
                 % (runq, 2 if iowait >= 20 else 0,
                    int(host.get("swap_used_mb") or 0),
-                   max(int(host.get("mem_total_mb") or 0) - int(host.get("mem_used_mb") or 0), 0),
-                   int(host.get("mem_total_mb") or 0) // 8,
-                   int(host.get("mem_total_mb") or 0) // 4,
+                   mem_free, buff, cache,
                    1200 if swapping else 0, 900 if swapping else 0,
                    40 if iowait >= 20 else 0, 30 if iowait >= 20 else 0,
-                   1200, 800, cpu // 2, cpu // 4, max(100 - cpu - iowait, 0), iowait, 0))
+                   1200, 800, us, sy, idle, iowait, 0))
         return "\n".join(lines), "", 0
 
     def _cmd_iostat(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
@@ -288,10 +302,10 @@ class LinuxSystem:
         # 内核版本跟着主机的 OS 走：CentOS 7.9 是 3.10 系，Rocky 9.4 是 5.14 系。
         kernel = _KERNEL_BY_OS.get(str(host.get("os") or ""),
                                    "3.10.0-1160.el7.x86_64")
-        return ("Linux %s (%s)   12/08/2026   _x86_64_  (%d CPU)\n"
+        return ("Linux %s (%s)   %s   _x86_64_  (%d CPU)\n"
                 "\nCPU    %%usr   %%nice   %%sys %%iowait    %%irq %%soft  %%steal  %%guest  %%gnice   %%idle\n"
                 "all   %5.1f    %5.1f   %5.1f    %5.1f    %5.1f   %5.1f    %5.1f    %5.1f    %5.1f  %5.1f\n"
-                % (kernel, host.get("name") or "app-node-03", cores,
+                % (kernel, host.get("name") or "app-node-03", _mpstat_date(host), cores,
                    cpu * 0.8, 0.0, cpu * 0.2, iowait, 0.0, 0.0, 0.0, 0.0, 0.0,
                    max(100 - cpu - iowait, 0))), "", 0
 
@@ -309,6 +323,18 @@ class LinuxSystem:
                 lines.append("%-14s %8d %7d %9d %5d%% %s"
                              % (mnt["device"], itotal, iused, ifree,
                                 iused * 100 // max(itotal, 1), mnt["mount"]))
+            return "\n".join(lines), "", 0
+        if "-h" in argv:
+            # df -h：人类可读单位（G），与 du -sh 的口径一致；
+            # 不带 -h 时保持 1K-blocks 原样。
+            lines = ["Filesystem      Size  Used Avail Use% Mounted on"]
+            for mnt in mounts:
+                total = max(int(mnt.get("total_gb") or 1), 1)
+                used = int(mnt.get("used_gb") or 0)
+                lines.append("%-14s %5s %5s %5s %4d%% %s"
+                             % (mnt["device"], _human_gb(total), _human_gb(used),
+                                _human_gb(max(total - used, 0)),
+                                used * 100 // total, mnt["mount"]))
             return "\n".join(lines), "", 0
         lines = ["Filesystem      1K-blocks      Used Available Use% Mounted on"]
         for mnt in mounts:
@@ -371,23 +397,60 @@ class LinuxSystem:
         host = self._host(argv, world)
         retrans = float(host.get("tcp_retrans_pct") or 0.0)
         if any(a.startswith("-") and "l" in a.lstrip("-") for a in argv[1:]):
-            # ss -lntp：只看 LISTEN，来源是该主机上存活的服务端口
-            lines = ["Netid  State      Recv-Q   Send-Q     Local Address:Port      Peer Address:Port"]
+            # ss -lntp：只看 LISTEN，来源是该主机上存活的服务端口；
+            # -p 时带进程列 users:(("java",pid=...))，监听者按服务名
+            # 与进程命令行对上，指认的是环境里真实声明的进程。
+            show_proc = any(a.startswith("-") and "p" in a.lstrip("-")
+                            for a in argv[1:])
+            header = ("Netid  State      Recv-Q   Send-Q     Local Address:Port"
+                      "      Peer Address:Port")
+            if show_proc:
+                header += "      Process"
+            lines = [header]
             for name, svc in sorted((world.get("services") or {}).items()):
                 if svc.get("host") != host.get("name") or not svc.get("port"):
                     continue
                 if not svc.get("healthy", True):
                     continue
-                lines.append("tcp    LISTEN     0        128        0.0.0.0:%-5d      0.0.0.0:*"
-                             % int(svc["port"]))
+                line = ("tcp    LISTEN     0        128        0.0.0.0:%-5d"
+                        "      0.0.0.0:*" % int(svc["port"]))
+                if show_proc:
+                    line += self._listen_proc_col(host, str(name))
+                lines.append(line)
             if len(lines) == 1:
-                lines.append("tcp    LISTEN     0        128        0.0.0.0:8080       0.0.0.0:*")
+                line = ("tcp    LISTEN     0        128        0.0.0.0:8080"
+                        "       0.0.0.0:*")
+                if show_proc:
+                    line += self._listen_proc_col(host, "")
+                lines.append(line)
             return "\n".join(lines) + "\n", "", 0
         return ("Netid  State      Recv-Q   Send-Q     Local Address:Port      Peer Address:Port\n"
                 "tcp    ESTAB      0        0      10.20.3.11:8080        10.20.3.44:52310\n"
                 "tcp    ESTAB      0        0      10.20.3.11:8080        10.20.3.52:51822\n"
                 "tcp    TIME-WAIT  0        0      10.20.3.11:8080        10.20.3.61:50233\n"
                 "\nTcpExt: retrans %s%%\n" % ("%.1f" % retrans)), "", 0
+
+    def _listen_proc_col(self, host: Dict[str, Any], svc_name: str) -> str:
+        """ss -p 的进程列：把监听端口归属到主机上真实声明的进程。
+
+        匹配口径：服务名（或去掉 -service/-api 后缀的词干）出现在进程
+        命令行里；对不上时回落到主机上的第一个进程。comm 取命令行
+        第一个词（nginx: master process → nginx），与真实 ss 一致。
+        """
+        procs = _processes(host)
+        if not procs:
+            return ""
+        picked = None
+        stem = svc_name.replace("-service", "").replace("-api", "")
+        for proc in procs:
+            cmd = str(proc.get("cmd") or "")
+            if svc_name and (svc_name in cmd or (stem and stem in cmd)):
+                picked = proc
+                break
+        if picked is None:
+            picked = procs[0]
+        comm = str(picked.get("cmd") or "java").split()[0].rstrip(":")
+        return '    users:(("%s",pid=%s,fd=12))' % (comm, picked.get("pid"))
 
     def _cmd_netstat(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
         return self._cmd_ss(argv, world)
@@ -606,11 +669,19 @@ class LinuxSystem:
                        int(host.get("proc_limit") or 32768),
                        int(host.get("proc_limit") or 32768),
                        8388608, 8388608)), "", 0
-        if path.startswith("/sys/fs/cgroup/"):
-            name = path.rsplit("/", 1)[-1]
+        if path.startswith("/sys/fs/cgroup"):
             cgroup = host.get("cgroup") or {}
-            if name in cgroup:
-                return ("%s\n" % cgroup[name], "", 0)
+            cg_path = str(host.get("cgroup_path")
+                          or "/sys/fs/cgroup/system.slice").rstrip("/")
+            p = path.rstrip("/")
+            if p == "/sys/fs/cgroup":
+                return ("", "cat: %s: Is a directory\n" % path, 1)
+            # cgroup v2 的根组没有资源控制文件：pids.max/pids.current
+            # 只存在于子组。配额写在哪个子组，就从哪个子组的路径读。
+            if p.startswith(cg_path + "/"):
+                name = p[len(cg_path) + 1:]
+                if name in cgroup:
+                    return ("%s\n" % cgroup[name], "", 0)
             return ("", "cat: %s: No such file or directory\n" % path, 1)
         if path.startswith("/proc/"):
             return ("", "cat: %s: No such file or directory\n" % path, 1)
@@ -1118,7 +1189,16 @@ class LinuxSystem:
         if action in ("restart", "start"):
             fresh = dict(target)
             fresh["pid"] = new_pid
-            fresh["fds"] = 12
+            # 重启后的句柄水位按故障类型区分：
+            # - 句柄泄漏关（linux_fd_exhausted）：泄漏随旧进程消失，
+            #   新进程从十几个句柄起步；
+            # - 进程配额关（linux_process_ulimit_hit）：业务本来就需要
+            #   四千多个句柄（连接池规模是正常需求），新进程重建连接池
+            #   后恢复到原有业务水位，配额抬上去才不再 EMFILE。
+            if str((world.get("fault") or {}).get("type") or "") == "linux_process_ulimit_hit":
+                fresh["fds"] = int(target.get("fds") or 12)
+            else:
+                fresh["fds"] = 12
             procs.append(fresh)
             if was_leak:
                 # 泄漏的进程重启后回到刚起来的内存水位
@@ -1257,7 +1337,7 @@ def _processes(host: Dict[str, Any]) -> List[Dict[str, Any]]:
     if procs:
         return procs
     return [
-        {"pid": 3207, "user": "app", "cmd": "java -jar order-service.jar",
+        {"pid": 3871, "user": "app", "cmd": "java -jar order-service.jar",
          "virt_mb": 8192, "rss_mb": 3072, "shr_mb": 512, "cpu_pct": 12.0,
          "mem_pct": 18.8, "time": "00:12:44", "fds": 42},
         {"pid": 3291, "user": "app", "cmd": "nginx: worker process",
@@ -1418,7 +1498,7 @@ def _refresh_disk_health(host: Dict[str, Any], world: Dict[str, Any]) -> bool:
     if isinstance(logs, list):
         kept = [line for line in logs if "No space left on device" not in line]
         if len(kept) != len(logs):
-            kept.append("Dec  8 02:31:44 data-node-02 order-service[3207]: "
+            kept.append("Dec  8 02:31:44 data-node-02 order-service[3871]: "
                         "INFO  archive write recovered, pending orders flushed")
             host["logs"] = kept
     return True
@@ -1503,7 +1583,40 @@ def _human(gb: int) -> str:
 
 
 def _stamp(host: Dict[str, Any]) -> str:
-    return "15:04:32"
+    """top/uptime 的时刻与 date 命令同源：都读主机的时钟。
+
+    时钟漂移的机器上，top 表头与 date 一起漂——同一台机器只有一个
+    当前时间，两个命令各报各的时刻就是穿帮。
+    """
+    text = _clock_text(host)
+    m = re.search(r"(\d{2}:\d{2}:\d{2})", text)
+    return m.group(1) if m else "09:14:18"
+
+
+def _top_time(value: Any) -> str:
+    """top 的 TIME+ 列：进程累计 CPU 时间，用进程声明的 time 渲染。
+
+    YAML 声明的 time 是 HH:MM:SS（ps 口径）；top 的 TIME+ 是
+    分钟:秒.百分秒，小时折进分钟（01:22:10 → 82:10.00）。
+    已是 TIME+ 形态的值原样使用。
+    """
+    text = str(value or "0:00.00")
+    m = re.match(r"^(\d+):(\d{2}):(\d{2})$", text)
+    if m:
+        minutes = int(m.group(1)) * 60 + int(m.group(2))
+        return "%d:%02d.00" % (minutes, int(m.group(3)))
+    return text
+
+
+def _mpstat_date(host: Dict[str, Any]) -> str:
+    """mpstat 表头日期与主机时钟同源（MM/DD/YYYY）。"""
+    text = _clock_text(host)
+    months = {"Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6,
+              "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12}
+    m = re.search(r"([A-Z][a-z]{2})\s+(\d{1,2})\s+[\d:]+\s+\w+\s+(\d{4})", text)
+    if m and m.group(1) in months:
+        return "%02d/%02d/%s" % (months[m.group(1)], int(m.group(2)), m.group(3))
+    return "12/08/2026"
 
 
 # OS -> 内核版本：mpstat 头部的内核字符串必须与主机声明的 OS 对得上。
@@ -1702,13 +1815,22 @@ def _inject_disk_full(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
             "device": "/dev/sdb1", "mount": "/data", "total_gb": 200, "used_gb": 197,
             "inode_total": 13107200, "inode_used": 310440,
             "files": {
+                # 归档按天一个文件、从不清理：11-30 到 12-08 一天不缺，
+                # 日志里 rotate 到 12-08 的记录在文件树里有对应实体。
                 "/data/logs/order-service/order-service-2026-11-30.log": 62.0,
                 "/data/logs/order-service/order-service-2026-12-01.log": 41.0,
+                "/data/logs/order-service/order-service-2026-12-02.log": 4.2,
+                "/data/logs/order-service/order-service-2026-12-03.log": 4.5,
+                "/data/logs/order-service/order-service-2026-12-04.log": 4.1,
+                "/data/logs/order-service/order-service-2026-12-05.log": 4.4,
+                "/data/logs/order-service/order-service-2026-12-06.log": 4.3,
+                "/data/logs/order-service/order-service-2026-12-07.log": 4.2,
+                "/data/logs/order-service/order-service-2026-12-08.log": 4.3,
                 "/data/logs/gc/gc-2026-12-01.log": 24.0,
                 "/data/logs/archive/202611.tar.gz": 10.0,
-                "/data/app": 12.0,
-                "/data/backup": 8.0,
-                "/data/tmp": 40.0,
+                "/data/app": 10.0,
+                "/data/backup": 6.0,
+                "/data/tmp": 14.0,
             },
         },
     ]
@@ -1880,31 +2002,42 @@ def _inject_cgroup_pids(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     这类故障的特征是**系统看着很闲**：CPU 很低、内存很空、load 不高，
     但 fork 一直返回 EAGAIN。因为限制不是来自资源，而是来自一个配额。
 
-    本关卡的配额写在 cgroup v2 的**根 cgroup**（/sys/fs/cgroup/pids.max）：
-    节点初始化脚本设的整机保守值，所以 pids.current 与 /proc/loadavg
-    的总任务数讲的是同一件事，两个读数必须一致。
+    本关卡的配额写在 cgroup v2 的 **system.slice 子组**
+    （/sys/fs/cgroup/system.slice/pids.max）：节点初始化脚本设的保守值。
+    cgroup v2 的根组没有资源控制文件，pids.max 只存在于子组；
+    system.slice 覆盖主机上全部 systemd 服务进程，所以组内任务数
+    （pids.current）与 /proc/loadavg 的总任务数讲的是同一件事，
+    两个读数必须一致。pids.current 由组内进程的线程数求和推导，
+    不是单独维护的字段——杀掉狂开线程的进程，配额立刻归还。
     """
     params = fault.get("params") or {}
     host = world.get("hosts", {}).get(str(fault.get("target") or ""))
     if not host:
         return
     pids_max = int(params.get("pids_max") or 512)
-    pids_current = int(params.get("pids_current") or 509)
+    host["thread_hog_pid"] = str(params.get("hog_pid") or 7702)
+    procs = _processes(host)
+    for proc in procs:
+        if str(proc.get("pid")) == str(params.get("hog_pid") or 7702):
+            proc["threads"] = int(params.get("hog_threads") or 480)
+    host["processes"] = procs
+    # 组内任务数 = 各进程线程数之和（线程也算任务）；
+    # 没有声明进程表时回落到参数值，保持既有行为。
+    if procs:
+        pids_current = sum(int(p.get("threads") or 1) for p in procs)
+    else:
+        pids_current = int(params.get("pids_current") or 509)
     host["pids_max"] = pids_max
     host["pids_current"] = pids_current
     host["proc_count"] = pids_current
-    host["thread_hog_pid"] = str(params.get("hog_pid") or 7702)
+    host["cgroup_path"] = str(params.get("cgroup_path")
+                              or "/sys/fs/cgroup/system.slice")
     host["cgroup"] = {
         "pids.max": str(pids_max),
         "pids.current": str(pids_current),
         "memory.max": "max",
         "cpu.max": "max 100000",
     }
-    procs = _processes(host)
-    for proc in procs:
-        if str(proc.get("pid")) == str(params.get("hog_pid") or 7702):
-            proc["threads"] = int(params.get("hog_threads") or 480)
-    host["processes"] = procs
     _recompute_fds(host)
     _degrade_services(world, host,
                       "fork failed: Resource temporarily unavailable")

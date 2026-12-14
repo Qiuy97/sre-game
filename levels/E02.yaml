@@ -148,6 +148,64 @@ lab:
     为 off，promoted 为 false。峰值 1800 QPS，灰度批次约 180 QPS。值班正被另一起 P1 故障占用。
 environment:
   release:
+    name: payment-service
+    revision: r56
+    baseline_revision: r56
+    canary_revision: r57
+    ready: 10/10
+    up_to_date: '10'
+    available: '10'
+    instance_prefix: payment-service-5b8c9d7e6
+    instance_count: 10
+    canary_count: 1
+    canary_weight: 10%
+    canary_replicas: '1'
+    config_hash: a1b2c3
+    instances:
+    - name: payment-service-5b8c9d7e6-0
+      revision: r56
+      config_hash: a1b2c3
+    - name: payment-service-5b8c9d7e6-1
+      revision: r56
+      config_hash: a1b2c3
+    - name: payment-service-5b8c9d7e6-2
+      revision: r56
+      config_hash: a1b2c3
+    - name: payment-service-5b8c9d7e6-3
+      revision: r56
+      config_hash: a1b2c3
+    - name: payment-service-5b8c9d7e6-4
+      revision: r56
+      config_hash: a1b2c3
+    - name: payment-service-5b8c9d7e6-5
+      revision: r56
+      config_hash: a1b2c3
+    - name: payment-service-5b8c9d7e6-6
+      revision: r56
+      config_hash: a1b2c3
+    - name: payment-service-5b8c9d7e6-7
+      revision: r56
+      config_hash: a1b2c3
+    - name: payment-service-5b8c9d7e6-8
+      revision: r56
+      config_hash: a1b2c3
+    - name: payment-service-5b8c9d7e6-9
+      revision: r57
+      config_hash: a1b2c3
+    canary_metrics:
+      canary-error-rate: 2%
+      baseline-error-rate: 0.06%
+    history:
+    - revision: r56
+      time: '2026-12-10 09:12:03'
+      author: ci-bot
+      message: 'chore: release payment-service 2.8.0 (baseline)'
+      config_hash: a1b2c3
+    - revision: r57
+      time: '2026-12-10 14:03:47'
+      author: ops-team
+      message: 'feat: canary revision r57 rollout 10%'
+      config_hash: a1b2c3
     canary:
       revisions:
         r56:

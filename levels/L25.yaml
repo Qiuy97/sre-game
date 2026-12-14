@@ -7,7 +7,7 @@ concept: "fork 失败不一定是资源不够：cgroup 的 pids.max 是任务数
 concepts:
   - "cgroup 的 pids.max 限制的是任务数（进程加线程），撞顶时 fork 返回 EAGAIN，strerror 是 Resource temporarily unavailable"
   - "系统很闲却起不来进程，是配额类故障的典型信号：CPU、内存、磁盘都不是瓶颈"
-  - "pids.current 与 pids.max 一对，是这一类故障唯一的关键证据；根 cgroup 的配额管整机，pids.current 与 /proc/loadavg 总任务数是同一个数"
+  - "pids.current 与 pids.max 一对，是这一类故障唯一的关键证据；cgroup v2 的根组没有资源控制文件，pids.max 只存在于子组，pids.current 数的是该组及其子组内的任务（进程加线程），不是整机"
   - "线程也算任务，一个进程狂开线程就能把整个 cgroup 的配额吃光；ulimit -u 则是按真实 UID 计的任务数上限，两者互不替代"
 tags:
   - "linux"
@@ -31,12 +31,12 @@ incident:
     - "T+13m  怀疑是句柄不够，查了 ulimit -n 是 65536，够用"
     - "T+19m  重启了订单服务，新进程确实起来了，但线程池一扩容又失败"
     - "T+24m  从 /proc/loadavg 里看到整机任务数是 509，比平时多得多"
-    - "T+28m  在 /sys/fs/cgroup 下找到 pids.max 与 pids.current，明白了是配额"
+    - "T+28m  在 /sys/fs/cgroup/system.slice 下找到 pids.max 与 pids.current，明白了是配额"
     - "T+29m  SLA 快到了，需要在扩容机器之前先释放掉被吃光的配额"
   impact: "订单服务的 37 个定时任务中有 31 个无法启动，对账与补单任务全部停摆；按每个任务每小时处理 420 笔计，30 分钟内约有 6500 笔订单的对账没有被触发（31×420×0.5≈6510），其中 1200 笔属于超时的资损边缘订单"
   sla_deadline_minutes: 30
   symptoms:
-    - "cat /sys/fs/cgroup/pids.max 是 512，pids.current 是 509"
+    - "cat /sys/fs/cgroup/system.slice/pids.max 是 512，pids.current 是 509"
     - "cat /proc/loadavg 的第四个字段是 2/509，整机任务数远超平时的 29"
     - "应用日志里是 java.lang.OutOfMemoryError: unable to create native thread: Resource temporarily unavailable"
     - "uptime 显示 load average 只有 2.34，CPU 使用率 11%"
@@ -99,13 +99,20 @@ briefing:
     三样都正常，才轮到配额。
 
     第二步，**找到配额在哪**。cgroup v2 的统一层级挂在 /sys/fs/cgroup，
-    服务通常在自己的 system.slice/<unit> 子组里受限制；
-    但这台机器特殊：节点初始化脚本为了防失控 fork 打满整机 PID，
-    把 pids.max=512 写在了**根 cgroup**——根组的配额覆盖整机全部任务，
-    所以 pids.current 与 /proc/loadavg 的总任务数是同一个数：
+    服务通常在自己的 system.slice/<unit> 子组里受限制。
+    注意一个真实约束：**根 cgroup 没有资源控制文件**——
+    pids.max 只存在于非根子组（kernel.org cgroup-v2 文档原文：
+    "A read-write single value file which exists on non-root cgroups"），
+    cat /sys/fs/cgroup/pids.max 会报 No such file or directory。
+    这台机器的节点初始化脚本为了防失控 fork，把 pids.max=512 写在了
+    **system.slice**——全部 systemd 服务的父组。order-service、
+    report-worker、nginx、node_exporter、filebeat 都在这个组里，
+    所以组内任务数 pids.current（509）恰好与 /proc/loadavg 的
+    总任务数一致；但语义要分清：pids.current 数的是**组内**任务，
+    若机器上还有组外进程（比如用户会话），两个读数就会不同。
 
-        cat /sys/fs/cgroup/pids.max
-        cat /sys/fs/cgroup/pids.current
+        cat /sys/fs/cgroup/system.slice/pids.max
+        cat /sys/fs/cgroup/system.slice/pids.current
 
     第三步，**找出谁吃掉了配额**。
     /proc/loadavg 的第四个字段是"可运行任务数 / 总任务数"：
@@ -130,10 +137,10 @@ briefing:
 
     认错报错方向，就会把力气花在加内存、扩容 CPU 上——
     那些动作一个都不会让 pids.current 变小。
-  mental_model: "机器很闲却 fork 报 Resource temporarily unavailable，是配额而不是资源：先排除内存、CPU、句柄，再看 /sys/fs/cgroup 的 pids.max 与 pids.current，再用 /proc/loadavg 的总任务数找出那个狂开线程的进程，把它停掉让配额回落。"
+  mental_model: "机器很闲却 fork 报 Resource temporarily unavailable，是配额而不是资源：先排除内存、CPU、句柄，再看 /sys/fs/cgroup/system.slice 的 pids.max 与 pids.current（根组没有配额文件，pids.current 只数组内任务），再用 /proc/loadavg 的总任务数找出那个狂开线程的进程，把它停掉让配额回落。"
   tools_intro:
-    - "cat /sys/fs/cgroup/pids.max      # cgroup 的任务数配额"
-    - "cat /sys/fs/cgroup/pids.current  # 已经用掉多少任务"
+    - "cat /sys/fs/cgroup/system.slice/pids.max      # cgroup 的任务数配额（根组没有这个文件）"
+    - "cat /sys/fs/cgroup/system.slice/pids.current  # 组内已经用掉多少任务"
     - "cat /proc/loadavg                # 总任务数在第四个字段里"
     - "free -m                          # 排除内存不足"
     - "uptime                           # 排除 CPU 不足"
@@ -153,10 +160,10 @@ lab:
   injected_faults:
     - id: report_worker_thread_storm_hits_cgroup_pids
       type: linux_cgroup_pids_exhausted
-      description: "新上线的 report-worker 在处理大批量报表时把线程池开到 480 个线程，而这台 Rocky Linux 9.4 节点的初始化脚本在根 cgroup 写了 pids.max=512（防失控 fork 的保守值）；order-service 自己只占 22 个线程，加上另外几个进程一共 509 个任务，整机配额只剩 3 个，于是任何新线程都创建不出来。"
-      applied_where: "host app-node-14 / root cgroup pids.max=512 / hog process 7702"
+      description: "新上线的 report-worker 在处理大批量报表时把线程池开到 480 个线程，而这台 Rocky Linux 9.4 节点的初始化脚本在 system.slice（全部 systemd 服务的父组）写了 pids.max=512（防失控 fork 的保守值）；order-service 自己只占 22 个线程，加上另外几个服务进程一共 509 个任务，组内配额只剩 3 个，于是任何新线程都创建不出来。"
+      applied_where: "host app-node-14 / system.slice pids.max=512 / hog process 7702"
       expected_symptom: "pids.max 是 512、pids.current 是 509；/proc/loadavg 的总任务数是 509；日志里是 unable to create native thread: Resource temporarily unavailable；机器的 load 只有 2.34、内存与句柄都有富余。"
-  initial_state: "app-node-14 是 16 核 32G 的应用节点（Rocky Linux 9.4，cgroup v2），跑着 order-service（Java，pid 6605，监听 8084）、nginx worker、node_exporter、filebeat，以及新上线的 report-worker（pid 7702，开了 480 个线程）。节点初始化脚本在根 cgroup 设了 pids.max=512，此刻 pids.current 是 509。机器的 load 只有 2.34，内存与磁盘都很空。"
+  initial_state: "app-node-14 是 16 核 32G 的应用节点（Rocky Linux 9.4，cgroup v2），跑着 order-service（Java，pid 6605，监听 8084）、nginx worker、node_exporter、filebeat，以及新上线的 report-worker（pid 7702，开了 480 个线程），全部是 systemd 服务、都在 system.slice 组里。节点初始化脚本在 system.slice 设了 pids.max=512，此刻 pids.current 是 509。机器的 load 只有 2.34，内存与磁盘都很空。"
 
 environment:
   hosts:
@@ -263,23 +270,23 @@ checks:
   - id: diag_pids_quota
     description: "诊断依据：pids.max 是 512，cgroup 的任务数配额只有这么多"
     category: diagnosis
-    command: "cat /sys/fs/cgroup/pids.max"
+    command: "cat /sys/fs/cgroup/system.slice/pids.max"
     expect: "contains:512"
     why: |
-      报错指向任务数配额。cgroup 的 pids 控制器限制的是一组任务的总数（进程加线程），竞争假设：配额本身够大（失败另有原因）与配额偏小又被吃满（修法是释放被占的任务）。cat /sys/fs/cgroup/pids.max 给出上限，它要与 pids.current 成对判读。
+      报错指向任务数配额。cgroup 的 pids 控制器限制的是一组任务的总数（进程加线程），竞争假设：配额本身够大（失败另有原因）与配额偏小又被吃满（修法是释放被占的任务）。cat /sys/fs/cgroup/system.slice/pids.max 给出上限，它要与 pids.current 成对判读。
     read: |
-      输出 512——根 cgroup 的任务配额只有 512，这是节点初始化脚本写的保守值，不是内核默认的 max。根组配额覆盖整机全部任务，机器闲不等于配额宽裕。下一步 cat /sys/fs/cgroup/pids.current 看已用多少，是否贴着 512。
+      输出 512——system.slice 的任务配额只有 512，这是节点初始化脚本写的保守值，不是内核默认的 max。根组没有资源控制文件，配额写在哪个子组就管哪个组；这台机器的全部服务都在 system.slice 里，机器闲不等于配额宽裕。下一步 cat /sys/fs/cgroup/system.slice/pids.current 看已用多少，是否贴着 512。
     knowledge: [linux-pids-limit]
 
   - id: diag_pids_current
     description: "诊断依据：pids.current 已经到 509，只剩三个名额"
     category: diagnosis
-    command: "cat /sys/fs/cgroup/pids.current"
+    command: "cat /sys/fs/cgroup/system.slice/pids.current"
     expect: "contains:509"
     why: |
-      配额上限 512 在手，最后一个数是当前用量。竞争假设：current 远低于 512（配额没撞，查 ulimit -u 或其它限制）与 current 贴顶（EAGAIN 解释一切，修法是停掉吃任务的进程）。cat /sys/fs/cgroup/pids.current 与上一步的 512 成对，是这类故障唯一的关键证据。
+      配额上限 512 在手，最后一个数是当前用量。竞争假设：current 远低于 512（配额没撞，查 ulimit -u 或其它限制）与 current 贴顶（EAGAIN 解释一切，修法是停掉吃任务的进程）。cat /sys/fs/cgroup/system.slice/pids.current 与上一步的 512 成对，是这类故障唯一的关键证据。
     read: |
-      输出 509——509/512 只剩 3 个名额，任何一次 fork 或建线程都撞顶，与 /proc/loadavg 的 2/509 完全一致：根 cgroup 的配额覆盖整机，两个读数讲的是同一件事。对照 briefing 的进程信息：新上线的 report-worker（pid 7702）开了 480 个线程，509 个任务里它一个占 480，order-service 自己才 22 个线程。诊断链闭合：kill -9 7702 归还配额，调 ulimit -u、调 fs.file-max、加内存、扩容 CPU 都不会让 pids.current 变小。
+      输出 509——509/512 只剩 3 个名额，组内任何一次 fork 或建线程都撞顶。它与 /proc/loadavg 的 2/509 一致，是因为这台机器的全部服务都在 system.slice 组里——pids.current 的语义是组内任务数，不是整机；有组外进程时两个读数会不同。对照 briefing 的进程信息：新上线的 report-worker（pid 7702）开了 480 个线程，509 个任务里它一个占 480，order-service 自己才 22 个线程。诊断链闭合：kill -9 7702 归还配额，调 ulimit -u、调 fs.file-max、加内存、扩容 CPU 都不会让 pids.current 变小。
     knowledge: [linux-pids-limit]
 
   - id: diag_task_count
@@ -303,7 +310,7 @@ checks:
     why: |
       资源类原因全部排除，需要报错原文定方向。竞争假设：JVM 堆不足（Java heap space，修法是堆方向）、OS 内存不足建不了线程栈（同样是 create native thread，但 strerror 是 Cannot allocate memory/ENOMEM）、任务数配额撞顶（strerror 是 Resource temporarily unavailable/EAGAIN）。前缀都挂着 OutOfMemoryError，结尾的 strerror 才分辨内核路径。
     read: |
-      ERROR java.lang.OutOfMemoryError: unable to create native thread: Resource temporarily unavailable——名字挂着 OutOfMemoryError，失败的却是 native 线程创建；结尾 strerror 是 Resource temporarily unavailable，对应 EAGAIN（数量配额），不是 Cannot allocate memory（ENOMEM，内存不足），也不是 Java heap space（JVM 堆撞 -Xmx），内存方向裁掉；前一条 INFO scheduler pool resized, workers=64 说明失败发生在线程池扩容时。方向锁定任务数配额，下一步 cat /sys/fs/cgroup/pids.max 读 cgroup 的配额上限。
+      ERROR java.lang.OutOfMemoryError: unable to create native thread: Resource temporarily unavailable——名字挂着 OutOfMemoryError，失败的却是 native 线程创建；结尾 strerror 是 Resource temporarily unavailable，对应 EAGAIN（数量配额），不是 Cannot allocate memory（ENOMEM，内存不足），也不是 Java heap space（JVM 堆撞 -Xmx），内存方向裁掉；前一条 INFO scheduler pool resized, workers=64 说明失败发生在线程池扩容时。方向锁定任务数配额，下一步 cat /sys/fs/cgroup/system.slice/pids.max 读 cgroup 的配额上限。
     knowledge: [linux-pids-limit]
 
   - id: diag_not_memory
@@ -342,7 +349,7 @@ checks:
   - id: fix_pids_released
     description: "修复依据：cgroup 的任务数回落到配额之下"
     category: fix
-    command: "cat /sys/fs/cgroup/pids.current"
+    command: "cat /sys/fs/cgroup/system.slice/pids.current"
     expect: "contains:29"
 
   - id: fix_task_count_back
@@ -373,8 +380,8 @@ solution:
   fix_command: "kill -9 7702"
   explanation: |
     根因是新上线的 report-worker 把线程池开到 480 个线程，
-    而这台机器根 cgroup 的任务数配额 pids.max 只有 512
-    （节点初始化脚本写的保守值，覆盖整机全部任务）。
+    而这台机器 system.slice（全部 systemd 服务的父组）的任务数配额
+    pids.max 只有 512（节点初始化脚本写的保守值）。
     report-worker 一个进程就占了 480 个任务，
     加上 order-service 的 22 个线程与另外几个进程，
     pids.current 到了 509，只剩三个名额——
@@ -403,7 +410,7 @@ solution:
       这一关报的是 Resource temporarily unavailable。
     - 调大 ulimit -u 也不解决问题。ulimit -u 按真实 UID 计任务数
       （线程也算，man setrlimit），app 用户的 32768 远没撞；
-      这里限制的是根 cgroup 的 pids.max，两者互不替代。
+      这里限制的是 system.slice 的 pids.max，两者互不替代。
     - 重启 order-service 只是等配额自己松一点：吃光配额的
       report-worker 还在跑，线程池一扩容就再次失败。
 
@@ -411,7 +418,7 @@ solution:
     根因是它的线程池没有上限，而整机的配额边界又是初始化脚本
     留下的保守值 512。跟进单要指向两件事：给线程池设上限，
     以及把 report-worker 这类批处理放进独立 cgroup、给明确的 pids.max，
-    不让它吃整机配额；根 cgroup 的 512 也要按业务规模重新评估。
+    不让它吃 system.slice 的配额；system.slice 的 512 也要按业务规模重新评估。
     同时要把 cgroup 的 pids.current 做成告警——
     这一类故障在撞顶之前是完全静默的。
 fix_reasoning:
@@ -425,7 +432,7 @@ hints:
   - tier: 1
     text: "机器很闲却起不来进程，先排除资源：free 看内存、uptime 看负载、ulimit -n 看句柄。三样都正常，说明撞的是某种配额。"
   - tier: 2
-    text: "看 cgroup 的任务数配额：cat /sys/fs/cgroup/pids.max 与 cat /sys/fs/cgroup/pids.current，再对照 /proc/loadavg 里的总任务数。"
+    text: "看 cgroup 的任务数配额：cat /sys/fs/cgroup/system.slice/pids.max 与 cat /sys/fs/cgroup/system.slice/pids.current（根组没有这些文件），再对照 /proc/loadavg 里的总任务数。"
   - tier: 3
     text: "509 个任务里，report-worker（pid 7702）一个进程就占了 480 个线程。停掉它就释放了配额：kill -9 7702，然后确认 pids.current 掉下来。"
 

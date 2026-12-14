@@ -27,7 +27,7 @@ red_herring_commands:
 incident:
   title: "交易服务报分布式事务超时与上游 API 签名被拒，排查下去发现是机器时钟偏了 4.2 秒"
   timeline:
-    - "T+00m  分布式事务超时告警：走跨节点租约路径的交易（约 34%）被对端全部判超时"
+    - "T+00m  分布式事务超时告警：走跨节点租约路径的交易（约 34%）被本机全部提前误判租约到期"
     - "T+04m  同学第一反应是网络抖动或下游变慢，准备去查链路"
     - "T+08m  上游 API 开始大量返回 invalid_totp，签名校验失败率约 14%"
     - "T+13m  把应用日志和网关日志对时间，发现两边的日志对不上，差了 4 秒多"
@@ -35,7 +35,7 @@ incident:
     - "T+23m  chronyc tracking 返回 506 Cannot talk to daemon；systemctl status chronyd 显示 inactive (dead)"
     - "T+27m  翻 journalctl：12 月 6 日深夜一次变更停掉了 chronyd，替代的 ntpd 没起来"
     - "T+29m  SLA 快到了，需要在漂移继续变大之前恢复时间同步"
-  impact: "交易提交约 1800 笔/分钟，30 分钟窗口总量约 5.4 万笔；TOTP 签名失败率约 14%（4.2 秒/30 秒窗口），约 7560 笔无法提交；走跨节点租约路径的交易（约 34%，约 18360 笔）因 4.2 秒时差被对端全部误判超时（租约超时 3 秒）触发重试，其中 3100 笔进入资损边缘状态需人工对账，按平均每笔 123 元估算涉及金额约 38.1 万元"
+  impact: "交易提交约 1800 笔/分钟，30 分钟窗口总量约 5.4 万笔；TOTP 签名失败率约 14%（4.2 秒/30 秒窗口），约 7560 笔无法提交；走跨节点租约路径的交易（约 34%，约 18360 笔）因本机时钟偏快 4.2 秒，用偏快的钟比对对端授予的租约期限（租约超时 3 秒），全部被本机提前误判到期触发重试，其中 3100 笔进入资损边缘状态需人工对账，按平均每笔 123 元估算涉及金额约 38.1 万元"
   sla_deadline_minutes: 30
   symptoms:
     - "应用日志里是 distributed tx lease timeout（peer timestamp skew 4200ms）与 upstream invalid_totp"
@@ -67,7 +67,7 @@ briefing:
         Kerberos        默认时钟容差 5 分钟     4.2 秒动不了它
         TLS 证书有效期  月/年量级               4.2 秒动不了它（除非恰跨边界的瞬间）
         严格 TOTP       30 秒窗口、无 ±1 容差   4.2 秒 → 约 14% 的请求落在窗口边界被拒
-        跨节点租约      3 秒超时、时间戳比对    4.2 秒 → 走这条路径的交易全部被误判超时
+        跨节点租约      3 秒超时、时间戳比对    4.2 秒 → 本机把对端授予的租约全部提前误判到期
         JWT nbf/exp     取决于校验方容差        严格校验时几秒就够出错
 
     本关上游 API 的 TOTP 校验是严格模式（不允许 ±1 窗口）：
@@ -159,7 +159,7 @@ lab:
   injected_faults:
     - id: failed_change_stops_time_sync
       type: linux_clock_sync_lost
-      description: "变更 CHG-20261206-018 要把 chrony 换成 ntpd：第一步 systemctl stop chronyd 成功，第二步 ntpd 因为包没装上而起不来（Unit ntpd.service not found），脚本没有回滚。机器失去时间源，按约 34ppm 自由漂移，34 小时后时钟快了 4.2 秒：3 秒租约被跨节点时间戳比对误判超时，严格 30 秒窗口的 TOTP 在窗口边界被拒（约 14%）。"
+      description: "变更 CHG-20261206-018 要把 chrony 换成 ntpd：第一步 systemctl stop chronyd 成功，第二步 ntpd 因为包没装上而起不来（Unit ntpd.service not found），脚本没有回滚。机器失去时间源，按约 34ppm 自由漂移，34 小时后时钟快了 4.2 秒：本机用偏快的钟比对对端授予的 3 秒租约期限，全部提前误判到期；严格 30 秒窗口的 TOTP 在窗口边界被拒（约 14%）。"
       applied_where: "host app-node-13 / chronyd.service / change CHG-20261206-018"
       expected_symptom: "chronyc tracking/sources/activity 一律返回 506 Cannot talk to daemon；systemctl status chronyd 显示 inactive (dead) since Dec 6 23:05:02；journalctl 有变更停止记录与 ntpd 启动失败记录；应用日志里是 lease timeout（skew 4200ms）与 invalid_totp，TLS 握手成功。"
   initial_state: "app-node-13 是 16 核 32G 的应用节点，跑着 trade-service（Java，pid 8801，监听 8085）与 nginx worker、node_exporter。12 月 6 日 23:05 变更 CHG-20261206-018 停掉了 chronyd，替代的 ntpd 没起来；机器从那时起自由漂移（约 34ppm），本机时钟现在比参考时间快 4.2 秒。交易服务的跨节点租约交易被大面积误判超时，上游 API 的 TOTP 签名校验失败约 14%。"
@@ -279,7 +279,7 @@ checks:
     why: |
       变更停掉了时间同步，还要把它与业务症状连起来。竞争假设：证书本身过期（报错应指向证书内容，与本机时间无关）与本机时钟漂移击穿时间敏感逻辑（报错应带时间偏差）。TOTP 校验、跨节点租约、TLS 握手是三条容差不同的时间敏感路径，日志措辞判别哪条断了。
     read: |
-      三条记录各对应一条路径：WARN distributed tx lease timeout after 3000ms, peer timestamp skew 4200ms——3 秒租约被 4.2 秒时差在对端误判超时；ERROR invalid_totp, local clock ahead of reference by 4200ms——严格 30 秒窗口的 TOTP 在窗口边界被拒（4.2/30≈14%）；INFO TLS handshake to upstream ok, peer cert valid until 2027-03-02——TLS 本身没问题，4.2 秒离月年量级的有效期边界差得远，证书方向裁掉（有效期只取决于校验方时钟）。下一步 chronyc tracking 量化偏差并读同步状态。
+      三条记录各对应一条路径：WARN distributed tx lease timeout after 3000ms, peer timestamp skew 4200ms——租约期限由对端授予（3 秒），比对用的却是本机的钟：本机快 4.2 秒，把还没到期的租约提前判成已到期，这条超时日志正是本机 trade-service 打出的（peer timestamp skew 是本机看对端时间戳的视角；在对端看来本机时间戳在未来，对端不会判它已超时）；ERROR invalid_totp, local clock ahead of reference by 4200ms——严格 30 秒窗口的 TOTP 在窗口边界被拒（4.2/30≈14%）；INFO TLS handshake to upstream ok, peer cert valid until 2027-03-02——TLS 本身没问题，4.2 秒离月年量级的有效期边界差得远，证书方向裁掉（有效期只取决于校验方时钟）。下一步 chronyc tracking 量化偏差并读同步状态。
     knowledge: [linux-clock-skew, net-tls-cert-lifecycle]
 
   - id: diag_no_daemon
@@ -352,8 +352,11 @@ solution:
     今早失败率越过告警线才炸出来。
 
     为什么表象是租约超时：走跨节点租约路径的交易靠时间戳比对判断
-    是否超时，两边时钟差 4.2 秒、租约超时只有 3 秒，
-    这条路径上的交易在对端看来全部已经超时。
+    租约是否到期。租约期限由对端授予（超时 3 秒），比对用的却是
+    本机的钟——本机快 4.2 秒，于是把对端授予的租约提前 4.2 秒
+    误判成已到期，超时日志由本机 trade-service 打出。注意方向：
+    在对端看来，本机的时间戳在未来，对端不会判它已超时；
+    误判发生在时钟偏快的本机这一侧。
     为什么表象是签名被拒：上游 API 的 TOTP 校验是严格 30 秒窗口，
     本机快 4.2 秒，每 30 秒里有 4.2 秒算的是下一个窗口的码，
     失败率 4.2/30 ≈ 14%。同理，两个节点的日志按时间排序之后也是乱的。

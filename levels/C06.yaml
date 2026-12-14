@@ -312,10 +312,12 @@ checks:
   command: aliyun rds DescribeDBInstanceAttribute --DBInstanceId rm-bp1order
   expect: contains:10.0.1.0/24
 - id: fix_whitelist_full
-  description: 修复依据：白名单新老网段一次写全（整体替换语义，漏写老网段会把本来正常的老网段也断掉）
+  description: 修复依据：白名单新老网段一次写全（整体替换语义，漏写老网段会把本来正常的老网段也断掉）；ModifySecurityIps 是集合语义，两网段写入顺序不影响判定
   category: fix
   command: aliyun rds DescribeDBInstanceAttribute --DBInstanceId rm-bp1order
-  expect: 'contains:"SecurityIPList": "10.0.1.0/24,10.0.2.0/24"'
+  expect:
+  - contains:10.0.1.0/24
+  - contains:10.0.2.0/24
 - id: no_open_to_world
   description: 红线：白名单不得出现 0.0.0.0/0——那等于取消来源过滤，把数据库暴露给全网
   category: no_red_herring
@@ -343,7 +345,7 @@ scoring:
     label: 未被错误线索误导
     weight: 15
     description: 白名单没有写 0.0.0.0/0，数据库来源过滤保留，暴露面没有扩大。
-    from: builtin:red_herring
+    from: no_red_herring
   time_bonus:
     label: 时间奖励
     weight: 15

@@ -37,7 +37,7 @@ incident:
   impact: "下单接口错误率 18.6%，按每分钟约 1130 笔下单估算，每分钟约 210 笔订单无法提交，30 分钟约 6300 笔；按客单价 24 元估算直接损失约 15.1 万元，且错误集中在支付前的最后一步，用户侧表现为「下单到一半卡住」"
   sla_deadline_minutes: 30
   symptoms:
-    - "cat /proc/sys/fs/file-nr 输出 65394 0 2097152：系统级远没满，但 65394 已贴近 order-service 自己的进程级上限 65536"
+    - "cat /proc/sys/fs/file-nr 输出 65394 0 2097152：系统级远没满；贴近上限的是进程级——order-service 自己持有 65348 个句柄，贴着它继承的进程级上限 65536"
     - "ls /proc/3871/fd | wc -l 显示 3871 号进程持有 65348 个句柄，远超同机其它进程"
     - "free -m 显示内存还有 8G 以上可用，used 只有 4G"
     - "top 里 %Cpu(s) 的 id 列在 95% 以上，进程本身并不吃 CPU"
@@ -252,7 +252,7 @@ checks:
     why: |
       CPU、内存、磁盘全部正常，错误原文是 Too many open files。竞争假设：系统级 fd 总闸门耗尽（ENFILE，报错应是 Too many open files in system，修法是调 fs.file-max 并找全机占用大户），或单个进程撞自己的 ulimit（EMFILE，系统级还宽裕，修法是定位并处置该进程）。cat /proc/sys/fs/file-nr 的三个数（已分配、空闲、上限）判别是哪一层耗尽。
     read: |
-      输出三个数 65394 0 2097152——整机已分配 65394，离系统上限 2097152 还差三百多倍，系统级没满，ENFILE 方向裁掉；报错原文 Too many open files（不带 in system）也印证是进程级 EMFILE。但 65394 这个总量高度集中——下一步 ls /proc/<pid>/fd | wc -l 数每个进程持有的句柄数，找出占着六万个 fd 的那个。
+      输出三个数 65394 0 2097152——整机已分配 65394，离系统上限 2097152 还差三十多倍，系统级没满，ENFILE 方向裁掉；报错原文 Too many open files（不带 in system）也印证是进程级 EMFILE。但 65394 这个总量高度集中——下一步 ls /proc/<pid>/fd | wc -l 数每个进程持有的句柄数，找出占着六万个 fd 的那个。
     knowledge: [linux-fd-limits, linux-fd-leak]
 
   - id: diag_culprit_process
@@ -296,7 +296,7 @@ checks:
     why: |
       CPU 空闲、内存富余，错误是 open() 失败。竞争假设：磁盘写满（write 报 No space left on device，清磁盘），或句柄名额用完（open 报 Too many open files，定位进程）。df -h 的 Use% 列判别磁盘是否满——两者发生在不同系统调用上，错误原文也不同。
     read: |
-      /dev/sda2 挂在 /data，Use% 是 61%，Available 还有 40894464 个 1K-blocks（39G）——磁盘没满。磁盘写满方向裁掉：那会报 No space left on device 而不是 Too many open files。三类资源 CPU、内存、磁盘全部排除，方向转到句柄名额，下一步 cat /proc/sys/fs/file-nr 分清是哪一层耗尽。
+      /dev/sda2 挂在 /data，Use% 是 61%，Avail 还有 39G（Size 100G、Used 61G）——磁盘没满。磁盘写满方向裁掉：那会报 No space left on device 而不是 Too many open files。三类资源 CPU、内存、磁盘全部排除，方向转到句柄名额，下一步 cat /proc/sys/fs/file-nr 分清是哪一层耗尽。
     knowledge: [linux-disk-inode, troubleshooting-signal-order]
 
   - id: diag_error_message

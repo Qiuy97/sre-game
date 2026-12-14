@@ -26,8 +26,8 @@ briefing:
   theory: 控制器不是「执行一次命令」，是持续运行的 reconcile 循环：每轮比对 spec 期望与 status 实际，不一致就修正。ReplicaSet 期望 2 副本，你删一个 Pod，下一轮发现实际
     1 < 期望 2，就重建一个。所以「重启服务」在 k8s 里是删 Pod 让控制器重建，而不是登录机器重启进程。本关删一个 Pod 观察它被重建回 2。
   tools_intro:
-  - kubectl get rs -n ecommerce-prod：读 ReplicaSet 期望副本
   - kubectl describe pod checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod：读 Pod 的控制器归属
+  - kubectl get rs -n ecommerce-prod：读 ReplicaSet 期望副本
   - kubectl get pods -n ecommerce-prod -l app=checkout-service：删 Pod 后控制器重建回 2 副本
   success_criteria:
   - 原理通过操作验证
@@ -56,16 +56,6 @@ fault:
   expected_symptom: 见检查。
   applied_where: 见 lab
 checks:
-- id: k01_c0
-  description: 读 ReplicaSet 期望副本
-  category: diagnosis
-  command: kubectl get rs -n ecommerce-prod
-  expect: contains:checkout-service
-  why: |
-    上一步确认 Pod 有控制器，重建会补到几个由期望副本数决定。竞争假设：期望 1、删一个少一个（删除即缩容）；期望 2、删一个补一个（副本数守恒）；期望与实际不等、控制器正在收敛（先等收敛再操作）。get rs 的 DESIRED/CURRENT/READY 三列判别期望值与收敛状态。
-  read: |
-    checkout-service-7c9d4f6b8 一行 DESIRED 2、CURRENT 2、READY 2：期望两副本且已收敛。删掉一个 Pod 后实际变 1、小于期望 2，reconcile 下一轮就会补建——删除改的是实际，期望纹丝不动。动手删 Pod 验证重建，再数一遍副本。
-  knowledge: [k8s-reconcile-loop]
 - id: k01_c1
   description: 读 Pod 的控制器归属
   category: diagnosis
@@ -76,6 +66,16 @@ checks:
   read: |
     Controlled By 一行写着 ReplicaSet/checkout-service-7c9d4f6b8（真实格式是 ReplicaSet/<名>-<hash>，指向直接持有 Pod 的 ReplicaSet，ReplicaSet 再由 Deployment 持有），Labels 带 pod-template-hash=7c9d4f6b8：Pod 有控制器持有，不是裸 Pod，删掉必然触发重建。Status Running、Ready True 说明它当前健康，删除是验证原理的操作。下一步 kubectl get rs 读期望副本数，重建的目标值在那里。
   knowledge: [k8s-reconcile-loop, obj-deployment-replicaset]
+- id: k01_c0
+  description: 读 ReplicaSet 期望副本
+  category: diagnosis
+  command: kubectl get rs -n ecommerce-prod
+  expect: contains:checkout-service
+  why: |
+    上一步确认 Pod 有控制器，重建会补到几个由期望副本数决定。竞争假设：期望 1、删一个少一个（删除即缩容）；期望 2、删一个补一个（副本数守恒）；期望与实际不等、控制器正在收敛（先等收敛再操作）。get rs 的 DESIRED/CURRENT/READY 三列判别期望值与收敛状态。
+  read: |
+    checkout-service-7c9d4f6b8 一行 DESIRED 2、CURRENT 2、READY 2：期望两副本且已收敛。删掉一个 Pod 后实际变 1、小于期望 2，reconcile 下一轮就会补建——删除改的是实际，期望纹丝不动。动手删 Pod 验证重建，再数一遍副本。
+  knowledge: [k8s-reconcile-loop]
 - id: k01_c2
   description: 删 Pod 后控制器重建回恰好 2 个就绪副本（重建的新 Pod AGE 归零，幸存 Pod 保持 12m）
   category: fix
@@ -88,7 +88,7 @@ fix_reasoning:
   why: |
     「重启服务」在 k8s 里的正确形态是删 Pod 让控制器重建，而不是登录机器重启进程。竞争操作：scale 到 5——改的是期望副本数，验证不了重建还多出副本；rollout undo——回滚模板版本，与删除重建无关；删单个 Pod——实际短暂变 1，控制器按期望 2 补回，恰好验证 reconcile 循环的存在。
   read: |
-    delete 输出 pod "checkout-service-7c9d4f6b8-m9z7q" deleted。get pods -l app=checkout-service 重新数出恰好两行 1/1 Running（表头加两 Pod 共三行），被删的 m9z7q 回到列表——真实集群重建会生成新随机名与新 AGE，本环境按序号补回原名、AGE 恒定，所以终态与删除前一致，这正说明控制器把实际拉回了期望 2；get rs 的 DESIRED/CURRENT/READY 仍是 2/2/2，期望从未被改动。副本数没回恰好 2 就回看 Controlled By。
+    delete 输出 pod "checkout-service-7c9d4f6b8-m9z7q" deleted。get pods -l app=checkout-service 重新数出恰好两行 1/1 Running（表头加两 Pod 共三行）。关键读 AGE 列：被删后重建的 m9z7q AGE 是 0s，幸存的 x2k4p 仍是 12m——新 Pod AGE 归零就是「它刚被重建」的可观测信号。本环境控制器按序号复用原名，但 creationTimestamp 归零，名字可以相同、年龄不会说谎；真实集群重建会生成新随机名与新 AGE，信号同理。get rs 的 DESIRED/CURRENT/READY 仍是 2/2/2，期望从未被改动：删除改的是实际，reconcile 把实际拉回期望 2。副本数没回恰好 2 就回看 Controlled By。
   knowledge: [k8s-reconcile-loop, obj-deployment-replicaset]
 scoring:
   diagnosis_correct:

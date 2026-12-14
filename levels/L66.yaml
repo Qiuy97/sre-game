@@ -37,9 +37,10 @@ lab:
   namespace: ecommerce-prod
   manifests: []
   injected_faults: []
-  initial_state: order-service 运行正常，三个实例（order-service-7c9d4f6b8-0/1/2）跑同一份 revision 12 镜像、配置一致（timeout-ms
-    3000，config_hash 全部 a1b2c3）。变更层是健康基线：没有近期发布历史、没有灰度在跑、没有注册运行时开关。本关把 history/canary/flag
-    三份读数读全，熟悉健康时它们各自的样子，故障时才知道哪个数不对。
+  initial_state: order-service 运行正常（app-node-03 上的 Java 进程，pid 3871）。变更层是健康基线，三份读数都可直接观察：deployctl
+    history 只有 REVISION/TIME/CHANGED-BY/MESSAGE 表头、下面没有发布记录；deployctl canary 的 weight 0%、replicas
+    0、baseline-revision 与 canary-revision 都是 -，没有灰度在跑；flag list 的 Flags 是空字典，没有注册运行时开关。本关把
+    history/canary/flag 三份读数读全，熟悉健康时它们各自的样子，故障时才知道哪个数不对。
 environment:
   hosts:
   - name: app-node-03
@@ -59,7 +60,7 @@ environment:
       disk_total_gb: 100
       disk_used_gb: 44
     processes:
-    - pid: 3207
+    - pid: 3871
       user: app
       cmd: java -jar order-service.jar
       virt_mb: 8192

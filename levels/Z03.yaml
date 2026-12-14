@@ -81,28 +81,17 @@ checks:
     knowledge:
     - probe-liveness-readiness
     - troubleshoot-layered-method
-  - id: "z03_service_exists"
-    description: "Service 存在且有集群 IP：入口对象在，故障不在对象缺失"
+  - id: "z03_pod_label_full"
+    description: "Pod 标签的 version 是 v1.3.0：对照的另一半，精确匹配不相等"
     category: "diagnosis"
-    command: "kubectl get service product-page-service -n ecommerce-prod"
-    expect: "contains:ClusterIP"
+    command: "kubectl get pods -n ecommerce-prod -l app=product-page-service --show-labels"
+    expect: "contains:version=v1.3.0"
     why: |
-      上一步 ENDPOINTS <none> 确认无后端。无后端有两种解释：Service 对象被删或入口配置错，要重建 Service；或对象在但 selector 选错，要修 selector。get service 的 NAME/TYPE/CLUSTER-IP 列判别对象存在性，把流量路径的最后一环合上。
+      上一步三副本 1/1 Running，容器层无信号。流量路径断有两种常见原因：Pod 标签变了而 Service 还按旧标签选，要修 selector；或 Pod 未就绪不被选中，要修探针。--show-labels 的 LABELS 列给出 Pod 实际标签，是对照的一半，与 selector 逐字符比才能判别哪边变了。
     read: |
-      product-page-service 存在，TYPE ClusterIP，PORT(S) 80/TCP，入口对象完好，对象缺失假设排除。四环链读通：容器全绿、标签稳定、selector 的 app 键不匹配、endpoints 空。进入结算复盘，修复版在 L03。
+      LABELS 列三个 Pod 一致：app=product-page-service,component=product,pod-template-hash=3e250fbb5,version=v1.3.0。Pod 侧标签稳定完整，标签漂移假设暂未成立，还差另一半。下一步 describe service 读 Selector，两组字符串逐字符对照。
     knowledge:
-    - core-object-relations
-    - net-service-endpoints
-  - id: "z03_endpoints_none"
-    description: "ENDPOINTS 为 <none>：selector 没选中任何就绪 Pod，流量无处可去"
-    category: "diagnosis"
-    command: "kubectl get endpoints product-page-service -n ecommerce-prod"
-    expect: "contains:<none>"
-    why: |
-      上一步 Selector 的 app 键带 -canary 后缀，与 Pod 标签不等。但静态对照只是推断：可能 endpoints 控制器已按 selector 把全部 Pod 排除，流量直接失败；也可能对照看错、endpoints 其实有地址，要重查。ENDPOINTS 列是选中结果，判别不匹配是否真的造成流量断。
-    read: |
-      ENDPOINTS 列 <none>，一个后端地址都没有，selector 不匹配切断流量坐实：请求在 Service 层就失败，与容器健康无关。下一步 get service 确认入口对象本身存在，排除 Service 被删的替代解释。
-    knowledge:
+    - zero-service-labels
     - net-service-endpoints
   - id: "z03_selector_short"
     description: "selector 的 app 键带 -canary 后缀：对照的一半"
@@ -116,17 +105,28 @@ checks:
     knowledge:
     - net-service-endpoints
     - zero-service-labels
-  - id: "z03_pod_label_full"
-    description: "Pod 标签的 version 是 v1.3.0：对照的另一半，精确匹配不相等"
+  - id: "z03_endpoints_none"
+    description: "ENDPOINTS 为 <none>：selector 没选中任何就绪 Pod，流量无处可去"
     category: "diagnosis"
-    command: "kubectl get pods -n ecommerce-prod -l app=product-page-service --show-labels"
-    expect: "contains:version=v1.3.0"
+    command: "kubectl get endpoints product-page-service -n ecommerce-prod"
+    expect: "contains:<none>"
     why: |
-      上一步三副本 1/1 Running，容器层无信号。流量路径断有两种常见原因：Pod 标签变了而 Service 还按旧标签选，要修 selector；或 Pod 未就绪不被选中，要修探针。--show-labels 的 LABELS 列给出 Pod 实际标签，是对照的一半，与 selector 逐字符比才能判别哪边变了。
+      上一步 Selector 的 app 键带 -canary 后缀，与 Pod 标签不等。但静态对照只是推断：可能 endpoints 控制器已按 selector 把全部 Pod 排除，流量直接失败；也可能对照看错、endpoints 其实有地址，要重查。ENDPOINTS 列是选中结果，判别不匹配是否真的造成流量断。
     read: |
-      LABELS 列三个 Pod 一致：app=product-page-service、version=v1.3.0、component=product、pod-template-hash=7c9d4f6b8。Pod 侧标签稳定完整，标签漂移假设暂未成立，还差另一半。下一步 describe service 读 Selector，两组字符串逐字符对照。
+      ENDPOINTS 列 <none>，一个后端地址都没有，selector 不匹配切断流量坐实：请求在 Service 层就失败，与容器健康无关。下一步 get service 确认入口对象本身存在，排除 Service 被删的替代解释。
     knowledge:
-    - zero-service-labels
+    - net-service-endpoints
+  - id: "z03_service_exists"
+    description: "Service 存在且有集群 IP：入口对象在，故障不在对象缺失"
+    category: "diagnosis"
+    command: "kubectl get service product-page-service -n ecommerce-prod"
+    expect: "contains:ClusterIP"
+    why: |
+      上一步 ENDPOINTS <none> 确认无后端。无后端有两种解释：Service 对象被删或入口配置错，要重建 Service；或对象在但 selector 选错，要修 selector。get service 的 NAME/TYPE/CLUSTER-IP 列判别对象存在性，把流量路径的最后一环合上。
+    read: |
+      product-page-service 存在，TYPE ClusterIP，PORT(S) 80/TCP，入口对象完好，对象缺失假设排除。四环链读通：容器全绿、标签稳定、selector 的 app 键不匹配、endpoints 空。进入结算复盘，修复版在 L03。
+    knowledge:
+    - core-object-relations
     - net-service-endpoints
 scoring:
   diagnosis_correct:

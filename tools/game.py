@@ -669,7 +669,7 @@ def _dispatch_fake(cli: fakek8s.FakeK8s, argv: List[str]) -> int:
             return cli._err("error: patch 需要指定 deployment/NAME")
         return cli.cmd_patch("%s/%s" % (kind, target_name), payload, flags["namespace"])
     if cmd == "top":
-        return cli.cmd_top(flags["namespace"])
+        return cli.cmd_top(flags["namespace"], positional[0] if positional else "pods")
     if cmd == "version":
         cli._out("Client Version: v1.31.0-fakek8s")
         return 0

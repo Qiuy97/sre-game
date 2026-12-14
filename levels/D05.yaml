@@ -5,8 +5,8 @@ difficulty: 3
 concept: 限流与舱壁：隔离爆炸半径
 concepts:
 - 读当前舱壁 off
-- 限流已配置
-- 舱壁已开启
+- 限流为 0，入口不限速
+- 舱壁关闭，资源池不隔离
 tags:
 - dep
 - resilience
@@ -19,17 +19,17 @@ incident:
   impact: 配置决策关，无直接损失；决策错误会在依赖挂掉时放大成级联。
   sla_deadline_minutes: 30
   symptoms:
-  - 读当前舱壁 off
-  - 限流已配置
-  - 舱壁已开启
+  - dep show --service checkout 显示 Bulkhead 为 off、RateLimit 为 0，资源池不隔离、入口不限速。
+  - checkout 同时依赖 payment 与 inventory，payment 变慢时它的线程会吃光共享池，inventory 调用跟着拿不到线程。
+  - 突发流量可以直接压垮下游，爆炸半径没有横向隔离也没有纵向限速两道闸。
   red_herrings: []
 briefing:
   theory: 舱壁（bulkhead）把线程池/连接池按依赖隔离：一个慢依赖只耗自己的池，不拖垮整服务。限流保护下游不被突发压垮。两者配合把爆炸半径控制在单依赖。本关给 checkout 开舱壁并限流
     200。
   tools_intro:
   - dep show --service checkout：读当前舱壁 off
-  - dep show --service checkout：限流已配置
-  - dep show --service checkout：舱壁已开启
+  - dep show --service checkout：验证限流是否配置
+  - dep show --service checkout：验证舱壁是否开启
   success_criteria:
   - 决策落状态并通过判据
   mental_model: 懂依赖图与配置策略，不是背命令。

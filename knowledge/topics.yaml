@@ -82,8 +82,20 @@ topics:
   group: 对象模型
   title: Deployment、ReplicaSet 与 Pod 三层控制关系
   levels:
+  - K01
   - L01
+  - L02
+  - L08
   - L11
+  - L14
+  - L16
+  - L17
+  - L18
+  - L19
+  - Z01
+  - Z04
+  - Z05
+  - Z08
   what: 'Deployment 不运行任何代码。它声明期望的副本数与目标镜像版本，
 
     通过管理 ReplicaSet 来保证副本数被满足，并通过滚动更新策略逐步替换旧版本 Pod。
@@ -134,6 +146,13 @@ topics:
   title: CrashLoopBackOff 的真实含义
   levels:
   - L01
+  - L04
+  - L06
+  - L07
+  - L10
+  - L13
+  - Z01
+  - Z02
   what: 'CrashLoopBackOff 不是错误码，而是 kubelet 的一种行为描述。
 
     容器退出后 kubelet 按重启策略（Deployment 默认 Always）重新拉起，
@@ -178,6 +197,8 @@ topics:
   title: OOMKilled 与容器资源上限
   levels:
   - L07
+  - L19
+  - L49
   what: '当容器内进程占用的内存超过 limits.memory，cgroup 的内存控制器会直接 SIGKILL 该进程。
 
     Kubernetes 把这个状态标记为 OOMKilled，exit code 为 137。
@@ -221,7 +242,16 @@ topics:
   levels:
   - L03
   - L12
+  - L13
+  - L14
   - L15
+  - L16
+  - Z01
+  - Z03
+  - Z04
+  - Z07
+  - Z08
+  - Z09
   what: 'Service 提供一个稳定的虚拟 IP 与 DNS 名，把流量转发到一组 Pod。
 
     Service 本身不持有后端，它靠 selector 找到 Pod，由 Endpoints 或 EndpointSlice 控制器记录真实后端地址。
@@ -262,6 +292,7 @@ topics:
   title: 集群内 DNS 解析与 ndots 行为
   levels:
   - L04
+  - L14
   what: '集群内 DNS 由 CoreDNS 提供，服务名通过 <service>.<namespace>.svc.cluster.local 解析。
 
     Pod 的 resolv.conf 里带 ndots 选项与 search 域列表，解析器对不含点或点数少于 ndots 的名字会先拼接 search 域逐个尝试。
@@ -301,7 +332,13 @@ topics:
   group: 配置
   title: ConfigMap 注入的两种方式与生效时机
   levels:
+  - L01
+  - L04
   - L05
+  - L11
+  - Z02
+  - Z05
+  - Z07
   what: 'ConfigMap 可以通过 env/envFrom 注入为环境变量，也可以通过 volume 挂载为文件。
 
     环境变量在容器创建时一次性注入，改 ConfigMap 不会影响已运行的容器；
@@ -342,6 +379,10 @@ topics:
   title: liveness、readiness 与 startup 探针的分工
   levels:
   - L06
+  - L12
+  - L19
+  - Z01
+  - Z03
   what: 'liveness 探针失败时 kubelet 认为容器已死，会杀掉并重启容器（exit code 143，SIGTERM）；
 
     readiness 探针失败时 kubelet 只把 Pod 从 Service 的后端列表摘掉，不重启容器；
@@ -379,7 +420,11 @@ topics:
   group: 调度与资源
   title: requests 与 limits 的职责分离
   levels:
+  - C11
+  - L02
   - L07
+  - L08
+  - L17
   what: 'requests 是调度器为 Pod 预留的资源量，决定 Pod 能否被放到某节点、QoS 等级；
 
     limits 是容器运行时的硬上限，CPU 超限被限流，内存超限被 OOMKilled。
@@ -419,9 +464,12 @@ topics:
   group: 调度与资源
   title: Pending 与配额、污点、亲和性的排查区分
   levels:
+  - C11
   - L02
   - L08
   - L09
+  - L17
+  - Z07
   what: 'Pod 长时间 Pending 表示调度器没有找到可放置的节点。原因分几类：
 
     节点 requests 账本不足（Insufficient cpu/memory，按 requests 而非实时用量计算）、节点污点未被容忍、
@@ -475,7 +523,6 @@ topics:
   group: 弹性与可用性
   title: HPA 与 PDB 的职责边界
   levels:
-  - L11
   - L16
   - L18
   what: 'HPA 根据指标调整副本数；PDB（PodDisruptionBudget）声明自愿中断时必须保留的最小可用副本数。
@@ -521,11 +568,17 @@ topics:
   group: 发布与回滚
   title: 滚动更新的流量分布与回滚边界
   levels:
+  - L10
   - L11
   - L19
+  - L59
+  - L66
+  - Z01
+  - Z04
+  - Z08
   what: '滚动更新期间新旧版本 Pod 同时存在并同时接收流量。
 
-    maxSurge 控制超出期望副本数的上限，maxUnavailable 控制可不可用副本数的下限，
+    maxSurge 控制超出期望副本数的上限，maxUnavailable 控制不可用副本数的上限，
 
     两者共同决定更新期间的实际流量比例，而不是简单的"一半一半"。
 
@@ -562,7 +615,7 @@ topics:
   group: 分布式协调
   title: 领导者选举与租约续期
   levels:
-  - L12
+  - L13
   what: '多个副本通过基于 Lease 对象的领导者选举选出唯一持有处理权的实例。
 
     leader 需要在租约有效期内周期性续期，续期失败则其他实例可以接管。
@@ -602,9 +655,11 @@ topics:
   group: 可观测性
   title: Kubernetes 自带的三个诊断数据源
   levels:
-  - L01
-  - L04
   - L10
+  - L11
+  - L13
+  - Z02
+  - Z06
   what: '不接外部监控时，Kubernetes 本身提供三个数据源：
 
     kubectl get（当前状态快照）、kubectl describe（单个对象的完整细节，含 Events 与 lastState）、
@@ -645,8 +700,8 @@ topics:
   group: 核心思维
   title: 声明式与命令式的思维切换
   levels:
-  - L03
-  - L11
+  - L09
+  - L55
   what: '命令式思维是直接改变系统状态：docker run 启动、docker stop 停止。
 
     声明式思维只声明期望状态：kubectl apply -f 写明"三个副本、跑 nginx、监听 80"，
@@ -688,9 +743,9 @@ topics:
   group: 核心思维
   title: Deployment、ReplicaSet、Pod、Service 五大对象的关系
   levels:
-  - L01
-  - L03
-  - L12
+  - K02
+  - Z03
+  - Z08
   what: 'Deployment 管副本数与版本切换，通过 ReplicaSet 保证副本数并管理 Pod 生命周期；
 
     Pod 是承载容器的调度单位，spec 不可变；Service 通过 label selector 选中 Pod，
@@ -732,6 +787,7 @@ topics:
   group: 网络与 DNS
   title: kube-proxy 与 iptables/ipvs 的转发原理
   levels:
+  - L03
   - L12
   what: 'kube-proxy 监听 Service 与 EndpointSlice 变化，在每个节点上配置数据面规则。
 
@@ -773,9 +829,8 @@ topics:
   group: 网络与 DNS
   title: Pod 网络模型的四个要求与 NetworkPolicy 的默认拒绝语义
   levels:
-  - L04
-  - L12
   - L14
+  - Z04
   what: '网络模型四条要求：每个 Pod 有独立 IP；同一网络内任意 Pod 间可直接通信不需要 NAT；
 
     应用应把 IP 当作 Pod 的唯一标识；访问别的 Pod 直接用对方 IP 而不论是否同节点。
@@ -966,8 +1021,7 @@ topics:
   group: 调度与资源
   title: Capacity 与 Allocatable 的差别
   levels:
-  - L02
-  - L07
+  - Z09
   what: 'Capacity 是节点物理拥有的资源，Allocatable 是扣除系统预留后可分配给 Pod 的资源：
 
     Allocatable = Capacity − kube-reserved − system-reserved − eviction-threshold，
@@ -1054,8 +1108,7 @@ topics:
   group: 发布与回滚
   title: 蓝绿、金丝雀与 GitOps 的适用场景
   levels:
-  - L10
-  - L11
+  - L57
   what: '蓝绿部署两套完整环境，验证通过后把入口切到新环境，异常时切回，切流是秒级的。
 
     金丝雀把少量流量导向新版本，观察指标后逐步扩大比例。
@@ -1216,9 +1269,18 @@ topics:
   group: 排障方法论
   title: 从现象到分层定位的排障路径
   levels:
-  - L03
-  - L11
-  - L12
+  - C04
+  - C09
+  - L13
+  - L14
+  - L15
+  - L16
+  - L27
+  - L28
+  - L29
+  - L31
+  - L33
+  - Z03
   what: '排障按五层自上而下：第 0 层用户视角（通吗、返回什么），
 
     第 1 层 Service（端点非空吗、selector 对吗），第 2 层 Pod 状态（Running/Ready/Pending/CrashLoop），
@@ -1264,11 +1326,22 @@ topics:
   title: 按 Pod 状态分支的标准排查流程
   levels:
   - L01
+  - L02
+  - L03
+  - L04
   - L05
-  - L06
   - L08
   - L09
+  - L10
   - L12
+  - L13
+  - L14
+  - L15
+  - L16
+  - L17
+  - L18
+  - L19
+  - Z02
   what: 'Pending 看 Events 段的 FailedScheduling 具体原因；
 
     CrashLoopBackOff 与 OOMKilled 用 logs --previous 取上次退出的日志，
@@ -1315,15 +1388,19 @@ topics:
   title: 容器退出码的完整对照
   levels:
   - L01
+  - L04
   - L06
   - L07
+  - L11
+  - L19
+  - Z02
   what: '0 正常退出（Job 完成）；1 应用通用错误，看日志；2 命令行用法错误，看启动参数；
 
     126 命令无法执行，看权限与格式；127 命令找不到，看镜像内容与 PATH；
 
     137 是 SIGKILL（128+9），OOMKilled 或 liveness 失败被强杀；
 
-    139 是 SIGSEGV（128+11），段错误；143 是 SIGTERM（128+15），滚动更新或删除导致的正常终止。
+    139 是 SIGSEGV（128+11），段错误；143 是死于 SIGTERM（128+15），滚动更新或删除时收到 SIGTERM 致死——默认信号处置致死也是 143，它只证明收到了 SIGTERM、没被 SIGKILL，不证明在途请求已排空。
 
     '
   why: '退出码把死因从日志文本里独立出来，成为可被脚本判定的信号。
@@ -1332,15 +1409,19 @@ topics:
 
     这两种原因在日志里可能长得一样，但处置方式完全相反。
 
+    143 与优雅退出不能画等号：应用收到 SIGTERM 立刻退出、不等在途请求时退出码同样是 143，
+    在途请求是否排空取决于应用的信号处理与 preStop 摘流量，退出码本身证明不了。
+
     '
   failure_signs:
   - 把 137 当成应用 bug 去翻代码，实际是内存超限
   - 把 1 当成环境问题去加资源，实际是应用自身抛异常
   - 忽略 143 因而错改探针超时
+  - 把 143 当成优雅退出的证明，实际在途请求在 SIGTERM 那一刻就被切断，发布窗口集中出 502
   diagnostics:
   - kubectl get pod <pod> -o jsonpath='{.status.containerStatuses[0].lastState.terminated.reason}'
   - kubectl get pod <pod> -o jsonpath='{.status.containerStatuses[0].lastState.terminated.exitCode}'
-  - reason 与 exit code 必须成对读：OOMKilled 配 137，liveness 与驱逐配 143，应用自身异常配 1
+  - reason 与 exit code 必须成对读：OOMKilled 与 liveness 强杀配 137，驱逐与滚动更新死于 SIGTERM 配 143，应用自身异常配 1；143 只证明收到 SIGTERM，不证明在途已排空
   interview:
   - question: 137 为什么最高频？怎么区分它是 OOM 还是探针？
     answer: '137 是 128+9 即 SIGKILL，容器内最常见原因是触及内存 cgroup 上限被 OOM killer 杀掉，
@@ -1356,7 +1437,12 @@ topics:
   group: 排障方法论
   title: 节点四个 Condition 与 Pod 被驱逐的判读
   levels:
+  - L07
   - L08
+  - L17
+  - Z01
+  - Z07
+  - Z09
   what: 'Ready 为 False 时节点上 Pod 在宽限期后被驱逐；MemoryPressure 触发 kubelet 按 QoS 顺序主动驱逐 Pod；
 
     DiskPressure 通常导致镜像拉取失败与容器写入失败；PIDPressure 表示进程数接近上限。
@@ -1464,7 +1550,13 @@ topics:
   group: 生命周期与状态
   title: ImagePullBackOff 与镜像拉取流程
   levels:
+  - L01
+  - L05
   - L10
+  - L11
+  - L17
+  - L19
+  - Z02
   what: '容器启动的第一步是拉取镜像。kubelet 先看本地缓存，没有就去镜像仓库拉；
 
     拉取失败后按指数退避重试，Pod 的 waiting.reason 依次是 ErrImagePull 与 ImagePullBackOff。
@@ -1512,9 +1604,18 @@ topics:
   group: 发布与回滚
   title: 回滚能修什么、不能修什么
   levels:
+  - E01
+  - I03
+  - L01
+  - L04
   - L10
   - L11
+  - L12
+  - L17
   - L19
+  - L55
+  - L56
+  - L58
   what: '回滚是把 Deployment 恢复到上一个 revision，有两条路径：改镜像的 set image，
 
     或改模板的 rollout undo。它改变的只有 Deployment 的 spec.template 也就是代码与镜像版本。
@@ -1585,15 +1686,22 @@ topics:
 
     "租约是否过期"和"写入我的身份"时必然要付的代价。用时间戳近似，换来的是可用性。
 
+
+    脑裂要分清两种机制：一种是无人续期、租约过期，renewTime 停滞在过去；另一种是双写——
+    两个实例都认为自己持有租约、都在续期写入，renewTime 始终是近期的、租约看起来有效，
+    holderIdentity 落在最后一个写入者上，leaseTransitions 因持有者来回翻转而异常偏高。
+    接管本身就要写 holder 并续期，所以"无人续期"与"已有实例接管"互斥，双写时集群层可以完全健康。
+
     '
   failure_signs:
   - 多个实例同时打印 acquired leadership 并消费同一批订单
-  - Lease 的 renewTime 停滞在过去，距当前时间已超过 leaseDurationSeconds（靠 renewTime 与当前时间比对判断，kubectl 没有 expired 字段）
+  - Lease 的 renewTime 始终近期、租约看起来有效，但 leaseTransitions 异常偏高（正常长期运行只有个位数切换），持有者在两个实例间来回翻转——双写脑裂，不是无人续期过期
+  - holderIdentity 只登记最后一个写入者，而日志里另一个实例也宣称接管，登记持有者与实际处理者数量不一致
   - 集群层完全健康：Pod 全 Running、READY 1/1、事件流干净、端点正常
   diagnostics:
-  - kubectl get leases -n <ns>：列是 NAME/HOLDER/AGE，AGE 是对象存在时长，没有 expired 标记；租约是否失效要比较 renewTime 与当前时间
-  - kubectl describe lease <name> -n <ns>：看 Holder Identity、Lease Duration Seconds、Renew Time、Lease Transitions 等字段（没有 Lease State 字段），计算 renewTime 距当前是否超过 leaseDurationSeconds
-  - kubectl logs <pod> -n <ns>：数一下有几个实例打印了 acquired leadership，设计上只该有一个
+  - kubectl get leases -n <ns>：列是 NAME/HOLDER/AGE，AGE 是对象存在时长，没有 expired 标记；HOLDER 只显示最后写入者，不能据此认定只有一个持有者
+  - kubectl describe lease <name> -n <ns>：Lease Transitions 是判别字段，异常偏高（如 47 次）说明持有者反复翻转、两个实例都在续期写入；Renew Time 近期不代表没有脑裂，renewTime 停滞在过去才是无人续期形态
+  - kubectl logs <pod> -n <ns>：数一下有几个实例打印了 acquired leadership，设计上只该有一个；与 holder 登记对照，不一致即双写
   interview:
   - question: leader election 的三个时间参数分别是什么？必须满足什么关系？为什么？
     answer: 'leaseDurationSeconds 是租约时长，renewDeadlineSeconds 是续期截止，retryPeriodSeconds 是续期间隔。
@@ -1611,7 +1719,11 @@ topics:
   group: 分布式协调
   title: 幂等设计是正确性的兜底
   levels:
+  - G01
   - L13
+  - L45
+  - L54
+  - R01
   what: '幂等设计指同一个操作执行一次与执行多次的结果相同。实现方式通常是业务唯一键
 
     （订单号、消息 ID）加数据库唯一约束，或者用幂等表记录已处理的操作 ID。
@@ -1655,7 +1767,10 @@ topics:
   group: 网络与 DNS
   title: Service 端口与容器监听端口的错配
   levels:
+  - C03
+  - C05
   - L12
+  - Z08
   what: 'Service 的 port 是对外暴露的端口，targetPort 是转发到后端容器的端口，
 
     容器实际监听的端口写在 containerPort 与应用的监听配置里。
@@ -1702,12 +1817,16 @@ topics:
   group: 主机与系统
   title: load average 三个数分别是什么
   levels:
+  - L20
   - L21
+  - L25
+  - L33
+  - L53
   - L60
-  what: 'load average 是最近 1 分钟、5 分钟、15 分钟的**可运行任务平均数**：处于运行态或不可中断睡眠态的任务数除以采样周期。
+  what: 'load average 是最近 1 分钟、5 分钟、15 分钟的**可运行任务数的时间加权平均**：对处于运行态或不可中断睡眠态（D 态）的任务数持续采样做指数加权移动平均。
 
 
-    它统计的是「有多少个任务在等着被调度」，不是 CPU 使用率。'
+    它的量纲是任务数，不是任务数除以采样周期——数除以周期得到的是速率，load 不是速率。它统计的是「平均有多少个任务在等着被调度或卡在不可中断等待」，不是 CPU 使用率。'
   why: 'CPU 使用率低而 load 高，只可能有一个解释：任务在等**别的东西**，而不是等 CPU。
 
 
@@ -1723,7 +1842,7 @@ topics:
   - iostat -x 1 2：%util 接近 100 且 await 很大就是磁盘饱和
   interview:
     question: load average 是 12，机器 8 核，CPU 使用率 20%，你怎么判断？
-    answer: 'load 是 12 说明同时有 12 个任务在等调度，但 CPU 只有 20% 使用率说明它们**不是在等 CPU**，而是在等 IO、等锁或者等下游。
+    answer: 'load 是 12 说明最近 1 分钟平均约有 12 个任务处于运行或不可中断等待，但 CPU 只有 20% 使用率说明它们**不是在等 CPU**，而是在等 IO、等锁或者等下游。
 
 
       下一步是 vmstat：r 列大而 wa 列大就是磁盘饱和，r 大而 wa 小则是锁或网络等待。
@@ -1734,6 +1853,8 @@ topics:
   group: 主机与系统
   title: IO wait 高说明了什么
   levels:
+  - C13
+  - L20
   - L21
   - L60
   what: '%iowait 是 CPU 空闲、且系统里还有未完成 IO（有任务在等磁盘这类不可中断 IO）的时间占比。
@@ -1768,7 +1889,9 @@ topics:
   group: 主机与系统
   title: 进程级 ulimit 与系统级 fs.file-max 的区别
   levels:
+  - L20
   - L24
+  - L25
   - L60
   what: '文件描述符有两个上限：
 
@@ -1806,6 +1929,9 @@ topics:
   title: 句柄泄漏的形态与定位
   levels:
   - L20
+  - L24
+  - L40
+  - L52
   - L60
   what: '句柄泄漏是某段代码反复打开文件或连接却不关闭，导致进程的 fd 数**单调增长**，直到撞上上限。
 
@@ -1841,7 +1967,11 @@ topics:
   group: 主机与系统
   title: OOM killer 杀的是谁
   levels:
+  - L07
+  - L20
   - L23
+  - L45
+  - L49
   - L60
   what: '当物理内存不足时，内核的 OOM killer 会挑一个进程杀掉来释放内存。它挑选的依据主要是**占用内存最多**的进程，并按 oom_score_adj 微调。
 
@@ -1874,6 +2004,8 @@ topics:
   group: 主机与系统
   title: 磁盘满了：block 满还是 inode 满
   levels:
+  - L20
+  - L21
   - L22
   - L60
   what: '「磁盘满」有两层含义：
@@ -1915,7 +2047,7 @@ topics:
   title: 进程数超限：cgroup 的 pids 限制
   levels:
   - L25
-  - L60
+  - L50
   what: '除了 CPU、内存，cgroup 还可以限制**进程数**（pids.max）。超限时新的 fork 会返回 EAGAIN，表现为 `fork: Resource temporarily
     unavailable`。
 
@@ -1952,7 +2084,7 @@ topics:
   title: 时钟漂移的下游表现
   levels:
   - L26
-  - L60
+  - L30
   what: '时钟漂移是本机时间与真实时间（以及与其它机器之间）出现了偏差。
 
 
@@ -1973,10 +2105,10 @@ topics:
   - date：与标准时间源比对
   - chronyc tracking / ntpq -p：看与时间源的偏差与同步状态
   - timedatectl：看系统时钟与 RTC 是否同步
-  - openssl s_client -connect <host>:443：看证书的 notBefore/notAfter 与本机时间的差
+  - openssl s_client -connect <host>:443 | openssl x509 -noout -dates：读证书 notBefore/notAfter 再与本机 date 比对（s_client 默认输出没有有效期字段，须管道接 x509 解析）
   interview:
     question: TLS 报证书过期，但证书明明还有一个月才到期，为什么？
-    answer: '先别急着下结论——证书还有一个月到期时，几秒的时钟漂移**不可能**让它过期：TLS 校验用本机时间比有效期，只有漂移恰好跨过 notAfter 边界（或证书本就处在边界附近）才会报过期。要确认就看 openssl s_client 的 notAfter 与 date 的本机时间是否真的越界。
+    answer: '先别急着下结论——证书还有一个月到期时，几秒的时钟漂移**不可能**让它过期：TLS 校验用本机时间比有效期，只有漂移恰好跨过 notAfter 边界（或证书本就处在边界附近）才会报过期。要确认就用 openssl s_client 管道接 openssl x509 -noout -dates 读出 notAfter，再与 date 的本机时间比对是否真的越界。
 
 
       几秒级漂移更常见的受害者是 TOTP（30 秒窗口）、Kerberos（5 分钟容差）、分布式租约与令牌有效期这类短窗口逻辑。
@@ -1987,8 +2119,9 @@ topics:
   group: 网络与接入
   title: 502 与 504 的分层定位
   levels:
+  - L15
   - L27
-  - L61
+  - L32
   what: '两个都是网关返回的 5xx，但根因相反：
 
 
@@ -2027,8 +2160,15 @@ topics:
   group: 网络与接入
   title: 连接被拒与连接超时的区别
   levels:
+  - C03
+  - C06
+  - L12
+  - L14
+  - L21
+  - L27
+  - L30
   - L31
-  - L61
+  - L60
   what: '两者都是「连不上」，但发生在完全不同的位置：
 
 
@@ -2064,6 +2204,8 @@ topics:
   group: 网络与接入
   title: DNS 解析链路与它的耗时
   levels:
+  - L04
+  - L27
   - L28
   - L61
   what: '一次域名解析要走递归解析器，递归器可能再去问权威服务器。每一跳都有网络往返，也都有超时。
@@ -2103,7 +2245,6 @@ topics:
   title: 解析失败与负缓存
   levels:
   - L29
-  - L61
   what: 'DNS 解析失败有两种表现：SERVFAIL（解析器自己查出了失败，如上游不可达、DNSSEC 校验失败）和 NXDOMAIN（权威服务器明确说不存在）。
 
 
@@ -2137,6 +2278,8 @@ topics:
   group: 网络与接入
   title: TLS 证书的生命周期与失效形态
   levels:
+  - L15
+  - L26
   - L30
   - L61
   what: '证书有三个关键时间点：notBefore（生效）、notAfter（过期），以及 CA 吊销列表（CRL/OCSP）里的吊销状态。
@@ -2147,7 +2290,7 @@ topics:
     failed。不同客户端把同一个根因翻译成不同的话。
 
 
-    所以要直接问服务端：用 openssl s_client 握手一次，看它给出的 notBefore / notAfter / 链上每一级证书。这样才知道是过期、是不匹配、还是链不全。
+    所以要直接问服务端：用 openssl s_client 握手一次，看 Certificate chain、subject/issuer 与末尾的 Verify return code。注意 s_client 默认输出里没有 notBefore/notAfter，有效期要把证书管道交给 openssl x509 -noout -dates 才读得到。这样才知道是过期、是不匹配、还是链不全。
 
 
     另一个常见误解是「加 --insecure 流量就变明文了」——TLS 加密仍在，跳过的是证书校验：客户端不再验证对方是谁，可能连上中间人而不自知，但链路本身依然是加密的。'
@@ -2157,7 +2300,8 @@ topics:
   - Java 报 PKIX path building failed
   - 部分客户端正常、部分失败——链上某一级在部分环境里缺失
   diagnostics:
-  - openssl s_client -connect <host>:443 -servername <host>：看 notAfter、链上每一级、以及 verify error 的具体编号
+  - openssl s_client -connect <host>:443 -servername <host>：看链上每一级、subject/issuer 与 Verify return code 的具体编号（默认输出没有有效期字段）
+  - openssl s_client -connect <host>:443 -servername <host> | openssl x509 -noout -dates：读 notBefore/notAfter 有效期
   - 对比本机 date 与证书的 notBefore/notAfter：排除时钟漂移
   - curl -v <url>：看客户端给出的原始错误
   - 确认中间设备有没有做 TLS 卸载（那它需要自己的证书）
@@ -2172,7 +2316,7 @@ topics:
       正确处置是换证书。而在这之前的临时方案，如果非要用，也应该限定在内部测试流量上，并且明确记录「校验被跳过」这件事。
 
 
-      排查证书问题也建议直接用 openssl s_client 看 notAfter 和链，不要只看浏览器或 curl 的翻译。'
+      排查证书问题也建议直接用 openssl s_client 看链与 Verify return code，有效期要管道接 openssl x509 -noout -dates 读 notAfter，不要只看浏览器或 curl 的翻译。'
 - id: net-retransmission
   group: 网络与接入
   title: 重传率与丢包
@@ -2213,7 +2357,6 @@ topics:
   title: 负载不均的定位
   levels:
   - L32
-  - L61
   what: 同一个服务后面有多个实例，但流量落到各实例的比例严重偏离。表现是有的实例 CPU 打满、有的几乎空闲，整体资源却还有富余。
   why: '负载均衡通常按某种哈希做分发（源 IP、URL、cookie）。如果哈希键的分布本身不均匀（比如某个 header 取值集中），就会造成实例间的倾斜。
 
@@ -2253,8 +2396,8 @@ topics:
   title: 行锁属于事务，不属于语句
   levels:
   - L34
+  - L37
   - L62
-  - L63
   what: 'InnoDB 的行锁是加在**事务**上的。事务更新了某行，这个锁就一直持有，直到该事务提交或回滚。
 
 
@@ -2289,10 +2432,9 @@ topics:
   group: 数据库与缓存
   title: 锁等待与慢查询是两件事
   levels:
-  - L35
   - L34
+  - L35
   - L62
-  - L63
   what: '慢查询是「语句自己跑得久」；锁等待是「语句在等别人」。
 
 
@@ -2328,8 +2470,6 @@ topics:
   title: EXPLAIN 里最该看的一列是 type
   levels:
   - L35
-  - L62
-  - L63
   what: 'EXPLAIN 的输出里，type 列描述了**访问类型**，从好到差：system > const > eq_ref > ref > range > index > ALL。
 
 
@@ -2365,8 +2505,12 @@ topics:
   title: 连接数打满：先分清是数据库还是应用
   levels:
   - L36
+  - L40
+  - L41
+  - L46
+  - L52
+  - L59
   - L62
-  - L63
   what: 'MySQL 有 max_connections 上限。超过之后新连接被拒绝，表现为 `Too many connections` 错误，客户端侧是连接失败或超时。
 
 
@@ -2407,9 +2551,11 @@ topics:
   group: 数据库与缓存
   title: 主从延迟的成因与判据
   levels:
+  - G01
+  - G02
+  - G03
   - L37
   - L62
-  - L63
   what: '主从延迟是主库已经提交、但从库还没回放到同一位置的时间差。`SHOW REPLICA STATUS` 里的 `Seconds_Behind_Source` 就是这个差值（秒）。
 
 
@@ -2427,7 +2573,7 @@ topics:
   - 从库上 IO 利用率明显高于主库
   - 业务侧反馈「提交成功了但查不到」
   diagnostics:
-  - SHOW REPLICA STATUS：看 Seconds_Behind_Source；位点进度用主库 binlog 位点与从库 Exec_Master_Log_Pos 的差判断（秒与位点是两种单位，不能相减）
+  - SHOW REPLICA STATUS：看 Seconds_Behind_Source；位点进度对照 Read_Source_Log_Pos 与 Exec_Source_Log_Pos——Read 已追平主库 Position 而 Exec 落后一大截，是 IO 接收追平、SQL 回放积压（秒与位点是两种单位，不能相减）
   - 主库上查最近有没有大事务：binlog 里大事务的 Rows 数量
   - 对比主从库的 IO 与 CPU：从库弱是延迟的放大器
   - 看从库的 SQL 线程状态：Running 还是在排队等 relay log
@@ -2439,14 +2585,12 @@ topics:
       如果主库没有大事务，就看从库本身：Seconds_Behind_Source 大而 IO 利用率高，说明从库的磁盘扛不住回放。
 
 
-      应急上可以临时跳过大事务的表（如果是主从不一致的业务容忍的），但根本解法是让批量任务分批提交、避开高峰。'
+      跳过事务不是值班处置选项：跳过等于让从库数据与主库永久分叉，之后这条数据永远对不上，是用数据一致性换延迟的红线。止血是切断新积压的来源——KILL 主库上的清理任务；KILL 后未提交批次回滚，回滚不进 binlog 且比删除更慢、回滚期间锁仍持有，已提交的积压仍要从库回放完，判据是延迟回到个位数秒且主库上清理任务消失。读流量切回主库是最不该做的处置，主库正扛着大事务与回滚，搬读压等于往最吃力的一侧加压。根治是清理脚本改小批次、批间限速、避开高峰，从库开并行回放。'
 - id: mysql-transaction-isolation
   group: 数据库与缓存
   title: 隔离级别与它们各自会出什么问题
   levels:
-  - L37
   - L62
-  - L63
   what: '四种隔离级别对应四种并发问题：
 
 
@@ -2464,7 +2608,7 @@ topics:
 
 
     理解隔离级别不是为了背概念，而是为了判断一个业务现象是不是并发导致的——比如「同一事务里两次查同一条记录结果不一样」，在 READ COMMITTED 下是允许的，在 REPEATABLE READ
-    下不应该出现，出现就说明中间有别的事务插进来了。'
+    的快照读下不应该出现：同一事务内多次读同一个快照，别的事务提交不会改变本事务的读值。真读到变值只有两种可能：一是自己写过的数据在事务内总是能读到（read-your-writes），二是做了加锁读（SELECT ... FOR UPDATE / LOCK IN SHARE MODE）走当前读，能看到别的事务已提交的数据。先确认是不是自己改的、是不是加锁读，而不是归因成「中间有别的事务插进来」。'
   failure_signs:
   - 同一事务内两次查询同一行的结果不同
   - 更新丢失：两个事务同时改同一行，后写的覆盖了先写的
@@ -2489,7 +2633,7 @@ topics:
   title: 大 key 为什么贵
   levels:
   - L38
-  - L62
+  - L39
   - L63
   what: '大 key 是指单个 key 的 value 很大（比如几十 MB）或者集合的元素特别多（比如一个 hash 里 120 万个 field）。
 
@@ -2533,8 +2677,6 @@ topics:
   levels:
   - L39
   - L41
-  - L40
-  - L62
   - L63
   what: '当 Redis 的内存达到 maxmemory，会按 maxmemory-policy 淘汰 key：
 
@@ -2584,6 +2726,9 @@ topics:
   title: 消费滞后：大不等于有问题
   levels:
   - L42
+  - L44
+  - L46
+  - L47
   - L64
   what: 'LAG = LOG-END-OFFSET − CURRENT-OFFSET，即消费组落后生产端多少条消息。
 
@@ -2626,6 +2771,7 @@ topics:
   group: 消息与中间件
   title: 重平衡风暴
   levels:
+  - L42
   - L43
   - L64
   what: '消费组成员变化、分区数变化、订阅变化都会触发 rebalance：所有成员暂停消费、重新分配分区、再恢复。
@@ -2635,10 +2781,10 @@ topics:
   why: 'rebalance 期间消费者必须停止拉取（否则可能重复处理），所以它的代价直接体现在吞吐上。
 
 
-    触发风暴的最常见原因是**单条消息处理时间超过了 max.poll.interval.ms**（默认 300000ms，即 5 分钟）。KIP-62 之后心跳由后台线程发送，慢处理不会触发 session.timeout（3.0 起默认 45s）；踢出消费者的是 poll 间隔上限——消费者发现自己太久没调用 poll()，主动发送 LeaveGroup 离组，协调者重新分配；它回来重新加入又触发下一次 rebalance，形成循环。
+    触发风暴的最常见原因是**一批消息的处理总耗时（max.poll.records × 单条最坏耗时）超过了 max.poll.interval.ms**（默认 300000ms，即 5 分钟）。KIP-62 之后心跳由后台线程发送，慢处理不会触发 session.timeout（3.0 起默认 45s）；踢出消费者的是 poll 间隔上限——消费者发现自己太久没调用 poll()，主动发送 LeaveGroup 离组，协调者重新分配；它回来重新加入又触发下一次 rebalance，形成循环。
 
 
-    典型场景是某条消息触发了很慢的下游调用（比如同步等一个几分钟的接口），处理时长超过 max.poll.interval.ms。'
+    典型场景是下游 RPC 抖动把单条处理耗时拉长，乘上批量大小后撞破时限：L43 的消费端 max-poll-records 50、单条耗时从 200ms 涨到 1200ms，最坏一批 50×1200ms=60 秒，而 max-poll-interval-ms 自定义成 12000ms，一个周期只来得及处理约 10 条就要离组。事故前单条 200ms、一批 50 条 10 秒小于 12 秒，消费是正常的——坏的是时限的余量，不是批量本身。'
   failure_signs:
   - LAG 长期不收敛，但消费者进程是活的
   - 消费者日志里反复出现「Rebalance in progress」「Successfully joined group」
@@ -2647,7 +2793,7 @@ topics:
   diagnostics:
   - 连续采集几次 --describe：看 CURRENT-OFFSET 增量（停滞或推进缓慢说明在反复 rebalance 或处理卡住）
   - 看消费者日志：rebalance 的频率与原因（是 poll 间隔超限还是成员变化）
-  - 对比单条消息的处理耗时与 max.poll.interval.ms
+  - 对比最坏一批处理耗时（max.poll.records × 单条最坏耗时）与 max.poll.interval.ms
   - 看消费者实例的存活与健康状态：有没有频繁重启的
   interview:
     question: 消费者处理一条消息要 30 秒，怎么避免 rebalance 风暴？
@@ -2669,7 +2815,6 @@ topics:
   title: 分区倾斜
   levels:
   - L44
-  - L64
   what: '同一个 topic 的多个分区，消费进度差距很大：有的分区 LAG 接近 0，有的分区 LAG 几十万。
 
 
@@ -2709,8 +2854,10 @@ topics:
   group: 消息与中间件
   title: 至少一次与幂等
   levels:
+  - L42
+  - L43
   - L45
-  - L64
+  - L47
   what: 'Kafka 的消费语义是**至少一次**：offset 的提交与消息处理不是原子的。
 
 
@@ -2752,7 +2899,6 @@ topics:
   title: 积压如何反压到数据库
   levels:
   - L46
-  - L64
   what: '当消息生产速度超过消费速度时，消息在 topic 里堆积，消费者的 LAG 持续增长。
 
 
@@ -2833,6 +2979,9 @@ topics:
   title: GC 频率必须看两次采样的差值
   levels:
   - L48
+  - L49
+  - L53
+  - L54
   - L65
   what: 'jstat -gcutil 输出的 YGC/YGCT、FGC/FGCT 是**累计值**：从 JVM 启动到现在一共触发了多少次、总共花了多少时间。
 
@@ -2870,6 +3019,7 @@ topics:
   group: 运行时与性能
   title: 堆内看着很空，进程内存却在涨
   levels:
+  - L07
   - L49
   - L65
   what: 'JVM 的内存分两部分：**堆内**（-Xmx 控制，GC 管理）和**堆外**（Metaspace、DirectByteBuffer、线程栈、CodeCache、GC 自身结构）。
@@ -2913,8 +3063,11 @@ topics:
   group: 运行时与性能
   title: 线程池打满的表现
   levels:
+  - L32
   - L50
-  - L65
+  - L51
+  - L52
+  - L54
   what: '线程池打满时，线程被慢操作占住，新任务在队列里堆积或被拒绝，表现为请求排队等待、RT 飙升，但 CPU 反而下降。
 
 
@@ -2953,6 +3106,7 @@ topics:
   title: 死锁的判读
   levels:
   - L51
+  - L53
   - L65
   what: '死锁是多个线程各自持有一把锁、又互相等待对方的锁，形成环。
 
@@ -2988,8 +3142,11 @@ topics:
   group: 运行时与性能
   title: 应用侧连接池耗尽与数据库连接数打满
   levels:
+  - L36
+  - L46
   - L52
-  - L65
+  - L54
+  - L59
   what: '应用通过连接池访问数据库。池满了，新请求拿不到连接，只能等待，表现为 RT 飙升。
 
 
@@ -3074,8 +3231,9 @@ topics:
   group: 运行时与性能
   title: 指标全绿但接口变慢
   levels:
+  - L32
+  - L50
   - L54
-  - L65
   what: 'CPU、内存、GC、连接池、线程数全部正常，接口 RT 却从 20ms 涨到 800ms。
 
 
@@ -3113,8 +3271,19 @@ topics:
   group: 发布与变更
   title: 配置漂移
   levels:
+  - C05
+  - C10
+  - C12
+  - L01
+  - L06
+  - L11
+  - L15
+  - L28
+  - L40
+  - L44
+  - L48
   - L55
-  - L66
+  - L58
   what: '同一个服务的不同实例上生效的配置不一致。
 
 
@@ -3150,43 +3319,40 @@ topics:
       所以排查漂移要看 config_hash，不能看 revision。'
 - id: release-dependency-conflict
   group: 发布与变更
-  title: 同一个依赖出现两个版本
+  title: 依赖版本冲突：调解后单版本，冲突在打包产物层
   levels:
   - L56
-  - L66
-  what: 'Maven/Gradle 的依赖树里，同一个 artifact 出现多个版本时，实际生效的版本取决于**依赖调解规则**（就近原则、声明顺序等）。
+  - L58
+  what: 'Maven 对同一个 GA（group:artifact）做 nearest-wins 调解：即使被多个路径依赖到不同版本，调解之后依赖树里**只有一个版本**，被调解掉的那份在 verbose 输出里标成 omitted for conflict，不会有两份同时生效。
 
 
-    升级一个依赖后，某个传递依赖被带到了新版本，而代码还按老版本的约定用——于是行为变了。'
-  why: '版本冲突不会报错，编译照过、启动照过，只有在**运行到那段代码**时才出问题。所以它的现场是「某个功能突然不对了」，而不是「启动失败」。
+    但 POM 里写什么不等于运行时加载什么：fat jar 打包阶段可能命中构建缓存里的旧 artifact，或者 shade 插件把旧 jar 合并了进来，BOOT-INF/lib 里每个 GA 虽然只有一份 jar，那一份却是旧版本。运行时加载的是产物里的那份，不是依赖树调解出来的那份——冲突在打包产物层，不在依赖调解层。'
+  why: '版本问题不会报错，编译照过、启动照过，只有在**运行到那段代码**时才出问题，现场是「某个功能突然不对了」而不是「启动失败」。
 
 
-    排查的关键是看依赖树本身：同一个 artifact 出现两个版本（compile 是新的、runtime 是老的），就说明存在冲突。
+    排查的关键是把三个版本并排对齐：配置声明的版本、运行时真正加载的版本、库里数据的格式版本。依赖树调解结果只代表声明层，产物层可能因构建缓存或 shade 合并带着旧 jar，所以「依赖树看起来干净」排除不了版本冲突。
 
 
-    依赖冲突的隐蔽之处在于它常常**跟着无关的变更出现**：有人升级了一个看起来无关的库，传递依赖顺带把 common-model 也升了，而所有人的注意力都在那个库上。'
+    隐蔽之处在于它常常**跟着无关的变更出现**：有人升级了一个看起来无关的库，传递依赖顺带把 common-model 也升了，而所有人的注意力都在那个库上。'
   failure_signs:
   - 报错是解码/序列化异常，不是业务异常
-  - 依赖树里同一个 artifact 出现多个版本
+  - 依赖树调解后只有一个版本、看起来干净，但产物 BOOT-INF/lib 里实际打包的是旧 jar
   - 配置声明的 model-version 与运行时实际加载的不一致
   - 问题在升级某个依赖之后出现，但升级的库与报错模块无关
   diagnostics:
-  - mvn dependency:tree -Dincludes=<group>：看同一个 artifact 有几个版本
-  - 看依赖树里 compile 与 runtime 两个 scope 的版本是否一致
-  - 对比应用配置里声明的版本与依赖树里的实际版本
-  - 对比最近依赖变更前后的依赖树
+  - mvn dependency:tree -Dincludes=<group>：确认调解后的声明版本，verbose 里 omitted for conflict 是被调解掉的那份，不是两份同时生效
+  - deployctl runtime：看产物里真正打包、运行时真正加载的是哪一份 jar
+  - cat 配置与 deployctl schema：把配置声明版本与数据格式版本拿来一起对齐，三个版本对齐才算修好
+  - deployctl history：确认是哪一次变更引入的
   interview:
-    question: 升级了一个库，为什么另一个模块报错了？
-    answer: '因为传递依赖被带着一起升级了。
+    question: 升级了一个库，为什么另一个模块报错了？依赖树里明明只有一个版本。
+    answer: '因为传递依赖被带着一起升级了，而冲突落在打包产物层。你升级 A，A 依赖 B，B 的新版本又依赖了 C 的新版本，C 的新版本改了序列化格式，老代码按老格式用，于是报解码异常。
 
 
-      你升级 A，A 依赖 B，而 B 的新版本又依赖了 C 的新版本。C 的新版本改了序列化格式，老代码按老格式用，于是报解码异常。
+      要先纠正一个旧模型：Maven 对同一 GA 做 nearest-wins 调解，调解后依赖树里只有一个版本，被调解掉的标 omitted for conflict，「依赖树里看到两个版本才算冲突」不成立。真正的冲突常在产物层：fat jar 构建命中缓存里的旧 artifact，或 shade 插件合并了旧 jar，依赖树干净地显示 2.9.0，BOOT-INF/lib 里打包的却是 common-model-2.4.1.jar，运行时加载的是后者。
 
 
-      所以看依赖树要往下看几层，不能只看直接依赖。用 mvn dependency:tree -Dincludes=目标artifact，如果同一个 artifact 出现两个版本，就是冲突。
-
-
-      处置上要么用 dependencyManagement 锁定版本，要么在升级前评估传递依赖的变化。'
+      所以排查要把三个版本并排对齐：mvn dependency:tree 确认声明层，deployctl runtime 确认产物里真正加载的那份，再对照配置声明的 model-version 与库里数据的格式版本。处置是 deployctl pin-dependency 锁定依赖版本并强制清缓存重新打包，让产物里只剩锁定的那一份。重启实例加载的还是同一份旧 jar，加资源与格式不兼容无关，整体回滚切回的老依赖同样读不了已写成新格式的数据，三条路都走不通。'
 - id: release-canary-compatibility
   group: 发布与变更
   title: 灰度的前提是向后兼容
@@ -3220,22 +3386,22 @@ topics:
   - 对比两版的数据格式定义：新旧字段是否兼容
   interview:
     question: 灰度期间错误率涨了，是不是应该立刻把灰度权重调回 0？
-    answer: '调回 0 是合理的止血动作，但它不是结论。
+    answer: '不应该。调回 0 确实能让整体错误率立刻掉回基线，但那是放弃这次发布：不兼容本身一个字节都没变，下个版本再改格式还会撞一次，指标变好不等于问题被修好，L57 把下线灰度列为红线错误动作。
 
 
-      灰度本来就是用来**发现**兼容性问题的。如果新版本写出的数据老版本读不了，那么无论灰度比例多少，这个发布都不能上——把权重调回 0 只是让错误停下来，问题还在代码里。
+      正确的止血是让生产端停止写不兼容的格式：把事件格式配置回退到与基线一致的版本（deployctl set-config order.event-format=v1），灰度实例继续跑，下游不再拒绝，错误率回到基线。但要说清这一步的性质：它是止血不是交付，本次发布要交付的就是新格式，改回老格式等于让发布空心化。
 
 
-      正确的处置顺序是：先止血（权重回 0 或全量回滚），然后判断是「本次发布不兼容、必须改代码」还是「灰度参数配置错了」。
+      真正交付新格式走 expand-contract：先升级下游消费者让它认新格式（或让生产端过渡期双写新旧格式向后兼容），等所有消费者都能读新格式，再把生产端切回新格式放量，最后撤掉旧格式兼容层。跟进单必须指向消费者兼容改造，发布流程里加「下游兼容性确认」这一关。
 
 
-      所以灰度失败要写进发布记录，而不是简单记一条「灰度失败已回滚」。'
+      灰度失败要写进发布记录的是不兼容的具体原因与兼容改造跟进，而不是简单记一条「灰度失败已回滚」。'
 - id: release-rollback-data-mismatch
   group: 发布与变更
   title: 回滚的边界：代码能回滚，数据不一定
   levels:
+  - L56
   - L58
-  - L66
   what: '应用回滚把代码换回旧版本，但**数据层的变更通常不在回滚范围内**。
 
 
@@ -3276,8 +3442,8 @@ topics:
   group: 发布与变更
   title: 变更的放大效应
   levels:
+  - L40
   - L59
-  - L66
   what: '单个实例的连接池是 50，十个实例就是 500。如果发布让所有实例**同时**重建连接，下游在那一瞬间要承接 500 条新连接。
 
 
@@ -3321,12 +3487,24 @@ topics:
   group: 排障方法论
   title: 排查的信号顺序：先排除，再定位
   levels:
+  - C05
+  - C10
+  - C12
+  - L13
   - L20
+  - L21
+  - L22
+  - L23
   - L27
-  - L34
+  - L28
+  - L29
+  - L30
+  - L33
   - L42
+  - L47
   - L48
-  - L55
+  - L53
+  - Z01
   what: '一套可迁移的排查顺序：
 
 
@@ -3371,10 +3549,22 @@ topics:
   group: 排障方法论
   title: 指标正常不等于没有问题
   levels:
-  - L21
+  - L14
+  - L16
+  - L18
+  - L28
+  - L32
+  - L34
   - L35
+  - L36
+  - L38
+  - L39
+  - L40
+  - L41
   - L50
-  - L54
+  - L52
+  - L57
+  - S04
   what: '指标是**聚合**的，症状是**具体的**。
 
 
@@ -3435,8 +3625,6 @@ topics:
   title: 容器与镜像：被隔离的进程和只读模板
   levels:
   - L10
-  - Z01
-  - Z04
   what: 容器不是虚拟机。它是宿主机上的一个普通进程，加上两样东西：namespace 让它只看见自己的进程表、网络与挂载，cgroup 给它设定 CPU 与内存的用量上限。内核还是宿主机那一个内核。镜像是这个进程启动所需的只读模板：文件系统内容加启动命令。容器启动时在镜像之上叠一层可写层，容器删除时可写层一起消失，镜像不变。这就是为什么容器里写的文件重启就没了，也是为什么配置不该打进镜像。
   why: 镜像只读加可写层分离，换来可重复：同一镜像在任何机器上启动得到同样的文件系统，「在我机器上是好的」这类差异被镜像消掉。代价是持久数据必须放卷，配置必须外置，否则每次重建容器都回到模板状态。后面
     ConfigMap 与 PVC 的存在理由都在这里。
@@ -3480,10 +3668,7 @@ topics:
   group: 零基础入门
   title: 每个对象的两半：spec 是期望，status 是事实
   levels:
-  - L03
-  - L11
-  - Z01
-  - Z04
+  - K03
   what: 任何 Kubernetes 对象的 YAML 都有两段核心：spec 写你期望的样子，status 写集群观察到的样子。spec 由你或控制器写入，status 由控制器与 kubelet
     回报。控制器的工作就是不断缩小两者的差。读任何对象先找这两段：get -o yaml 输出里 spec 与 status 平级；describe 输出是把这两段翻译成人读的字段。「改了没生效」多数时候是改错了段（比如改
     Deployment 顶层而不是 spec.template），或者差正在收敛还没追上。
@@ -3505,9 +3690,7 @@ topics:
   group: 零基础入门
   title: Pod：最小调度单位，为什么不是容器
   levels:
-  - L01
   - Z01
-  - Z04
   what: Pod 是一组共享网络与存储的容器：同一个 Pod 里的容器共用一个 IP 与端口空间，可以挂同一个卷，被一起调度到同一个节点、一起生死。Kubernetes 调度与管理的单位是 Pod
     而不是容器，因为有些进程必须同机同网络协作（主进程加日志侧车加代理）。 入门阶段按一个 Pod 一个主容器理解即可。Pod 是一次性的：IP 会变、名字带随机后缀、删除不复活（除非有控制器管它）。所以不要手动管理
     Pod，也不要依赖 Pod IP。
@@ -3529,10 +3712,9 @@ topics:
   group: 零基础入门
   title: 逐字段读 kubectl get pods 的输出
   levels:
-  - L01
-  - L07
-  - Z01
+  - L18
   - Z04
+  - Z09
   what: 输出五列：NAME 是 Pod 名（控制器管的带随机后缀）；READY 是「就绪容器数/总容器数」，0/1 表示容器没通过就绪检查；STATUS 是阶段或等待原因，Running/Pending/Succeeded/Failed
     是阶段，CrashLoopBackOff/ContainerCreating/ImagePullBackOff 是原因；RESTARTS 是容器重启次数，涨说明容器反复死；AGE 是 Pod 对象存在时长，不是容器运行时长。初学者
     的观察顺序：先看 READY 与 STATUS 定大类，再看 RESTARTS 区分「起不来」与「起来又死」，最后 describe 看细节。
@@ -3580,9 +3762,14 @@ topics:
   title: Service 与标签：流量怎么稳定找到会变的 Pod
   levels:
   - L03
-  - L12
+  - L04
+  - L14
+  - L15
+  - L16
   - Z01
-  - Z04
+  - Z03
+  - Z08
+  - Z09
   what: Pod IP 会变，所以调用方不能写死 Pod IP。Service 提供一个稳定的虚拟 IP 与 DNS 名，背后靠 selector 匹配 Pod 的 label：label 是 Pod
     上的键值标签，selector 是精确字符串匹配，匹配上且就绪的 Pod 进入这个 Service 的 endpoints 列表，转发规则只发给 endpoints 里的地址。于是「Service
     存在」不等于「有后端」：selector 写错一个字符，endpoints 就是空的，所有请求失败而 Pod 全绿。
@@ -3605,8 +3792,7 @@ topics:
   title: namespace 与命名：对象住在哪个房间
   levels:
   - L02
-  - Z01
-  - Z04
+  - L05
   what: namespace 是集群内的分组边界：同名对象可以存在于不同 namespace，kubectl 默认只看 default，查别的房间要加 -n。它同时是配额与权限的边界：ResourceQuota
     按 namespace 限制总量，RBAC 按 namespace 授权。初学者最常撞的墙是「对象明明创建了却 get 不到」：创建时用了 -n ecommerce-prod，查的时候没带，就在
     default 里找空。集群级对象（Node、PersistentVolume、Namespace 本身）不属于任何 namespace。
@@ -3628,8 +3814,9 @@ topics:
   title: ConfigMap 与 Secret：配置为什么不在镜像里
   levels:
   - L05
-  - Z01
-  - Z04
+  - Z05
+  - Z07
+  - Z09
   what: 镜像只读且与环境无关，配置必须外置。ConfigMap 存非敏感配置，Secret 存敏感配置（base64 编码，不是加密）。两者都以键值或文件形式存在集群里，Pod 通过 env 注入或
     volume 挂载消费。缺失要分三种：volume 引用的对象不存在时 Pod 卡在 ContainerCreating（FailedMount），容器从未启动；env 引用的对象或 key 不存在且未标 optional 时，容器创建失败，状态是
     CreateContainerConfigError（只有 optional:true 才跳过）；对象与 key 都在但值不对时容器启动后崩溃，表现为 CrashLoopBackOff。前两者查对象与引用，后者查值与应用读取逻辑。
@@ -3653,8 +3840,7 @@ topics:
   title: 探针：集群怎么知道「活着」和「能接流量」
   levels:
   - L06
-  - Z01
-  - Z04
+  - L14
   what: 集群不进去看应用，只靠三种探针问话：liveness 失败就重启容器，readiness 失败就把 Pod 从 Service endpoints 摘掉，startup 给慢启动应用一段保护期避免被
     liveness 误杀。三者职责不同：liveness 管「死了没」，readiness 管「能不能接流量」，startup 管「起来没」。探针可以是 HTTP 请求、TCP 连接或执行命令，阈值（间隔、超时、失败次数）决定灵敏度。
   why: 分开两种判断是因为「活着但暂时不能服务」是正常状态（启动中、过载、依赖抖动）：这时该摘流量而不是重启，重启反而丢掉现场并加重负载。liveness 配得太敏感会在高峰期把健康应用杀掉，表现为
@@ -3675,10 +3861,8 @@ topics:
   group: 零基础入门
   title: requests 与 limits：调度账本与运行上限
   levels:
-  - L07
-  - L08
-  - Z01
-  - Z04
+  - L19
+  - L20
   what: 每个容器声明两个数：requests 是调度账本，scheduler 按它找「剩余可分配量够」的节点，保证的是底线；limits 是运行上限，内存超 limits 会被内核 OOM kill（Exit
     Code 137），CPU 超 limits 只被节流不会杀。节点「看起来有空闲」不等于能调度：scheduler 看的是已分配 requests 之和与 allocatable 的差，不是实时使用率。所以「集群
     CPU 30% 却 Pod Pending」完全可能：requests 账本已经记满了。
@@ -3701,9 +3885,10 @@ topics:
   group: 零基础入门
   title: 初学者读 YAML：认四块和缩进就够
   levels:
-  - L05
-  - Z01
-  - Z04
+  - L15
+  - L17
+  - L19
+  - Z09
   what: Kubernetes YAML 起步只需认四块：apiVersion 与 kind 说明对象类型，metadata 是名字标签命名空间，spec 是期望状态，status 是观察状态（手写清单不写
     status）。缩进表示层级，同层对齐；短横线开头是列表项；字符串含冒号或特殊字符要加引号。读故障清单时先找 kind 定对象，再进 spec 找与现象相关的字段：容器问题进 spec.containers（或
     Deployment 的 spec.template.spec.containers），服务问题进 spec.selector 与 ports。
@@ -3726,8 +3911,6 @@ topics:
   group: 零基础入门
   title: 初学者的观察顺序：现象、事件、对象、周边
   levels:
-  - L01
-  - Z01
   - Z04
   what: 排查按四层推进，每层回答一个问题。第一层现象：kubectl get pods 看 READY/STATUS/RESTARTS，定「起不来、起来又死、还是全绿但坏」。第二层事件：kubectl
     get events 按时间看集群报了什么，reason 是分类、message 才是病因。第三层对象：describe 具体 Pod/Deployment/Service，读探针、资源、环境变量、端口这些成因字段。第四层周边：endpoints、quota、nodes、configmap，查「对象自己没问题但环境不给它条件」。全绿但业务坏时跳过第一二层直接查周边与业务指标，因为容器层没有信号。
@@ -3749,8 +3932,7 @@ topics:
   group: 零基础入门
   title: kubectl 命令地图：六类动作各管什么
   levels:
-  - Z01
-  - Z04
+  - Z09
   what: kubectl 的命令按动作分六类，入门先认类再认命令。读类：get 看表格、describe 看单对象详情、logs 看容器日志、top 看用量。写类：apply 提交声明、set/patch/scale
     改局部、delete 删对象、rollout 管发布推进与回退。辅助类：explain 查字段语义、api-resources 查对象类型、config 管 kubeconfig 上下文。排查几乎只用读类加
     explain：get 定大类、describe 定成因、logs 看应用自述、events 看集群自述。写类在训练里由候选动作给出，真实值班里写之前必须先读够。
@@ -3771,10 +3953,20 @@ topics:
   group: 零基础入门
   title: 读事件流：reason 是分类，message 才是病因
   levels:
-  - Z02
   - L01
-  - Z01
-  - Z04
+  - L02
+  - L04
+  - L05
+  - L06
+  - L07
+  - L14
+  - L15
+  - L16
+  - L17
+  - L18
+  - L19
+  - Z02
+  - Z06
   what: kubectl get events 输出集群各组件对对象做过什么与为什么做：LAST SEEN 是时间、TYPE 是 Normal 或 Warning、REASON 是动作分类（Scheduled/Pulled/Created/Started/BackOff/Failed/Unhealthy/FailedScheduling）、OBJECT
     是挂在谁身上、MESSAGE 是具体原因。读法是先按时间排序看最近发生了什么，再按 REASON 分类，最后读 MESSAGE 定病因。事件的价值一半在于排除：没有 ErrImagePull 就排除拉镜像方向，没有
     FailedScheduling 就排除调度方向，没有 OOMKilling 就排除内存杀。
@@ -3795,9 +3987,18 @@ topics:
   group: 零基础入门
   title: 逐段读 describe：State、Last State、Environment、Events
   levels:
-  - Z02
+  - L01
+  - L03
+  - L04
+  - L06
+  - L14
+  - L15
+  - L16
+  - L17
+  - L19
   - Z01
-  - Z04
+  - Z02
+  - Z05
   what: describe pod 的输出按段读。Conditions 段看 Pod 级条件（Ready/ContainersReady）；Containers 段每个容器有 State（当前：Running/Waiting/Terminated
     及 reason）、Last State（上一次退出：Reason 与 Exit Code）、Ready 与 Restart Count；Limits/Requests 段看资源声明；Environment
     段看环境变量与来源（直接值或 configMapKeyRef）；Mounts 段看卷；Events 段看集群对该对象的动作。崩溃类故障的关键在 Last State：Exit Code 1 应用自退、137
@@ -3821,9 +4022,11 @@ topics:
   group: 零基础入门
   title: 读容器日志：当前实例与上一个实例
   levels:
-  - L01
-  - Z01
-  - Z04
+  - L04
+  - L05
+  - L14
+  - L20
+  - Z06
   what: kubectl logs 读容器标准输出：--tail 限行数、-f 跟随、--previous 读上一个已终止实例的日志。崩溃循环的容器当前实例可能还没输出或正在退避，死因日志在上一个实例里，必须
     --previous。日志是应用自己的叙述：启动期 INFO/ERROR 行说明它读到什么配置、连什么依赖失败；业务期日志说明请求处理情况。多容器 Pod 要用 -c 指定容器名。日志与事件互补：日志说应用视角，事件说集群视角，调度与拉镜像类故障日志里没有信号。
   why: 分清当前与上一个实例是崩溃类故障的关键：容器每次重启是一个新实例，旧实例日志默认不显示。「logs 没报错」可能只是看错了实例。同时日志有轮转与保留限制，老故障日志可能已丢，所以日志是佐证而不是唯一证据，定死因仍以
@@ -3845,16 +4048,14 @@ topics:
   title: 存储入门：卷、PVC 与「数据放哪」
   levels:
   - L09
-  - Z01
-  - Z04
   what: 容器可写层随容器删除消失，持久数据要放卷。卷分两类：临时卷（emptyDir，Pod 删除即消失，用于缓存与共享 scratch）与持久卷（PersistentVolume，独立于 Pod
     生命周期）。Pod 不直接绑 PV，而是通过 PersistentVolumeClaim 声明「我要多大、什么访问模式」，由集群绑定匹配的 PV。StorageClass 提供动态供给：PVC 提交后自动创建
     PV。访问模式 ReadWriteOnce 表示单节点读写，ReadWriteMany 表示多节点读写，后者依赖存储后端能力（如 NFS/CephFS）。
   why: PVC 这一层间接是为了把「应用要什么存储」与「集群有什么存储」解耦：应用声明需求，供给由 StorageClass 决定。代价是绑定可能失败或延迟：WaitForFirstConsumer
-    模式下 PVC 会等到 Pod 调度才绑定，所以「PVC Pending」不一定是故障，可能是在等调度；而 PVC 一直 Pending 加 Pod ContainerCreating 才是供给或匹配问题。
+    模式下 PVC 会等到 Pod 调度才绑定，所以「PVC Pending」不一定是故障，可能是在等调度。两个阶段要分清：PVC 不存在或未绑定时 Pod 停在 Pending（事件 pod has unbound immediate PersistentVolumeClaims），卡的是卷绑定；ContainerCreating 是挂载阶段，对应 PVC 已 Bound 但 FailedMount/FailedAttach 这类挂载问题。
   failure_signs:
   - PVC Pending 就以为存储坏了，实际是 WaitForFirstConsumer 在等调度
-  - Pod ContainerCreating 查不到原因，实际是引用的 PVC 不存在或未绑定
+  - Pod Pending 且事件是 pod has unbound immediate PersistentVolumeClaims，实际是引用的 PVC 不存在或未绑定；ContainerCreating 查不到原因则是挂载阶段问题，两个阶段不要混
   - 把 emptyDir 当持久存储，Pod 重建后数据消失
   diagnostics:
   - kubectl get pvc -n <ns>：STATUS 是 Bound 还是 Pending
@@ -3863,15 +4064,15 @@ topics:
   interview:
   - question: PVC 和 PV 的关系是什么？
     answer: PV 是集群里一块实际存储资源的对象，PVC 是用户对存储的需求声明（容量、访问模式、StorageClass）。控制器把满足需求的 PV 绑定给 PVC，Pod 通过引用 PVC
-      使用存储。这层间接让应用不关心存储后端细节，并支持动态供给。绑定失败或延迟会表现为 PVC Pending 与 Pod ContainerCreating，是存储类故障的第一查点。
+      使用存储。这层间接让应用不关心存储后端细节，并支持动态供给。绑定失败或延迟会表现为 PVC Pending 与 Pod Pending（卷绑定阶段）；Pod ContainerCreating 是挂载阶段的信号，两者是存储类故障的不同查点。
 - id: zero-scheduling-basics
   group: 零基础入门
   title: 调度入门：Pod 为什么 Pending
   levels:
   - L08
+  - L09
   - L17
-  - Z01
-  - Z04
+  - L19
   what: scheduler 给 Pod 选节点分两步：过滤掉不满足硬条件的节点（资源 requests 余量、污点容忍、节点亲和、卷拓扑），再在剩余节点里打分选最优。Pending 加 FailedScheduling
     事件说明过滤后没有节点剩下，事件 message 会写每类原因各淘汰了多少节点（如 Insufficient memory、node(s) had untolerated taint）。入门先读
     message 的分类计数，再对照 Pod 的 requests、tolerations、affinity 与节点的 labels/taints/allocatable。
@@ -3894,16 +4095,18 @@ topics:
   title: VPC 与 vSwitch：云上私有网络的故障域边界
   levels:
   - C01
-  - C03
+  - C06
   - C08
   - C15
+  - C16
+  - C19
   what: VPC 是地域级的私有网络，定义一个 CIDR 网段，天然跨可用区；vSwitch 是可用区级的子网， 一个 vSwitch 只属于一个 ZoneId，ECS 创建时必须落在某个 vSwitch
     里，也就间接决定了它所在的可用区。 同 VPC 内网互通，出公网需要 NAT 网关或 EIP。
   why: 把网络拆成地域级 VPC 与可用区级 vSwitch 两层，是为了让网段规划与故障域规划解耦： VPC 统一地址空间，vSwitch 把地址空间切到具体机房。这样多可用区部署不需要多个网络，
     只需要在同一 VPC 里多建几个不同可用区的 vSwitch。如果 vSwitch 也跨可用区， 子网就无法表达故障域边界，网段规划与机房冗余会互相纠缠。
   failure_signs:
   - 想跨可用区部署却发现没有第二个可用区的 vSwitch，实例无处可落
-  - 两个 vSwitch 网段重叠，路由冲突导致部分内网访问异常
+  - 规划网段重叠导致第二个 vSwitch 建不出来：CreateVSwitch 拒绝与现有子网重叠的网段（InvalidCidrBlock.Overlapped），跨区部署卡在网段规划
   - 实例内网互通正常但出公网全失败，VPC 缺出网路径
   diagnostics:
   - aliyun vpc DescribeVpcs：看 VPC 的 CidrBlock 与地域
@@ -3920,10 +4123,15 @@ topics:
   levels:
   - C01
   - C15
+  - C16
+  - G01
+  - G02
+  - G03
   what: 可用区是同一地域内电力与网络互相独立的物理机房，云厂商承诺可用区间故障隔离。 多可用区架构要求网络、计算、接入、数据四层各自跨区：两个可用区的 vSwitch、 两个可用区的实例、SLB
     后端覆盖两区、RDS 主备分布两区。
   why: 冗余的最小有效单位是故障域而不是实例。同可用区十台机器共享同一电力与网络， 机房级故障全部带走。四层必须各自跨区的原因是任何一层单点都会架空其它层的冗余： 数据库主备跨区但应用全在一区时，数据库切换成功而应用接不到流量，
-    数据层的冗余设计收益为零。RDS 的主备可用区是创建时的采购决策，事后无法用运维命令补。
+    数据层的冗余设计收益为零。RDS 的主备可用区最好在采购时定对（CreateDBInstance 的 ZoneId 与 ZoneIdSlave1），事后并非无路可补：MigrateToOtherZone 可免费把单可用区实例迁成主备跨区，
+    但迁移通常为小时级、期间可能发生主备切换造成连接地址秒级闪断，应用必须有自动重连，所以采购时定对才能避免事后付出迁移与闪断的代价。
   failure_signs:
   - 单可用区机房级抖动导致整条链路中断，而数据库主备切换本身正常完成
   - 建了第二可用区的实例但没挂进 SLB 后端，流量仍全部落在原可用区
@@ -3936,13 +4144,13 @@ topics:
   - question: 怎么验收一个系统真的做到了多可用区？数据库已经是高可用版够不够？
     answer: 不够，要按四层逐一验收。网络层：DescribeVSwitches 里有两个不同可用区的交换机； 计算层：DescribeInstances 里有两个不同可用区的实例；接入层：DescribeLoadBalancerAttribute
       的后端列表覆盖两个可用区的机器；数据层：DescribeDBInstances 里 Category 为 HighAvailability 且 ZoneIdSlave1 不等于 ZoneId。任何一层单点都会架空其它层冗余，典型反例是数据库主备跨区
-      但应用全在一区，机房故障时数据库切换成功而链路照样中断。另外 RDS 主备可用区是创建时 的采购决策，事后没有命令能原地补，必须在采购时定对。
+      但应用全在一区，机房故障时数据库切换成功而链路照样中断。另外 RDS 主备可用区最好采购时定对，事后可用 MigrateToOtherZone 免费补成主备跨区， 但要付出小时级迁移与主备切换秒级闪断的代价，应用必须有自动重连。
 - id: cloud-arch-three-tier
   group: 云平台 · 阿里云
   title: 云上三层架构：接入、计算、数据各自的托管形态
   levels:
   - C01
-  - C03
+  - C06
   - C15
   what: 电商系统的云上三层是接入层 SLB、计算层 ECS 或 ACK、数据层 RDS 与 OSS。 SLB 做流量分发与健康检查，ECS 跑应用进程，RDS 托管数据库主备，OSS 存对象资产。
     每层有独立的配置面与独立的访问控制。
@@ -3967,7 +4175,6 @@ topics:
   - C02
   - C07
   - C11
-  - C15
   what: 阿里云 ECS 实例族按负载形态划分：t 系突发性能（基线加积分）、c 系计算型（CPU 内存 1:2）、 r 系内存型（1:8）、g 系通用型（1:4）。族决定性能形态，规格决定容量大小，
     选型顺序是先按负载形态定族，再按容量定规格。
   why: 族选错时加规格无法补偿，因为形态缺陷不是容量缺陷。t 系的积分机制假设负载大部分时间 低于基线，生产核心链路负载持续高于基线，积分只出不进，耗尽后 CPU 被锁回基线， 升配更大 t6 只是推迟耗尽。数据库吃内存选
@@ -3989,7 +4196,6 @@ topics:
   title: 计费方式决策：按量与包年包月的边界是负载曲线
   levels:
   - C02
-  - C15
   what: 按量付费按秒计量按小时结算，随时释放，单价高但无承诺；包年包月预付换折扣， 单价低但退订有代价。InstanceChargeType 的 PostPaid 与 PrePaid 在创建时选定，
     事后可用 ModifyInstanceChargeType 转换。
   why: 两种计费对应两种成本曲线：按量是变动成本随用量走，包年包月是固定成本换折扣。 判据是负载曲线而不是单价：长期稳定的基线负载用包年包月锁折扣， 波动与弹性部分用按量保留退出权利。新业务负载未知时全部包年包月，
@@ -4013,14 +4219,13 @@ topics:
   levels:
   - C02
   - C13
-  - C15
   what: ESSD 云盘按性能等级 PL 分档，IOPS 上限公式按档不同：PL0 为 min{1800 + 12 × 容量GB, 10000}，PL1 为 min{1800 + 50 × 容量GB, 50000}（50/GB 的系数适用于 PL1 及以上）。SLB 公网计费分按固定带宽与按流量两种：
     固定带宽买硬上限，超出丢弃；按流量计费带宽弹性到峰值，成本随用量走。
-  why: 这两个决策的便宜都来自性能让渡，单价排序会掩盖代价。PL0 的低价对应 IOPS 封顶， 数据库随机 IO 触顶后慢查询堆积而 CPU 空闲；当容量公式值已超过 PL 封顶时（PL0 约 684GB 起触顶）， 扩容量对 IOPS
+  why: 这两个决策的便宜都来自性能让渡，单价排序会掩盖代价。PL0 的低价对应 IOPS 封顶， 数据库随机 IO 触顶后慢查询堆积而 CPU 空闲；当容量公式值已超过 PL 封顶时（PL0 约 683GB 起触顶）， 扩容量对 IOPS
     没有任何提升，要换的是 PL；触顶之前扩容仍能提升 IOPS。固定带宽的低价对应硬上限， 电商突发流量超出部分直接丢包，账单可控换来业务不可用。
   failure_signs:
   - 数据库慢而 CPU 空闲，磁盘 IOPS 贴着 PL 封顶值水平线
-  - 磁盘扩容后 IOPS 上限不变：仅当公式值已超过 PL 封顶（PL0 需容量超过约 684GB）
+  - 磁盘扩容后 IOPS 上限不变：仅当公式值已超过 PL 封顶（PL0 需容量超过约 683GB）
   - 促销峰值 SLB 带宽打满，超出固定上限的流量全部丢弃
   diagnostics:
   - aliyun ecs DescribeDisks：看 Category、PerformanceLevel、Size、IOPS
@@ -4029,7 +4234,7 @@ topics:
   interview:
   - question: 500GB 的 ESSD PL0 和 PL1 差多少？为什么扩容量救不了 PL0 的数据库？
     answer: 按官方公式，PL0 为 min{1800 + 12 × 容量GB, 10000}，PL1 为 min{1800 + 50 × 容量GB, 50000}。500GB 时 PL0 是 1800+12×500=7800，PL1 是 1800+50×500=26800，差约
-      3.44 倍。 500GB 扩到 1TB，PL0 从 7800 升到 10000（1800+12×1000=13800 超过封顶，取 10000），触顶前扩容有效； 容量超过约 684GB、公式值触顶 10000 之后，再扩容 IOPS 上限才一点不变，那时要换的是 PL。 数据库是随机
+      3.44 倍。 ESSD 容量按 GiB 计，500GB 扩到 1TB 即 1024GB，PL0 从 7800 升到 10000（1800+12×1024=14088 超过封顶，取 10000），触顶前扩容有效； 容量超过约 683GB（(10000-1800)/12）、公式值触顶 10000 之后，再扩容 IOPS 上限才一点不变，那时要换的是 PL。 数据库是随机
       IO 密集负载，触顶后 IO 在存储队列排队，表现为慢查询堆积而 CPU 空闲， 处置是升级 PL 而不是扩容量或升配 CPU。同理 SLB 固定带宽是硬上限， 突发流量超出即丢包，电商场景应选按流量计费让带宽弹到峰值。
 - id: cloud-proc-cost-traps
   group: 云平台 · 阿里云
@@ -4038,7 +4243,6 @@ topics:
   - C02
   - C07
   - C09
-  - C15
   what: 云上每个低价选项都对应一项性能或权利的让渡：t 系让渡持续算力，共享型数据库让渡 CPU 确定性， PL0 让渡 IOPS 上限，固定带宽让渡弹性，public-read 让渡访问控制。
     成本优化的判据是让渡项是否被业务需要，而不是单价排序。
   why: 云厂商的定价是形态定价，低价不是同质的便宜。共享型数据库的 CPU 与邻居租户争抢， 延迟不确定；t 系积分耗尽锁基线；PL0 封顶 IOPS。这些让渡在低负载场景无感， 在生产核心链路会在峰值兑现，损失远大于省下的差价。另外公开读桶的流量费暴涨说明
@@ -4060,12 +4264,13 @@ topics:
   group: 云平台 · 阿里云
   title: 云上部署顺序：依赖链决定验证顺序
   levels:
+  - C01
+  - C02
   - C03
-  - C15
   what: 云上部署是一条依赖链：网络先行（VPC、vSwitch、安全组）、计算随后（ECS 与应用监听）、 接入对齐（SLB 后端端口）、数据放行（RDS 白名单）、边缘回源（CDN Sources）。
     每层有独立的验证命令，修完一层验证一层再进下一层。
-  why: 顺序的意义不是流程美观而是验证可信：缺陷会相互掩盖。安全组不放行时， 后端端口改对了健康检查照样失败，无法验证端口修复是否生效；白名单不放行时应用起不来， 接入层修好也没有健康后端。一次性改完再统一验证，失败时无法定位哪层没改对。
-    逐层修复逐层验证让每一步的验证结果都可信，这是部署顺序真正的工程价值。
+  why: 顺序的意义不是流程美观而是验证可信：缺陷会相互掩盖。后端端口错配时健康检查失败、后端全摘除， 业务请求根本到不了应用，白名单与回源改对了也无法通过业务请求验证是否生效；白名单不放行时应用进程照样能起、端口照样监听（TCP 健康检查探的是端口，与数据库无关），
+    只是业务请求连库失败，接入层修好也不代表业务能成交。一次性改完再统一验证，失败时无法定位哪层没改对。 逐层修复逐层验证让每一步的验证结果都可信，这是部署顺序真正的工程价值。
   failure_signs:
   - 新环境上线即全站不可用，而各层资源自身状态全部健康
   - 多个配置缺陷叠加，表象互相掩盖，逐层排查耗时成倍增加
@@ -4076,38 +4281,43 @@ topics:
   - aliyun cdn DescribeUserDomains：验证边缘层回源指向
   interview:
   - question: 云上部署为什么必须按网络、计算、接入、数据、边缘的顺序？一起改完再验证行不行？
-    answer: 不行，因为缺陷会相互掩盖，验证结果不可信。安全组没放行时，SLB 健康检查包进不去， 后端端口改对了健康检查照样失败，你无法验证端口修复是否生效；白名单没放行时应用连不上库， 接入层修好也没有健康后端。按依赖顺序逐层修复、每层修完立刻用对应
-      Describe 验证， 每一步的验证结果才可信，最后失败时能精确定位是哪层没改对。 部署清单每一步都要带验证命令，执行完一步验证一步，不允许整单执行完再统一验收。
+    answer: 不行，因为缺陷会相互掩盖，验证结果不可信。后端端口错配时健康检查失败、后端全摘除， 业务请求根本到不了应用，白名单与回源改对了也无法通过业务请求验证；白名单没放行时应用进程照样能起、端口照样监听（TCP 健康检查探的是端口，与数据库无关），
+      只是业务请求连库失败，接入层修好也不代表业务能成交。按依赖顺序逐层修复、每层修完立刻用对应 Describe 验证， 每一步的验证结果才可信，最后失败时能精确定位是哪层没改对。 部署清单每一步都要带验证命令，执行完一步验证一步，不允许整单执行完再统一验收。
 - id: cloud-deploy-sg
   group: 云平台 · 阿里云
   title: 安全组：实例级防火墙与最小放行
   levels:
   - C03
   - C04
-  - C15
+  - C05
+  - C14
+  - C18
+  - L31
   what: 安全组是工作在实例网卡之前的实例级防火墙，规则按方向、协议、端口范围、源地址四元组匹配， 入方向默认拒绝，每条放行显式声明。它与操作系统内 iptables 是串联关系，任何一层拒绝都不通。
-    SLB 健康检查包与业务包走同一条路，都要过安全组。
-  why: 把访问控制从操作系统抽到云平台层的意义是双向兜底：实例内 iptables 被误清空时安全组仍挡着， 安全组没开的端口即使实例内全放行也进不来。入方向默认拒绝是最小暴露面原则的实现。 放行必须精确到业务端口，开
-    1/65535 全端口会把管理端口与数据库端口全部暴露， 爆炸半径从一条规则扩大到整个实例。
+    有一条关键例外：CLB 健康检查与转发使用的 100.64.0.0/10 网段不受后端 ECS 安全组入方向规则限制，经 SLB 的探测与业务流量始终通，无需为它单独加放行规则；安全组真正挡的是绕过 SLB 的直连流量——公网直连 ECS 公网 IP，或 VPC 内其它网段直连 ECS 私网 IP。
+  why: 把访问控制从操作系统抽到云平台层的意义是双向兜底：实例内 iptables 被误清空时安全组仍挡着， 安全组没开的端口即使实例内全放行也进不来。入方向默认拒绝是最小暴露面原则的实现。 放行必须精确到业务端口与必要源网段：开
+    1/65535 全端口会把管理端口与数据库端口全部暴露， 爆炸半径从一条规则扩大到整个实例；对公网 0.0.0.0/0 开放业务端口等于把后端裸露给公网直连，
+    官方最佳实践是仅放行业务所需端口的必要网段、拒绝对公网直连，防止攻击者绕过 CLB 直接打后端。
   failure_signs:
-  - ECS Running 且本机 curl 200，而经 SLB 访问 502，健康检查全失败
-  - 安全组规则整理变更后特定端口丢失，443 还在而 80 没了
-  - 为快速恢复放行全端口，暴露面扩大引入安全隐患
+  - ECS Running、本机 curl 200、经 SLB 访问 200，而 VPC 内直连 ECS 私网 IP 超时
+  - 安全组规则整理变更后特定端口丢失，443 还在而 80 没了，断的是直连路径而经 SLB 正常
+  - 为快速恢复放行全端口或 0.0.0.0/0，暴露面扩大引入安全隐患
   diagnostics:
   - aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web：看 Permissions 缺哪条入方向规则
   - aliyun ecs DescribeInstances：确认计算层健康，排除应用方向
   - aliyun ecs AuthorizeSecurityGroup --SecurityGroupId sg-bp1web --IpProtocol tcp --PortRange 80/80 --SourceCidrIp
-    0.0.0.0/0：精确放行业务端口
+    10.0.0.0/16：精确放行业务端口，源按最小暴露面取 VPC 私网网段，不对公网开放
   interview:
-  - question: 本机 curl 正常而外部访问 502，怎么定位到安全组？放行时要注意什么？
-    answer: 本机 curl 不经过安全组所以正常，外部流量必须过安全组，两个事实一夹， 方向收敛到实例级访问控制层。用 DescribeSecurityGroupAttribute 看 Permissions
-      列表， 对照业务端口找缺失的入方向 Accept 规则。SLB 健康检查包与业务包同路， 安全组没放行时探测全失败、后端全摘除、对外 502，而 ECS 完全健康。 放行要精确到业务端口：协议
-      tcp、PortRange 80/80、源按业务需要定。 红线是不开 1/65535 全端口，那会把管理端口与数据库端口全部暴露， 止血不能以扩大爆炸半径为代价。安全组变更要带前后规则清单 diff
+  - question: 本机 curl 正常、经 SLB 也正常，而 VPC 内直连超时，怎么定位到安全组？放行时要注意什么？
+    answer: 本机 curl 走 loopback 不过安全组，经 SLB 的探测与转发走 100.64.0.0/10 绕过安全组， 两条都通而直连超时，三个事实一夹，方向收敛到实例级访问控制层挡的是直连路径。用 DescribeSecurityGroupAttribute 看 Permissions
+      列表， 对照业务端口找缺失的入方向 Accept 规则。删掉安全组的 80 规则不会让经 SLB 的健康检查失败，后端从未被摘除，补上规则直连立即恢复，不需要等探测周期。 放行要精确到业务端口与必要源网段：协议
+      tcp、PortRange 80/80、源取 VPC 私网网段（如 10.0.0.0/16）， 不对公网 0.0.0.0/0 开放业务端口，防止攻击者绕过 CLB 直连后端。 红线是不开 1/65535 全端口，那会把管理端口与数据库端口全部暴露， 止血不能以扩大爆炸半径为代价。安全组变更要带前后规则清单 diff
       审核。
 - id: cloud-deploy-whitelist
   group: 云平台 · 阿里云
   title: RDS 白名单：数据库独立的来源过滤层
   levels:
+  - C01
   - C03
   - C06
   - C15
@@ -4131,38 +4341,43 @@ topics:
       新网段上线的变更清单必须包含白名单更新，网段规划与白名单同源维护。
 - id: cloud-fault-sg-slb
   group: 云平台 · 阿里云
-  title: 接入层两类 502：安全组丢弃与后端端口错配
+  title: 接入层两类断流：安全组挡直连与后端端口错配
   levels:
+  - C03
   - C04
   - C05
-  - C15
-  what: SLB 对外 502 而 ECS 全绿有两类根因：安全组没放行业务端口，探测包被丢弃； SLB 后端端口与应用实际监听不一致，探测包到达实例但目标端口无进程监听被拒绝。 两类都触发健康检查摘除后端，但失败形态不同：丢弃是无响应超时，拒绝是立即
-    RST。
-  why: 区分两类的价值是排查方向不跑偏：安全组类查 DescribeSecurityGroupAttribute 的规则缺失， 端口类查 DescribeLoadBalancerAttribute
-    的 BackendServerPort 与后端 Port 是否等于应用监听。 ListenerPort 与 BackendServerPort 可以不同，前端 80 转后端 8080 合法， 唯一硬约束是后端端口等于应用实际监听。SetBackendServers
-    是整体替换，全部后端一次写对。
+  - C17
+  - C18
+  what: ECS 全绿而访问断流有两类根因：安全组没放行业务端口，被丢弃的是绕过 SLB 的直连流量， 本机 curl 200、经 SLB 200 而 VPC 直连超时——CLB 健康检查与转发走 100.64.0.0/10 绕过安全组，经 SLB 不受影响；
+    SLB 后端端口与应用实际监听不一致，CLB 探测到达实例但目标端口无进程监听被操作系统回 RST， 健康检查失败、后端被摘除、客户端连不上。失败形态不同：安全组丢弃直连是无响应超时，端口拒绝是立即
+    RST。四层 TCP 监听没有 HTTP 状态码，客户端表现为连接被重置或超时；502 是七层监听下后端不健康的形态。
+  why: 区分两类的价值是排查方向不跑偏：安全组类查 DescribeSecurityGroupAttribute 的规则缺失， 它断的是直连而不是经 SLB 的流量；端口类查 DescribeLoadBalancerAttribute
+    的监听 BackendServerPort 与后端列表 Port 是否一致且等于应用监听。 ListenerPort 与 BackendServerPort 可以不同，前端 80 转后端 8080 合法， 唯一硬约束是后端端口等于应用实际监听。SetBackendServers
+    只设置权重、参数无 Port，改不了后端端口；改 TCP 监听的后端端口走虚拟服务器组： CreateVServerGroup 把全部后端的 Port 一次写全，再 SetLoadBalancerTCPListenerAttribute 把监听绑到该组，
+    组语义是整体替换，漏写一台等于摘除一台。
   failure_signs:
-  - 安全组类：本机 curl 200、外部 502，Permissions 缺业务端口规则
-  - 端口类：安全组规则齐全，BackendServerPort 与应用监听不一致
-  - 两类共同表象：ECS Running、SLB active、健康检查全失败、后端全摘除
+  - 安全组类：本机 curl 200、经 SLB 200、VPC 直连超时，Permissions 缺业务端口规则
+  - 端口类：ECS 全绿、安全组全对，健康检查全失败、后端全摘除，BackendServerPort 与应用监听不一致
+  - 四层 TCP 监听下客户端连接被重置或超时而非 502，502 只出现在七层监听后端不健康场景
   diagnostics:
   - aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web：排查规则缺失
   - aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web：核对两处后端端口
   - aliyun slb DescribeLoadBalancers：确认 SLB 实例自身 active，排除实例故障
   interview:
-  - question: SLB 对外 502 而 ECS 全绿，有哪两类根因？怎么区分？
-    answer: 两类：安全组没放行业务端口，健康检查包在实例网卡前被丢弃； SLB 后端端口与应用实际监听不一致，包到达实例但目标端口无进程监听被操作系统拒绝。 区分靠两步：DescribeSecurityGroupAttribute
-      看业务端口入方向规则在不在， 规则缺失是安全组类；规则齐全则 DescribeLoadBalancerAttribute 看监听的 BackendServerPort 与后端列表的 Port
-      是否一致且等于应用实际监听，不一致是端口类。 抓包形态也能区分：安全组丢弃是无响应超时，端口拒绝是立即 RST。 修复分别用 AuthorizeSecurityGroup 精确放行与 SetBackendServers
-      整体替换对齐端口， 两类都不需要重启应用或重建 SLB。
+  - question: ECS 全绿而访问断流，有哪两类根因？怎么区分？
+    answer: 两类：安全组没放行业务端口，被丢弃的是绕过 SLB 的直连流量——本机 curl 200、经 SLB 200 而 VPC 直连超时， 因为 CLB 健康检查与转发走 100.64.0.0/10 绕过安全组，经 SLB 始终通；
+      SLB 后端端口与应用实际监听不一致，探测到达实例但目标端口无进程监听被操作系统回 RST， 健康检查失败、后端摘除、客户端连不上。 区分靠失败形态加两步 Describe：直连超时而经 SLB 正常是安全组类，DescribeSecurityGroupAttribute
+      确认业务端口入方向规则缺失； ECS 与安全组都全绿而客户端连不上是端口类，DescribeLoadBalancerAttribute 看监听的 BackendServerPort 与后端列表的 Port
+      是否一致且等于应用实际监听。 抓包形态也能区分：安全组丢弃直连是无响应超时，端口拒绝是立即 RST。 注意四层 TCP 监听没有 HTTP 状态码，客户端表现为连接被重置或超时，502 是七层形态。
+      修复分别用 AuthorizeSecurityGroup 精确放行 VPC 私网网段，与 CreateVServerGroup 把全部后端端口一次写全再 SetLoadBalancerTCPListenerAttribute 绑组—— SetBackendServers 只设权重、参数无 Port，改不了端口。
+      两类都不需要重启应用或重建 SLB。
 - id: cloud-fault-credit
   group: 云平台 · 阿里云
   title: CPU 积分耗尽：平台限速的监控指纹
   levels:
   - C07
-  - C15
   what: t 系突发性能实例积分耗尽后 CPU 被强制锁回基线，监控指纹是 CPU 使用率贴着一条水平线不动， 负载上涨曲线与 CPU 曲线完全脱钩。这与代码缺陷导致的 CPU 打满方向相反：一个是上不去，一个是下不来。
-  why: 积分机制让云厂商超卖空闲算力，t 系单价约为 c 系一半，便宜的是持续使用算力的权利。 生产核心链路负载持续高于基线，积分只出不进，耗尽是必然。重启不补积分， 加同族实例每台独立耗尽，升配同族只推迟耗尽，形态问题只能换形态：
+  why: 积分机制让云厂商超卖空闲算力，t 系单价约为同档 c 系的 1/8（模拟口径：t6-c1m1.large 月价 82 元对 c7.xlarge 642 元），便宜的是持续使用算力的权利。 生产核心链路负载持续高于基线，积分只出不进，耗尽是必然。重启不补积分， 加同族实例每台独立耗尽，升配同族只推迟耗尽，形态问题只能换形态：
     ModifyInstanceSpec 换到 c 系持续性能规格。
   failure_signs:
   - CPU 贴基线水平线，负载再涨也不动，应用 P99 劣化而实例未宕机
@@ -4183,7 +4398,7 @@ topics:
   levels:
   - C08
   - C09
-  - C15
+  - C19
   what: VPC 出网靠 NAT 网关的 SNAT 条目按 vSwitch 粒度做源地址转换，条目缺失的网段没有出网路径； OSS 桶 ACL 的 public-read 让全网匿名可读，爆炸半径是全桶资产。
     两类故障的共同点是平台资源健康而配置粒度上缺了一环。
   why: SNAT 条目级粒度的意义是网段级统一出网、共享一个公网身份，外部白名单集中管理； 网关 Available 不代表所有网段能出网，故障按交换机划分边界时查条目表。 OSS ACL 是匿名访问的控制层，RAM
@@ -4206,13 +4421,14 @@ topics:
   group: 云平台 · 阿里云
   title: 指向关系与容量形态：CDN 回源错配与 ACK 节点池过小
   levels:
+  - C03
   - C10
   - C11
-  - C15
   what: CDN 回源是边缘节点按 Sources 配置向源站发起请求，指向关系不自动跟随源站变化， 源站迁移后回源配置必须同步；ACK 节点池规格决定单节点容量， Kubernetes 调度按单节点放置
     Pod，小节点加数量拼不出大节点。
   why: 两类故障的共同结构是两端健康而关系或形态错配。CDN 边缘 502 而直连源站 200， 故障在两段链路之间的指向，核对 Sources 的 Content 与 Port； ACK Pod
-    全 Pending 而节点充足，缺口在单节点容量，调度器不跨节点拼资源。 修复都是改配置参数而不是重建资源：ModifyDomain 重写回源， ModifyClusterNodePool 换节点规格，停用域名与重建节点池都会扩大故障。
+    全 Pending 而节点充足，缺口在单节点容量，调度器不跨节点拼资源。 修复都是改配置而不是重建资源：ModifyDomain 重写回源；ACK 换规格要三步——ModifyClusterNodePool
+    的配置仅作用于新增节点，再扩新规格节点、排水移除存量旧节点，只改一次配置存量仍是小规格。 停用域名与重建节点池都会扩大故障。
   failure_signs:
   - 经 CDN 访问 502 而直连源站 200，DomainStatus online
   - Pod 全 Pending 报 Insufficient cpu，节点 Ready 且数量充足
@@ -4224,19 +4440,19 @@ topics:
   interview:
   - question: 边缘 502 而源站直连正常怎么查？Pod 全 Pending 但节点数量够是什么原因？
     answer: 边缘 502 而直连 200 说明两端健康，故障在回源指向：CDN 按 Sources 配置回源， 源站迁移后配置没同步就指向旧地址。DescribeUserDomains 核对
-      Content 与 Port 是否等于源站当前地址与监听端口，ModifyDomain 一次改对，不停用域名， 停用会把静态流量全压到源站引发二次故障。Pod 全 Pending 而节点充足是单节点容量缺口：
-      调度器按单节点放置，Pod requests 超过单节点可分配就永远落不下， 三台 2 核节点拼不出一个 6 核环境。DescribeClusters 看节点池 InstanceType， ModifyClusterNodePool
-      换规格，加数量无效因为扩出的还是小节点， 降 requests 是把调度问题转嫁成运行期限流与驱逐。
+      Content 与 Port 是否等于源站当前地址与监听端口，ModifyDomain 一次改对，不停用域名： 停用后边缘不再为该域名提供服务，全部静态请求直接失败，把局部回源 502 扩大成全站静态不可用，
+      而且域名重新启用还要时间。Pod 全 Pending 而节点充足是单节点容量缺口： 调度器按单节点放置，Pod requests 超过单节点可分配就永远落不下， 三台 2 核节点拼不出一个 6 核环境。DescribeClusters
+      看节点池 InstanceType， 修复三步：ModifyClusterNodePool 换规格（配置仅作用于新增节点，不滚动替换存量）、扩新规格节点、RemoveNodePoolNodes 把旧节点排水后移除， 存量 Pod 随排水迁移到新节点。只改一次配置存量仍是小规格，Pod 继续
+      Pending； 加数量无效因为扩出的还是小节点； 降 requests 是把调度问题转嫁成运行期限流与驱逐；删除重建节点池规格不改问题复现，还驱逐存量负载。
 - id: cloud-fault-ess-iops
   group: 云平台 · 阿里云
   title: 弹性与存储的形态缺陷：ESS 旧镜像与 ESSD 低 PL
   levels:
   - C12
   - C13
-  - C15
   what: ESS 伸缩组管数量、伸缩配置管形态，新实例按配置创建，配置镜像旧则每次扩容都产出失败实例； ESSD 的 IOPS 上限由 PL 与容量共同决定，PL0 触顶后 IO 排队，数据库慢而
     CPU 空闲。 两类缺陷都被存量健康掩盖，只在特定时刻暴露。
-  why: 数量与形态分离让两者独立演进，代价是必须同步维护：应用镜像升级不联动伸缩配置， 弹性机制就批量生产旧版本实例，故障只在扩容时刻暴露。磁盘 PL 是性能形态决策， 公式值超过 PL 封顶后扩容量无效（PL0 约 684GB 起触顶）。排查都靠指纹：新实例失败而存量全绿查创建配置，
+  why: 数量与形态分离让两者独立演进，代价是必须同步维护：应用镜像升级不联动伸缩配置， 弹性机制就批量生产旧版本实例，故障只在扩容时刻暴露。磁盘 PL 是性能形态决策， 公式值超过 PL 封顶后扩容量无效（PL0 约 683GB 起触顶）。排查都靠指纹：新实例失败而存量全绿查创建配置，
     IOPS 贴水平线而 CPU 空闲查 PerformanceLevel。修复都换形态： ModifyScalingConfiguration 换镜像，磁盘升级 PL 或换 PL1 主机。
   failure_signs:
   - 自动扩容的新实例启动即失败，存量实例全部 Running
@@ -4280,6 +4496,10 @@ topics:
   group: 云平台 · 阿里云
   title: ECS 实例状态机：平台侧的生死簿
   levels:
+  - C02
+  - C07
+  - C13
+  - C14
   - C15
   what: ECS 实例状态机是平台侧对象状态：Pending（创建中）→ Starting → Running → Stopping → Stopped，另有 Locked 等锁定态。状态变化只由平台操作（Start/Stop/Reboot）或平台事件（宿主机故障、欠费、安全惩罚）驱动。guest
     内进程崩溃、内核 panic 都不改变实例状态——guest 崩溃时实例仍 Running，只是业务没了。DescribeInstanceStatus 读当前态，DescribeInstanceHistoryEvents
@@ -4304,10 +4524,9 @@ topics:
   title: SSH 连接链：EIP、安全组、guest sshd 三环
   levels:
   - C14
-  - C15
   what: SSH 可达需要三环同时成立：公网入口（EIP 或固定公网 IP）→ 平台安全组放行 22 → guest 内 sshd 监听 22。任何一环断客户端都表现为连不上，但判据不同：入口缺失与安全组丢包表现为超时（TCP
     握手未完成），guest 无人监听表现为 connection refused，密钥/密码问题表现为认证失败（Permission denied）。guest 内 ss -lntp 只能证明最后一环；前两环用
-    DescribeInstanceAttribute 的 EipAddress 与 DescribeSecurityGroupAttribute 的 Permissions 对照。
+    DescribeInstanceAttribute 的 EipAddress 与 PublicIpAddress 和 DescribeSecurityGroupAttribute 的 Permissions 对照。
   why: 安全组在平台侧做状态ful过滤，丢包不在 guest 留任何痕迹，这是它与 guest 内 iptables 的根本区别：guest 防火墙能看到计数与日志，安全组只能从平台 API 读规则。因此「guest
     里什么都正常但连不上」几乎必然指向平台侧两环。分环顺序从 guest 往外推最便宜：云助手或 VNC 进 guest 一条 ss 排除最后一环，剩下两条 Describe 定位平台断点。
   failure_signs:
@@ -4317,18 +4536,24 @@ topics:
   diagnostics:
   - ss -lntp：guest 内 22 是否监听
   - aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId <sg>：有无 22/22 ingress accept
-  - aliyun ecs DescribeInstanceAttribute --InstanceId <i>：EipAddress 是否为空
+  - aliyun ecs DescribeInstanceAttribute --InstanceId <i>：EipAddress 与 PublicIpAddress 有无公网入口
   interview:
   - question: ECS SSH 连不上，你的排查顺序是什么？
     answer: 先读客户端报错类型：超时查路径（入口/安全组/路由），拒绝查监听，认证失败查密钥。路径类从 guest 往外分环：云助手或 VNC 进 guest 用 ss -lntp 确认 22
-      监听（排除最后一环）；再 DescribeInstanceAttribute 看 EipAddress/PublicKey 有无公网入口；再 DescribeSecurityGroupAttribute
+      监听（排除最后一环）；再 DescribeInstanceAttribute 看 EipAddress/PublicIpAddress 有无公网入口；再 DescribeSecurityGroupAttribute
       看 22/22 放行规则。guest 监听正常就把注意力全部移到平台侧，重启 guest 服务或重装系统都修不好平台状态且丢现场。
 - id: cloud-ecs-platform-vs-guest
   group: 云平台 · 阿里云
   title: 平台与 guest 的责任边界：云监控看不到的那一半
   levels:
-  - C16
+  - C01
+  - C03
+  - C04
+  - C05
+  - C07
+  - C14
   - C15
+  - C18
   what: 云平台对 ECS 的可见性止于虚拟化层：实例状态、云盘块设备指标（容量配额/IOPS/吞吐）、网络流量、平台事件。guest 内的文件系统使用率、inode、进程、负载、应用日志都不在云监控默认指标里（装云监控插件后才部分可见）。因此「云监控一切正常」与「guest
     报 No space left / 负载打满」可以同时成立且不矛盾。存储尤其分两层：云盘是块设备，guest 在其上建分区与文件系统；扩容云盘只扩块设备，guest 内还需 growpart 与
     resize2fs/xfs_growfs 扩文件系统。
@@ -4398,8 +4623,6 @@ topics:
   title: 云盘、快照与扩容：块设备层的操作边界
   levels:
   - C13
-  - C16
-  - C15
   what: 云盘是网络块设备：category 决定介质（cloud_essd/cloud_efficiency），ESSD 的 PerformanceLevel（PL0-PL3）决定 IOPS 与吞吐上限，PL
     可通过 ModifyDiskSpec 在线变更。快照是块设备某时刻的只读副本，用于清理/变更前的保险与回滚；自动快照策略按周期打点。扩容（ResizeDisk）只扩块设备容量，guest 内分区与文件系统需另行扩展；在线扩容要求实例
     Running 且 guest 内核支持在线 rescan。
@@ -4449,7 +4672,12 @@ topics:
   group: 可靠性预防
   title: SLO、SLI 与错误预算
   levels:
+  - E01
+  - G01
+  - I05
+  - M02
   - S01
+  - S02
   what: 'SLI 是服务质量的测量口径，通常是成功请求占总请求的比例；SLO 是对 SLI 的目标承诺，如 0.999；
 
     错误预算是 1 减 target 的余量，0.999 的目标对应 0.001 的预算，即允许千分之一的请求失败。
@@ -4496,41 +4724,36 @@ topics:
   levels:
   - S01
   - S02
-  what: '错误预算政策是预算状态到组织动作的映射：freeze 表示预算烧穿时冻结非必要变更、只放行止血类发布；
-
-    page 表示需要立即叫醒值班响应；ticket 表示记录工单白天处理。政策必须事先定义并自动执行，
-
-    而不是事故现场临时商量。
+  what: '错误预算政策与告警通知政策是两条不同的轴。预算政策是预算耗尽时的组织动作：freeze 表示预算烧穿时冻结非必要变更、只放行止血类发布，
+    S01 给 checkout 的 SLO 定 policy freeze 立的就是这道门禁。告警通知政策是烧录率告警越限时的响应级别：page 表示立即叫醒值班，
+    ticket 表示记录工单白天处理，S02 的烧录率告警保持 policy page。政策必须事先定义并自动执行，而不是事故现场临时商量。
 
     '
-  why: '政策的价值在强制力。大促关键链路上预算耗尽意味着用户体验承诺已经失守，此时每一次非必要发布
-
-    都在往失守的承诺上加风险，ticket 级没有强制力，工单排到第二天时预算早已烧穿、下一个发布照常上线。
-
-    freeze 把「预算烧完就停变更」写成门禁规则，稳定性约束从此可执行而不是停留在口号；
-
+  why: '政策的价值在强制力，但两条轴管的对象不同，混轴会配出错误动作。freeze 管发布门禁：大促关键链路上预算耗尽意味着用户体验承诺已经失守，
+    此时每一次非必要发布都在往失守的承诺上加风险，ticket 级没有强制力，工单排到第二天时预算早已烧穿、下一个发布照常上线；
+    freeze 把「预算烧完就停变更」写成门禁规则，稳定性约束从此可执行而不是停留在口号。page 管告警通知：双窗口烧录率越限必须立即叫醒值班，
+    把通知政策降成 ticket 等于快烧无人响应，把它写成 freeze 则答非所问——freeze 是冻结变更的动作，不是叫醒人的级别。
     政策与 target、windows 一起构成 SLO 的三要素，缺任何一项告警与门禁都失去判据。
 
     '
   failure_signs:
   - 预算烧穿后发布流水线照常放行，门禁与预算状态完全脱钩
-  - 政策配置为 ticket，预算耗尽只产生一条无人处理的工单
+  - 预算政策配置为 ticket，预算耗尽只产生一条无人处理的工单
+  - 把烧录率告警的通知政策与预算门禁混为一谈，快烧越限叫不醒值班或门禁落不了闸
   - 大促前评审无法回答「预算烧完怎么办」，止血与发布的优先级靠现场争论
   diagnostics:
-  - slo show：确认 Policy 非空且与服务关键度匹配，关键链路应为 freeze
+  - slo show：确认 Policy 非空且与所在轴匹配——预算门禁轴关键链路应为 freeze（S01），烧录率告警通知轴应为 page（S02），两条轴不要混
   - slo burn --window 6h：看预算消耗速度，判断政策触发还有多少时间余量
-  - slo set --target 0.999 --policy freeze --windows 1h,6h：一次性补齐三要素，政策与目标窗口同时生效
+  - slo set --target 0.999 --policy freeze --windows 1h,6h：S01 为 checkout 立预算门禁，三要素同时生效；S02 重建 windows 时保持 target 0.999 与 policy page 不变
   interview:
   - question: 错误预算烧完之后应该发生什么？freeze、page、ticket 三种政策怎么选？
-    answer: '预算烧完意味着 SLO 承诺已经失守，必须触发事先定义的强制动作而不是现场商量。
+    answer: '先分清两条轴：freeze 是错误预算耗尽时的发布冻结动作，page 与 ticket 是告警通知的响应级别，不是同一根轴上可互换的三个取值。
 
-      freeze 用于关键链路：冻结非必要变更，发布门禁自动落闸，只放行止血类发布，防止继续恶化；
+      预算烧完意味着 SLO 承诺已经失守，必须触发事先定义的强制动作而不是现场商量。关键链路的预算门禁选 freeze（S01 的 checkout）：
+      冻结非必要变更，发布门禁自动落闸，只放行止血类发布，因为每一次非必要发布都在加风险，而 ticket 没有强制力，工单排到第二天时预算早已烧穿。
 
-      page 用于需要立即响应的场景，双窗口烧录率越限时叫醒值班；ticket 用于可延迟处理的记录类动作。
-
-      选择依据是服务的业务关键度与预算耗尽的后果：大促 checkout 这类主链路选 freeze，
-
-      因为每一次非必要发布都在加风险，而 ticket 没有强制力，工单排到第二天时预算早已烧穿。
+      烧录率告警的通知政策选 page（S02）：双窗口越限时立即叫醒值班；ticket 用于可延迟处理的记录类动作，比如慢烧的长窗口低阈值告警。
+      把通知政策配成 freeze 叫不醒人，把门禁配成 page 拦不住发布，两个方向都是混轴错误。
 
       政策必须事先定义、自动执行，且与 target 和 windows 自洽，三者共同构成告警分级与变更门禁的统一判据。
 
@@ -4539,22 +4762,28 @@ topics:
   group: 可靠性预防
   title: 烧录率与多窗口告警
   levels:
-  - S02
   - S01
+  - S02
   what: '烧录率 = 实际错误率 / 预算错误率，表示错误预算的消耗速度：烧录率 5.0 即每小时花掉 5 小时的预算，
 
-    30 天（720 小时）滚动预算 6 天烧完。多窗口告警同时观察短窗口（1h）与长窗口（6h），
+    30 天（720 小时）滚动预算 6 天烧完。告警比较的是窗口平均烧录率，不是累计量。多窗口告警同时观察短窗口（1h）与长窗口（6h），
 
-    两个窗口同时越限才 page：短窗口证明烧得快，长窗口证明烧得持续。
+    表达式为双窗口相与（1h 烧录率 > 3 and 6h 烧录率 > 1），同时越限才 page：短窗口证明烧得快，长窗口证明烧得持续。
+
+    慢烧（如烧录率 1.5）够不着短窗口阈值，这条 page 告警不触发，要另配长窗口低阈值 ticket（Google 口径 3d 窗 1x，3 天烧掉 10% 预算）。
 
     '
-  why: '窗口长度决定检测的时间尺度。单一长窗口（3d）对快烧天生迟钝：快烧头两小时已造成数十万次失败，
+  why: '窗口长度决定检测的时间尺度，机制是滑动平均稀释瞬时烧录率。单一长窗口（3d）对快烧天生迟钝：
 
-    但三天累计占比还低，告警沉默是窗口语义的必然；单一短窗口（1h）会被瞬时尖峰触发，
+    窗口均值被事件前基线稀释，5 倍快烧头两小时均值只有 0.4×(70/72)+5×(2/72)≈0.53，低于阈值 1，
 
-    大促期间尖峰是常态，误报制造 page 疲劳让告警体系失去可信度。双窗口相与同时解决两个盲区：
+    持续快烧约 9.4 小时才把均值推过 1，那时预算已实际消耗 47 小时当量；1h 窗口没有稀释，烧录率 5.0 在事件第一小时就越限。
 
-    瞬时尖峰推得高短窗口但推不高长窗口，被否决；慢性渗漏推得高长窗口但推不高短窗口，降级处理。
+    单一短窗口（1h）会被瞬时尖峰触发，大促期间尖峰是常态，误报制造 page 疲劳让告警体系失去可信度。
+
+    双窗口相与同时解决两个盲区：瞬时尖峰推得高短窗口但推不高长窗口均值，被否决；慢烧 1.5 越得过 6h 窗阈值 1 但够不着 1h 窗阈值 3，
+
+    相与不成立，这条告警根本不触发——慢烧不是被双窗口「过滤降级」，而是要另配长窗口低阈值 ticket 承接。
 
     调阈值解决灵敏度、调 target 改变承诺，都替代不了窗口结构，检测能力挂在窗口设计上。
 
@@ -4563,6 +4792,7 @@ topics:
   - 错误率数倍于预算持续数小时而告警沉默，值班靠人工巡检大盘才发现异常
   - slo show 的 Windows 只有单一长窗口，快烧场景存在结构性检测盲区
   - 换成单一短窗口后大促尖峰频繁触发 page，值班开始默认忽略告警
+  - 烧录率 1.5 的慢烧持续数天，双窗口 page 不触发又没有长窗口低阈值 ticket，预算慢性渗漏无人跟进
   diagnostics:
   - slo show：核对 Windows 是否同时含 1h 与 6h，单窗口即存在结构性盲区
   - slo burn --window 1h：短窗口烧录率，大于 1 即超速消耗，快烧必须小时级介入
@@ -4571,23 +4801,33 @@ topics:
   - question: 为什么 burn-rate 告警要多窗口？单一窗口的问题是什么？
     answer: '烧录率是错误预算的消耗速度，等于实际错误率除以预算错误率，烧录率 5 意味着 30 天预算 6 天烧完。
 
-      单一长窗口如 3d 观察累计消耗，对快烧迟钝：事件头几小时已造成大量失败但累计占比还低，告警不触发；
+      告警比较的是窗口平均烧录率：单一长窗口如 3d 的滑动平均被事件前基线稀释，5 倍快烧头两小时窗口均值只有约 0.53，
 
-      单一短窗口如 1h 灵敏但无法区分持续快烧与瞬时尖峰，大促尖峰频繁误报制造 page 疲劳。
+      约 9.4 小时才越限，对快烧结构性迟钝；单一短窗口如 1h 灵敏但无法区分持续快烧与瞬时尖峰，大促尖峰频繁误报制造 page 疲劳。
 
-      多窗口用两个时间尺度联合约束：短窗口 1h 保速度、长窗口 6h 保持续性，双窗口同时越限才 page，
+      多窗口用两个时间尺度联合约束：短窗口 1h 阈值 3 保速度、长窗口 6h 阈值 1 保持续性，双窗口同时越限相与才 page，尖峰被长窗口否决。
 
-      尖峰被长窗口否决、慢烧被短窗口过滤。修复时保持 target 与 policy 不变，
+      慢烧如 1.5 够不着短窗口阈值 3，这条 page 告警不触发，要另配长窗口低阈值 ticket（Google 3d 窗 1x）承接，而不是被双窗口「过滤降级」。
 
-      因为目标来自用户体验承诺、不是告警灵敏度的旋钮，窗口结构才是检测能力的载体。
+      修复时保持 target 与 policy 不变，因为目标来自用户体验承诺、不是告警灵敏度的旋钮，窗口结构才是检测能力的载体。
 
       '
 - id: obs-symptom-vs-cause
   group: 可靠性预防
   title: 症状告警与原因告警
   levels:
-  - S03
+  - D06
+  - E01
+  - E03
+  - H02
+  - L13
+  - L26
+  - L41
+  - M01
+  - M02
+  - R04
   - S01
+  - S03
   what: '症状信号直接度量用户体验：错误率回答多少请求失败，P99 延迟回答用户等多久；
 
     原因信号度量可能引发症状的内部因素：CPU 使用率、Pod 重启次数、队列深度。
@@ -4633,8 +4873,13 @@ topics:
   group: 可靠性预防
   title: paging 降噪与告警分级
   levels:
-  - S03
+  - H01
+  - H02
+  - M01
+  - M02
   - S01
+  - S02
+  - S03
   what: 'paging 降噪是把原因类告警从 page 通道移到 ticket 通道，同时完整保留症状类告警的 page 能力。
 
     手段是分级路由（amtool route 改 severity 与 receiver），不是删除告警，也不是一刀切静默。
@@ -4682,8 +4927,16 @@ topics:
   group: 可靠性预防
   title: 容量峰值数学与余量
   levels:
+  - C11
+  - C12
+  - G01
+  - G02
+  - G03
+  - L59
+  - M01
+  - M02
   - S04
-  - S01
+  - S05
   what: '容量判据公式：RequiredReplicas = ceil(PeakQPS × (1 + HeadroomPct / 100) / PerInstanceQPS)。
 
     峰值取流量预估评审口径而非当前 QPS，余量取评审要求的突发与故障缓冲，单实例容量取压测实测值，
@@ -4732,8 +4985,8 @@ topics:
   group: 可靠性预防
   title: 压测判据与饱和点
   levels:
+  - S04
   - S05
-  - S01
   what: '单实例容量的唯一合法来源是与生产流量混合一致的全链路压测，取双判据通过的最高档位：
 
     错误率不超预算错误率（如 0.001）且 P99 不超体验阈值（如 800ms）。饱和点是双判据开始失败的临界档位，
@@ -4763,14 +5016,14 @@ topics:
   - promql query 'checkout:loadtest_overload_error_ratio'：失败档错误率，对照通过档看非线性放大倍数
   - cap show --service checkout-service：核对 PerInstanceQPS 更新后 RequiredReplicas 是否重算、计划是否跟进
   interview:
-  - question: 压测得到的单实例容量怎么用？为什么不能取平均档位或目录标称？
+  - question: 压测得到的单实例容量怎么用？为什么不能取平均档位或日常口径？
     answer: '容量取与生产流量混合一致的全链路压测中双判据通过的最高档位：错误率不超预算错误率且 P99 不超体验阈值。
 
       例如 500 QPS 档错误率 0.0009、P99 780ms 双通过，600 档错误率 0.012、P99 超 1.4s 双失败，容量取 500。
 
-      不能取平均 550，因为它是两档之间未经验证的运行点，可能已过载；不能用目录标称 800，
+      不能取平均 550，因为它是两档之间未经验证的运行点，可能已过载；不能用日常混合压测口径 800，
 
-      因为那是日常轻混合口径，大促叠加优惠券校验与库存预扣后请求成本上升，标称是虚假输入。
+      因为那是日常轻混合实测，大促叠加优惠券校验与库存预扣后请求成本上升，日常口径是大促的虚假输入。
 
       饱和点后系统非线性：负载加 20% 错误率放大 13 倍，线性外推失效。
 
@@ -4781,7 +5034,10 @@ topics:
   group: 可靠性预防
   title: SLI 选择与测量口径
   levels:
+  - M01
+  - M02
   - S01
+  - S02
   - S03
   - S05
   what: 'SLI 是服务质量的测量口径，核心形态是比例而不是绝对数：错误请求速率除以总请求速率。
@@ -4832,7 +5088,13 @@ topics:
   group: 故障指挥
   title: 事故定级：业务影响判据与档位联动
   levels:
+  - H01
+  - H02
   - I01
+  - I02
+  - I04
+  - M01
+  - M02
   what: '事故定级是指挥体系的档位开关，P0/P1/P2 决定的不是标签而是整套动作：资源动员范围、通报节奏、升级路径。
 
     定级判据是三个维度的乘积：受影响业务的关键程度、用业务口径换算的影响面、错误是否持续恶化的趋势。
@@ -4881,7 +5143,6 @@ topics:
   title: 升级机制：触发条件与指挥权边界
   levels:
   - I01
-  - I05
   what: '升级是把决策授权与跨域资源调动权交给更高层级的动作，触发条件有三类：影响跨出本域、出现资损或舆情口径、
 
     错误预算持续烧录且本层资源不足以止血。升级用 ic escalate --to 指定目标层级，记录进 Escalations。
@@ -4928,7 +5189,8 @@ topics:
   title: ICS 三角色：指挥、执行、通报的互斥分工
   levels:
   - I02
-  - I01
+  - I04
+  - I05
   what: 'ICS 事故指挥体系把事故处理拆成三个互斥角色：commander 维护全局态势、做决策、分配任务，但不亲自排查；
 
     ops 是唯一执行入口，所有变更经指挥官决策后统一落地；comms 是唯一对外信息出口，
@@ -4980,8 +5242,38 @@ topics:
   group: 故障指挥
   title: 止血优先于根因：两个时间尺度的权衡
   levels:
+  - C04
+  - C09
+  - H01
+  - H02
   - I03
-  - I01
+  - I04
+  - L16
+  - L20
+  - L21
+  - L22
+  - L23
+  - L24
+  - L25
+  - L26
+  - L32
+  - L34
+  - L35
+  - L36
+  - L37
+  - L38
+  - L40
+  - L41
+  - L47
+  - L48
+  - L49
+  - L51
+  - L52
+  - L53
+  - L54
+  - L57
+  - M01
+  - M02
   what: '事故处理有两条时间线：止血按分钟计价，目标是停止损失扩大，动作判据是可逆、见效快、爆炸半径可控；
 
     根因按小时计价，目标是解释故障为什么发生，动作判据是证据完整、可复现。
@@ -4999,9 +5291,13 @@ topics:
 
     错误率与 QPS 相关、新增副本后回落是容量问题，扩容正确；错误率与发布时间相关、流量平稳时突增、
 
-    新增副本后不回落是变更问题，扩容等于把坏版本复制到更多实例，爆炸半径随副本数线性扩大，
+    新增副本后不回落是变更问题，正确止血是回滚。注意「爆炸半径随副本数扩大」不是无条件断言：发布已全量时受影响流量已是 100%，
 
-    止血动作本身变成放大动作。
+    对坏版本扩容不改变错误率，只浪费止血窗口、增加成本与回滚面；爆炸半径随副本扩大只在两种情形成立——
+
+    一是灰度未完成，新副本起坏版本扩大受影响比例；二是扩容把更多请求压向故障下游，重试与排队放大下游压力。
+
+    判断扩容前先问适用哪种情形，而不是把「扩容即放大」当通用结论。
 
     '
   failure_signs:
@@ -5018,7 +5314,9 @@ topics:
 
       回滚不需要知道代码哪一行错了。判断依据是相关性：错误率与发布时间吻合、与 QPS 曲线不吻合、
 
-      新副本就绪后不回落，三条证据指向变更而不是容量，此时扩容是复制坏版本、扩大爆炸半径。
+      新副本就绪后不回落，三条证据指向变更而不是容量。此时扩容买不到止血效果：发布已全量时错误率不随副本数变化，
+
+      只浪费窗口、增加成本与回滚面；「扩容扩大爆炸半径」只在灰度未完成或加压故障下游两种情形成立。正确止血是回滚。
 
       回滚满足可逆性判据：目标版本是已知稳定版本，回退路径明确，即使回滚后错误仍在，
 
@@ -5035,9 +5333,10 @@ topics:
   group: 故障指挥
   title: 决策日志：动作词汇与追加式审计
   levels:
+  - H01
+  - H02
   - I03
   - I05
-  - I01
   what: 'ic decide 把每条指挥决策追加进日志：action 用受控动作词汇 rollback、degrade、hold、scale、failover，
 
     reason 写当时的判断依据。日志是追加式审计记录，不修改、不删除，纠错靠追加正确决策。
@@ -5087,8 +5386,9 @@ topics:
   group: 故障指挥
   title: 通报节奏与渠道：信息战场的可预期性
   levels:
-  - I04
   - I01
+  - I02
+  - I04
   what: '通报是故障处理的组成部分而不是善后。机制由两个字段承载：CadenceMin 是通报节奏，跟随定级——P0 每 5 分钟、
 
     P1 每 10 到 15 分钟、P2 每 30 分钟；Channel 是统一渠道，单一事实源多路分发。
@@ -5142,8 +5442,10 @@ topics:
   group: 故障指挥
   title: hold 的代价：错误预算烧录与等待的不对称
   levels:
+  - H01
+  - H02
+  - I03
   - I05
-  - I01
   what: 'hold 是决策词汇里的等待动作：暂不执行止血，等待更多信息。它只在一种情况下短暂成立：
 
     关键信息缺口会让动作选错方向，且缺口可以在一两分钟内补齐。
@@ -5197,8 +5499,9 @@ topics:
   group: 故障指挥
   title: 复合故障指挥序列：按见效速度排序而不是按根因重要性
   levels:
+  - H01
+  - H02
   - I05
-  - I01
   what: '复合故障的止血序列按三个判据排序：见效速度、可逆性、依赖确认。标准序列是降级、切换、回滚：
 
     降级是秒级开关，关闭非核心功能保主链路余量，覆盖面最大、可逆性最强，先做；
@@ -5256,7 +5559,15 @@ topics:
   group: 架构韧性
   title: 超时预算与逐层覆盖
   levels:
+  - D02
+  - D07
+  - L31
+  - L43
+  - L50
+  - L54
   - R01
+  - R02
+  - R03
   what: '超时预算是给每次下游调用设定的最长等待时间，它必须沿依赖链逐层覆盖：
 
     上游单次超时要大于等于下游最坏总耗时（下游超时×尝试次数）加余量，
@@ -5304,7 +5615,14 @@ topics:
   group: 架构韧性
   title: 重试放大与幂等边界
   levels:
+  - D01
+  - D03
+  - D07
+  - G01
+  - G02
+  - L54
   - R01
+  - R03
   what: '重试放大是一次用户请求沿依赖链被重试乘成的下游调用倍数。
 
     尝试次数等于重试次数加一，沿链相乘而不是相加：
@@ -5354,8 +5672,9 @@ topics:
   group: 架构韧性
   title: 熔断器三态与阈值标定
   levels:
+  - D04
+  - L50
   - R02
-  - R01
   what: '熔断器是调用故障下游时的三态开关：closed 正常放行并统计滚动窗口错误率，
 
     错误率越过阈值跳到 open 立即失败或走降级、不再占线程，
@@ -5403,8 +5722,14 @@ topics:
   group: 架构韧性
   title: 降级路径与业务代价
   levels:
+  - D04
+  - G01
+  - G02
+  - G03
+  - H01
+  - H02
   - R02
-  - R01
+  - R03
   what: 'fallback 是熔断打开后流量的去向，是带业务代价的降级路径而非免费开关。
 
     备用通道 backup_channel 费率从 0.35% 涨到 0.7%、成功率从 97% 降到 92%，
@@ -5454,8 +5779,10 @@ topics:
   group: 架构韧性
   title: 限流阈值与容量数学
   levels:
+  - D05
+  - G02
+  - L46
   - R03
-  - R01
   what: '限流是把准入流量压在服务能力之下的准入控制。阈值要落在容量之下而不是需求之下：
 
     checkout 容量 4 实例×400=1600 QPS，大促需求 3000 QPS，限流设 1200（容量的 75%），
@@ -5503,8 +5830,9 @@ topics:
   group: 架构韧性
   title: 舱壁隔离与爆炸半径
   levels:
+  - D05
+  - L50
   - R03
-  - R01
   what: '舱壁（bulkhead）把共享线程池按依赖拆成独立池，一个依赖耗尽不波及其它依赖。
 
     checkout 200 线程拆成 payment 池 120、recommend 池 40、其它 40，
@@ -5554,8 +5882,10 @@ topics:
   group: 架构韧性
   title: 备份时效与 RPO 达标
   levels:
+  - G03
+  - L29
   - R04
-  - R01
+  - R05
   what: 'RPO（Recovery Point Objective）是灾难时可接受的最大数据丢失时间窗，由备份频率决定。
 
     达标判据是 backup_age_min 小于等于 rpo_min：备份 15 分钟前跑过、RPO 60 分钟即达标；
@@ -5607,8 +5937,9 @@ topics:
   group: 架构韧性
   title: 恢复演练与 RTO 实测
   levels:
+  - G03
+  - R04
   - R05
-  - R01
   what: 'RTO（Recovery Time Objective）是灾难后业务能接受的最长停机时间，只能由实测演练给出。
 
     没演练过的恢复点是假设不是能力：快照可能损坏、流程可能跑不通、耗时可能远超纸面目标。
@@ -5665,6 +5996,9 @@ topics:
   title: 金丝雀判据：错误率与烧录率的门禁定义
   levels:
   - E01
+  - E02
+  - L57
+  - L66
   what: '金丝雀判据是放量前写死的两条上限：error_rate_max 约束灰度 revision 自身的错误率，burn_max 约束其错误预算消耗速度。判据对象是灰度 revision 而不是整体加权错误率，两条判据口径一致，burn_max
     等于 error_rate_max 除以 (1 - SLO target)。判据未定义时分析只输出数字不做判定， 放量与回滚退化成人工争论。
 
@@ -5695,6 +6029,7 @@ topics:
   levels:
   - E01
   - E02
+  - S02
   what: '烧录率 burn = error_rate / (1 - SLO target)，表示当前错误率相对错误预算 水位的倍数。burn 为 1 表示恰好按预算允许的速度消耗，burn 为 12
     表示 以 12 倍速消耗，持续一小时烧掉 30 天预算的 12/720 约 1.67%。 烧录率让不同 SLO 目标的服务用同一套门禁语言， 也把响应延迟直接换算成预算损失。
 
@@ -5725,7 +6060,8 @@ topics:
   title: 自动回滚：判据执行与代价不对称
   levels:
   - E02
-  - E01
+  - G03
+  - M02
   what: '自动回滚是金丝雀判据的执行环节：auto_rollback 为 on 时， 错误率或烧录率击穿上限即由机器触发回滚，判定到动作秒级完成； 为 off 时击穿结论只是面板标红，止血速度取决于值班什么时候腾出手。
     判据定义与判据执行是两件事，缺了执行，门禁退化成仪表盘。
 
@@ -5755,7 +6091,8 @@ topics:
   title: 部署与发布解耦：代码在场不等于功能生效
   levels:
   - E03
-  - E01
+  - L55
+  - L66
   what: '部署是代码在场，发布是功能生效。feature flag 把两者解耦： 代码可以提前全量部署并保持沉默，功能由 flag 的 enabled 与 rollout 控制激活范围。排查变更类故障时先分清触发点是部署变更还是功能激活，
     两者的止血动作完全不同：部署问题回滚 revision， 功能问题关 flag。
 
@@ -5786,7 +6123,7 @@ topics:
   title: flag 爆炸半径：rollout 旋钮与 kill switch
   levels:
   - E03
-  - E01
+  - L66
   what: 'flag 的 rollout 百分比是爆炸半径旋钮：缺陷影响多少流量， 由 rollout 直接决定。kill switch 是把 enabled 置 false、 rollout 收回
     0 的秒级止血动作，让停止功能与修复代码解耦。 已知确定性缺陷的 flag 应直接收回 0，而不是减半继续观察。
 
@@ -5816,7 +6153,6 @@ topics:
   title: 渐进交付：分档放量与观察窗口
   levels:
   - E03
-  - E01
   what: '渐进交付是把功能生效拆成 5、25、50、100 的档位序列， 每档之间留观察窗口，用判据决定进档还是回退。 金丝雀是部署层的渐进，flag rollout 是功能层的渐进， 两者共用同一套判定语言：错误率、烧录率与业务口径核对。
 
     '
@@ -5845,7 +6181,8 @@ topics:
   title: runbook 自动化：toil 的三重代价与消除
   levels:
   - E04
-  - E01
+  - M01
+  - M02
   what: 'toil 是手工、重复、可自动化、无长期价值的操作。 手工 runbook 的代价是三重的：执行时间、漏步风险、无法演练。 automated 置 on 把步骤变成机器可执行序列，参数由机器按预案填写，
     判断前移到编写阶段，执行不再依赖值班的注意力与记忆。
 
@@ -5875,8 +6212,8 @@ topics:
   title: dry-run 验证：自动化预案的上线门禁
   levels:
   - E04
-  - E02
-  - E01
+  - G03
+  - M02
   what: 'dry-run 是在不碰生产状态的前提下把预案整条步骤链路模拟执行一遍， 验证参数、顺序、依赖全部正确。DryRunOk 为 true 是自动化预案 可用的判据之一，跳过 dry-run
     的自动化等于把第一次执行留给真实故障。 预案每次修订后必须重新干跑，验证跟着变更走。
 
@@ -5930,9 +6267,14 @@ topics:
   group: 零基础入门
   title: 单信号不可信：确认靠多源印证
   levels:
-  - Z01
-  - Z04
-  - Z05
+  - L27
+  - L28
+  - L29
+  - L31
+  - L33
+  - L37
+  - L38
+  - L61
   what: 表格(get)是摘要，可能滞后或简化；确认一个判断要拿独立来源互相咬合：describe 的 Conditions/ContainerStatuses 是对象 status 详情；endpoints
     有地址是控制器侧独立判断；exec curl 健康端点是主动探测；logs 持续请求处理是应用自述；events 无 BackOff/Failed 是组件动作的反证。多源一致才算确认；任一源不一致不是噪声而是线索（READY
     1/1 但探针太宽松、Running 但业务坏、RESTARTS 0 但刚重建）。
@@ -5955,6 +6297,12 @@ topics:
   levels:
   - D01
   - D07
+  - H01
+  - H02
+  - L38
+  - L39
+  - R02
+  - R03
   what: 系统是一张依赖图：谁依赖谁、挂掉波及谁（爆炸半径）。读图先找强依赖（同步调用）与弱依赖（异步/可降级）；强依赖挂=上游直接失败，弱依赖挂=可降级。推演用「kill 某节点看上游症状」，并结合重试放大判断级联风险。
   why: 止血决策的前提是知道波及面：不知道 checkout 依赖 payment，就会在 payment 挂时去查 checkout 自身。爆炸半径决定降级范围与通报口径。
   failure_signs:
@@ -5973,12 +6321,16 @@ topics:
   group: SRE 核心能力
   title: 超时配置策略：单次超时覆盖下游最坏情况，总预算逐层递减
   levels:
+  - D01
   - D02
-  what: 超时预算有两条约束：调用方单次超时 >= 被调方最坏总耗时（被调方单次超时×其尝试次数）+ 网络余量，且 <= 自己上游给的预算；沿依赖链总预算从入口逐层递减，单次超时上层覆盖下层最坏情况。失败响应到达即释放调用线程，不存在「干等到超时」。
-  why: 超时小于下游最坏耗时，上游会在下游仍在处理时提前放弃并重试，重试叠加在在途请求上造成放大；超时远超上游给的预算，上游放弃后本层的等待就没有意义，纯粹占线程。所以策略不是「越小越快」，而是「每层覆盖下游最坏情况、又被上游预算覆盖」，配合重试预算与熔断降级。
+  - D07
+  - R01
+  - R03
+  what: 超时预算有两条边界：下界，调用方单次超时 >= 被调方最坏总耗时（被调方单次出向超时×其尝试次数）+ 网络余量；上界，自己的总预算（尝试次数×单次超时）<= 上游给的预算。沿依赖链总预算从入口逐层递减，单次超时上层覆盖下层最坏情况。失败响应到达即释放调用线程，不存在「干等到超时」。
+  why: 单次超时小于下游最坏耗时，上游会在下游仍在合法处理时提前放弃并重试，重试叠加在在途请求上造成放大；总预算（尝试次数×单次超时）超出上游给的预算，上游早已放弃，本层还占线程做无用功。单次覆盖了下游不等于合法：单次 10000、重试 1 时总预算 2×10000=20000 超出入口 10000，同样是反例。所以策略不是「越小越快」，而是「单次覆盖下游最坏、总预算被上游预算覆盖」，配合重试预算与熔断降级。
   failure_signs:
   - 单次超时小于下游最坏总耗时，上游提前放弃并重试放大
-  - 单次超时超出上游给的预算，上游放弃后仍在干等占线程
+  - 总预算（尝试次数×单次超时）超出上游给的预算，上游放弃后本层仍占线程做无用功
   - 全链统一大超时，线程池被无意义等待占满
   diagnostics:
   - dep show --service checkout
@@ -5986,31 +6338,39 @@ topics:
   - dep simulate --kill payment
   interview:
   - question: 超时怎么设？
-    answer: 调用方单次超时 >= 被调方最坏总耗时（被调方单次超时×尝试次数）+ 网络余量，且 <= 自己上游给的预算，总预算从入口逐层递减。例如入口给 checkout 的预算内，checkout 单次 2000ms 覆盖 payment 最坏 2×900=1800ms 加余量；payment 单次 900ms 覆盖 gateway 最坏 800ms；gateway 单次 800ms 落在通道契约 1000ms 之内。失败响应到达即释放线程，不需要等到超时；配合重试预算与熔断降级，而不是靠小超时「快速失败」掩盖倒挂。
+    answer: 两条边界缺一不可：单次超时 >= 被调方最坏总耗时（被调方单次出向超时×尝试次数）+ 网络余量，且自己的总预算（尝试次数×单次超时）<= 上游给的预算，总预算从入口逐层递减。以 D02 为例：入口给 checkout 的总预算 10000ms，payment 单次 2000ms、重试 1，最坏总耗时 2×2000=4000ms，checkout 单次 1000ms 会提前放弃，提到 4500（4000+500 网络余量），总预算 2×4500=9000 仍在入口预算内；把单次提到 10000 看似覆盖了下游，总预算 2×10000=20000 却超出入口 10000，上游已放弃本层还占线程，同样是错的。失败响应到达即释放线程，不需要等到超时；配合重试预算与熔断降级，而不是靠小超时「快速失败」掩盖倒挂。
 - id: dep-retry-budget
   group: SRE 核心能力
   title: 重试预算：重试是放大器不是保险
   levels:
+  - D01
   - D03
-  what: 每次重试是对下游的额外压力；下游已坏时重试 N 次 = N+1 倍压力打向坏节点。策略：重试预算<=1、仅幂等读、带退避+jitter、写不重试；配合熔断避免重试风暴。
-  why: 重试提高的是「瞬时抖动」的成功率，不是「依赖已坏」的成功率；后者靠熔断+降级。混淆两者会制造重试风暴。
+  - L54
+  - R01
+  what: 每次重试是对下游的额外压力；下游已坏时重试 N 次 = N+1 倍压力打向坏节点。策略：重试预算<=1、仅对瞬时抖动、带退避+jitter；可否重试由幂等性决定而不是读写二分——读天然幂等可重试，带幂等键由下游去重的写同样可重试（checkout 下单重试携带幂等键，payment 据此去重），无幂等键的非幂等写禁止自动重试；配合熔断避免重试风暴。
+  why: 重试提高的是「瞬时抖动」的成功率，不是「依赖已坏」的成功率；后者靠熔断+降级。混淆两者会制造重试风暴。预算的本质是下游可承受的额外压力：checkout 重试从 3 收敛到 1，放大倍数从 4 降到 2，保留一次抖动容错，而不是归零失去瞬时抖动的挽救机会。
   failure_signs:
   - 下游坏了仍重试 3 次
-  - 写操作重试导致重复扣款
+  - 无幂等键的非幂等写自动重试导致重复扣款
   - 无退避立即重试
   diagnostics:
   - dep show --service checkout
   - dep simulate --kill payment
   - dep set --service checkout --retry-max 1
   interview:
-  - question: 重试多少次合适？
-    answer: 预算<=1 且仅幂等读、带退避+jitter；写不重试。下游已坏时重试无益反而放大压力，应熔断+降级。重试只对付瞬时抖动。
+  - question: 重试多少次合适？写操作能不能重试？
+    answer: 预算<=1、带退避+jitter，只对付瞬时抖动。可否重试看幂等性而不是读写二分：读天然幂等可重试；写带幂等键由下游去重的同样可重试，checkout 下单重试携带同一幂等键，payment 据此去重所以安全，D03 的正确修复是把 checkout 重试从 3 收敛到 1 并保留重试，而不是归零；无幂等键的非幂等写（如 gateway 对接的扣款）禁止自动重试，必须靠幂等键去重而不是靠重试次数兜底。下游已坏时重试无益反而放大压力，应熔断+降级。
 - id: dep-circuit-fallback
   group: SRE 核心能力
   title: 熔断与降级：依赖坏时保核心链路
   levels:
+  - D01
   - D04
   - D07
+  - G01
+  - G02
+  - G03
+  - R02
   what: 熔断=错误率/慢调用超阈值则打开，快速失败走降级路径（缓存/默认值/排队），不再耗线程在坏依赖上；半开探测恢复。降级=有损但保核心（读缓存/跳过非核心）。两者配合=依赖坏时业务有损但不全灭。
   why: 没有熔断=依赖坏时线程池被占满级联；没有降级=熔断后直接全失败。两者缺一不可。
   failure_signs:
@@ -6029,6 +6389,7 @@ topics:
   title: 限流与舱壁：隔离爆炸半径
   levels:
   - D05
+  - G02
   what: 舱壁把线程池/连接池按依赖隔离：一个慢依赖只耗自己的池。限流保护下游不被突发压垮（令牌桶/漏桶）。两者把爆炸半径控制在单依赖/单入口。
   why: 共享池=一个慢依赖拖垮整服务；无 limits=突发压垮下游。隔离+限流是爆炸半径控制的两道闸。
   failure_signs:
@@ -6101,6 +6462,7 @@ topics:
   title: 控制器原理：spec 与 status 收敛
   levels:
   - K03
+  - L18
   what: spec 期望、status 事实；控制器缩小两者差。读 READY/UP-TO-DATE/AVAILABLE 三数相等=收敛完成；不等=还在收敛或卡住。scale/改镜像都是改 spec
     触发收敛。
   why: 「改了没生效」多数是还在收敛或改错了段（template）；三数不等就是收敛未完成或卡住的信号。
@@ -6121,7 +6483,6 @@ topics:
   levels:
   - L08
   - L17
-  - C11
   what: scheduler 两阶段：过滤（requests 余量/污点容忍/亲和/卷拓扑）淘汰不满足节点，再打分选最优。Pending+FailedScheduling 的 message 给每类淘汰计数。requests
     账本≠实时使用率。
   why: 懂两阶段才懂「节点空闲却 Pending」：过滤看 requests 账本不是实时用量；message 计数直接告诉哪类淘汰了多少。
@@ -6164,10 +6525,10 @@ topics:
   group: SRE 核心能力
   title: CI/CD 流水线设计：判据门禁+渐进交付
   levels:
-  - E01
-  - E02
-  - E03
   - L11
+  - L56
+  - L57
+  - L66
   what: 流水线设计=构建→测试→金丝雀（带量化判据：错误率/烧录上限）→自动回滚门禁→渐进放量（flag/权重）→全量。每步有判据与回退路径；配置与代码同版本发布。
   why: 无判据的金丝雀=靠人眼争论；无自动回滚=MTTR 被人反应支配；配置与代码分离=回滚边界不清。
   failure_signs:
@@ -6187,7 +6548,6 @@ topics:
   levels:
   - S04
   - S05
-  - L02
   what: 容量=峰值 QPS×(1+余量)/单实例容量（压测饱和点而非目录值）。压测找饱和点（RT 拐点/错误率上升），目录标称≠实际饱和。余量应对突发与故障转移。
   why: 用目录值算容量会高估单实例能力→峰值压垮；压测饱和点才是真容量。余量不足=故障转移时雪崩。
   failure_signs:
@@ -6205,10 +6565,7 @@ topics:
   group: SRE 核心能力
   title: 中间件深度：锁/积压/淘汰/重平衡
   levels:
-  - L34
-  - L38
-  - L42
-  - L44
+  - L63
   what: MySQL 行锁属于事务（长事务持锁→排队）；Redis 大 key/淘汰策略决定内存与延迟；Kafka 消费积压=生产>消费（重平衡期间暂停消费）；各自判据不同：processlist
     Time/innodb 锁、INFO memory/SLOWLOG、consumer LAG。
   why: 中间件故障各有专属判据，不能用通用「CPU/内存」套：锁等待看 Time+innodb、淘汰看 evicted_keys、积压看 LAG。
@@ -6227,13 +6584,15 @@ topics:
   group: SRE 核心能力
   title: 云网络：VPC/SLB/DNS/安全组/SNAT
   levels:
+  - C08
+  - C10
+  - C14
+  - C15
   - C16
   - C17
-  - C18
   - C19
-  - L28
   what: 云网络五件：VPC 地域级私网、vSwitch 可用区级子网、SLB 三段端口对齐、安全组实例级默认拒绝、NAT SNAT 出网；DNS 解析链（PrivateZone/公网）。任一件错配=不同症状（502/超时/出网失败/解析失败）。
-  why: 云网络故障先定件：502 查 SLB 端口、超时查安全组、出网失败查 SNAT、解析失败查 DNS、跨可用区查 vSwitch 分布。
+  why: 云网络故障先定件：502 查 SLB 端口（七层监听形态，四层 TCP 下是连接被重置或超时）、直连超时查安全组、出网失败查 SNAT、解析失败查 DNS、跨可用区查 vSwitch 分布。
   failure_signs:
   - SLB 端口错配当应用 bug
   - 安全组漏放行当网络故障
@@ -6244,4 +6603,4 @@ topics:
   - aliyun vpc DescribeSnatTableEntries --NatGatewayId ngw-bp1out
   interview:
   - question: 云上 502 查哪几件？
-    answer: SLB 三段端口对齐（监听→后端→实例监听）、后端健康检查、安全组放行、实例就绪。502 多在端口错配或后端不健康；超时多在安全组；出网失败在 SNAT。
+    answer: SLB 三段端口对齐（监听→后端→实例监听）、后端健康检查、安全组放行、实例就绪。七层监听下 502 多在端口错配或后端不健康；四层 TCP 没有 HTTP 状态码，端口错配表现为客户端连接被重置或超时。直连超时多在安全组没放行——CLB 探测与转发走 100.64.0.0/10 绕过安全组，经 SLB 不受影响；出网失败在 SNAT。

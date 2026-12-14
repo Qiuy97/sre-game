@@ -35,7 +35,7 @@ incident:
   sla_deadline_minutes: 30
   symptoms:
     - "uptime 显示 load average: 17.80, 16.40, 14.20，而 mpstat 里 %idle 只有 23%"
-    - "vmstat 里 us 只有 4、sy 只有 2，wa 却有 68，r 与 b 两列都不小"
+    - "vmstat 里 us 只有 7、sy 只有 2，wa 却有 68，r 与 b 两列都不小"
     - "iostat 里 sda 的 %util 是 99，await 高达 412.0 毫秒，wkB/s 约 39834（≈38.9MB/s）"
     - "iotop 显示 python3 /opt/report/exporter.py 这个进程的 DISK WRITE 是 38.90 M/s，IO> 99.9%"
     - "df -h 显示 /data 使用率 88%，还有 24G 空间，并不是磁盘写满"
@@ -72,7 +72,7 @@ briefing:
         id   空闲时间
         wa   等待 IO 的时间（iowait）
 
-    这一关的现场是：us 只有 4，sy 只有 2，wa 高达 68。
+    这一关的现场是：us 只有 7，sy 只有 2，wa 高达 68。
     也就是说，七成的时间花在"等磁盘"上，CPU 大部分时间在发呆。
     这就是 IO wait 的标准形态：**load 高 + CPU 空闲**。
 
@@ -251,20 +251,20 @@ checks:
     command: "mpstat"
     expect: 'regex:all\s+7\.2\s+0\.0\s+1\.8\s+68\.0'
     why: |
-      iostat 确认 sda 饱和（%util 99、await 412.0），还要把「load 高而 CPU 闲」闭环：竞争解释是监控误报、CPU 其实忙（修法是扩容），或空闲确实被 iowait 吃掉（修法是停写盘）。mpstat 的 %usr、%sys、%iowait、%idle 各列独立命名，与 vmstat 的 us 4、wa 68 互为印证。
+      iostat 确认 sda 饱和（%util 99、await 412.0），还要把「load 高而 CPU 闲」闭环：竞争解释是监控误报、CPU 其实忙（修法是扩容），或空闲确实被 iowait 吃掉（修法是停写盘）。mpstat 的 %usr、%sys、%iowait、%idle 各列独立命名，与 vmstat 的 us 7、wa 68 互为印证。
     read: |
       all 行 %usr 7.2、%sys 1.8、%iowait 68.0、%idle 23.0——算力消耗不到一成，六成八的时间明确记在 IO 等待上，与 vmstat 的 wa 68 吻合，监控误报假设裁掉。%idle 只有 23 而不是 90，空闲被 iowait 吃掉，这正是 load 高 + CPU 闲的标准形态。下一步翻应用日志，确认业务侧症状是超时而不是异常。
     knowledge: [linux-load-average, linux-iowait]
 
   - id: diag_iowait_high
-    description: "诊断依据：vmstat 里 us 4、sy 2 而 wa 68，排队的原因是等 IO"
+    description: "诊断依据：vmstat 里 us 7、sy 2 而 wa 68，排队的原因是等 IO"
     category: diagnosis
     command: "vmstat"
-    expect: 'regex:\s4\s+2\s+23\s+68'
+    expect: 'regex:\s7\s+2\s+23\s+68'
     why: |
       df 排除了写满，load 17.8 的队列还没拆解。竞争假设：算力不足（us/sy 应当高，修法是扩容 CPU）、等 IO（wa 应当高，修法是找写盘源）、内存回收换页（si/so 应当非零，修法是内存方向）。vmstat 的 us、sy、wa 与 si、so 各列，加上 r、b 两个队列，一次把三种假设分开。
     read: |
-      cpu 段 us 4、sy 2、id 23、wa 68——六成以上时间在等 IO，算力消耗不到 6%，算力不足假设裁掉；swap 段 si/so 都是 0、swpd 0，内存回收方向也裁掉。r 18、b 2，可运行队列加不可中断任务与 load 17.8 吻合。等待对象锁定磁盘，下一步 iostat 确认是哪块盘、是不是真饱和。
+      cpu 段 us 7、sy 2、id 23、wa 68——六成以上时间在等 IO，算力消耗只有 9%，算力不足假设裁掉；swap 段 si/so 都是 0、swpd 0，内存回收方向也裁掉。r 18、b 2，可运行队列加不可中断任务与 load 17.8 吻合。等待对象锁定磁盘，下一步 iostat 确认是哪块盘、是不是真饱和。
     knowledge: [linux-load-average, linux-iowait]
 
   - id: diag_disk_saturated
@@ -299,7 +299,7 @@ checks:
     why: |
       上一步 load 17.80 阶梯上行，队列坐实；监控 CPU 只有 9%，算力假设走弱。剩下两种便宜的假设要先分开：磁盘写满（write 返回 ENOSPC，修法是删文件腾空间）与磁盘写忙（IO 饱和，修法是停掉写入源）。df -h 的 Use% 与 Available 列判别容量：写满应当贴近 100% 且 Available 趋零。
     read: |
-      /data 行 Use% 88%，Available 还有 25165824 个 1K-blocks（约 24G），根分区同样 88%——没有任何分区贴近 100%，写满假设裁掉；写文件不会报 No space left on device，「写满」与「写忙」是两回事。容量排除后，下一步 vmstat 拆 load 的成分：us/sy 是算力消耗，wa 是等 IO 的时间，看队列到底在等什么。
+      /data 行 Use% 88%，Avail 还有 24G（Size 200G、Used 176G），根分区同样 88%——没有任何分区贴近 100%，写满假设裁掉；写文件不会报 No space left on device，「写满」与「写忙」是两回事。容量排除后，下一步 vmstat 拆 load 的成分：us/sy 是算力消耗，wa 是等 IO 的时间，看队列到底在等什么。
     knowledge: [linux-iowait, linux-disk-inode]
 
   - id: diag_app_timeout
@@ -323,7 +323,7 @@ checks:
     description: "修复依据：iowait 回落到 2，等待队列排空"
     category: fix
     command: "vmstat"
-    expect: 'regex:\s3\s+1\s+92\s+2'
+    expect: 'regex:\s5\s+1\s+92\s+2'
 
   - id: fix_load_recovered
     description: "修复依据：load average 回落到 1 以下的水平"

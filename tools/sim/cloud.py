@@ -117,7 +117,14 @@ def _next_id(coll: List[Dict[str, Any]], prefix: str) -> str:
 def _vpc_json(o): return {"VpcId": o.get("id"), "VpcName": o.get("name"), "CidrBlock": o.get("cidr"), "RegionId": o.get("region", "cn-hangzhou"), "Status": "Available"}
 def _vsw_json(o): return {"VSwitchId": o.get("id"), "VSwitchName": o.get("name"), "VpcId": o.get("vpc"), "ZoneId": o.get("zone"), "CidrBlock": o.get("cidr"), "Status": "Available"}
 def _sg_json(o): return {"SecurityGroupId": o.get("id"), "SecurityGroupName": o.get("name"), "VpcId": o.get("vpc", "")}
-def _perm_json(r): return {"Direction": r.get("direction", "ingress"), "IpProtocol": r.get("protocol", "tcp"), "PortRange": "%s/%s" % (r.get("port"), r.get("port")), "SourceCidrIp": r.get("source", "0.0.0.0/0"), "Policy": r.get("policy", "accept")}
+def _rule_range(r):
+    """规则的完整端口范围。AuthorizeSecurityGroup 写入时保留 PortRange 原值
+    （如 1/65535），环境种子规则只有单端口，渲染成 port/port。"""
+    pr = r.get("port_range")
+    if pr:
+        return str(pr)
+    return "%s/%s" % (r.get("port"), r.get("port"))
+def _perm_json(r): return {"Direction": r.get("direction", "ingress"), "IpProtocol": r.get("protocol", "tcp"), "PortRange": _rule_range(r), "SourceCidrIp": r.get("source", "0.0.0.0/0"), "Policy": r.get("policy", "accept")}
 def _inst_json(o):
     return {"InstanceId": o.get("id"), "InstanceName": o.get("name"), "ZoneId": o.get("zone"),
             "EipAddress": {"IpAddress": o.get("eip", ""), "AllocationId": o.get("eip_alloc", "")},
@@ -324,15 +331,19 @@ class CloudSystem:
                 o = _find(c.get("sgs") or [], "id", f["SecurityGroupId"])
                 if not o:
                     return "", "SecurityGroupId 不存在: %s" % f["SecurityGroupId"], 1
-                port = str(f.get("PortRange", "0/0")).split("/")[0]
+                # 保留完整 PortRange（如 1/65535）：只存起始端口会把全端口
+                # 放行渲染成 1/1，红线检查 not_contains 1/65535 就永远抓不住。
+                port_range = str(f.get("PortRange", "0/0"))
+                port = port_range.split("/")[0]
                 rule = {"direction": "ingress", "protocol": f.get("IpProtocol", "tcp"), "port": port,
+                        "port_range": port_range,
                         "source": f.get("SourceCidrIp", "0.0.0.0/0"), "policy": "accept"}
                 rules = o.setdefault("rules", [])
                 if action == "AuthorizeSecurityGroup":
-                    if not any(r.get("port") == port and r.get("source") == rule["source"] for r in rules):
+                    if not any(_rule_range(r) == port_range and r.get("source") == rule["source"] for r in rules):
                         rules.append(rule)
                 else:
-                    o["rules"] = [r for r in rules if not (r.get("port") == port and r.get("source") == rule["source"])]
+                    o["rules"] = [r for r in rules if not (_rule_range(r) == port_range and r.get("source") == rule["source"])]
                 return {"RequestId": "sim"}
             if action == "DescribeInstances":
                 return _wrap("Instances", "Instance", [_inst_json(o) for o in c.get("instances") or []])
@@ -422,7 +433,12 @@ class CloudSystem:
                         return {"RequestId": "sim", "OrderId": "sim-order"}
                 return "", "DiskId 不存在: %s" % disk_id, 1
             if action == "DescribeDisks":
-                return _wrap("Disks", "Disk", [_disk_json(o) for o in c.get("instances") or []])
+                rows = [_disk_json(o) for o in c.get("instances") or []]
+                # 官方 DescribeDisks 支持按 InstanceId 过滤：判据要锁定
+                # 某台实例的盘时，不能拿任意实例的盘滥竽充数。
+                if f.get("InstanceId"):
+                    rows = [r for r in rows if r["InstanceId"] == f["InstanceId"]]
+                return _wrap("Disks", "Disk", rows)
             if action == "DescribePrice":
                 p = PRICE.get(f.get("InstanceType", ""), {"hour": 1.0, "month": 480.0})
                 unit = f.get("PriceUnit", "Hour")
@@ -644,8 +660,24 @@ def _fault_params(world):
 
 
 def _sg_has(sg, port):
-    return any(str(r.get("port")) == str(port) and r.get("direction", "ingress") == "ingress"
-               for r in sg.get("rules") or [])
+    """目标端口是否被入方向规则覆盖。范围规则（如 1/65535）按区间覆盖判定，
+    单端口种子规则按等值判定。"""
+    want = str(port)
+    for r in sg.get("rules") or []:
+        if r.get("direction", "ingress") != "ingress":
+            continue
+        pr = str(r.get("port_range") or "")
+        if "/" in pr:
+            lo, _, hi = pr.partition("/")
+            try:
+                if int(lo) <= int(want) <= int(hi):
+                    return True
+                continue
+            except ValueError:
+                pass
+        if str(r.get("port")) == want:
+            return True
+    return False
 
 
 def _slb_aligned(slb, want):
@@ -676,12 +708,21 @@ def _design_multi_az(world):
 def _procurement(world):
     p = _fault_params(world)
     c = _cloud(world)
-    fam_ok = any(i.get("family") == p.get("app_family") for i in c.get("instances") or [])
+    insts = c.get("instances") or []
+    fam_ok = any(i.get("family") == p.get("app_family") for i in insts)
+    # 计费判据锁定应用实例本身：弹性部分按量付费，PrePaid 建对实例族也不合格。
+    billing_ok = any(i.get("family") == p.get("app_family")
+                     and i.get("billing", "PostPaid") == p.get("app_billing", "PostPaid")
+                     for i in insts)
     spec_ok = any(r.get("spec") == p.get("db_spec") for r in c.get("rds") or [])
-    pl_ok = any((i.get("disk") or {}).get("pl") == p.get("db_disk_pl") for i in c.get("instances") or [])
+    # 磁盘 PL 判据锁定数据库主机（db_family）的盘：应用盘 PL1 不能替数据库盘过关。
+    db_family = p.get("db_family")
+    pl_ok = any((i.get("disk") or {}).get("pl") == p.get("db_disk_pl")
+                and (not db_family or i.get("family") == db_family)
+                for i in insts)
     charge_ok = any(s.get("internet_charge_type") == p.get("slb_charge_type") for s in c.get("slbs") or [])
-    ok = fam_ok and spec_ok and pl_ok and charge_ok
-    return ok, "采购决策到位：实例族/数据库规格/磁盘性能级/带宽计费四项均符合判据" if ok else "采购决策仍有不符合判据项"
+    ok = fam_ok and billing_ok and spec_ok and pl_ok and charge_ok
+    return ok, "采购决策到位：实例族/计费方式/数据库规格/磁盘性能级/带宽计费五项均符合判据" if ok else "采购决策仍有不符合判据项"
 
 
 @faults.register("cloud_deploy_incomplete")
@@ -690,7 +731,11 @@ def _deploy(world):
     c = _cloud(world)
     sg_ok = any(_sg_has(s, p.get("sg_port")) for s in c.get("sgs") or [])
     slb_ok = any(_slb_aligned(s, p.get("backend_port")) for s in c.get("slbs") or [])
-    wl_ok = any(p.get("whitelist_cidr") in (r.get("whitelist") or []) for r in c.get("rds") or [])
+    # 白名单判据：whitelist_cidrs 声明的全部网段都要在（应用跨 a/b 两网段时
+    # 只放行一个网段，另一个网段的应用仍连不上库）。兼容旧的单网段参数。
+    wl_cidrs = p.get("whitelist_cidrs") or ([p["whitelist_cidr"]] if p.get("whitelist_cidr") else [])
+    wl_ok = bool(wl_cidrs) and any(all(cidr in (r.get("whitelist") or []) for cidr in wl_cidrs)
+                                   for r in c.get("rds") or [])
     cdn_ok = any(d.get("content") == p.get("cdn_origin") for d in c.get("cdns") or [])
     ok = sg_ok and slb_ok and wl_ok and cdn_ok
     return ok, "部署链路完整：安全组/后端端口/白名单/回源四项均到位" if ok else "部署链路仍有缺口"
@@ -763,6 +808,8 @@ def _credit_inject(fault, world):
     i["vcpu"] = 2
     i["mem_gb"] = 2
     i["credit_balance"] = 0
+    # 模拟口径：统一取基线 20%。官方 t6 各规格的基准 CPU 性能以
+    # 突发性能实例基线表为准，后续核实后可按规格细化。
     i["cpu_baseline_pct"] = 20
 
 

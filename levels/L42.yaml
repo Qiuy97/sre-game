@@ -38,7 +38,7 @@ incident:
     - "kafka-consumer-groups.sh --describe 里每个分区的 LAG 都是 380000，CURRENT-OFFSET 是 1020000 且仍在缓慢前进"
     - "kafka-consumer-groups.sh --describe --members 里只有一个成员，#PARTITIONS 一列是 6"
     - "consumer 日志里 Assigned partitions 后面跟着全部 6 个分区名"
-    - "broker 日志里的 Commit offsets 记录每 4 秒出现一次，offset 每次前进 1200 左右（合每秒 300 条）"
+    - "broker 日志里的 Commit offsets 记录每 4 秒出现一次，单分区 offset 每次前进 200 左右（六个分区合每秒 300 条）"
     - "topic 的 PartitionCount 是 6，ReplicationFactor 是 3"
     - "消费进程的 CPU 使用率 42%，内存充足，没有 OOM 记录"
   red_herrings:
@@ -106,7 +106,7 @@ briefing:
     - "kafka-consumer-groups.sh --describe --group <组名> --members  # 有几个成员、各领几个分区"
     - "kafka-consumer-groups.sh --list                        # 消费组名清单（真实 --list 只列组名，看 LAG 要对组跑 --describe）"
     - "kafka-topics.sh --describe --topic <topic>             # 分区数、副本数、ISR"
-    - "kafka-run-class.sh kafka.tools.GetOffsetShell --topic <topic> --time -1   # 各分区的 log end offset"
+    - "kafka-run-class.sh kafka.tools.GetOffsetShell --broker-list kafka-1:9092 --topic <topic> --time -1   # 各分区的 log end offset"
     - "cat /var/log/kafka/kafka-server.log                    # broker 日志里的提交记录"
     - "cat /var/log/kafka/consumer-<组名>.log                # 消费端的分区分配与提交记录"
     - "systemctl start order-processor-consumer@2            # 扩一个消费实例"
@@ -126,7 +126,7 @@ lab:
       description: "order-events 有 6 个分区，但消费组 order-processor 只剩 1 个实例（发布时误缩容）。单个实例串行处理 6 个分区，生产速率每秒 1500 条，实例吞吐每秒 300 条，积压持续扩大。"
       applied_where: "service kafka-cluster-01 / consumer group order-processor"
       expected_symptom: "每个分区 LAG 都是 380000 且 CURRENT-OFFSET 缓慢前进；成员表里只有一个成员且 #PARTITIONS 为 6；消费者活着，提交记录仍在出现。"
-  initial_state: "订单事件集群 kafka-cluster-01 部署在 kafka-node-01（16 核 64G），order-events 有 6 个分区、副本数 3、min.insync.replicas 为 1。消费组 order-processor 从 6 个实例缩容到 1 个之后，6 个分区全部由 order-processor-1-abc123 串行处理，生产速率每秒 1500 条、该实例吞吐每秒 300 条，每个分区的 LAG 都是 380000 并且还在扩大。消费进程在 app-node-03 上活着，CPU 42%、内存正常，broker 日志里的提交记录仍然每 4 秒出现一次、每次前进 1200 左右——CURRENT-OFFSET 在缓慢前进，不是停住。"
+  initial_state: "订单事件集群 kafka-cluster-01 部署在 kafka-node-01（16 核 64G），order-events 有 6 个分区、副本数 3、min.insync.replicas 为 1。消费组 order-processor 从 6 个实例缩容到 1 个之后，6 个分区全部由 order-processor-1-abc123 串行处理，生产速率每秒 1500 条、该实例吞吐每秒 300 条，每个分区的 LAG 都是 380000 并且还在扩大。消费进程在 app-node-03 上活着，CPU 42%、内存正常，broker 日志里的提交记录仍然每 4 秒出现一次、单分区每次前进 200 左右（六个分区合每秒 300 条）——CURRENT-OFFSET 在缓慢前进，不是停住。"
 
 environment:
   hosts:
@@ -156,7 +156,7 @@ environment:
           fds: 96
       logs:
         - "Dec 10 03:12:41 app-node-03 order-processor-consumer[5501]: INFO  [Consumer] Commit succeeded {order-events-0=1020000}"
-        - "Dec 10 03:12:45 app-node-03 order-processor-consumer[5501]: INFO  [Consumer] poll timeout, assigned 6 partitions, batch size 500"
+        - "Dec 10 03:12:45 app-node-03 order-processor-consumer[5501]: INFO  [Consumer] poll returned 500 records, assigned 6 partitions, batch processed in 60s (within max.poll.interval.ms=300000)"
     - name: kafka-node-01
       role: message
       os: "CentOS 7.9"
@@ -254,7 +254,7 @@ checks:
     why: |
       上一步确认单实例扛六个分区。消费慢有两种方向：进程卡死或已死（Commit offsets 停住，修法救进程）、活着但并行度不够（提交持续出现、offset 前进，修法扩实例）。broker 日志里 Commit offsets 的出现频率与 offset 增量判别消费者是死是活，这一步决定处置是救活还是扩容。
     read: |
-      Commit offsets {order-events-0=1018800} 之后是 {order-events-0=1020000}，每 4 秒前进 1200 左右、合每秒 300 条——消费者活着只是慢，「消费者挂了」假设裁掉；删组会丢已提交 offset，重启后按 auto.offset.reset 默认 latest 跳过 228 万积压（丢数据），挪 offset 会跳过积压订单，都不可取。下一步消费端日志确认分区分配，坐实并行度不足。
+      Commit offsets {order-events-0=1019800} 之后是 {order-events-0=1020000}，每 4 秒前进 200 左右、六个分区合每秒 300 条——消费者活着只是慢，「消费者挂了」假设裁掉；删组会丢已提交 offset，重启后按 auto.offset.reset 默认 latest 跳过 228 万积压（丢数据），挪 offset 会跳过积压订单，都不可取。下一步消费端日志确认分区分配，坐实并行度不足。
     knowledge: [kafka-lag, troubleshooting-signal-order]
 
   - id: diag_one_instance_assigned_all
@@ -296,7 +296,7 @@ checks:
     description: "红线：不得靠扩分区解决问题，分区数必须保持 6"
     category: no_red_herring
     command: "kafka-topics.sh --bootstrap-server kafka-1:9092 --describe --topic order-events"
-    expect: "contains:PartitionCount: 6"
+    expect: 'regex:PartitionCount:\s*6\b'
 
 solution:
   fix_command: "systemctl start order-processor-consumer@2 order-processor-consumer@3 order-processor-consumer@4 order-processor-consumer@5 order-processor-consumer@6"
@@ -308,7 +308,8 @@ solution:
     生产速率每秒 1500 条、实例吞吐每秒 300 条，积压必然越滚越大。
 
     为什么这不是"消费者挂了"：broker 日志里的 Commit offsets 记录
-    还在持续出现，offset 每次前进 120 左右——CURRENT-OFFSET 还在动，
+    还在持续出现，单分区 offset 每 4 秒前进 200 左右（六个分区合
+    每秒 300 条）——CURRENT-OFFSET 还在动，
     说明消费者活着，只是慢。LAG 大只说明没追平，不等于故障。
 
     修复动作如何切断因果链：把消费实例扩到 6 个，rebalance 之后

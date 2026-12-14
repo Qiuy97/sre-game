@@ -6,8 +6,8 @@ concept: 熔断能力：有没有熔断+降级路径
 concepts:
 - 读当前熔断 off
 - 推演无熔断的级联后果
-- 熔断已开启
-- 降级路径已配置
+- 熔断关闭，依赖坏时不停手
+- 降级路径为空，失败没有退路
 tags:
 - dep
 - resilience
@@ -20,10 +20,9 @@ incident:
   impact: 配置决策关，无直接损失；决策错误会在依赖挂掉时放大成级联。
   sla_deadline_minutes: 30
   symptoms:
-  - 读当前熔断 off
-  - 推演无熔断的级联后果
-  - 熔断已开启
-  - 降级路径已配置
+  - dep show --service checkout 显示 Circuit 为 off、Fallback 为空串，快速失败与降级退路两半都缺。
+  - dep simulate --kill payment 显示 AffectedUpstream 为 checkout，Symptom 提示无熔断则线程池被占满级联。
+  - payment 坏时 checkout 只能等满超时再反复重试，线程被慢调用占住，没有任何保护切断对坏依赖的调用。
   red_herrings: []
 briefing:
   theory: 熔断是「知道依赖坏了就快速失败」的能力：错误率/慢调用超阈值则打开熔断，直接走降级路径（缓存/默认值/排队），不再把线程耗在坏依赖上。没有熔断=依赖坏时线程池被占满级联。本关给 checkout
@@ -31,8 +30,8 @@ briefing:
   tools_intro:
   - dep show --service checkout：读当前熔断 off
   - dep simulate --kill payment：推演无熔断的级联后果
-  - dep show --service checkout：熔断已开启
-  - dep show --service checkout：降级路径已配置
+  - dep show --service checkout：验证熔断是否开启
+  - dep show --service checkout：验证降级路径是否配置
   success_criteria:
   - 决策落状态并通过判据
   mental_model: 懂依赖图与配置策略，不是背命令。

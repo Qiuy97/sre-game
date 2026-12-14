@@ -22,14 +22,14 @@ incident:
   sla_deadline_minutes: 30
   symptoms:
   - 目标一：看节点可分配账本（describe node 的 Allocatable，get nodes 表格只给 Ready）。
-  - 目标二：只看 checkout-service 的 Pod（不应混入 cart-service）。
+  - 目标二：只看 checkout-service 的 Pod（全量表里混着 inventory-service，不应把它带进来）。
   - 目标三：确认配置源里 database-url key 在不在。
   - 目标四：确认 Service 实际选中了哪些后端地址。
   red_herrings:
   - what: 用 get nodes 表格看可分配量。
     why_wrong: 表格只给 Ready/版本/角色，Allocatable 与 Allocated 账本在 describe node 里。
   - what: 用普通 get pods 只看某标签。
-    why_wrong: 普通 get pods 是全量表格，会混入其他服务；按标签筛选要 -l app=checkout-service。
+    why_wrong: 普通 get pods 是全量表格，会混入 inventory-service 的 Pod；按标签筛选要 -l app=checkout-service。
   - what: 用 get configmap 表格看 key。
     why_wrong: 表格只给名字与数据条数，不展开 key；看 key 要 -o yaml。
   - what: 用 get svc 看选中了谁。
@@ -72,8 +72,14 @@ lab:
     purpose: 健康 Service。
   - path: lab/manifests/Z01/node-1.yaml
     purpose: 健康节点（describe node 用）。
+  - path: lab/manifests/L02/deployment.yaml
+    purpose: 健康对照服务 inventory-service（3 副本）：让全量 get pods 表真的混入别的服务，目标二的 -l 筛选教学点才有可观察的差异。L02 的故障由 fault 注入，本关 fault 为 none，这份清单物化出来是健康的。
+  - path: lab/manifests/L02/configmap.yaml
+    purpose: inventory-service 的配置源，使其 env 引用完整。
+  - path: lab/manifests/L02/service.yaml
+    purpose: inventory-service 的健康 Service。
   injected_faults: []
-  initial_state: 健康集群。
+  initial_state: 健康集群。命令行练习环境物化 checkout-service 与 inventory-service 两个服务；网页版集群底座会额外物化其它健康电商服务。
 fault:
   type: none
   namespace: ecommerce-prod
@@ -86,42 +92,18 @@ red_herring_commands:
 - kubectl get configmap checkout-service-config -n ecommerce-prod
 - kubectl get svc checkout-service -n ecommerce-prod
 checks:
-- id: z09_node
-  description: 目标一：describe node 看 Allocatable（get nodes 表格没有）
-  category: diagnosis
-  command: kubectl describe node node-1
-  expect: contains:Allocatable
-  why: |
-    上一步配置 key 确认。目标一问节点可分配量：get nodes 表格的 STATUS 列只回答活没活，容量账本不在那里；describe node 的 Capacity 与 Allocatable 段给 cpu/memory/pods 三本账，Taints 段回答调度是否被挡。两条命令的信息边界是本关最后一个判别。
-  read: |
-    Allocatable 段 cpu 8、memory 32Gi、pods 110，与 Capacity 一致；Taints: <none>，Conditions 段 Ready True，调度侧无遮挡。四个目标各拿到需要的信息，进入结算复盘：选命令先问这条命令拿到的是不是我需要的信息。
-  knowledge:
-  - sched-node-allocatable
-  - troubleshoot-node-conditions
 - id: z09_selector
-  description: 目标二：-l 筛选后不混入 cart-service
+  description: 目标二：-l 筛选后不混入 inventory-service
   category: diagnosis
   command: kubectl get pods -n ecommerce-prod -l app=checkout-service
-  expect: not_contains:cart-service
+  expect: not_contains:inventory-service
   why: |
-    目标二是只看 checkout-service 的 Pod。两种取表方式服务不同目标：全量 get pods 适合巡检整个命名空间，但会混入 cart-service 等十几个服务；-l app=checkout-service 按标签筛选，只留目标。选错不判错，但输出自己暴露信息密度不对。
+    目标二是只看 checkout-service 的 Pod。两种取表方式服务不同目标：全量 get pods 适合巡检整个命名空间，但会混入 inventory-service 的三个 Pod；-l app=checkout-service 按标签筛选，只留目标。选错不判错，但输出自己暴露信息密度不对。
   read: |
-    表格只有 checkout-service-7c9d4f6b8 的两个 Pod，READY 1/1 Running，没有 cart-service 混入，-l 筛选生效。下一步 get endpoints 回答目标四：Service 实际选中了哪些后端地址，get svc 只给入口不给后端。
+    表格只有 checkout-service-7c9d4f6b8 的两个 Pod，READY 1/1 Running，没有 inventory-service 混入，-l 筛选生效——对照全量 get pods 会多出 inventory-service-2c9f0dc63 的三行。下一步 get endpoints 回答目标四：Service 实际选中了哪些后端地址，get svc 只给入口不给后端。
   knowledge:
   - zero-kubectl-reading
   - zero-service-labels
-- id: z09_yaml
-  description: 目标三：-o yaml 展开 database-url key
-  category: diagnosis
-  command: kubectl get configmap checkout-service-config -n ecommerce-prod -o yaml
-  expect: contains:database-url
-  why: |
-    上一步确认了后端地址。目标三问 database-url key 在不在：get configmap 表格只给 NAME 与 DATA 条数，条数对不代表 key 对；-o yaml 展开 data 段才看得到 key 名与值。表格回答有几个，yaml 回答是哪几个，两种形态判别不同的问题。
-  read: |
-    data 段 database-url key 在，值指向 orderdb 的 mysql 连接串，payment-gateway-url 也在。key 级确认完成，下一步 describe node 回答目标一：节点可分配账本，get nodes 表格只给 Ready 不给 Allocatable。
-  knowledge:
-  - zero-configmap-secret
-  - zero-yaml-reading
 - id: z09_endpoints
   description: 目标四：endpoints 给后端地址而非入口
   category: diagnosis
@@ -134,6 +116,30 @@ checks:
   knowledge:
   - net-service-endpoints
   - zero-kubectl-map
+- id: z09_yaml
+  description: 目标三：-o yaml 展开 database-url key
+  category: diagnosis
+  command: kubectl get configmap checkout-service-config -n ecommerce-prod -o yaml
+  expect: contains:database-url
+  why: |
+    上一步确认了后端地址。目标三问 database-url key 在不在：get configmap 表格只给 NAME 与 DATA 条数，条数对不代表 key 对；-o yaml 展开 data 段才看得到 key 名与值。表格回答有几个，yaml 回答是哪几个，两种形态判别不同的问题。
+  read: |
+    指定名字取单个对象，-o yaml 顶层直接是这个 ConfigMap 本身：顶层 data 段里 database-url key 在，值指向 orderdb 的 mysql 连接串，payment-gateway-url 也在。key 级确认完成，下一步 describe node 回答目标一：节点可分配账本，get nodes 表格只给 Ready 不给 Allocatable。
+  knowledge:
+  - zero-configmap-secret
+  - zero-yaml-reading
+- id: z09_node
+  description: 目标一：describe node 看 Allocatable（get nodes 表格没有）
+  category: diagnosis
+  command: kubectl describe node node-1
+  expect: contains:Allocatable
+  why: |
+    上一步配置 key 确认。目标一问节点可分配量：get nodes 表格的 STATUS 列只回答活没活，容量账本不在那里；describe node 的 Capacity 与 Allocatable 段给 cpu/memory/pods 三本账，Taints 段回答调度是否被挡。两条命令的信息边界是本关最后一个判别。
+  read: |
+    Allocatable 段 cpu 8、memory 32Gi、pods 110，与 Capacity 一致；Taints: <none>，Conditions 段 Ready True，调度侧无遮挡。四个目标各拿到需要的信息，进入结算复盘：选命令先问这条命令拿到的是不是我需要的信息。
+  knowledge:
+  - sched-node-allocatable
+  - troubleshoot-node-conditions
 scoring:
   diagnosis_correct:
     label: 四目标选对命令

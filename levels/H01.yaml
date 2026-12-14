@@ -174,7 +174,7 @@ decisions:
   why: |
     回合 1 噪音已修，钱与核心都 Mitigated true。回合 2 是级联脚本触发点：at_turn 2、damage 50、目标 checkout。推进验证脚本在降级保护下不触发；停在回合 1 反复看现场无法证明核心保住。chaos advance 输出的 CoreLinks 健康是终态判据：已止血级联不扣血，未止血从 100 掉到 50。
   read: |
-    Turn 2，checkout 与 settlement 健康都 100，级联脚本到了但 payment_cascade Mitigated true 不扣血；search_disk RootFixed true、Stage 停 1；LossAccrued 0。MaxTurns 3，回合 2 是最后一个演化点。核心保住、钱冻住、噪音收口，下一步 chaos report 读止损判决。
+    Turn 2，checkout 与 settlement 健康都 100，级联脚本到了但 payment_cascade Mitigated true 不扣血；search_disk RootFixed true、Stage 停 1；LossAccrued 0。MaxTurns 3，回合 3 才是最后一个演化点（回合 2 之后仍能 advance 到回合 3）。核心保住、钱冻住、噪音收口，下一步 chaos report 读止损判决。
   knowledge: [dep-graph-blast]
   options:
   - command: chaos advance

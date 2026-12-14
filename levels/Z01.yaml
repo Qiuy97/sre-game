@@ -92,41 +92,6 @@ checks:
   knowledge:
   - zero-pod
   - lifecycle-crashloopbackoff
-- id: z01_endpoints_filled
-  description: endpoints 有地址：Service 选中了就绪后端，流量有地方去
-  category: diagnosis
-  command: kubectl get endpoints checkout-service -n ecommerce-prod
-  expect: contains::8080
-  why: |
-    上一步 Replicas 五数相等，控制器侧无欠账。但控制器就绪与流量可达是两条链：可能 selector 与 Pod 标签匹配、endpoints 已填充，无需动作；也可能 selector 写错、endpoints 为空，要改 Service。ENDPOINTS 列判别：有地址说明控制器把就绪 Pod 放进了后端列表，<none> 说明选中链断。
-  read: |
-    ENDPOINTS 列两个地址都带 :8080 端口，数量与 Replicas 行的 2 ready 一致，Service 选中了全部就绪后端，selector 不匹配的假设排除。下一步 get nodes 看执行侧，补上基线的最后一环。
-  knowledge:
-  - net-service-endpoints
-  - zero-service-labels
-- id: z01_replicas_converged
-  description: Replicas 行 ready 与 available 等于 desired：控制器没有欠账
-  category: diagnosis
-  command: kubectl describe deployment checkout-service -n ecommerce-prod
-  expect: contains:2 ready | 2 available
-  why: |
-    上一步 Conditions Ready True 与表格 1/1 互证一致，就绪信号自洽，但都源于探针放行，假就绪假设被削弱而未独立证伪。单 Pod 就绪不等于整个 Deployment 收敛：可能期望副本全部就绪、无需动作，也可能滚动更新卡住、新旧模板混跑，要去查 rollout。Replicas 行五个数判别：updated 低于 desired 说明新模板没铺完，ready 低于 total 说明有副本未就绪。
-  read: |
-    Replicas 行 2 desired | 2 updated | 2 total | 2 ready | 2 available，五数相等，滚动更新卡住的假设排除；Events 段只有 Normal ScalingReplicaSet，无失败记录。下一步 get endpoints 换到流量侧：Pod 就绪不代表 Service 选中了它们。
-  knowledge:
-  - obj-deployment-replicaset
-  - release-rollout
-- id: z01_nodes_ready
-  description: 节点全 Ready：执行侧可用，kubelet 心跳正常
-  category: diagnosis
-  command: kubectl get nodes
-  expect: contains:Ready
-  why: |
-    上一步 ENDPOINTS 有两个 :8080 地址，流量路径通。但 Pod 就绪与 Service 选中都发生在节点上：可能节点健康、基线完整，也可能节点 NotReady、kubelet 心跳丢失，Pod 状态即将漂移，要去查节点。STATUS 列判别执行侧可用性，它是前四个读数的底层依赖。
-  read: |
-    node-1、node-2、node-3 三节点 STATUS 全 Ready，节点故障假设排除；ROLES 列 <none> 只是没打角色标签，不影响可用。被动读数全部正常，最后一步 exec curl 主动探测健康端点，不信任任何被动信号。
-  knowledge:
-  - troubleshoot-node-conditions
 - id: z01_corroborate_describe
   description: 印证一：describe 的 Conditions Ready=True（对象 status 详情，独立于表格）
   category: diagnosis
@@ -139,6 +104,30 @@ checks:
   knowledge:
   - zero-describe-reading
   - probe-liveness-readiness
+- id: z01_replicas_converged
+  description: Replicas 行 ready 与 available 等于 desired：控制器没有欠账
+  category: diagnosis
+  command: kubectl describe deployment checkout-service -n ecommerce-prod
+  expect: contains:2 ready | 2 available
+  why: |
+    上一步 Conditions Ready True 与表格 1/1 互证一致，就绪信号自洽，但都源于探针放行，假就绪假设被削弱而未独立证伪。单 Pod 就绪不等于整个 Deployment 收敛：可能期望副本全部就绪、无需动作，也可能滚动更新卡住、新旧模板混跑，要去查 rollout。Replicas 行五个数判别：updated 低于 desired 说明新模板没铺完，ready 低于 total 说明有副本未就绪。
+  read: |
+    Replicas 行 2 desired | 2 updated | 2 total | 2 ready | 2 available，五数相等，滚动更新卡住的假设排除；Events 段只有 Normal ScalingReplicaSet，无失败记录。下一步 get endpoints 换到流量侧：Pod 就绪不代表 Service 选中了它们。
+  knowledge:
+  - obj-deployment-replicaset
+  - release-rollout
+- id: z01_endpoints_filled
+  description: endpoints 有地址：Service 选中了就绪后端，流量有地方去
+  category: diagnosis
+  command: kubectl get endpoints checkout-service -n ecommerce-prod
+  expect: contains::8080
+  why: |
+    上一步 Replicas 五数相等，控制器侧无欠账。但控制器就绪与流量可达是两条链：可能 selector 与 Pod 标签匹配、endpoints 已填充，无需动作；也可能 selector 写错、endpoints 为空，要改 Service。ENDPOINTS 列判别：有地址说明控制器把就绪 Pod 放进了后端列表，<none> 说明选中链断。
+  read: |
+    ENDPOINTS 列两个地址都带 :8080 端口，数量与 Replicas 行的 2 ready 一致，Service 选中了全部就绪后端，selector 不匹配的假设排除。这一读还有另一重身份——控制器侧的独立印证，下一步从印证视角把它再读一遍，然后 get nodes 看执行侧。
+  knowledge:
+  - net-service-endpoints
+  - zero-service-labels
 - id: z01_corroborate_endpoints
   description: 印证二：endpoints 有地址（控制器侧独立信号：它认为这些 Pod 就绪）
   category: diagnosis
@@ -148,6 +137,17 @@ checks:
     这一读是控制器侧的独立印证：endpoints 控制器只把它认为就绪的 Pod 放进 ENDPOINTS，两个 :8080 地址与 describe 的 Ready True 来自不同组件却一致，被动信号互证完成。下一步 get nodes 确认执行侧，最后 exec curl 主动探测收口。
   knowledge:
   - net-service-endpoints
+- id: z01_nodes_ready
+  description: 节点全 Ready：执行侧可用，kubelet 心跳正常
+  category: diagnosis
+  command: kubectl get nodes
+  expect: contains:Ready
+  why: |
+    上一步 ENDPOINTS 有两个 :8080 地址，流量路径通。但 Pod 就绪与 Service 选中都发生在节点上：可能节点健康、基线完整，也可能节点 NotReady、kubelet 心跳丢失，Pod 状态即将漂移，要去查节点。STATUS 列判别执行侧可用性，它是前四个读数的底层依赖。
+  read: |
+    node-1、node-2、node-3 三节点 STATUS 全 Ready，节点故障假设排除；ROLES 列 <none> 只是没打角色标签，不影响可用。被动读数全部正常，最后一步 exec curl 主动探测健康端点，不信任任何被动信号。
+  knowledge:
+  - troubleshoot-node-conditions
 - id: z01_corroborate_probe
   description: 印证三：exec curl 健康端点返回 UP（主动探测，不信任任何被动信号）
   category: diagnosis

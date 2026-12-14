@@ -38,7 +38,7 @@ incident:
     - "jstack 3871 末尾出现 Found one Java-level deadlock:，并列出两个互相等待的线程"
     - "两个线程都是 BLOCKED (on object monitor)，一个 waiting to lock 另一个 locked 的 monitor"
     - "curl 本机 8080 端口的请求一直挂着，进程还在、线程还在，就是不返回"
-    - "as.sh 3871 thread -b 指出 http-nio-8080-exec-8 阻塞了 187 个线程（monitor 阻塞，thread -b 能识别）"
+    - "as.sh 3871 thread -b 指出 http-nio-8080-exec-7 阻塞了 152 个下单请求、exec-8 阻塞了 34 个取消请求（monitor 阻塞，thread -b 能识别）"
     - "as.sh 3871 dashboard 显示 JVM 线程数 512、active 188，在途订单 O20261110009121 状态是 PROCESSING（等锁中）"
     - "CPU 6%、内存 25%、GC 正常、数据库没有慢查询，机器上什么资源都没打满"
   red_herrings:
@@ -112,7 +112,8 @@ briefing:
     这里要交代锁粒度：LockRegistry 用的是**两把全局锁**（订单锁、
     库存锁），保护所有订单的下单与取消路径，不是每笔订单一把锁。
     所以一笔订单上的环会把所有下单/取消请求挡在锁外——
-    thread -b 显示 exec-7/exec-8 各阻塞近两百个线程，全接口挂起由此而来。
+    thread -b 显示 exec-7 阻塞 152 个下单请求、exec-8 阻塞 34 个取消请求，
+    合计 186 个（加上环上 2 个持有者正是 active 188），全接口挂起由此而来。
     锁粒度全局是放大影响面的原因，跟进单里除了统一锁序，
     还应把锁粒度收敛到订单级。
 
@@ -182,7 +183,7 @@ environment:
         - "Nov 10 09:12:03 app-node-03 order-service[3871]: INFO  order accepted, orderNo=O20261110009121"
         - "Nov 10 09:12:03 app-node-03 order-service[3871]: INFO  cancel requested, orderNo=O20261110009121"
         - "Nov 10 09:12:44 app-node-03 order-service[3871]: WARN  order-service http-nio-8080 accept queue is empty, 0 request served in last 60s"
-        - "Nov 10 09:14:02 app-node-03 order-service[3871]: WARN  order O20261110009121 neither submitted nor cancelled, 188 threads waiting"
+        - "Nov 10 09:14:02 app-node-03 order-service[3871]: WARN  order O20261110009121 neither submitted nor cancelled, 186 threads waiting"
   services:
     - name: order-service
       kind: service
@@ -240,7 +241,7 @@ checks:
     why: |
       上一步 jstack 确认 exec-7 与 exec-8 互锁成环。影响面有两种可能：只有两个线程死锁、影响有限（其它线程应正常运行，修法从容解环）、环上线程阻塞大批后续请求（thread -b 的阻塞计数应很大，修法立即止血）。thread -b 只识别 synchronized monitor 阻塞，死锁正是 monitor 阻塞，所以它能指出阻塞源；输出判别阻塞面有多大。
     read: |
-      exec-7 blocked 186 others, blocking thread: exec-8；exec-8 blocked 187 others, blocking thread: exec-7——两个互相阻塞、各挡住近两百个线程。LockRegistry 是两把全局锁，一笔订单的环把所有下单/取消请求挡在锁外，整个接口全挂由此解释。下一步 dashboard 看环上线程做的是哪笔业务。
+      exec-7 blocked 152 others, blocking thread: exec-8；exec-8 blocked 34 others, blocking thread: exec-7——两个互相阻塞，合计挡住 186 个请求（152 个下单 + 34 个取消），加上环上 2 个持有者正是 active 188。LockRegistry 是两把全局锁，一笔订单的环把所有下单/取消请求挡在锁外，整个接口全挂由此解释。下一步 dashboard 看环上线程做的是哪笔业务。
     knowledge: [jvm-deadlock]
 
   - id: diag_inflight_order
@@ -249,7 +250,7 @@ checks:
     command: "as.sh 3871 dashboard"
     expect: 'regex:O20261110009121\s+状态: PROCESSING'
     why: |
-      上一步两个线程各阻塞近两百个请求。处置入口有两种：外部 cancel 回滚在途订单（cancel 自己也要拿同一把锁，会一起 BLOCKED——不可行）、重启/隔离实例（环随旧进程消失，代价是在途请求全部中断、需补偿）。dashboard 的在途订单指认环上做的是哪笔业务，用于重启后的数据核对与补偿，而不是作为 cancel 的下手点。
+      上一步两个线程合计阻塞 186 个请求。处置入口有两种：外部 cancel 回滚在途订单（cancel 自己也要拿同一把锁，会一起 BLOCKED——不可行）、重启/隔离实例（环随旧进程消失，代价是在途请求全部中断、需补偿）。dashboard 的在途订单指认环上做的是哪笔业务，用于重启后的数据核对与补偿，而不是作为 cancel 的下手点。
     read: |
       在途订单 O20261110009121 状态: PROCESSING（等锁中）——环上两个线程做的就是这笔订单，JVM thread count 512 (active 188)、CPU 只有 6%。诊断闭合：monitor 死锁外部解不了（cancel 也会阻塞），现场止血是 systemctl restart order-service，环随旧进程消失；这笔订单随旧进程悬空，重启后要业务核对补偿。根因跟进单统一加锁顺序、收敛锁粒度。
     knowledge: [jvm-deadlock, ic-mitigation-first]
@@ -327,7 +328,7 @@ solution:
     这条必须开跟进单并加上"同一订单并发操作"的监控与死锁检测告警。
 fix_reasoning:
   why: |
-    诊断闭合：acquireOrder 与 acquireStock 加锁顺序相反形成环，两把全局锁把近四百个请求挡在锁外。竞争修法逐个过：外部 cancel——monitor 不可外部剥夺，cancel 自己也要拿锁会一起 BLOCKED 超时，解不了环；加锁等待超时 order.lock.timeout.ms——改不了 synchronized 语义，治标不治本；扩线程池——更多线程进环等待；手工 GC——与锁无关。systemctl restart order-service 让环随旧进程消失，是唯一能立刻解环的现场止血；根因修复是统一加锁顺序、收敛锁粒度，走代码发布跟进单。
+    诊断闭合：acquireOrder 与 acquireStock 加锁顺序相反形成环，两把全局锁把 186 个请求挡在锁外。竞争修法逐个过：外部 cancel——monitor 不可外部剥夺，cancel 自己也要拿锁会一起 BLOCKED 超时，解不了环；加锁等待超时 order.lock.timeout.ms——改不了 synchronized 语义，治标不治本；扩线程池——更多线程进环等待；手工 GC——与锁无关。systemctl restart order-service 让环随旧进程消失，是唯一能立刻解环的现场止血；根因修复是统一加锁顺序、收敛锁粒度，走代码发布跟进单。
   read: |
     重启后 jstack 不再有 Found one Java-level deadlock 段、没有 BLOCKED 线程；curl 下单接口返回 {"status":"ok","cost_ms":20}；dashboard 的 JVM uptime 0 分 47 秒（新进程，环随旧进程消失），在途订单行已不在（O20261110009121 随旧进程悬空，需业务核对补偿）；sysprop 的 order.lock.timeout.ms 仍是 0。若 jstack 仍有死锁段或接口仍挂起，说明环没解开。跟进单：统一 acquireOrder/acquireStock 的加锁顺序、把全局锁收敛到订单级，补死锁检测告警，并通知运营/客服错开同一订单的并发操作。
   knowledge: [jvm-deadlock, ic-mitigation-first]

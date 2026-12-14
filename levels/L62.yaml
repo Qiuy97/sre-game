@@ -89,7 +89,7 @@ environment:
       disk_total_gb: 100
       disk_used_gb: 61
     processes:
-    - pid: 3207
+    - pid: 3871
       user: app
       cmd: java -jar order-service.jar
       virt_mb: 8192
@@ -144,7 +144,7 @@ checks:
   why: |
     数据库巡检第一步读谁连着、在干什么：接口慢有两种局面——连接数打满（新连接被拒）要查连接池与 max_connections，个别连接执行过长（长事务或锁等待）要查那条 SQL。processlist 的 Command/Time/State 列区分：Sleep 是空闲连接，Query 且 Time 持续涨是在执行，State 写明在做什么。注意 Sleep 且 Time 极大的连接也可能是更新完没提交的持锁者，要结合 INNODB STATUS 判断。
   read: |
-    64 条连接里 63 条是 Sleep——连接池的正常空闲，不占算力；Id 41 Query Time 0、State Sending data，Info 是 orders 表的 SELECT——Time 0 说明刚开始执行，是正常的毫秒级查询，不是长查询。没有 Time 几百秒的连接，就没有长事务/锁等待的嫌疑。尾部 Threads_connected: 64、Threads_running: 1，连接水位远低于上限 150。下一步 SHOW GLOBAL STATUS 读累计计数器，学会区分「历史累计」与「此刻异常」。
+    64 条连接里 63 条是 Sleep——连接池的正常空闲，不占算力；其中确有大 Time 的 Sleep 连接（几百秒的空闲），但 Sleep 且 Time 大只是「可能持锁」的线索，定性要结合 INNODB STATUS：本关 TRANSACTIONS 段没有任何 ACTIVE 事务，空闲连接都没有未提交事务，持锁嫌疑排除。Id 41 Query Time 0、State Sending data，Info 是 orders 表的 SELECT——Time 0 说明刚开始执行，是正常的毫秒级查询，不是长查询。SHOW FULL PROCESSLIST 本身不输出连接计数，Threads_connected/Threads_running 去 SHOW GLOBAL STATUS 读（下一步），连接水位 64 远低于上限 150。下一步 SHOW GLOBAL STATUS 读累计计数器，学会区分「历史累计」与「此刻异常」。
   knowledge: [mysql-connection-exhaustion, mysql-lock-wait-vs-slow-query]
 - id: l62_c1
   description: status 读连接计数
@@ -152,7 +152,7 @@ checks:
   command: mysql -e 'SHOW GLOBAL STATUS'
   expect: contains:Threads_connected
   why: |
-    执行久有两种原因：SQL 本身慢（全表扫描等）或在等行锁。注意行锁等待时间也计入 Query_time，两种都会进慢日志，区分要靠慢日志里 Lock_time 的占比与 row_lock 计数器，不能靠「慢日志空不空」。GLOBAL STATUS 的 Slow_queries 与 Innodb_row_lock_waits/Innodb_row_lock_time 都是自启动以来的累计值，非零只证明发生过；Threads_connected 对 Max_used_connections 读连接水位。
+    执行久有两种原因：SQL 本身慢（全表扫描等）或在等行锁。注意行锁等待时间也计入 Query_time，两种都会进慢日志；等锁的记录 Query_time 巨大而 Lock_time 极小（Lock_time 只计语句执行前的表级初始锁），看起来像普通慢查询，区分要靠执行计划与 INNODB STATUS 的 LOCK WAIT 关系、row_lock 计数器，不能靠「慢日志空不空」也不是 Lock_time 占比。GLOBAL STATUS 的 Slow_queries 与 Innodb_row_lock_waits/Innodb_row_lock_time 都是自启动以来的累计值，非零只证明发生过；Threads_connected 对 Max_used_connections 读连接水位。
   read: |
     Slow_queries:12、Innodb_row_lock_waits:3、Innodb_row_lock_time:240——都是小的历史累计值，非零只证明启动以来发生过，不代表此刻有慢查询或锁等待；确认此刻要看 Processlist 的 Time 与 INNODB STATUS 的 LOCK WAIT。Threads_connected:64、Max_used_connections:88，连接水位健康。注意 Seconds_Behind_Source 不在 GLOBAL STATUS 里——它是 SHOW REPLICA STATUS 的字段，本实例也没有挂从库。下一步 SHOW VARIABLES 读事务配置。
   knowledge: [mysql-lock-wait-vs-slow-query, mysql-replication-lag]

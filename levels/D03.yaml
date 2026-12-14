@@ -6,7 +6,7 @@ concept: 重试预算：重试多少次才不压垮下游
 concepts:
 - 读当前重试 3 次
 - 推演重试放大 4 倍
-- 重试已收敛到预算内
+- 重试未收敛，4 倍压力打向坏节点
 tags:
 - dep
 - resilience
@@ -19,9 +19,9 @@ incident:
   impact: 配置决策关，无直接损失；决策错误会在依赖挂掉时放大成级联。
   sla_deadline_minutes: 30
   symptoms:
-  - 读当前重试 3 次
-  - 推演重试放大 4 倍
-  - 重试已收敛到预算内
+  - dep show --service checkout 显示 RetryMax 为 3、TimeoutMs 为 5000，重试预算未收敛。
+  - dep simulate --kill payment 显示 RetryAmplification 为 4，首发加三次重试，四倍压力全打向已坏的 payment。
+  - Symptom 提示无熔断则线程池被占满级联，重试压力没有切断机制，重试救不了已坏的依赖。
   red_herrings: []
 briefing:
   theory: 重试次数不是越多越可靠：每次重试都是对下游的额外压力。下游已坏时重试 3 次=4 倍压力打向坏节点，加速压垮。策略：重试预算<=1 且仅对瞬时抖动、带退避与 jitter；读操作天然幂等可重试，写操作必须带幂等键由下游去重后才允许重试，无幂等键的非幂等写禁止自动重试。本关把
@@ -29,7 +29,7 @@ briefing:
   tools_intro:
   - dep show --service checkout：读当前重试 3 次
   - dep simulate --kill payment：推演重试放大 4 倍
-  - dep show --service checkout：重试已收敛到预算内
+  - dep show --service checkout：验证重试预算是否收敛
   success_criteria:
   - 决策落状态并通过判据
   mental_model: 懂依赖图与配置策略，不是背命令。

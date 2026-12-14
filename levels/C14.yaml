@@ -184,19 +184,14 @@ fix_reasoning:
 scoring:
   diagnosis_correct:
     label: "连接链断点定位正确"
-    weight: 40
+    weight: 45
     description: "四项诊断检查：guest 监听、安全组缺 22、EIP 空、EIP 未绑定。"
     from: diagnosis
   fix_applied:
     label: "链路恢复"
-    weight: 30
+    weight: 40
     description: "安全组含 22/22 且 EIP 绑定恢复。"
     from: fix
-  no_red_herring:
-    label: "未被错误线索误导"
-    weight: 15
-    description: "没有重启 sshd、没有重启实例、没有重置密码。"
-    from: builtin:red_herring
   time_bonus:
     label: "SLA 内完成"
     weight: 15

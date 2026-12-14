@@ -74,6 +74,7 @@ class ReleaseSystem:
                 rel["canary_count"] = count
                 rel["canary_replicas"] = str(count)
                 _rebuild_instances(rel)
+                _realign_canary_events(rel)
             sim_state.save_world(world)
             return ("deployctl: canary promoted to 100%% (%d replicas)\n"
                     % count, "", 0)
@@ -358,6 +359,7 @@ class ReleaseSystem:
         rel["canary_count"] = canary_count
         rel["canary_replicas"] = str(canary_count)
         _rebuild_instances(rel)
+        _realign_canary_events(rel)
         sim_state.save_world(world)
         return ("deployctl: canary weight set to %d%% (%d replicas)\n"
                 % (pct, canary_count), "", 0)
@@ -436,6 +438,8 @@ class ReleaseSystem:
                  "  downstream-p99: %s" % str(storm.get("downstream_p99") or "-"),
                  "  downstream-slow-queries: %s"
                  % str(storm.get("downstream_slow_queries") or "0")]
+        if storm.get("model_note"):
+            lines.append("  note: %s" % str(storm["model_note"]))
         return "\n".join(lines), "", 0
 
     def _cmd_set_config(self, rel: Dict[str, Any], argv: List[str],
@@ -489,6 +493,7 @@ class ReleaseSystem:
                 pct = 0
             rel["canary_count"] = int(count * pct / 100)
         _rebuild_instances(rel)
+        _realign_canary_events(rel)
         rel["ready"] = "%d/%d" % (count, count)
         rel["up_to_date"] = str(count)
         rel["available"] = str(count)
@@ -512,10 +517,14 @@ class ReleaseSystem:
         if target and target != name:
             # 重启下游：连接被全部断开，上游立刻集体重连
             _storm_back(rel)
+            sim_state.save_world(world)
             return ("deployctl: %s restarted, upstream connections re-established\n"
                     % target, "", 0)
         rel["restart_count"] = int(rel.get("restart_count") or 0) + 1
         _storm_back(rel)
+        # 重启计数与风暴状态必须落盘：不落盘则下一条命令读回的还是旧世界，
+        # status 的 restarts 恒为 0，「不得靠重启绕过」的红线永远判不出来。
+        sim_state.save_world(world)
         return ("deployctl: %d instances restarted, images unchanged\n"
                 % len(rel.get("instances") or []), "", 0)
 
@@ -531,10 +540,18 @@ class ReleaseSystem:
         return (content, "", 0)
 
     def _cmd_mvn(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
-        """mvn dependency:tree：依赖版本。"""
+        """mvn dependency:tree：依赖版本。
+
+        真实 Maven 的默认输出只给调解后的树，被调解掉的节点不出现；
+        omitted for conflict / omitted for duplicate 行只在 -Dverbose 时输出。
+        世界里存的是 verbose 全量树，默认输出按真实行为过滤掉 omitted 行。
+        """
         rel = self._releases(world)
         tree = rel.get("dependency_tree")
         if tree:
+            verbose = any("verbose" in str(a) for a in argv[1:])
+            if not verbose:
+                tree = _strip_omitted(tree)
             return tree, "", 0
         return ("", "", 1)
 
@@ -597,6 +614,7 @@ class ReleaseSystem:
             storm["established"] = min(demand, maxconn)
             storm["rejected"] = max(0, demand - maxconn)
             storm["reconnect_rate"] = "1420/s"
+            storm.pop("model_note", None)
         rel.setdefault("helm_history", []).append({
             "revision": str(len(rel.get("helm_history") or []) + 1),
             "updated": "2026-12-10 16:05:00",
@@ -652,6 +670,15 @@ class ReleaseSystem:
                 can["promoted"] = False
                 can.setdefault("rolled_back", []).append(matched)
                 rel.setdefault("rolled_back_to", []).append(matched)
+                # 撤掉灰度批次也要把灰度实例从部署视图里撤掉：输出声称
+                # baseline now serves 100% of traffic，status/canary 就不能
+                # 还显示已撤的灰度 revision 与权重。
+                if str(rel.get("canary_revision") or "") == matched:
+                    rel["canary_count"] = 0
+                    rel["canary_replicas"] = "0"
+                    rel["canary_weight"] = "0%"
+                    _rebuild_instances(rel)
+                    _realign_canary_events(rel)
                 sim_state.save_world(world)
                 return ("deployctl: canary revision %s rolled back (batch withdrawn)\n"
                         "deployctl: baseline now serves 100%% of traffic\n"
@@ -702,6 +729,7 @@ class ReleaseSystem:
             rel["canary_replicas"] = "0"
             rel["canary_weight"] = "0%"
             _rebuild_instances(rel)
+            _realign_canary_events(rel)
         # 回滚不撤销数据层的变更——这正是它的边界
         rel["schema_version"] = rel.get("schema_version") or "v2"
         rel["rollback_note"] = label
@@ -727,6 +755,11 @@ class ReleaseSystem:
 # --------------------------------------------------------------------------
 # 共享工具：配置渲染、实例列表、按配置重算派生状态
 # --------------------------------------------------------------------------
+
+# 抖动打散后任一时刻的并发到期重建连接数（标定常数，模拟口径）：
+# 稳态 steady_state + 该 burst 必须仍落在下游上限的九成以内，判定器才放行。
+_JITTER_REBUILD_BURST = 42
+
 
 def _render_config(values: Dict[str, Any]) -> str:
     """把扁平的配置键值渲染成 YAML 文本。
@@ -778,6 +811,56 @@ def _rebuild_instances(rel: Dict[str, Any]) -> List[Dict[str, Any]]:
     return instances
 
 
+def _strip_omitted(tree: str) -> str:
+    """默认 dependency:tree 输出不含被调解掉的节点（omitted 行）。
+
+    verbose 树里 omitted 行是叶子（形如 "|  \\- (…omitted for conflict…)"），
+    整行去掉后父节点成为叶子，树形符号仍然合法。
+    """
+    lines = [l for l in (tree or "").splitlines()
+             if "omitted for conflict" not in l and "omitted for duplicate" not in l]
+    return "\n".join(lines) + "\n"
+
+
+def _realign_canary_events(rel: Dict[str, Any]) -> None:
+    """实例列表重建后，把灰度专属错误事件挂回当前灰度批次的实例名。
+
+    错误归因必须跟着灰度批次走：扩容/调权重后灰度挪到新实例，事件还挂在
+    旧实例名上时那些实例已属基线，errors by revision 会把错误归因翻转到
+    基线 revision。灰度批次被整体撤掉（canary_count 归零）时，这批格式
+    错误随批次消失。总错误数保持不变，均摊到当前灰度实例。
+    """
+    canary_rev = str(rel.get("canary_revision") or "")
+    if not canary_rev:
+        return
+
+    def _is_canary_err(e: Dict[str, Any]) -> bool:
+        return (str(e.get("type")) == "error"
+                and "OrderEventFormatMismatch" in str(e.get("message", "")))
+
+    events = rel.get("events") or []
+    errs = [e for e in events if _is_canary_err(e)]
+    if not errs:
+        return
+    others = [e for e in events if not _is_canary_err(e)]
+    canary_names = [str(i.get("name")) for i in (rel.get("instances") or [])
+                    if str(i.get("revision")) == canary_rev]
+    if not canary_names:
+        rel["events"] = others
+        return
+    total = sum(int(e.get("count") or 0) for e in errs)
+    base, rem = divmod(total, len(canary_names))
+    tmpl = errs[0]
+    rebuilt: List[Dict[str, Any]] = []
+    for idx, nm in enumerate(canary_names):
+        cnt = base + (1 if idx < rem else 0)
+        if cnt <= 0:
+            continue
+        rebuilt.append({"time": tmpl.get("time"), "type": "error", "instance": nm,
+                        "count": cnt, "message": tmpl.get("message")})
+    rel["events"] = others + rebuilt
+
+
 def _dependency_tree_for(version: str) -> str:
     """某一版应用对应的依赖树：只有一个 common-model 版本。"""
     return ("[INFO] --- maven-dependency-plugin:3.6.1:tree (default-cli) "
@@ -798,16 +881,21 @@ def _prune_dependency_tree(tree: str, artifact: str, version: str) -> str:
 
 
 def _storm_back(rel: Dict[str, Any]) -> None:
-    """把连接风暴拉回故障态（重启不会让重建错开）。"""
+    """把连接风暴拉回故障态（重启不会让重建错开）。
+
+    established 公式与 helm upgrade 分支、_recompute 的非抖动分支统一：
+    min(需求峰值, 下游上限)，被拒数 = 需求 - 已建立。
+    """
     storm = rel.get("connection_storm") or {}
     if not storm:
         return
     maxconn = int(storm.get("max_connections") or 150)
     demand = int(storm.get("peak_demand") or 0)
-    storm["established"] = min(demand, max(0, maxconn - 2))
+    storm["established"] = min(demand, maxconn)
     storm["rejected"] = max(0, demand - storm["established"])
     storm["reconnect_rate"] = "1420/s"
     storm["rebuild_alignment"] = "0.95"
+    storm.pop("model_note", None)
 
 
 def _refresh_decode_errors(rel: Dict[str, Any]) -> None:
@@ -876,17 +964,32 @@ def _recompute(rel: Dict[str, Any]) -> None:
         storm["established"] = demand
         storm["rejected"] = 0
         storm["reconnect_rate"] = "28/s"
+        storm.pop("model_note", None)
     elif jitter >= 20:
-        # 重建被抖动打散，同一时刻只有个别实例在重建
-        storm["established"] = int(storm.get("steady_state") or 80) + 42
-        storm["rejected"] = 0
+        # 重建被抖动打散，同一时刻只有个别连接在到期重建。
+        # 模拟口径披露：真实工程里 minimumIdle=maximumPoolSize 时稳态连接
+        # 就是全池（demand），抖动只打散到期重建、降不了稳态，单靠抖动解不开
+        # 打满。这里取 minimumIdle<maximumPoolSize 的口径：稳态连接数取
+        # steady_state，established=稳态+并发重建 burst；peak-demand 仍是
+        # 全量同时重建的潜在峰值，判定器靠 alignment 识别「峰值不再同时到达」。
+        steady = int(storm.get("steady_state") or 80)
+        demand_now = steady + _JITTER_REBUILD_BURST
+        storm["established"] = min(demand_now, maxconn)
+        storm["rejected"] = max(0, demand_now - maxconn)
         storm["reconnect_rate"] = "41/s"
         storm["rebuild_alignment"] = "0.12"
+        storm["model_note"] = (
+            "模拟口径：稳态连接数取 steady_state=%d（minimumIdle<maximumPoolSize），"
+            "established=稳态+并发重建 burst %d；peak-demand %d 是全量同时重建的潜在峰值，"
+            "抖动打散到期重建（alignment 0.12），瞬时并发需求远低于峰值。"
+            "若 minimumIdle=maximumPoolSize，稳态即全池，单靠抖动解不开打满。"
+            % (steady, _JITTER_REBUILD_BURST, demand))
     else:
-        storm["established"] = min(demand, max(0, maxconn - 2))
+        storm["established"] = min(demand, maxconn)
         storm["rejected"] = max(0, demand - storm["established"])
         storm["reconnect_rate"] = "1420/s"
         storm["rebuild_alignment"] = "0.95"
+        storm.pop("model_note", None)
 
 
 # --------------------------------------------------------------------------
@@ -931,10 +1034,13 @@ def _inject_config_drift(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
                    "retry.max-attempts": "3"}
     drifted_values = {"server.port": "8080", "timeout-ms": str(drifted_timeout),
                       "retry.max-attempts": "3"}
-    # cat 看到的是漂移实例（-2）生效的那份配置
+    # 路径→实例→内容的映射必须与 diff 头一致：diff 头是
+    # --- 实例-0 / +++ 实例-2，/opt/app/config 对应实例-0 生效的旧配置
+    # （timeout-ms 3000），/etc/app/config 对应漂移实例-2 的新配置
+    # （timeout-ms 30000）。两份文件都给漂移值会让 cat 与 diff 头互相矛盾。
     rel["config_values"] = dict(drifted_values)
     rel["config_files"] = {
-        "/opt/app/config/application.yml": _render_config(drifted_values),
+        "/opt/app/config/application.yml": _render_config(base_values),
         "/etc/app/config/application.yml": _render_config(drifted_values),
     }
     # 哈希随内容变：rev12 改了超时，config_hash 必须与 rev11 不同。
@@ -993,6 +1099,9 @@ def _inject_dependency_conflict(fault: Dict[str, Any], world: Dict[str, Any]) ->
     rel["instance_count"] = int(params.get("instances") or 3)
     rel["config_hash"] = "a1b2c3"
     rel["canary_count"] = 0
+    # 事故时间线里已经发生过的重启次数（如 L56 T+24m 重启三实例）由关卡
+    # 显式声明；不声明则为 0。玩家后续的重启在 restart_count 上累加并落盘。
+    rel["restart_count"] = int(params.get("restart_count") or 0)
     rel["artifact"] = "com.ecommerce:common-model"
     _rebuild_instances(rel)
 
@@ -1411,6 +1520,9 @@ def _resolved_storm(world: Dict[str, Any]) -> Tuple[bool, str]:
     if demand > maxconn and alignment > 0.5:
         return False, ("需求峰值 %d 仍超过下游上限 %d，而且重建时刻依然对齐（%.2f）"
                        % (demand, maxconn, alignment))
+    if demand > maxconn:
+        return True, ("下游连接数回落到 %d/%d，重建被抖动打散（对齐度 %.2f），潜在峰值 %d 不再同时到达"
+                      % (established, maxconn, alignment, demand))
     return True, ("下游连接数回落到 %d/%d，需求峰值 %d 不再打满上限"
                   % (established, maxconn, demand))
 

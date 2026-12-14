@@ -32,7 +32,7 @@ incident:
   symptoms:
     - "kubectl get pods -n ecommerce-prod -l app=order-service 两个副本都是 READY 0/1、STATUS CrashLoopBackOff、RESTARTS 6、AGE 12m。"
     - "kubectl describe deployment order-service -n ecommerce-prod 显示 Replicas 为 2 desired | 2 updated | 2 total | 0 ready | 0 available，2 updated 与 0 ready 说明新版本已经全部替换上去却没有一个就绪。"
-    - "kubectl describe deployment order-service -n ecommerce-prod 显示 StrategyType 为 RollingUpdate，RollingUpdateStrategy 为 1 max unavailable, 0 max surge，模板里的镜像已经是 v3.1.0。"
+    - "kubectl describe deployment order-service -n ecommerce-prod 显示 StrategyType 为 RollingUpdate，RollingUpdateStrategy 为 2 max unavailable, 0 max surge，模板里的镜像已经是 v3.1.0。"
     - "kubectl get deployment order-service -n ecommerce-prod -o jsonpath='{.spec.template.spec.containers[0].env[*].name}' 只列出 PAYMENT_GATEWAY_URL、JAVA_OPTS、SPRING_PROFILES_ACTIVE 三项，没有 v3.1.0 新功能所需的两项配置。"
     - "kubectl logs <pod> -n ecommerce-prod --tail=20 显示 INFO starting app, config loaded，随后是 ERROR ORDER_V2_ENDPOINT is not set, v2 gateway client initialized with null endpoint 与 ERROR NullPointerException at com.shop.App.main(App.java:42)。"
     - "kubectl get endpoints order-service -n ecommerce-prod 显示 ENDPOINTS 为 <none>，没有任何后端地址。"
@@ -52,7 +52,7 @@ briefing:
   theory: |
     滚动更新是 Kubernetes 里最常被使用、也最容易被误解的一种发布方式。这一关要建立的第一个认知是：**滚动更新的推进条件是新 Pod 通过就绪探针，不是新 Pod 被创建出来。**
 
-    先把机制讲清楚。Deployment 的滚动更新有两个参数控制新旧版本的共存比例。`maxSurge` 是超出期望副本数的额外 Pod 数量上限，`maxUnavailable` 是更新期间允许不可用的 Pod 数量上限。本关的策略是 **maxUnavailable 1、maxSurge 0**、2 个副本：maxSurge 0 意味着 Pod 总数不能超过 2，maxUnavailable 1 意味着允许先删掉 1 个旧 Pod 再建新的。也就是说，更新开始后控制器先删旧 Pod、再按新模板建 Pod，然后等新 Pod 就绪；就绪了才继续下一个，不就绪就一直卡在这里。两个旧 Pod 都被删掉、两个新 Pod 都 CrashLoop 时，就呈现 2 updated | 2 total | 0 ready | 0 available。
+    先把机制讲清楚。Deployment 的滚动更新有两个参数控制新旧版本的共存比例。`maxSurge` 是超出期望副本数的额外 Pod 数量上限，`maxUnavailable` 是更新期间允许不可用的 Pod 数量上限——它同时是控制器缩旧版本时的**可用性下限保证**：控制器删旧 Pod 时必须保住 `副本数 - maxUnavailable` 个可用副本，新 Pod 不就绪还会占用不可用额度，删旧的动作就会停住。本关的策略是 **maxUnavailable 2（即 100%）、maxSurge 0**、2 个副本：maxSurge 0 意味着 Pod 总数不能超过 2，maxUnavailable 2 意味着可用性下限被降到 0，控制器被允许先把两个旧 Pod 都删掉、再按新模板建 Pod，然后等新 Pod 就绪；就绪了才算推进完成，不就绪就一直卡在这里。两个旧 Pod 都被删掉、两个新 Pod 都 CrashLoop 时，就呈现 2 updated | 2 total | 0 ready | 0 available。对照一下：若 maxUnavailable 写的是 1，控制器只敢删 1 个旧 Pod，新 Pod 不就绪时会停在 1 个旧 Pod Running、1 个新 Pod CrashLoop、1 available——到不了 0 available。本关之所以能全量不可用，正是把可用性下限写成了 0。
 
     这个"等就绪"的语义是滚动更新的关键，也是"发布卡住"这个现象的来源。卡住时的典型特征是：`describe deployment` 里 updated 数等于 total 数而 ready 数是 0。这意味着**新版本已经全部替换上去了，但没有任何一个能通过就绪检查**，旧版本又已经被替换掉了，结果可用副本数为 0。这是最糟糕的一种卡法：不是"新版本上线了一半"，而是"旧的下去了新的没上来"。
 
@@ -75,7 +75,7 @@ briefing:
 
     本关的处境属于中间地带：镜像是好的，代码逻辑大体是对的，缺的是配置。回滚能立刻止血（回到 v3.0.2，可用副本恢复），但它解决不了"v3.1.0 缺配置"这个问题，下次发布还会踩。所以正确的处置顺序是：先判断这属于哪一类故障，再决定是先止血还是直接修根因。判据是 `updated` 与 `ready` 的差值加上日志里异常发生的阶段。
 
-    最后留一个容易被忽略的机制细节：滚动更新卡住时，**旧版本可能已经被替换掉了**。这一点与"灰度"这个词给人的直觉相反。灰度通常意味着新老共存、逐步放量，但 Kubernetes 的滚动更新是"按策略替换"，能不能保住旧版本取决于 maxUnavailable 与 maxSurge。本关 maxUnavailable 1、maxSurge 0：控制器先删旧 Pod 再建新 Pod，新 Pod 却始终不就绪，于是旧版本被删光、可用副本归零。对照一下：若 maxUnavailable 0、maxSurge 1，旧 Pod 会一直保留到新 Pod 就绪，新版本起不来只会让更新停住而不会完全不可用。看到 `0 available` 时要先确认策略与旧版本还在不在，这决定了处置的紧迫程度。
+    最后留一个容易被忽略的机制细节：滚动更新卡住时，**旧版本可能已经被替换掉了**。这一点与"灰度"这个词给人的直觉相反。灰度通常意味着新老共存、逐步放量，但 Kubernetes 的滚动更新是"按策略替换"，能不能保住旧版本取决于 maxUnavailable 与 maxSurge。本关 maxUnavailable 2（100%）、maxSurge 0：可用性下限是 0，控制器把两个旧 Pod 都删掉再建新 Pod，新 Pod 却始终不就绪，于是旧版本被删光、可用副本归零。对照一下：若 maxUnavailable 1、maxSurge 0，控制器只敢删 1 个旧 Pod，新 Pod 不就绪就停在那里，旧版本还剩 1 个在兜底（1 available）；若 maxUnavailable 0、maxSurge 1，旧 Pod 会一直保留到新 Pod 就绪，新版本起不来只会让更新停住而不会完全不可用。看到 `0 available` 时要先确认策略与旧版本还在不在，这决定了处置的紧迫程度。
   mental_model: "滚动更新卡住的判据是 updated 等于 total 而 ready 是 0——新版本全部替换上去了却没有一个就绪，旧版本也已经被替换掉。先分清是发布没做完还是发布做完了但坏了：异常出现在读配置阶段是配置缺失，出现在业务逻辑阶段是代码问题。"
   tools_intro:
     - "kubectl get pods -n ecommerce-prod -l app=order-service"
@@ -108,7 +108,7 @@ lab:
       description: "order-service v3.1.0 灰度发布时，Deployment 模板的 env 段被流水线覆盖，缺少 ORDER_V2_FEATURE_FLAG 与 ORDER_V2_ENDPOINT 两项配置，应用启动时配置分支未初始化，进程以退出码 1 结束。"
       applied_where: "deployment.spec.template.spec.containers[0].env"
       expected_symptom: "两个副本反复 CrashLoopBackOff，READY 恒为 0/1，RESTARTS 累积到 6，describe deployment 显示 2 updated | 0 ready | 0 available，容器日志出现 NullPointerException at com.shop.App.main(App.java:42)，Service 端点为空导致订单接口超时。"
-  initial_state: "集群中 ecommerce-prod 命名空间下运行 checkout-service、payment-service、inventory-service、redis-cache 等组件，除 order-service 外全部健康。order-service 的 Deployment 镜像为 registry.internal.ecommerce-prod/order-service:v3.1.0，2 个副本 Pod 均为 READY 0/1、STATUS CrashLoopBackOff、RESTARTS 6、AGE 12m；describe deployment 显示 2 desired | 2 updated | 2 total | 0 ready | 0 available，说明旧版本副本已被替换、新版本一个都没就绪；Pod 模板的 env 段只有 PAYMENT_GATEWAY_URL、JAVA_OPTS、SPRING_PROFILES_ACTIVE 三项；容器日志是 INFO starting app, config loaded 之后紧跟 ORDER_V2_ENDPOINT is not set, v2 gateway client initialized with null endpoint 与 NullPointerException at com.shop.App.main(App.java:42)；事件流里只有 BackOff、Failed、Started 三类记录；Service 端点为空，订单列表与详情接口超时；玩家尚未执行任何变更。"
+  initial_state: "集群中 ecommerce-prod 命名空间下运行 checkout-service、payment-service、inventory-service、redis-cache 等组件，除 order-service 外全部健康。order-service 的 Deployment 镜像为 registry.internal.ecommerce-prod/order-service:v3.1.0，2 个副本 Pod 均为 READY 0/1、STATUS CrashLoopBackOff、RESTARTS 6、AGE 12m；describe deployment 显示 2 desired | 2 updated | 2 total | 0 ready | 0 available，说明旧版本副本已被替换、新版本一个都没就绪；Pod 模板的 env 段只有 PAYMENT_GATEWAY_URL、JAVA_OPTS、SPRING_PROFILES_ACTIVE 三项；容器日志是 INFO starting app, config loaded 之后紧跟 ORDER_V2_ENDPOINT is not set, v2 gateway client initialized with null endpoint 与 NullPointerException at com.shop.App.main(App.java:42)；事件流里只有 BackOff、Failed、Started 三类记录；Service 端点为空，订单列表与详情接口超时；玩家尚未执行任何变更。模拟器口径披露：命令行练习环境只物化本关清单里的对象，叙事中的其它组件是事故背景（网页版集群底座会物化它们）；AGE 恒为 12m，是固定显示，不对应时间线跨度；模板变更后 Pod 就地更新（Pod 名与 AGE 不变、RESTARTS 重新计数），真实集群会滚动派生新 Pod。"
 fault:
   type: "crash_loop_backoff"
   namespace: "ecommerce-prod"
@@ -257,7 +257,7 @@ checks:
     expect: "contains:v3.1.0"
 solution:
   fix_command: "kubectl set env deployment/order-service -n ecommerce-prod ORDER_V2_FEATURE_FLAG=true ORDER_V2_ENDPOINT=https://order-v2-gateway.internal"
-  explanation: "根因是这次发布的流水线用了自己拼装的 Deployment 模板，env 段沿用了旧版本的三项配置，把 v3.1.0 新功能需要的 ORDER_V2_FEATURE_FLAG 与 ORDER_V2_ENDPOINT 两项漏掉了。镜像和代码都是新的，配置还是旧的，应用启动时读不到开关，判断逻辑走了未初始化的分支，构造连接对象时拿到空值抛出空指针，进程以退出码 1 结束，kubelet 反复重启。滚动更新的推进条件是新 Pod 通过就绪探针，而新 Pod 永远起不来，于是更新卡住；同时因为旧版本副本已经被替换，可用副本归零，describe deployment 里呈现 2 updated | 0 ready | 0 available 这组数字。判断“发布没做完”而不是“发布做完了但坏了”的依据是异常出现的位置：NullPointerException 落在 App.main 的初始化阶段、紧跟在 config loaded 之后，说明是读配置阶段的分支没初始化，而不是业务逻辑出错；如果是代码 bug，堆栈会落在具体的业务方法里。修复动作是把缺失的两项配置补回 Deployment 模板，用 set env 提交后控制器派生出新 Pod，新 Pod 带着完整配置启动并通过就绪探针，滚动更新推进完成，两个副本就绪，Service 端点重新填充，订单接口恢复。为什么不用其它手段：回滚到 v3.0.2 能立刻止血让可用副本恢复，但它只是绕过发布缺陷，v3.1.0 的功能仍然缺着配置，下次发布还会踩同一个坑；调探针参数不起作用，因为容器连启动都完成不了；扩容节点与查数据库都偏离了方向，调度早已成功、异常发生在读配置阶段。需要单独记住的是回滚的边界：它只恢复 Deployment 模板里的镜像与配置引用，不恢复 ConfigMap 与 Secret 对象本身，也不恢复已经写入数据库的数据。最后要说明这次故障的流程根因不在集群而在发布流水线：Git 里的模板是正确的，是流水线没有使用它，所以修复环境变量之外，流程上应该让流水线直接 apply Git 里的模板，避免自拼装模板与版本库脱节。"
+  explanation: "根因是这次发布的流水线用了自己拼装的 Deployment 模板，env 段沿用了旧版本的三项配置，把 v3.1.0 新功能需要的 ORDER_V2_FEATURE_FLAG 与 ORDER_V2_ENDPOINT 两项漏掉了。镜像和代码都是新的，配置还是旧的，应用启动时读不到开关，判断逻辑走了未初始化的分支，构造连接对象时拿到空值抛出空指针，进程以退出码 1 结束，kubelet 反复重启。滚动更新的推进条件是新 Pod 通过就绪探针，而新 Pod 永远起不来，于是更新卡住；同时因为旧版本副本已经被替换，可用副本归零，describe deployment 里呈现 2 updated | 0 ready | 0 available 这组数字。判断“发布没做完”而不是“发布做完了但坏了”的依据是异常出现的位置：NullPointerException 落在 App.main 的初始化阶段、紧跟在 config loaded 之后，说明是读配置阶段的分支没初始化，而不是业务逻辑出错；如果是代码 bug，堆栈会落在具体的业务方法里。修复动作是把缺失的两项配置补回 Deployment 模板，用 set env 提交后控制器派生出新 Pod，新 Pod 带着完整配置启动并通过就绪探针，滚动更新推进完成，两个副本就绪，Service 端点重新填充，订单接口恢复（模拟器把派生新 Pod 简化为就地更新现有 Pod：Pod 名与 AGE 不变、RESTARTS 重新计数，观察 READY 变 1/1 即可）。为什么不用其它手段：回滚到 v3.0.2 能立刻止血让可用副本恢复，但它只是绕过发布缺陷，v3.1.0 的功能仍然缺着配置，下次发布还会踩同一个坑；调探针参数不起作用，因为容器连启动都完成不了；扩容节点与查数据库都偏离了方向，调度早已成功、异常发生在读配置阶段。需要单独记住的是回滚的边界：它只恢复 Deployment 模板里的镜像与配置引用，不恢复 ConfigMap 与 Secret 对象本身，也不恢复已经写入数据库的数据。最后要说明这次故障的流程根因不在集群而在发布流水线：Git 里的模板是正确的，是流水线没有使用它，所以修复环境变量之外，流程上应该让流水线直接 apply Git 里的模板，避免自拼装模板与版本库脱节。"
 fix_reasoning:
   why: |
     根因是流水线自拼装模板丢了 ORDER_V2_FEATURE_FLAG 与 ORDER_V2_ENDPOINT，代码与镜像都是好的。

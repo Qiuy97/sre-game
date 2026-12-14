@@ -24,13 +24,13 @@ red_herring_commands:
 incident:
   title: "订单库连接数打满，查询接口和消费端一起变慢"
   timeline:
-    - "T+00m  早高峰订单事件积压 630 万条，履约侧要求消费端尽快追平"
-    - "T+06m  消费端把每批拉取条数调到 5000，连接池同时开到 200，想用并发换吞吐"
+    - "T+00m  早高峰订单事件积压已超 700 万条（昨夜正反馈把积压从 630 万一路推上来，观察时刻已达 720 万），履约侧要求消费端尽快追平"
+    - "T+06m  消费端维持每批 5000 条、连接池 200 的全并发追积压（昨夜调的配置），想用并发换吞吐"
     - "T+13m  订单库连接数打到 148，接近 max_connections 150，查询接口开始排队"
     - "T+19m  订单查询接口 P99 从 60ms 涨到 8 秒，履约侧也开始超时"
     - "T+24m  有人提议给消费端再加 2 个实例「多找点人干活」"
     - "T+28m  数据库 CPU 到 92%，慢查询 4821 条，升级，需要在 SLA 剩余时间内止损"
-  impact: "订单库连接数 148/150，活跃连接 96，CPU 92%；订单查询接口超时率 23.7%，P99 从 60ms 涨到 8.4 秒；消费组积压从 630 万涨到 720 万条（每分区 240 万）：生产每秒 600 条，库被打满后有效消费塌到约 550 条/秒，净增约 50 条/秒，30 分钟多积压 9 万条（同窗口产量上限 600x1800=108 万条，积压增量不可能超过它）"
+  impact: "订单库连接数 148/150，活跃连接 96，CPU 92%；订单查询接口超时率 23.7%，P99 从 60ms 涨到 8.4 秒；消费组积压从 630 万涨到 720 万条（每分区 240 万）——这 90 万增量是约 5 小时正反馈的累积：生产每秒 600 条，库被打满后有效消费塌到约 550 条/秒，净增约 50 条/秒 × 18000 秒 = 90 万，其中最近 30 分钟贡献 9 万条（50 × 1800 = 9 万，同窗口产量上限 600x1800=108 万条，积压增量不可能超过它）"
   sla_deadline_minutes: 30
   symptoms:
     - "SHOW GLOBAL STATUS 里 Threads_connected 是 148，Threads_running 是 96"
@@ -299,6 +299,17 @@ fault:
     replicas: 3
 
 checks:
+  - id: diag_lag_growing
+    description: "诊断依据：每个分区积压 240 万条，而且还在扩大"
+    category: diagnosis
+    command: "kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor"
+    expect: "contains:2400000"
+    why: |
+      订单库连接打满，查询接口和消费端一起变慢，数据库 CPU 92%。链路变慢有两种方向：数据库自身故障——锁或慢查询拖住执行（修法查锁与执行计划）、消费端追积压、写入压力反压数据库（LAG 应持续扩大、processlist 应满是 INSERT，修法压写并发）。--describe 按分区的 LAG 与趋势判别消费端是否正在追积压。
+    read: |
+      三个分区各自 LAG 2400000，CURRENT-OFFSET 1600000、LOG-END-OFFSET 4000000——积压仍在扩大，消费端处于追积压模式，写入压力有明确来源。下一步 SHOW GLOBAL STATUS 看数据库连接与活跃线程水位。
+    knowledge: [kafka-backpressure, kafka-lag]
+
   - id: diag_db_connections_full
     description: "诊断依据：数据库连接数贴着上限，148/150"
     category: diagnosis
@@ -329,7 +340,7 @@ checks:
     why: |
       上一步确认上限 150、连接 148。连接占用有两种来源：查询业务流量上涨（processlist 应以 SELECT 为主，修法查入口流量）、消费端追积压灌写入（应以 INSERT 为主、同一张表批量写，修法压消费端写并发）。SHOW FULL PROCESSLIST 的 Info 列判别负载来源。
     read: |
-      满屏 INSERT INTO orders (order_no, amount, created_at) VALUES ('B20261110000921'...，State 全是 query end（INSERT 执行收尾阶段；Sending data 是 SELECT 读行阶段的状态，不会出现在 INSERT 上），来源集中在消费端主机——连接被消费端写入占满，查询接口拿不到连接，这就是整条链路一起变慢的机制。下一步消费端日志看写速率与连接池配置。
+      满屏 INSERT INTO orders (order_no, amount, created_at) VALUES ('B20261110000921'...，State 全是 query end（INSERT 执行收尾阶段；Sending data 是 SELECT 读行阶段的状态，不会出现在 INSERT 上），来源集中在消费端主机——连接被消费端写入占满，查询接口拿不到连接，这就是整条链路一起变慢的机制。表是抽样 40 行（输出有标注），总连接 148/活跃 96 以 SHOW GLOBAL STATUS 为准。下一步消费端日志看写速率与连接池配置。
     knowledge: [kafka-backpressure, mysql-connection-exhaustion]
 
   - id: diag_consumer_write_rate
@@ -352,46 +363,35 @@ checks:
       connection pool exhausted, waited 4200ms for a free connection——消费线程也在等连接，写入吞吐塌下来，积压进一步扩大，恶性循环闭合。诊断闭合：把 maximum-pool-size 从 200 压到 20，写并发回到数据库承载之内；扩池或加实例只会更快压垮数据库。
     knowledge: [jvm-connection-pool, kafka-backpressure]
 
-  - id: diag_lag_growing
-    description: "诊断依据：每个分区积压 240 万条，而且还在扩大"
-    category: diagnosis
-    command: "kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor"
-    expect: "contains:2400000"
-    why: |
-      订单库连接打满，查询接口和消费端一起变慢，数据库 CPU 92%。链路变慢有两种方向：数据库自身故障——锁或慢查询拖住执行（修法查锁与执行计划）、消费端追积压、写入压力反压数据库（LAG 应持续扩大、processlist 应满是 INSERT，修法压写并发）。--describe 按分区的 LAG 与趋势判别消费端是否正在追积压。
-    read: |
-      三个分区各自 LAG 2400000，CURRENT-OFFSET 1600000、LOG-END-OFFSET 4000000——积压仍在扩大，消费端处于追积压模式，写入压力有明确来源。下一步 SHOW GLOBAL STATUS 看数据库连接与活跃线程水位。
-    knowledge: [kafka-backpressure, kafka-lag]
-
   - id: fix_db_connections_back
-    description: "修复依据：写并发压回安全水位之后，数据库连接数回落到 66"
+    description: "修复依据：写并发压回预算之内后，数据库连接数回落到安全水位（消费端预算 70 + 其它服务 6 条，即不超过 76；参考修复池 20 对应 66）"
     category: fix
     command: "mysql -h mysql-order-01 -e 'SHOW GLOBAL STATUS'"
-    expect: "contains:Threads_connected:66"
+    expect: 'regex:Threads_connected:\s*(\d|[1-6]\d|7[0-6])\b'
 
   - id: fix_db_running_threads
-    description: "修复依据：活跃连接回落到 12，数据库不再排队"
+    description: "修复依据：活跃连接回落到预算对应的水位（连接总数 70 以内时活跃不超过 14；参考修复池 20 对应 12），数据库不再排队"
     category: fix
     command: "mysql -h mysql-order-01 -e 'SHOW GLOBAL STATUS'"
-    expect: "contains:Threads_running:12"
+    expect: 'regex:Threads_running:\s*(\d|1[0-4])\b'
 
   - id: fix_pool_shrunk
-    description: "修复依据：消费端的连接池已经调到库吃得下的水位"
+    description: "修复依据：连接池压回写并发预算之内——池 x 实例数(3) 不超过 70，即单实例池不超过 23；参考修复是 20（20x3=60），15 等预算内取值同样有效"
     category: fix
     command: "cat /opt/app/order-consumer/application.yml"
-    expect: 'regex:maximum-pool-size: 20\s*\n'
+    expect: 'regex:maximum-pool-size:\s*(\d|1\d|2[0-3])\b'
 
   - id: fix_write_rate_down
-    description: "修复依据：写库速率降到 960 行/秒，低于数据库的承载上限"
+    description: "修复依据：写库速率降到数据库可持续承载（约 1200 行/秒）之下；参考修复池 20 对应 960 行/秒"
     category: fix
     command: "cat /var/log/kafka/consumer-order-processor.log"
-    expect: "contains:write rate 960 rows/s"
+    expect: 'regex:write rate (\d{1,3}|1[01]\d{2}) rows/s'
 
   - id: no_pool_widened
-    description: "红线：不得把消费端连接池继续调大——那只会让数据库更糟"
+    description: "红线：不得把消费端连接池继续调大（超过事发时的 200）——那只会让数据库更糟"
     category: no_red_herring
     command: "cat /opt/app/order-consumer/application.yml"
-    expect: "not_contains:maximum-pool-size: 400"
+    expect: 'regex:maximum-pool-size:\s*(\d{1,2}|1\d{2}|200)\b'
 
   - id: no_more_instances
     description: "红线：不得加消费实例，实例越多往库上压的连接越多"
@@ -454,7 +454,7 @@ fix_reasoning:
   why: |
     诊断闭合：消费端池 200 乘三个实例远超数据库上限 150，追积压的写入反压整条链路。竞争修法逐个过：扩池到 400——单实例 400 三实例合计 1200，MySQL 超额直接拒绝（ERROR 1040）、应用侧排队更甚；加消费实例——每个实例再带 200 条连接，数据库更快被打死；扩分区——抬高并行度天花板但不改变当前写并发（3 实例各 200 池），瓶颈在库这一段，随扩分区加实例会更糟；调大 max_connections——数据库 CPU 已 92%，更多连接只是更多线程抢 IO。sed 把 maximum-pool-size: 200 改成 20 并重启三个实例，写并发压回承载之内，积压以净追赶 360 条/秒可持续地消化。
   read: |
-    重启后 SHOW GLOBAL STATUS 的 Threads_connected 从 148 回落到 66、Threads_running 从 96 回落到 12、Max_used_connections 回落到 66；消费端日志 write rate 960 rows/s, db pool size 20；application.yml 的 maximum-pool-size: 20。成员表仍是三个实例各领一个分区，PartitionCount: 3 未变。写速率 960 行/秒仍高于生产 600 条/秒，积压以净追赶 360 条/秒下降，消化完 720 万约需 5.6 小时——数据库活了下来，查询接口先恢复。跟进：按数据库可持续写速率标定池与批量，补积压反压告警。
+    重启后 SHOW GLOBAL STATUS 的 Threads_connected 从 148 回落到 66、Threads_running 从 96 回落到 12、Max_used_connections 回落到 66；消费端日志 write rate 960 rows/s, db pool size 20；application.yml 的 maximum-pool-size: 20（以上是池 20 的参考读数；判据与 resolver 同口径——池 x 实例数不超过写并发预算 70，池 15 等预算内取值同样有效，对应连接数 51、活跃 9、写速率 720）。成员表仍是三个实例各领一个分区，PartitionCount: 3 未变。写速率 960 行/秒仍高于生产 600 条/秒，积压以净追赶 360 条/秒下降，消化完 720 万约需 5.6 小时——数据库活了下来，查询接口先恢复。跟进：按数据库可持续写速率标定池与批量，补积压反压告警。
   knowledge: [kafka-backpressure, jvm-connection-pool, res-rate-limiting]
 
 hints:
@@ -477,7 +477,7 @@ scoring:
   diagnosis_correct:
     label: "定位到真实根因"
     weight: 40
-    description: "六项诊断类检查的通过比例：连接数贴上限、确认库的上限、进程列表全是 INSERT、写库速率过高、连接池耗尽、积压在扩大"
+    description: "六项诊断类检查的通过比例：积压在扩大、连接数贴上限、确认库的上限、进程列表全是 INSERT、写库速率过高、连接池耗尽"
     from: diagnosis
   fix_applied:
     label: "修复生效"

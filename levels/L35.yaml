@@ -254,7 +254,7 @@ checks:
     why: |
       Processlist 锁定那条 43 秒的 SELECT。竞争假设：等锁排队（row_lock 计数器涨）、全表扫描（Slow_queries 涨而锁计数为零）——一个修事务层、一个修索引层。SHOW GLOBAL STATUS 里 Slow_queries 与 Innodb_row_lock_waits 是两组独立计数器，对照读就能把「慢」分到正确的层。
     read: |
-      Slow_queries:1284——超过 long_query_time=1 的语句累计一千多条，且 Processlist 里反复出现同一条，「语句自己跑得久」坐实，方向收敛到执行计划。同一份输出里的 Innodb_row_lock_waits 接着读，把锁等待方向也验一遍。
+      Slow_queries:1284——超过 long_query_time=1 的语句累计一千多条，且 Processlist 里反复出现同一条，「语句自己跑得久」坐实，方向收敛到执行计划。同一份输出里 Threads_running:4——活跃线程不多，瓶颈不在并发；Innodb_row_lock_waits 接着读，把锁等待方向也验一遍。
     knowledge: [mysql-lock-wait-vs-slow-query]
 
   - id: diag_slow_statement_running
@@ -265,7 +265,7 @@ checks:
     why: |
       商家后台上线 seller_id 筛选后订单列表 P99 从 200ms 涨到 43 秒，数据库 CPU 只有 18%，InnoDB Status 没有锁等待记录。竞争假设：锁等待排队（找持锁者）、算力不足（加机器）、语句要读的行太多（看执行计划）。SHOW FULL PROCESSLIST 的 Time 与 Info 列先锁定是哪条语句在跑、跑了多久。
     read: |
-      Id 5233 的 Time 是 43，State 为 Sending data，Info 正是带 seller_id = 8823 的那条 SELECT——新版本的筛选语句跑了 43 秒还在读数据，Threads_running 只有 4，瓶颈不在并发。下一步 SHOW GLOBAL STATUS 看慢查询与锁等待两组计数器，给「慢」分型。
+      Id 5233 的 Time 是 43，State 为 Sending data，Info 正是带 seller_id = 8823 的那条 SELECT——新版本的筛选语句跑了 43 秒还在读数据。下一步 SHOW GLOBAL STATUS 看慢查询与锁等待两组计数器，给「慢」分型。
     knowledge: [mysql-lock-wait-vs-slow-query, troubleshooting-metric-vs-symptom]
 
   - id: diag_explain_full_scan

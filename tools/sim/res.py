@@ -139,31 +139,53 @@ def _params(world):
 @faults.register("res_retry_amplification")
 def _retry(world):
     """超时与重试预算：重试收敛到预算内，单次超时覆盖直接下游的最坏总耗时
-    （下游尝试次数×下游单次超时）加余量，且不超过对端契约上限。
+    （下游尝试次数×下游单次超时）加余量。
 
     比较对象是直接下游而非隔层契约：下游仍在合法重试时提前放弃，
-    制造本可避免的失败；超过对端契约上限的等待则永远等不到响应。
+    制造本可避免的失败。上界按跳区分：直接面向外部对端的服务（依赖链
+    末端，如 gateway→通道）受对端契约上限约束，超出契约的等待永远等不到
+    响应；有直接下游的中间层（如 payment）不适用隔层的通道契约，它的上界
+    来自上游覆盖能力——本层最坏总耗时（尝试次数×单次超时）必须能被上游
+    单次超时加余量覆盖，否则上游会在本层仍在合法处理时提前放弃。
     """
     p = _params(world)
-    s = _svc(world, p.get("service") or "")
+    name = p.get("service") or ""
+    s = _svc(world, name)
     down = _svc(world, p.get("downstream") or "")
     retry = int(s.get("retry_max") or 0)
     t = int(s.get("timeout_ms") or 0)
     margin = int(p.get("margin_ms") or 100)
     worst = (int(down.get("retry_max") or 0) + 1) * int(down.get("timeout_ms") or 0)
-    contract = p.get("contract_ms")
     ok_retry = retry <= int(p.get("max_retry") or 1)
     ok_cover = t >= worst + margin
-    ok_contract = contract is None or t <= int(contract)
-    if ok_retry and ok_cover and ok_contract:
-        return True, "超时与重试预算已收敛（覆盖直接下游最坏总耗时、落在契约上限内）"
+    deps = _res(world).get("deps") or []
+    # 依赖链末端没有直接下游，面向的是外部对端（通道），契约约束这一跳。
+    faces_peer = not any(a == name for a, _ in deps)
+    contract = p.get("contract_ms")
+    up_name, up_timeout = "", 0
+    if faces_peer and contract is not None:
+        ok_upper = t <= int(contract)
+    else:
+        # 中间层上界：上游单次超时要覆盖本层最坏总耗时+余量（逐层覆盖）。
+        ok_upper = True
+        ups = [a for a, b in deps if b == name]
+        if ups:
+            up_name = ups[0]
+            up_timeout = int(_svc(world, up_name).get("timeout_ms") or 0)
+            if up_timeout > 0:
+                ok_upper = up_timeout >= (retry + 1) * t + margin
+    if ok_retry and ok_cover and ok_upper:
+        return True, "超时与重试预算已收敛（覆盖直接下游最坏总耗时，上界落在本跳约束内）"
     if not ok_retry:
         return False, "重试预算过大：沿链放大下游压力"
     if not ok_cover:
         return False, ("单次超时 %dms 未覆盖直接下游最坏总耗时 %dms+余量：下游仍在合法处理时提前放弃，制造本可避免的失败"
                        % (t, worst))
-    return False, ("单次超时 %dms 超出对端契约上限 %sms：多出的等待永远等不到响应，纯粹占线程"
-                   % (t, contract))
+    if faces_peer and contract is not None:
+        return False, ("单次超时 %dms 超出对端契约上限 %sms：契约承诺对端在 %sms 内必返回，多出的等待永远等不到响应，纯粹占线程"
+                       % (t, contract, contract))
+    return False, ("本层最坏总耗时 (重试%d+1)×单次%dms=%dms 超出上游 %s 单次超时 %dms 的覆盖能力（含余量 %dms）：上游会在本层仍在合法处理时提前放弃，制造本可避免的失败"
+                   % (retry, t, (retry + 1) * t, up_name, up_timeout, margin))
 
 
 @faults.register("res_no_fallback")

@@ -30,7 +30,7 @@ incident:
     - "T+42m  第三次尝试：检查 Events，没有任何异常记录，进一步确认集群层没有报错。"
     - "T+51m  升级为 P0，多扣的款项需要走退款流程，且重复扣款会触发持卡人的争议投诉。"
     - "T+56m  交接给本关玩家，SLA 为 30 分钟。"
-  impact: "同一批 184 笔订单各被扣款两次，多扣 184 笔，按平均客单价 320 元估算直接资金差错约 5.9 万元（184 × 320 = 58880 元）；重复扣款触发持卡人争议投诉，客服在 30 分钟内新增 210 通投诉工单；更重要的是“服务健康但业务出错”这一类故障没有集群层信号，当前的监控体系完全看不见它，同类问题在过去半年里已发生 4 次，只是这次金额最大。"
+  impact: "同一批 184 笔订单各被扣款两次，多扣 184 笔，按平均客单价 320 元估算直接资金差错约 5.9 万元（184 × 320 = 58880 元；各关事故相互独立，客单价为本关业务口径）；重复扣款触发持卡人争议投诉，客服在 30 分钟内新增 210 通投诉工单；更重要的是“服务健康但业务出错”这一类故障没有集群层信号，当前的监控体系完全看不见它，同类问题在过去半年里已发生 4 次，只是这次金额最大。"
   sla_deadline_minutes: 30
   symptoms:
     - "kubectl get pods -n ecommerce-prod -l app=order-processor 三个副本 order-processor-0、order-processor-1、order-processor-2 全部是 READY 1/1、STATUS Running、RESTARTS 0、AGE 12m，没有任何异常。"
@@ -39,7 +39,7 @@ incident:
     - "kubectl get leases -n ecommerce-prod 显示 order-processor-leader 的 HOLDER 是 order-processor-2，AGE 列是 12m（对象年龄）；租约是否近期续期要 describe lease 看 Renew Time。"
     - "kubectl describe lease order-processor-leader 显示 Holder Identity 是 order-processor-2，Lease Duration Seconds 是 15，Renew Time 是近期的，Lease Transitions 高达 47（持有者来回翻转）。"
     - "kubectl logs order-processor-0 -n ecommerce-prod 只有 lease is held by another instance, waiting 与 standby；order-processor-1 与 order-processor-2 的日志里都有 acquired leadership 与消费记录。"
-    - "kubectl logs -n ecommerce-prod -l app=order-processor --tail=20 的输出里有两处 acquired leadership 与 starting to consume orders，两处后面跟的是同一个批次号 2026-12-08-batch-0071，两个实例在消费同一批订单。"
+    - "kubectl logs -n ecommerce-prod -l app=order-processor --tail=20 的输出里有两处 acquired leadership 与 starting to consume orders，两处后面跟的是同一个批次号 2026-01-01-batch-0071，两个实例在消费同一批订单。"
   red_herrings:
     - what: "看到三个 Pod 全部 Running 且 READY 1/1，判定服务健康，准备去查应用日志里的业务异常。"
       why_wrong: "应用日志里确实有异常，但日志异常是结果不是原因。真正的问题不在应用进程里，而在应用进程之间的协调上——两个实例都认为自己是 leader，所以各自都按正确逻辑去消费、按正确逻辑去扣款，每一笔扣款单独看都是对的。查应用日志能找到“两个实例都在消费”这个事实，但找不到“为什么它们都认为自己是 leader”，因为答案是两个实例都在写同一个 Lease（双写脑裂）。"
@@ -65,7 +65,7 @@ briefing:
     - `renewDeadlineSeconds`（续期截止）：leader 距离最后一次成功续期多久之后，必须认定自己已经不是 leader 并主动放弃。默认 10 秒。
     - `retryPeriodSeconds`（续期间隔）：leader 每隔多久尝试续期一次。默认 2 秒。
 
-    这三个数之间有硬约束：必须满足 `renewDeadlineSeconds < leaseDurationSeconds`，且 `retryPeriodSeconds < renewDeadlineSeconds`。为什么是这个方向？因为|leader 要在租约真正过期之前就放弃——如果等到租约过期才放弃，那么在新 leader 认为"旧租约已过期可以接管"和旧 leader 认为"我还能继续干"之间，就存在一个两者都认为自己有效的重叠区。
+    这三个数之间有硬约束：必须满足 `renewDeadlineSeconds < leaseDurationSeconds`，且 `retryPeriodSeconds < renewDeadlineSeconds`。为什么是这个方向？因为 leader 要在租约真正过期之前就放弃——如果等到租约过期才放弃，那么在新 leader 认为"旧租约已过期可以接管"和旧 leader 认为"我还能继续干"之间，就存在一个两者都认为自己有效的重叠区。
 
     这个重叠区就是**脑裂窗口**。它不是异常，而是租约机制设计上的必然妥协：分布式系统里没有全局时钟，也没有原子操作能同时检查"租约是否过期"和"写入我的身份"，所以只能用时间戳近似，用一个窗口来换可用性。
 
@@ -126,7 +126,7 @@ lab:
       description: "order-processor 消费者组在一次 Pod 驱逐后发生双写脑裂，order-processor-1 与 order-processor-2 两个实例都认为自己持有租约、都周期性写 Lease order-processor-leader，holderIdentity 落在最后写入者、renewTime 近期、leaseTransitions 异常偏高，两个实例各自消费同一批订单，造成重复扣款。"
       applied_where: "lease order-processor-leader 的 renewTime 与 holderIdentity"
       expected_symptom: "三个副本全部 Running、READY 1/1、RESTARTS 0，Endpoints 正常有地址，事件流干净没有任何异常 reason，Lease 的 HOLDER 是 order-processor-2、renewTime 近期、leaseTransitions 47，order-processor-1 与 order-processor-2 的日志里都有 acquired leadership 与消费记录，同一批订单被扣款两次。"
-  initial_state: "集群中 ecommerce-prod 命名空间下运行 checkout-service、payment-service、inventory-service、redis-cache 等组件，全部健康。order-processor 消费者组的 Deployment 镜像为 registry.internal.ecommerce-prod/order-processor:v4.2.0，3 个副本 Pod 分别为 order-processor-0、order-processor-1、order-processor-2，全部是 READY 1/1、STATUS Running、RESTARTS 0、AGE 12m；Service order-processor 的端点里有三个后端地址，分发正常；事件流是干净的，没有 Unhealthy、Killing、FailedScheduling、OOMKilled、ImagePullBackOff 中的任何一种；命名空间里存在 Lease 对象 order-processor-leader，它的 holderIdentity 指向 order-processor-2（最后写入者）、renewTime 是近期的、leaseTransitions 高达 47；order-processor-1 与 order-processor-2 的日志里都打印了 acquired leadership of lease order-processor-leader 与开始消费的记录，两处跟的是同一个批次号，说明两个实例在消费同一批订单；order-processor-0 的日志里只有 lease is held by another instance, waiting 与 standby, waiting for leadership handover；财务侧发现同一批 184 笔订单各被扣款两次；玩家尚未执行任何变更。"
+  initial_state: "集群中 ecommerce-prod 命名空间下运行 checkout-service、payment-service、inventory-service、redis-cache 等组件，全部健康。order-processor 消费者组的 Deployment 镜像为 registry.internal.ecommerce-prod/order-processor:v4.2.0，3 个副本 Pod 分别为 order-processor-0、order-processor-1、order-processor-2，全部是 READY 1/1、STATUS Running、RESTARTS 0、AGE 12m；Service order-processor 的端点里有三个后端地址，分发正常；事件流是干净的，没有 Unhealthy、Killing、FailedScheduling、OOMKilled、ImagePullBackOff 中的任何一种；命名空间里存在 Lease 对象 order-processor-leader，它的 holderIdentity 指向 order-processor-2（最后写入者）、renewTime 是近期的、leaseTransitions 高达 47；order-processor-1 与 order-processor-2 的日志里都打印了 acquired leadership of lease order-processor-leader 与开始消费的记录，两处跟的是同一个批次号，说明两个实例在消费同一批订单；order-processor-0 的日志里只有 lease is held by another instance, waiting 与 standby, waiting for leadership handover；财务侧发现同一批 184 笔订单各被扣款两次；玩家尚未执行任何变更。模拟器口径披露：命令行练习环境只物化本关清单里的对象，叙事中的 checkout-service、payment-service、inventory-service、redis-cache 等组件是事故背景（网页版集群底座会物化它们）；AGE 恒为 12m，是固定显示，不对应时间线跨度（T+56 交接时 Pod 表格仍显示 12m）。"
 fault:
   type: "leader_election_split_brain"
   namespace: "ecommerce-prod"
@@ -140,6 +140,9 @@ fault:
   leader_instances: [1, 2]
   lease_transitions: 47
   lease_holder: "order-processor_0"
+  # 批次号与模拟器时钟对齐：SIM_EPOCH 是 2026-01-01（日志时间戳为
+  # 2025-12-31T23:45Z，即东八区 2026-01-01 07:45），批次号用同一天的日期。
+  duplicate_batch: "2026-01-01-batch-0071"
   description: "order-processor 消费者组在一次 Pod 驱逐后发生双写脑裂：order-processor-1 与 order-processor-2 都认为自己持有租约、都周期性写 Lease order-processor-leader，holderIdentity 落在最后一个写入者上、renewTime 始终近期、leaseTransitions 因来回翻转异常偏高，两个实例各自消费同一批订单，造成重复扣款。"
   expected_symptom: "三个副本全部 Running、READY 1/1、RESTARTS 0，Endpoints 正常有地址，事件流干净，Lease 的 holderIdentity 是 order-processor-2、renewTime 近期、leaseTransitions 异常偏高，两个实例的日志里都有 acquired leadership 与消费记录。"
   applied_where: "lease order-processor-leader 的 holderIdentity 与 leaseTransitions"
@@ -242,7 +245,7 @@ checks:
       三段日志里第一段只有 lease order-processor-leader is held by another instance, waiting
       与 standby, waiting for leadership handover；后两段各自打印 acquired leadership of lease order-processor-leader、
       starting to consume orders，且 consumed order batch 与 triggering payment deduction
-      跟的是同一个批次号 2026-12-08-batch-0071。两个实例同时消费同一批订单——消息重复投递假设裁掉
+      跟的是同一个批次号 2026-01-01-batch-0071。两个实例同时消费同一批订单——消息重复投递假设裁掉
       （那只会让一个实例重复处理），协调层脑裂实锤。下一步 describe lease 看租约为什么没拦住第二个接管者。
     knowledge:
       - coord-leader-election
@@ -349,7 +352,7 @@ scoring:
   fix_applied:
     label: "修复生效"
     weight: 30
-    description: "四项修复类检查的通过比例：副本数降为 1 或 Lease 续期恢复、剩余副本保持健康、Service 端点仍然填充。"
+    description: "两项修复类检查的通过比例：副本数降为 1、只剩一个实例在运行（处理权结构上唯一）。剩余副本保持健康与 Service 端点仍填充属于 no_red_herring 类检查，不计入本项。"
     from: "fix"
   no_red_herring:
     label: "未被错误线索误导"

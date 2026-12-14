@@ -131,17 +131,19 @@ def impact_graph(ns_data: Dict[str, Any], cfg: Dict[str, Any],
         unhealthy.add(target)
 
     catalog = cluster_base.service_catalog()
-    direct: List[str] = []
+    depends_on: List[str] = []   # 故障目标依赖的上游
+    depended_by: List[str] = []  # 依赖故障目标的下游（真正受影响的）
     indirect: List[str] = []
     for name in unhealthy:
         for dep in catalog.get(name, {}).get("depends", []) or []:
             if dep in by_name and dep not in unhealthy:
-                direct.append(dep)
+                depends_on.append(dep)
         # 谁依赖它
         for other, meta in catalog.items():
             if name in (meta.get("depends") or []) and other not in unhealthy:
-                direct.append(other)
-    direct = sorted(set(direct))
+                depended_by.append(other)
+    depends_on = sorted(set(depends_on))
+    direct = sorted(set(depended_by))
 
     seen = set(direct) | unhealthy
     frontier = list(direct)
@@ -161,6 +163,7 @@ def impact_graph(ns_data: Dict[str, Any], cfg: Dict[str, Any],
         "root_cause": target,
         "unhealthy": sorted(unhealthy),
         "direct_impact": direct,
+        "depends_on": depends_on,
         "indirect_impact": sorted(set(indirect)),
     }
 
