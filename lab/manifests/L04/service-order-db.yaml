@@ -1,0 +1,19 @@
+# order-db 是订单库在集群内的 Service 名（指向 mysql-order 有状态副本）。
+# 这个名字在集群里真实存在并可解析——L04 的"名字存在性验证"步骤靠它证明
+# no such host 不是"名字不存在"，而是应用用错了解析器。
+apiVersion: v1
+kind: Service
+metadata:
+  name: order-db
+  namespace: ecommerce-prod
+  labels:
+    app: mysql-order
+spec:
+  type: ClusterIP
+  selector:
+    app: mysql-order
+  ports:
+    - name: mysql
+      port: 3306
+      targetPort: 3306
+      protocol: TCP

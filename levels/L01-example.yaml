@@ -18,6 +18,7 @@ tags:
 
 incident:
   title: "checkout-service 全部副本 CrashLoopBackOff，订单提交接口持续 503"
+  severity: p0
   timeline:
     - "T+00m  发布平台自动触发 checkout-service 的 v1.3.0 部署，Deployment 的 env 段被流水线模板覆盖写入。"
     - "T+04m  订单提交接口开始返回 503，错误率在两分钟内爬到 100%。"
@@ -39,7 +40,7 @@ incident:
     - what: "把注意力放在节点资源上。集群 node 节点显示 memory 82% usage，dashboard 上 checkout 节点 memory 91% usage，于是怀疑节点内存耗尽导致容器被杀。"
       why_wrong: "节点的 91% 是整个节点的用量，包含系统进程和其他 Pod；而容器的内存上限由 Pod spec 的 limits.memory 单独设定，容器触顶时被 cgroup 在容器内杀掉，节点层面看不到 memory 紧张事件。另外 describe pod 里 terminated 的 reason 是 Error 而不是 OOMKilled，OOMKilled 会写明 reason 与 exit code 137，两者的判据完全不同。"
     - what: "怀疑镜像拉不下来或镜像 tag 写错，尝试 docker pull 并核对 registry 中的 tag 列表。"
-      why_wrong: "如果镜像拉取失败，kubelet 会在 pod 事件里留下 ErrImagePull / ImagePullBackOff 事件，且容器状态的 reason 会是 ContainerCreating 而不是 CrashLoopBackOff。当前 Pod 已经完成过多次启动并退出，拉取阶段早已通过。拉取类故障根本到不了 CrashLoopBackOff 这一步。"
+      why_wrong: "如果镜像拉取失败，kubelet 会在 pod 事件里留下 ErrImagePull / ImagePullBackOff 事件，且容器状态的 reason 会是 ErrImagePull 或 ImagePullBackOff 而不是 CrashLoopBackOff（只有首次拉取进行中才短暂显示 ContainerCreating）。当前 Pod 已经完成过多次启动并退出，拉取阶段早已通过。拉取类故障根本到不了 CrashLoopBackOff 这一步。"
     - what: "怀疑 liveness 探针配置过严导致 kubelet 杀进程，尝试调大探针超时或 initialDelaySeconds。"
       why_wrong: "liveness 失败时 kubelet 终止容器的退出方式是 SIGTERM，容器状态里 terminated 的 reason 会被标记为 Error 且 exit code 为 143。当前 Pod 的 exit code 是 1，含义是容器内进程自己以状态码 1 退出，这是应用主动失败，与探针无关。tier 3 之前应先确认 exit code 的具体数值再决定改什么。"
     - what: "怀疑资源不足，尝试提高 requests/limits 或加节点。"
@@ -119,10 +120,12 @@ checks:
     command: "kubectl get pod -n ecommerce-prod -l app=checkout-service -o jsonpath='{.items[*].status.containerStatuses[*].ready}'"
     expect: "not_contains:false"
   - id: "pod_count_gte_two"
-    description: "至少两个副本在线，保证下单链路有冗余"
+    description: "至少两个副本在线且全部就绪（READY 1/1），保证下单链路有冗余；只数就绪 Pod，CrashLoop 的 0/1 不算"
     category: "fix"
-    command: "kubectl get pod -n ecommerce-prod -l app=checkout-service --no-headers -o name"
-    expect: "count_gte:2"
+    command: "kubectl get pods -n ecommerce-prod -l app=checkout-service"
+    expect:
+      - "count_gte:3"
+      - "not_contains:0/1"
   - id: "no_crashloop_pods"
     description: "不存在处于 CrashLoopBackOff 的 checkout-service Pod"
     category: "fix"
@@ -189,7 +192,7 @@ checks:
 
 solution:
   fix_command: "kubectl set env deployment/checkout-service -n ecommerce-prod DATABASE_URL='mysql://orderdb.ecommerce-prod.svc.cluster.local:3306/orders?pool_size=20'"
-  explanation: "根因是 Deployment 模板的 env 段缺少 DATABASE_URL，checkout-service 在启动阶段构造数据库连接池时拿到空地址并抛出空指针，进程以退出码 1 退出，kubelet 反复重启后进入 CrashLoopBackOff，因此 Pod 一直无法进入 Running，Service 端点为空导致下单接口 503。把 DATABASE_URL 补回 Deployment 的 env 后，Pod 模板变更会触发 ReplicaSet 创建新 Pod，新 Pod 读取到配置后正常启动，Deployment 的副本数随之恢复，Service 端点重新填充，下单接口恢复。选择修补 env 而不是回滚镜像，是因为 v1.3.0 的代码本身没有问题，缺失的是发布流水线覆盖 env 时漏掉的那一项配置；回滚到 v1.2.4 会让旧版本继续跑，但同样的模板缺陷会在下一次发布时重现，且本次事故范围内该版本还引入了其它待修复问题。需要说明的是，kubectl set env 只更新 Deployment 的模板，Pod 必须重建后才会拿到新环境变量，因此修复之后应观察新 Pod 的 READY 列变为 1/1，而不是期待原地 Pod 立刻变化。"
+  explanation: "根因是 Deployment 模板的 env 段缺少 DATABASE_URL，checkout-service 启动时读不到订单库连接串，回退到镜像里默认的本地数据库地址，连接被拒绝（connection refused），随后在构造连接池时拿到空配置抛出空指针，进程以退出码 1 退出，kubelet 反复重启后进入 CrashLoopBackOff，因此 Pod 一直无法进入 Running，Service 端点为空导致下单接口 503。把 DATABASE_URL 补回 Deployment 的 env 后，Pod 模板变更会触发 ReplicaSet 创建新 Pod，新 Pod 读取到配置后正常启动，Deployment 的副本数随之恢复，Service 端点重新填充，下单接口恢复。选择修补 env 而不是回滚镜像，是因为 v1.3.0 的代码本身没有问题，缺失的是发布流水线覆盖 env 时漏掉的那一项配置；回滚到 v1.2.4 会让旧版本继续跑，但同样的模板缺陷会在下一次发布时重现，且本次事故范围内该版本还引入了其它待修复问题。需要说明的是，kubectl set env 只更新 Deployment 的模板，Pod 必须重建后才会拿到新环境变量，因此修复之后应观察新 Pod 的 READY 列变为 1/1，而不是期待原地 Pod 立刻变化。"
 fix_reasoning:
   why: |
     诊断链已闭合：模板 env 缺 DATABASE_URL，应用启动期连不上订单库以 exit 1 退出。竞争修法逐个过：回滚镜像到旧版本——v1.3.0 代码本身没坏，缺的是流水线覆盖 env 时漏掉的配置项，回滚不改变模板缺陷，下次发布照样复发；delete pod 重启——ReplicaSet 按同一份错误模板重建，RESTARTS 继续涨；补建 configmap 对象——对象不缺（容器能启动、envFrom 引用仍在），缺的是 env 列表里的那一条。kubectl set env 直接把 DATABASE_URL 写回 Deployment 模板，是唯一触及根因的动作。
@@ -220,7 +223,7 @@ scoring:
   fix_applied:
     label: "修复生效"
     weight: 30
-    description: "五项修复类检查的通过比例：容器就绪、CrashLoopBackOff 消失、容器处于运行态、DATABASE_URL 已补回、Service 端点重新填充。"
+    description: "六项修复类检查的通过比例：容器就绪、至少两个副本在线且全就绪、CrashLoopBackOff 消失、容器处于运行态、DATABASE_URL 已补回、Service 端点重新填充。"
     from: "fix"
   no_red_herring:
     label: "未被错误线索误导"

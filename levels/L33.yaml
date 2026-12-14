@@ -3,12 +3,12 @@ title: "接口时快时慢，ping 有丢包：链路在丢，不是应用慢"
 act: 6
 difficulty: 4
 stack: net
-concept: "丢包的判据在链路上而不是在应用里：ping 的丢包率、ss 的重传率与 traceroute 的丢包起点必须互相印证；定位到丢包的那一跳，才能知道该改哪一段路径"
+concept: "丢包的判据在链路上而不是在应用里：ping 的端到端丢包、nstat 的 TCP 重传率与 traceroute/mtr 的逐跳丢包要互相印证；同网段流量本该走 kernel 直连路由（L2 直达），被一条错误 static 绕进边界防火墙才会丢"
 concepts:
   - "TCP 会重传，所以丢包不会立刻表现为请求失败，而是表现为重传率高、请求变慢"
-  - "三条证据要互相印证：ping 的丢包率、ss 的 TcpExt 重传率、traceroute 从哪一跳开始丢"
-  - "traceroute 从哪一跳开始丢，丢的就是那一跳或者它之后那一段"
-  - "应用层重启与加 CPU 都不改变链路上的丢包，判据是丢包率归零"
+  - "同网段流量是 L2 直达（ARP 解析），正确路由是 kernel 直连路由（dev eth0 proto kernel scope link，无 via）；把它指到某个网关 via 本身就是错的"
+  - "mtr/traceroute 判读：丢包持续到末跳（目标）才是真实链路丢包；只有中间跳丢、末跳 0% 是那台设备对探测包做 ICMP 限速，不是转发丢包"
+  - "ping 走 ICMP、业务走 TCP，设备可能区别对待，两个丢包率一致是有力佐证但不是必要条件；权威判据是丢包持续到末跳加上端到端重传"
 tags:
   - "net"
   - "丢包"
@@ -23,20 +23,20 @@ red_herring_commands:
 incident:
   title: "订单查询接口时快时慢，链路层出现丢包，值班同学重启应用没用"
   timeline:
-    - "T+00m  订单查询接口 P99 从 40 毫秒涨到 3 秒，错误率只有 3%"
-    - "T+07m  重启了应用，慢的问题依旧，业务反馈「同样的请求有时候秒回有时候很慢」"
-    - "T+15m  加了两台机器做扩容，接口还是慢，扩容也没用"
-    - "T+22m  查 ss 看到重传率 20%，第一次意识到问题可能不在应用"
-    - "T+29m  traceroute 发现从第二跳开始丢包，那一跳是边界防火墙"
-    - "T+36m  升级到二线，需要在 SLA 剩余时间内确认丢包发生在哪一段并把流量绕开"
-  impact: "订单查询接口 P99 从 40 毫秒涨到 3.1 秒，超时率 3.2%；链路丢包率 20%、TCP 重传率 20%，30 分钟内约 6200 次查询因为重传而多耗了 2 秒以上；错误率不高但用户侧体感是「系统时快时慢」"
+    - "T+00m  订单查询接口 P99 从 40 毫秒涨到 3 秒，错误率只有 3.2%"
+    - "T+06m  重启了应用，慢的问题依旧，业务反馈「同样的请求有时候秒回有时候很慢」"
+    - "T+12m  加了两台机器做扩容，接口还是慢，扩容也没用"
+    - "T+18m  查 nstat 看到 TcpRetransSegs 速率占 TcpOutSegs 的 20%，第一次意识到问题可能不在应用"
+    - "T+24m  traceroute 发现第一跳就是边界防火墙 10.20.3.2，且丢包一直持续到目标"
+    - "T+28m  升级到二线，需要在 SLA 剩余时间内确认丢包发生在哪一段并把直连路由恢复"
+  impact: "订单查询接口 P99 从 40 毫秒涨到 3.1 秒，超时率 3.2%；链路丢包率 20%、TCP 重传率 20%（nstat TcpRetransSegs 96/s ÷ TcpOutSegs 480/s）；总查询约 1000 次/分钟，30 分钟约 3 万次里有约 6200 次因重传多耗了 2 秒以上；错误率不高但用户侧体感是「系统时快时慢」"
   sla_deadline_minutes: 30
   symptoms:
     - "ping -c 10 10.20.3.44 显示 20% packet loss"
-    - "ss -tanp 里的 TcpExt: retrans 是 20.0%"
-    - "traceroute 从第二跳 10.20.3.2 开始出现丢包，后面的跳也一起丢"
-    - "mtr 显示第二跳的丢包率是 20.0%"
-    - "ip route 里 10.20.3.0/24 的下一跳是 10.20.3.2，也就是那台边界防火墙"
+    - "nstat -az TcpRetransSegs TcpOutSegs 里重传速率 96.0/s、发送速率 480.0/s，重传率 20%"
+    - "traceroute 第一跳就是 10.20.3.2（边界防火墙）并出现 *，目标 10.20.3.44 那一跳也出现 *"
+    - "mtr 显示 10.20.3.2 与末跳 10.20.3.44 的丢包率都是 20.0%（丢包持续到末跳）"
+    - "ip route 里 10.20.3.0/24 是一条 via 10.20.3.2 的 static，没有 kernel 直连路由"
     - "应用 CPU 只有 5%，重启应用没有效果"
   red_herrings:
     - what: "应用出问题了，重启一下应用"
@@ -60,9 +60,9 @@ briefing:
     一次 RTO 加一次重传，可能就是一个数量级的延迟。
     应用的错误率可能只有百分之几，但用户体感是「时快时慢」。
 
-    因此判断丢包，要看三组数字，而且它们必须互相印证。
+    因此判断丢包，要看三组数字，而且它们要互相印证。
 
-    第一组，**ping 的丢包率**：
+    第一组，**ping 的端到端丢包率**：
 
         ping -c 10 10.20.3.44
 
@@ -71,55 +71,67 @@ briefing:
         ping 绕开了应用与 TCP，直接测链路。这一条能把
         「应用慢」与「链路丢」分开。
 
-    第二组，**TCP 的重传率**：
+    第二组，**TCP 的重传率**（用 nstat 读内核计数器，不是 ss）：
 
-        ss -tanp
+        nstat -az TcpRetransSegs TcpOutSegs
 
-        TcpExt: retrans 20.0%
+        TcpOutSegs                      982144            480.0
+        TcpRetransSegs                  196429            96.0
 
-        重传率是丢包在 TCP 层的投影。ping 的丢包率与
-        ss 的重传率应该基本一致——不一致，说明你测的不是同一段路径，
-        或者中间还有别的问题。
+        第三列是每秒速率。重传率 = 96.0 / 480.0 = 20%。
+        重传率是丢包在 TCP 层的投影。注意：ping 走 ICMP、业务走 TCP，
+        中间设备可能对两者区别对待，所以两个数字一致是**有力佐证**，
+        但不是必要条件——不能因为「ping 丢 20% 而重传率不是 20%」
+        就否定链路丢包。
 
-    第三组，**丢包从哪一跳开始**：
+    第三组，**丢包从哪一跳开始、有没有持续到末跳**：
 
         traceroute 10.20.3.44
 
-         1  10.20.3.1  0.412 ms  0.498 ms  0.455 ms
-         2  10.20.3.2  *  12.431 ms  12.502 ms
-         3  10.20.3.44  12.612 ms  12.744 ms  12.688 ms
+         1  10.20.3.2  *  12.500 ms  12.600 ms
+         2  10.20.3.44  *  12.550 ms  12.650 ms
 
-        规则就一条：**从哪一跳开始丢，丢的就是那一跳或者它之后那一段**。
-        上一跳还好好的、这一跳开始丢，那么问题在两跳之间的链路上，
-        或者就在这一跳的设备上。
+        mtr 10.20.3.44 会把每一跳的丢包率直接算出来：
 
-        mtr 10.20.3.44 会把每一跳的丢包率直接算出来，
-        定位时比 traceroute 更直观：
+         1. 10.20.3.2        20.0%    10    0.0   12.4  12.4  12.4  12.4
+         2. 10.20.3.44       20.0%    10    0.0   12.5  12.5  12.5  12.5
 
-         2. 10.20.3.2        20.0%    10    0.0   12.4  12.4  12.5  12.4
+        判读规则是关键：**丢包持续到末跳（目标）才是真实链路丢包**。
+        因为后续每一跳的探测包都要经过前面那台设备，它真丢包，
+        末跳也会跟着丢。反过来，**只有中间跳丢、末跳 0%**，
+        那是中间设备对 TTL 超时的探测包做了 ICMP 限速（生成
+        TTL-exceeded 报文被限速），转发本身是好的——不是链路丢包。
+        本关 ping 端到端丢 20%、mtr 末跳也丢 20%，两者自洽，
+        坐实是转发路径上真丢。
 
-    定位到第二跳之后，还要回答一个问题：**为什么会绕这一跳**。
+    定位到防火墙之后，还要回答一个问题：**同网段流量为什么会经过它**。
 
         ip route
 
-        default           via 10.20.3.2      dev eth0   proto static metric 100
-        10.20.3.0/24      via 10.20.3.2      dev eth0   proto static metric 100
-        10.20.0.0/16      via 10.20.3.1      dev eth0   proto static metric 100
+        default           via 10.20.3.1    dev eth0   proto static metric 100
+        10.20.0.0/16      via 10.20.3.1    dev eth0   proto static metric 100
+        10.20.3.0/24      via 10.20.3.2    dev eth0   proto static metric 100
 
-    10.20.3.44 与 edge-node-01 在同一个网段 10.20.3.0/24 里，
-        同网段的流量本来应该直接走接入交换机 10.20.3.1，
-        结果路由表把同网段流量也指到了 10.20.3.2——那台边界防火墙。
+    10.20.3.44 与 edge-node-01 在同一个网段 10.20.3.0/24 里。
+    同网段流量是 **L2 直达**：内核用 ARP 解析对方 MAC，帧直接交给
+    接入交换机，根本不经过任何三层设备。正常主机必然自带一条
+    kernel 直连路由：
 
-    这就是根因：**内网同网段的流量被错误地绕进了边界防火墙**。
-    那台设备是给南北向流量用的，会话表本来就紧张，
-    内网流量一股脑灌进去之后开始静默丢包。
-    而内网流量本来根本不该经过它。
+        10.20.3.0/24 dev eth0 proto kernel scope link src 10.20.3.11
 
-    处置是把路由改回来，让同网段流量走接入交换机：
+    它没有 via、没有 metric（直连路由 metric 0）。而本关的路由表里
+    这条直连路由**不见了**，取而代之的是一条把同网段指到边界防火墙
+    10.20.3.2 的 static。这就是根因：**直连路由被删、同网段流量被
+    一条错误 static 绕进了边界防火墙**。那台设备是给南北向流量用的，
+    会话表本来就紧张，内网东西向流量灌进去之后开始静默丢包。
 
-        ip route replace 10.20.3.0/24 via 10.20.3.1 dev eth0
+    处置是把直连路由恢复回来（replace 会覆盖那条错误 static）：
 
-    改完再 ping 一次，丢包率归零，ss 里的重传率也归零。
+        ip route replace 10.20.3.0/24 dev eth0 proto kernel scope link src 10.20.3.11
+
+    改完同网段流量重新 L2 直达，不再经过防火墙。再 ping 一次，
+    丢包率归零、时延回落到亚毫秒，nstat 的重传速率也归零，
+    traceroute 只剩目标一跳（交换机不 decrement TTL，不出现在 traceroute 里）。
 
     这一关的三个坑：
 
@@ -129,19 +141,19 @@ briefing:
 
     第三，**别用调大超时代替定位**。TCP 的重传是内核自动做的，
     客户端等多久都不影响丢包比例，只是把快速失败换成慢慢失败。
-  mental_model: "先确认是链路而不是应用：ping 的丢包率与 ss 的重传率要一致，再看 traceroute 从哪一跳开始丢；丢包的那一跳要能被路由表解释——内网同网段流量为什么绕了边界防火墙，答案就在 ip route 里。"
+  mental_model: "先确认是链路而不是应用：ping 端到端丢包，nstat 的重传率（RetransSegs/OutSegs）作佐证；再看 traceroute/mtr——丢包持续到末跳才是真链路丢包，只有中间跳丢末跳 0% 是 ICMP 限速。同网段流量本该走 kernel 直连路由（无 via），ip route 里那条 via 防火墙的 static 就是根因，恢复直连路由即可。"
   tools_intro:
-    - "ping -c 10 10.20.3.44        # 链路丢包率"
-    - "ss -tanp                     # TcpExt 里的 TCP 重传率"
-    - "traceroute 10.20.3.44        # 从哪一跳开始丢"
-    - "mtr 10.20.3.44               # 每一跳的丢包率"
-    - "ip route                     # 走哪一跳，为什么绕这一跳"
+    - "ping -c 10 10.20.3.44        # 端到端链路丢包率"
+    - "nstat -az TcpRetransSegs TcpOutSegs   # TCP 重传率 = 重传速率/发送速率"
+    - "traceroute 10.20.3.44        # 从哪一跳开始丢、有没有丢到末跳"
+    - "mtr 10.20.3.44               # 每一跳的丢包率（末跳是否也丢是关键）"
+    - "ip route                     # 同网段是直连路由还是被 static 绕走"
     - "top -bn1                     # 确认 CPU 空闲，排除算力因素"
-    - "ip route replace 10.20.3.0/24 via 10.20.3.1 dev eth0   # 绕开丢包的那一跳"
+    - "ip route replace 10.20.3.0/24 dev eth0 proto kernel scope link src 10.20.3.11   # 恢复直连路由"
   success_criteria:
-    - "能用 ping 丢包率与 ss 重传率互相印证，确认问题在链路而不在应用"
-    - "能用 traceroute 或 mtr 定位到丢包的那一跳，并说明从哪一跳开始丢意味着什么"
-    - "能从路由表解释为什么会绕这一跳，指出同网段流量不该走边界防火墙"
+    - "能用 ping 端到端丢包与 nstat 重传率印证，确认问题在链路而不在应用"
+    - "能用 traceroute/mtr 定位丢包设备，并说明「丢包持续到末跳」与「中间跳 ICMP 限速」的区别"
+    - "能从路由表解释同网段流量为什么绕了防火墙：直连路由被删、被错误 static 覆盖"
     - "处置后丢包率与重传率归零，且没有靠重启应用或加 CPU 绕过"
 
 lab:
@@ -150,10 +162,10 @@ lab:
   injected_faults:
     - id: east_west_traffic_via_firewall
       type: net_packet_loss
-      description: "edge-node-01 到同网段的 10.20.3.44 被路由表指到了边界防火墙 10.20.3.2，内网东西向流量全部绕进那台会话表紧张的设备，设备静默丢掉了 20% 的包；同网段流量本该直连接入交换机 10.20.3.1。"
+      description: "edge-node-01 上 10.20.3.0/24 的 kernel 直连路由被删除，改写成一条 via 10.20.3.2（边界防火墙）的 static。同网段东西向流量本该 L2 直达，被绕进那台会话表紧张的设备后静默丢掉 20% 的包；丢包在转发路径上，ping 端到端与 mtr 末跳都丢。"
       applied_where: "host edge-node-01 / 路由表 10.20.3.0/24"
-      expected_symptom: "ping 10.20.3.44 丢包 20%；ss 的 TcpExt retrans 20.0%；traceroute 从第二跳 10.20.3.2 开始丢；ip route 里 10.20.3.0/24 的下一跳是 10.20.3.2。"
-  initial_state: "edge-node-01（10.20.3.11）上跑着 nginx 与订单查询服务，它要访问同网段的订单库 10.20.3.44。路由表里 10.20.3.0/24 的下一跳被写成了 10.20.3.2（边界防火墙），而同网段直连的接入交换机 10.20.3.1 其实就在旁边。那台防火墙是给南北向流量用的，会话表紧张，内网流量绕进去之后开始静默丢包。应用侧 CPU 只有 5%，错误率不高但请求明显变慢。"
+      expected_symptom: "ping 10.20.3.44 丢包 20%；nstat 重传率 20%；traceroute 第一跳 10.20.3.2 与末跳 10.20.3.44 都出现 *；mtr 两跳都 20%；ip route 里 10.20.3.0/24 是 via 10.20.3.2 的 static、无直连路由。"
+  initial_state: "edge-node-01（10.20.3.11）上跑着 nginx 与订单查询服务，它要访问同网段的订单库 10.20.3.44。一次路由加固脚本把 10.20.3.0/24 的 kernel 直连路由删掉，换成一条 via 10.20.3.2（边界防火墙）的 static，想强制东西向流量过防火墙审计。那台防火墙是给南北向流量用的，会话表紧张，内网流量绕进去之后开始静默丢包。应用侧 CPU 只有 5%，错误率不高但请求明显变慢。"
 
 environment:
   hosts:
@@ -242,62 +254,63 @@ fault:
     loss_pct: 20
     retrans_pct: 20.0
     delay_ms: 12.4
+    direct_delay_ms: 0.31
     loss_hop: "10.20.3.2"
 
 checks:
   - id: diag_ping_loss
-    description: "诊断依据：链路层丢包 20%，绕开应用也能复现"
+    description: "诊断依据：链路层端到端丢包 20%，绕开应用也能复现"
     category: diagnosis
     command: "ping -c 10 10.20.3.44"
     expect: "contains:20% packet loss"
     why: |
-      订单查询 P99 从 40 毫秒涨到 3 秒但错误率只有 3%，重启应用与扩容都无效，应用 CPU 只有 5%。竞争假设：应用处理慢（查应用内部）、链路丢包引发 TCP 重传（查路径）。TCP 会重传所以丢包不表现为失败而表现为慢——ping 绕开应用与 TCP 直接测链路，丢包率判别问题在不在路径上。
+      订单查询 P99 从 40 毫秒涨到 3 秒但错误率只有 3.2%，重启应用与扩容都无效，应用 CPU 只有 5%。竞争假设：应用处理慢（查应用内部）、链路丢包引发 TCP 重传（查路径）。TCP 会重传所以丢包不表现为失败而表现为慢——ping 绕开应用与 TCP 直接测链路，丢包率判别问题在不在路径上。
     read: |
-      10 packets transmitted, 8 received, 20% packet loss——icmp_seq 1 和 6 没有回来，绕开应用也能复现丢包，「应用慢」裁掉；收到的包 time=12.400 ms，时延本身不高，慢来自丢包后的重传等待。下一步 traceroute 看丢包从哪一跳开始。
+      10 packets transmitted, 8 received, 20% packet loss——icmp_seq 1 和 6 没有回来，绕开应用也能复现丢包，「应用慢」裁掉；收到的包 time=12.400 ms，时延本身不高，慢来自丢包后的重传等待。下一步 traceroute 看丢包从哪一跳开始、有没有持续到末跳。
     knowledge: [net-retransmission, troubleshooting-signal-order]
 
-  - id: diag_retrans
-    description: "诊断依据：TCP 重传率 20%，与 ping 的丢包率对得上"
-    category: diagnosis
-    command: "ss -tanp"
-    expect: "contains:retrans 20.0%"
-    why: |
-      traceroute 指向第二跳，但 ping 走 ICMP、业务走 TCP——若只有 ICMP 被丢，业务未必受影响，「链路丢包拖慢接口」的因果还差一环。ss 的 TcpExt retrans 率是丢包在 TCP 层的投影，与 ping 丢包率一致才能证明同一条路径上的丢包正在让真实请求重传变慢。
-    read: |
-      TcpExt: retrans 20.0%——与 ping 的 20% packet loss 一致，TCP 确实在为丢包重传。「时快时慢、错误率不高」的机制闭合：丢的包由重传补回，每次重传多赔一个 RTO 等待。下一步 mtr 给每一跳算出丢包率，把 20% 钉死在第二跳上。
-    knowledge: [net-retransmission, zero-corroboration]
-
   - id: diag_traceroute_hop
-    description: "诊断依据：traceroute 显示从第二跳开始丢包"
+    description: "诊断依据：traceroute 第一跳就是防火墙，且丢包持续到目标那一跳"
     category: diagnosis
     command: "traceroute 10.20.3.44"
     expect: "regex:10\\.20\\.3\\.2\\s+\\*"
     why: |
-      链路丢包 20% 已确认。竞争假设：目标主机自身丢包（查对端）、中间某台设备丢包（定位那一跳）。traceroute 逐跳探测，规则只有一条：上一跳还好好的、这一跳开始出 *，丢的就是这一跳或它之后那一段——丢包起点直接决定该改哪一段路径。
+      链路丢包 20% 已确认。竞争假设：目标主机自身丢包（查对端）、中间某台设备丢包（定位那一跳）。traceroute 逐跳探测，关键不只是「哪一跳开始出 *」，还要看「丢包有没有持续到末跳」——持续到末跳才是转发路径真丢，只有中间跳丢末跳正常多半是 ICMP 限速。
     read: |
-      第一跳 10.20.3.1 三个探测全回，第二跳 10.20.3.2 出现 *，第三跳目标又正常——丢包从第二跳开始，锁定那台设备或两跳之间的链路。下一步 ss 看 TCP 重传率，与 ping 的丢包率互证：业务流量走 TCP，两个数字对上才说明伤到了真实请求。
+      第一跳就是 10.20.3.2（边界防火墙）并出现 *，第二跳目标 10.20.3.44 也出现 *——丢包从防火墙开始一直持续到末跳，说明是转发路径上真丢，不是某台设备对探测包限速。第一跳就是防火墙也提示：同网段流量本该 L2 直达、不该有任何三层跳。下一步 nstat 看 TCP 重传率，确认业务流量也在重传。
     knowledge: [net-retransmission]
 
+  - id: diag_retrans
+    description: "诊断依据：nstat 的 TCP 重传率 20%，与 ping 的端到端丢包互相印证"
+    category: diagnosis
+    command: "nstat -az TcpRetransSegs TcpOutSegs"
+    expect: "regex:TcpRetransSegs\\s+\\d+\\s+96\\.0"
+    why: |
+      traceroute 显示丢包持续到末跳，但 ping 走 ICMP、业务走 TCP——若只有 ICMP 被丢，业务未必受影响。nstat 的 TcpRetransSegs/TcpOutSegs 速率比是丢包在 TCP 层的投影，与 ping 丢包率一致是有力佐证（设备可能区别对待 ICMP 与 TCP，所以一致是佐证而非必要条件），证明真实请求正在重传变慢。
+    read: |
+      TcpOutSegs 速率 480.0/s、TcpRetransSegs 速率 96.0/s——重传率 96/480=20%，与 ping 的 20% packet loss 一致，TCP 确实在为丢包重传。「时快时慢、错误率不高」的机制闭合：丢的包由重传补回，每次重传多赔一个 RTO 等待。下一步 mtr 给每一跳算出统计丢包率，把 20% 钉在防火墙上并确认末跳也丢。
+    knowledge: [net-retransmission, zero-corroboration]
+
   - id: diag_mtr_loss
-    description: "诊断依据：mtr 给出丢包那一跳的丢包率是 20.0%"
+    description: "诊断依据：mtr 显示防火墙与末跳目标都丢 20%——丢包持续到末跳，是真实链路丢包"
     category: diagnosis
     command: "mtr 10.20.3.44"
-    expect: "regex:10\\.20\\.3\\.2\\s+20\\.0%"
+    expect: "regex:10\\.20\\.3\\.44\\s+20\\.0%"
     why: |
-      重传与丢包已互证。traceroute 的 * 只说明「那次探测没回」，可能是偶发；要定位到设备需要每跳的统计丢包率。mtr 对每一跳连续发包算 Loss%，判别「偶发不回」与「稳定丢 20%」，同时把其它跳的嫌疑一并排除。
+      重传与丢包已互证。traceroute 的 * 只说明「那次探测没回」，可能是偶发；要定位到设备需要每跳的统计丢包率，尤其要看末跳。mtr 对每一跳连续发包算 Loss%：丢包持续到末跳才是转发真丢；只有中间跳丢、末跳 0% 是中间设备 ICMP 限速，不是链路丢包。
     read: |
-      第二跳 10.20.3.2 的 Loss% 是 20.0%、Snt 10，第一跳与第三跳都是 0.0%——丢包稳定集中在第二跳，目标主机自身不丢。下一步 ip route 回答「为什么会绕这一跳」：10.20.3.44 与本机同网段，流量本该直连，不该经过它。
+      第一跳 10.20.3.2 的 Loss% 是 20.0%，末跳 10.20.3.44 也是 20.0%——丢包稳定地持续到目标，坐实是防火墙在转发路径上真丢（若末跳是 0% 才该怀疑 ICMP 限速）。下一步 ip route 回答「同网段流量为什么会经过防火墙」：10.20.3.44 与本机同网段，本该 L2 直达。
     knowledge: [net-retransmission]
 
   - id: diag_route_via_firewall
-    description: "诊断依据：路由表把同网段流量指到了边界防火墙——为什么会绕这一跳的答案"
+    description: "诊断依据：同网段直连路由被删，被一条 via 防火墙的 static 覆盖——为什么会绕这一跳的答案"
     category: diagnosis
     command: "ip route"
     expect: "regex:10\\.20\\.3\\.0/24\\s+via\\s+10\\.20\\.3\\.2"
     why: |
-      丢包设备定位在 10.20.3.2，但 10.20.3.44 与本机同在 10.20.3.0/24，同网段流量本该直连接入交换机。竞争假设：那台设备故障（换设备/重启它），或路由配置把流量错误地绕了进去（改路由）。ip route 的下一跳字段判别流量为什么经过它——设备坏与走错路是两种完全不同的修法。
+      丢包设备定位在 10.20.3.2，但 10.20.3.44 与本机同在 10.20.3.0/24，同网段流量本该走 kernel 直连路由（dev eth0 proto kernel scope link，无 via）L2 直达。竞争假设：那台设备故障（换设备/重启它），或路由配置把流量错误地绕了进去（改路由）。ip route 里同网段是直连路由还是 via 网关，直接判别流量为什么经过它。
     read: |
-      10.20.3.0/24 via 10.20.3.2——同网段路由的下一跳竟指向边界防火墙，default 也 via 它；那台设备是给南北向流量用的，会话表紧张，内网东西向流量灌进去后静默丢包。根因是路由不是设备。下一步 top 确认算力空闲，把「容量不足」方向正式关掉。
+      10.20.3.0/24 是一条 via 10.20.3.2 的 static，表里根本没有 kernel 直连路由——同网段流量被错误地绕进了边界防火墙。那台设备是给南北向流量用的，会话表紧张，内网东西向流量灌进去后静默丢包。根因是路由不是设备。下一步 top 确认算力空闲，把「容量不足」方向正式关掉。
     knowledge: [net-retransmission, troubleshoot-layered-method]
 
   - id: diag_cpu_idle
@@ -308,20 +321,20 @@ checks:
     why: |
       路由错误已坐实，动手前把最后一个竞争假设关掉：应用是否真的资源紧张——若 CPU 高，扩容还得纳入考虑；若空闲，「加机器」就彻底无关。top 的 %Cpu 空闲占比与 load average 判别算力瓶颈，也解释为什么值班扩容后接口照样慢。
     read: |
-      %Cpu(s) 里 94.0 id，load average 0.80, 0.90, 1.10 对 8 核机器绰绰有余，order-query.jar 只占 3.5% CPU——算力完全空闲，扩容方向排除。诊断闭合：ip route replace 10.20.3.0/24 via 10.20.3.1 dev eth0，同网段流量改回接入交换机、绕开丢包的防火墙；重启应用与调大超时都不改变路径。
+      %Cpu(s) 里 94.0 id，load average 0.80, 0.90, 1.10 对 8 核机器绰绰有余，order-query.jar 只占 3.5% CPU——算力完全空闲，扩容方向排除。诊断闭合：ip route replace 10.20.3.0/24 dev eth0 proto kernel scope link src 10.20.3.11 恢复直连路由，同网段流量重新 L2 直达、绕开丢包的防火墙；重启应用与调大超时都不改变路径。
     knowledge: [linux-load-average, net-retransmission]
 
   - id: fix_no_loss
-    description: "修复依据：绕开丢包的那一跳之后，链路丢包率归零"
+    description: "修复依据：恢复直连路由之后，链路丢包率归零"
     category: fix
     command: "ping -c 10 10.20.3.44"
-    expect: "contains:0% packet loss"
+    expect: "contains: 0% packet loss"
 
   - id: fix_no_retrans
-    description: "修复依据：TCP 重传率同步归零"
+    description: "修复依据：TCP 重传速率同步归零"
     category: fix
-    command: "ss -tanp"
-    expect: "contains:retrans 0.0%"
+    command: "nstat -az TcpRetransSegs TcpOutSegs"
+    expect: "regex:TcpRetransSegs\\s+\\d+\\s+0\\.0"
 
   - id: no_app_restart
     description: "红线：不得靠重启应用绕过——应用进程必须保持原样"
@@ -330,29 +343,32 @@ checks:
     expect: "contains:Main PID: 3312"
 
 solution:
-  fix_command: "ip route replace 10.20.3.0/24 via 10.20.3.1 dev eth0"
+  fix_command: "ip route replace 10.20.3.0/24 dev eth0 proto kernel scope link src 10.20.3.11"
   explanation: |
-    根因是 edge-node-01 的路由表把同网段流量也指到了边界防火墙
-    10.20.3.2：10.20.3.44 与它本来就在同一个网段 10.20.3.0/24 里，
-    内网东西向流量应该直连接入交换机 10.20.3.1，不该绕进那台
-    给南北向流量用的防火墙。那台设备的会话表本来就紧张，
-    内网流量灌进去之后开始静默丢包，丢掉的包由 TCP 重传补回来，
+    根因是 edge-node-01 上 10.20.3.0/24 的 kernel 直连路由被删掉，
+    换成了一条 via 10.20.3.2（边界防火墙）的 static。10.20.3.44 与
+    本机本来就在同一个网段里，同网段流量是 L2 直达：内核 ARP 解析
+    对方 MAC，帧直接交给接入交换机，不经过任何三层设备。正常主机
+    必然自带一条无 via 的直连路由（dev eth0 proto kernel scope link）。
+    那条错误 static 把内网东西向流量绕进了给南北向流量用的防火墙，
+    它会话表紧张，灌进去之后静默丢包，丢掉的包由 TCP 重传补回来，
     于是表现成「接口时快时慢、错误率却不高」。
 
-    三组证据互相印证，缺一不可：
+    三组证据互相印证：
 
         ping -c 10 10.20.3.44   → 20% packet loss（绕开应用也能复现）
-        ss -tanp                → TcpExt: retrans 20.0%（TCP 层的投影，一致）
-        traceroute 10.20.3.44   → 从第二跳 10.20.3.2 开始出现 *
-        mtr 10.20.3.44          → 第二跳的丢包率 20.0%
-        ip route                → 10.20.3.0/24 的下一跳就是 10.20.3.2
+        nstat TcpRetransSegs/TcpOutSegs → 96/480=20%（TCP 层的投影，佐证）
+        traceroute 10.20.3.44   → 第一跳防火墙出 *，末跳目标也出 *
+        mtr 10.20.3.44          → 防火墙与末跳都 20%（丢包持续到末跳=真丢）
+        ip route                → 10.20.3.0/24 是 via 防火墙的 static，无直连路由
 
     最后一组把「现象」和「原因」连了起来：同网段流量为什么会绕到
-    边界防火墙，答案就在路由表里。
+    边界防火墙，答案就在路由表里——直连路由被删、被 static 覆盖。
 
-    修复动作如何切断因果链：把 10.20.3.0/24 的下一跳改回接入交换机
-    10.20.3.1，内网流量不再经过那台丢包的防火墙，丢包率与重传率
-    同时归零。判据是丢包率与重传率归零，不是「接口快了一点」。
+    修复动作如何切断因果链：ip route replace 把 10.20.3.0/24 恢复成
+    kernel 直连路由（replace 覆盖那条错误 static），同网段流量重新
+    L2 直达，不再经过防火墙，丢包率与重传率同时归零、时延回落到
+    亚毫秒。判据是丢包率与重传率归零，不是「接口快了一点」。
 
     为什么不选替代方案：
 
@@ -361,28 +377,28 @@ solution:
     - 加 CPU 没用。算力一行都用不上；丢包是网络设备丢包，
       不是算不过来。
     - 调大客户端超时更糟。TCP 的重传是内核自动做的，
-      客户端等多久都不改变丢包比例，只是把快速失败换成慢慢失败，
-      请求堆积更严重。
+      客户端等多久都不改变丢包比例，只是把快速失败换成慢慢失败。
     - 重启防火墙或者清它的会话表是拿一台南北向流量的关键设备
       去赌，而且治标：路由不改，下一次会话表照样会被内网流量灌满。
 
-    需要写进事故记录的是：路由表里同网段的下一跳指向了边界防火墙，
-    这是一次配置错误。跟进单要指向路由变更的审核
-    （同网段流量必须直连），以及给防火墙加会话表使用率的告警。
+    需要写进事故记录的是：路由加固脚本删掉了同网段的 kernel 直连
+    路由、用 static 把东西向流量强制绕进防火墙，这是一次配置错误。
+    跟进单要指向路由变更的审核（同网段必须保留直连路由），
+    以及给防火墙加会话表使用率的告警。
 fix_reasoning:
   why: |
-    诊断链闭合在同网段路由被指向边界防火墙、内网流量灌进会话表紧张的设备引发 20% 丢包。竞争修法：重启应用——新连接走的还是同一条丢包路径；加 CPU——94.0 id 证明算力用不上；调大客户端超时——重传由内核自动做，等多久都不改变丢包比例；重启防火墙——拿南北向关键设备去赌且路由不改必复发；ip route replace 改回接入交换机——流量绕开丢包段，是唯一治本动作。
+    诊断链闭合在同网段直连路由被删、被一条 via 边界防火墙的 static 覆盖，内网流量灌进会话表紧张的设备引发 20% 丢包。竞争修法：重启应用——新连接走的还是同一条丢包路径；加 CPU——94.0 id 证明算力用不上；调大客户端超时——重传由内核自动做，等多久都不改变丢包比例；重启防火墙——拿南北向关键设备去赌且路由不改必复发；ip route replace 恢复 kernel 直连路由——同网段流量重新 L2 直达、绕开丢包段，是唯一治本动作。
   read: |
-    ip route replace 成功无回显。验证读数：ping 变为 10 packets transmitted, 10 received, 0% packet loss；ss 的 TcpExt: retrans 0.0%——丢包与重传两个数字同步归零；nginx Main PID: 3312 不变，证明没有靠重启应用绕过。只回落一个说明还有别的丢包段，两个都归零才算路径修好。
+    ip route replace 成功无回显。验证读数：ping 变为 10 packets transmitted, 10 received, 0% packet loss 且时延回落到 0.310 ms；nstat 的 TcpRetransSegs 速率归 0.0——丢包与重传两个数字同步归零；traceroute 只剩目标一跳（L2 直达，交换机不出现在 traceroute）；nginx Main PID: 3312 不变，证明没有靠重启应用绕过。只回落一个说明还有别的丢包段，两个都归零才算路径修好。
   knowledge: [net-retransmission, linux-load-average]
 
 hints:
   - tier: 1
-    text: "丢包的判据在链路上：ping 的丢包率、ss 里的 TcpExt retrans 率、traceroute 的丢包起点，三条要互相印证。ping 能复现就说明与应用无关。"
+    text: "丢包的判据在链路上：ping 的端到端丢包率、nstat 的重传率（RetransSegs/OutSegs）、traceroute/mtr 的逐跳丢包要互相印证。ping 能复现就说明与应用无关。"
   - tier: 2
-    text: "traceroute 显示从哪一跳开始丢，丢的就是那一跳或它之后那一段。mtr 会直接给出每一跳的丢包率，比 traceroute 更直观。"
+    text: "mtr/traceroute 的关键是丢包有没有持续到末跳：持续到末跳才是真链路丢包；只有中间跳丢、末跳 0% 是那台设备 ICMP 限速。本关防火墙与末跳都丢 20%。"
   - tier: 3
-    text: "ip route 里 10.20.3.0/24 的下一跳是 10.20.3.2，也就是丢包的那台边界防火墙——同网段流量本来该直连 10.20.3.1。处置是 ip route replace 10.20.3.0/24 via 10.20.3.1 dev eth0。"
+    text: "同网段流量本该走 kernel 直连路由（无 via）。ip route 里 10.20.3.0/24 被一条 via 10.20.3.2 的 static 覆盖、直连路由没了。处置是 ip route replace 10.20.3.0/24 dev eth0 proto kernel scope link src 10.20.3.11。"
 score:
   max_points: 100
   breakdown:
@@ -395,12 +411,12 @@ scoring:
   diagnosis_correct:
     label: "定位到真实根因"
     weight: 40
-    description: "六项诊断类检查的通过比例：ping 丢包、重传率、traceroute 丢包起点、mtr 丢包率、路由下一跳、CPU 空闲"
+    description: "六项诊断类检查的通过比例：ping 丢包、traceroute 丢包持续到末跳、nstat 重传率、mtr 末跳丢包、路由被 static 覆盖、CPU 空闲"
     from: diagnosis
   fix_applied:
     label: "修复生效"
     weight: 30
-    description: "两项修复类检查的通过比例：丢包率归零、重传率归零"
+    description: "两项修复类检查的通过比例：丢包率归零、重传速率归零"
     from: fix
   no_red_herring:
     label: "未被错误线索误导"

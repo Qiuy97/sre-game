@@ -3,9 +3,9 @@
 ## 覆盖的排查方向
 
     慢查询                → EXPLAIN 缺索引 / 索引失效
-    锁等待                → 行锁 vs 表锁，长事务持锁
+    锁等待                → 行锁 vs 表锁，长事务持锁（MVCC 快照读不等锁，等锁的是写请求与锁定读）
     连接数打满            → 连接池配置与 max_connections 的关系
-    主从延迟              → 大事务 / 从库 IO 线程跟不上
+    主从延迟              → 已提交大事务的 binlog 积压 / 从库回放跟不上
     事务未提交            → 隐式提交、autocommit 被关掉
     磁盘写不动            → InnoDB 的 redo log 与 buffer pool
 
@@ -43,6 +43,7 @@ MySQL 客户端的表格输出是最有信息量的形态之一：
 from __future__ import annotations
 
 import re
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Tuple
 
 from . import faults
@@ -80,6 +81,64 @@ def _render_table(headers: List[str], rows: List[List[Any]]) -> str:
         lines.append("| " + " | ".join(cells) + " |")
     lines.append(sep)
     return "\n".join(lines)
+
+
+def _render_innodb_trx(t: Dict[str, Any]) -> List[str]:
+    """按真实 INNODB MONITOR OUTPUT 的格式渲染一个事务块。
+
+    持锁者：锁行无 waiting 后缀；等锁者：LOCK WAIT 标记 +
+    "TRX HAS BEEN WAITING N SEC" + 锁行以 waiting 结尾。
+    """
+    head = "---TRANSACTION %s, ACTIVE %s sec" % (
+        t.get("trx_id"), t.get("active_sec") or 0)
+    if t.get("activity"):
+        head += " " + str(t["activity"])
+    lines = [head,
+             "mysql tables in use %s, locked %s" % (
+                 t.get("tables_in_use") or 1, t.get("tables_locked") or 1)]
+    if t.get("lock_wait"):
+        lines.append("LOCK WAIT %s lock struct(s), heap size 1136, %s row lock(s)"
+                     % (t.get("lock_structs") or 1, t.get("row_locks") or 0))
+    else:
+        undo = t.get("undo_entries")
+        tail = ", undo log entries %s" % undo if undo else ""
+        lines.append("%s lock struct(s), heap size 1136, %s row lock(s)%s"
+                     % (t.get("lock_structs") or 1, t.get("row_locks") or 0, tail))
+    thread = "MySQL thread id %s, OS thread handle %s, query id %s %s %s" % (
+        t.get("conn_id"), t.get("os_handle") or 140234128,
+        t.get("query_id") or 882312, t.get("host") or "localhost",
+        t.get("user") or "order_app")
+    if t.get("thread_state"):
+        thread += " " + str(t["thread_state"])
+    lines.append(thread)
+    if t.get("query"):
+        lines.append(str(t["query"]))
+    if t.get("lock_wait"):
+        lines.append("------- TRX HAS BEEN WAITING %s SEC FOR THIS LOCK TO BE GRANTED:"
+                     % (t.get("waiting_sec") or 0))
+    for lock_line in t.get("locks") or []:
+        lines.append(str(lock_line))
+    return lines
+
+
+def _healthy_processlist() -> List[Dict[str, Any]]:
+    """健康基线的连接列表：连接池的正常空闲 Sleep + 一条刚开始的毫秒级查询。
+
+    巡检关（fault:none）用它当基线——不能残留长查询/等锁读数，
+    否则"无故障"的前提与现场互相否定。
+    """
+    rows: List[Dict[str, Any]] = []
+    for i in range(63):
+        cid = 18 + i if 18 + i < 41 else 19 + i
+        rows.append({"id": cid, "command": "Sleep", "time": 5 + (i * 7) % 390,
+                     "state": "", "info": None, "user": "order_app",
+                     "host": "10.20.3.%d:%d" % (11 + i % 3, 52000 + i)})
+    rows.append({"id": 41, "command": "Query", "time": 0, "state": "Sending data",
+                 "info": "SELECT * FROM orders WHERE status = 'PAID' "
+                         "ORDER BY created_at DESC LIMIT 200",
+                 "user": "order_app", "host": "10.20.3.11:52330"})
+    rows.sort(key=lambda r: r["id"])
+    return rows
 
 
 class MySQLSystem:
@@ -240,6 +299,8 @@ class MySQLSystem:
         if upper.startswith("SELECT"):
             if "PROCESSLIST" in upper:
                 return self._processlist_query(inst, sql)
+            if "INNODB_TRX" in upper:
+                return self._innodb_trx_query(inst, sql)
             return self._select(inst, sql), "", 0
         if upper.startswith("SHOW DATABASES"):
             return ("+--------------------+\n"
@@ -265,13 +326,7 @@ class MySQLSystem:
         metrics = inst.get("metrics") or {}
         rows = list(detail.get("processlist") or [])
         if not rows:
-            rows = [
-                {"id": 18, "command": "Sleep", "time": 312, "state": "",
-                 "info": None},
-                {"id": 41, "command": "Query", "time": 287, "state": "Sending data",
-                 "info": "SELECT * FROM orders WHERE status = 'PAID' "
-                         "ORDER BY created_at DESC LIMIT 200"},
-            ]
+            rows = _healthy_processlist()
         headers = ["Id", "User", "Host", "Command", "Time", "State", "Info"]
         body: List[List[Any]] = []
         for row in rows:
@@ -300,8 +355,7 @@ class MySQLSystem:
         detail = inst.get("detail") or {}
         rows = list(detail.get("processlist") or [])
         if not rows:
-            rows = [{"id": 18, "command": "Sleep", "time": 312, "state": "",
-                     "info": None, "user": "order_app", "host": "10.20.3.11:52330"}]
+            rows = _healthy_processlist()
         wanted = _filter_processlist(rows, sql)
         if "CONCAT" in sql.upper() and "KILL" in sql.upper():
             return ("\n".join("KILL %s;" % row.get("id") for row in wanted) + "\n",
@@ -326,6 +380,10 @@ class MySQLSystem:
 
     def _status(self, inst: Dict[str, Any]) -> str:
         metrics = inst.get("metrics") or {}
+        # 只渲染真实的 SHOW GLOBAL STATUS 变量：
+        # Active_transactions 不是 MySQL 变量（事务现场看 INNODB STATUS /
+        # information_schema.innodb_trx）；Seconds_Behind_Source 属于
+        # SHOW REPLICA STATUS，不在 GLOBAL STATUS 里。
         pairs = [
             ("Uptime", metrics.get("uptime", "86400")),
             ("Threads_connected", metrics.get("threads_connected", "42")),
@@ -337,10 +395,6 @@ class MySQLSystem:
             ("Innodb_row_lock_waits", metrics.get("innodb_row_lock_waits", "37")),
             ("Innodb_row_lock_time", metrics.get("innodb_row_lock_time", "91204")),
             ("Created_tmp_disk_tables", metrics.get("created_tmp_disk_tables", "22014")),
-            ("Seconds_Behind_Master", metrics.get("seconds_behind_master", "0")),
-            ("Seconds_Behind_Source", metrics.get("seconds_behind_source",
-                                                  metrics.get("seconds_behind_master", "0"))),
-            ("Active_transactions", metrics.get("active_transactions", "2")),
             ("Com_kill", metrics.get("com_kill", "0")),
             ("Com_kill_query", metrics.get("com_kill_query", "0")),
             ("Com_flush", metrics.get("com_flush", "0")),
@@ -359,61 +413,115 @@ class MySQLSystem:
             ("long_query_time", metrics.get("long_query_time", "1")),
             ("autocommit", metrics.get("autocommit", "ON")),
             ("transaction_isolation", metrics.get("transaction_isolation", "REPEATABLE-READ")),
+            ("innodb_lock_wait_timeout", metrics.get("innodb_lock_wait_timeout", "50")),
+            ("binlog_format", metrics.get("binlog_format", "ROW")),
+            ("replica_parallel_workers", metrics.get("replica_parallel_workers", "4")),
             ("wait_timeout", metrics.get("wait_timeout", "28800")),
             ("max_allowed_packet", metrics.get("max_allowed_packet", "67108864")),
         ]
         # 真实的 SHOW VARIABLES 也是 key:value 的形式。
         return "\n".join("%s:%s" % (name, value) for name, value in pairs)
 
-    def _innodb_status(self, inst: Dict[str, Any]) -> Tuple[str, str, int]:
+    def _innodb_status(self, inst: Dict[str, Any]) -> str:
+        """SHOW ENGINE INNODB STATUS 的 TRANSACTIONS 段。
+
+        数据驱动：事务现场来自 detail["innodb_trx"]（注入器写入）。
+        语义按真实 InnoDB：
+          - lock_mode X 是排它锁、S 是共享锁——描述锁类型，不描述等不等；
+          - 等锁的标志是 LOCK WAIT / 锁行末尾的 waiting 后缀；
+          - 持锁但空闲的事务：连接 Sleep，事务仍 ACTIVE（更新完没提交）；
+          - trx id 与 MySQL thread id（连接号）是两套编号，KILL 用后者。
+        没有活动事务时渲染健康基线（只有计数器，没有 LOCK WAIT）。
+        """
         detail = inst.get("detail") or {}
-        metrics = inst.get("metrics") or {}
+        trxs = list(detail.get("innodb_trx") or [])
         lines = ["=====================================",
                  "2026-11-10 03:12:44 INNODB MONITOR OUTPUT",
                  "=====================================",
-                 "--- TRANSACTION ---",
-                 "TRANSACTION 4213, ACTIVE 312 sec starting index read",
-                 "mysql tables in use 1, locked 1",
-                 "LOCK WAIT 5 lock struct(s), heap size 1136, row size 16",
-                 "--- LOCKS ---",
-                 "RECORD LOCKS space id 5 page no 3 len 1024",
-                 "Record lock, heap no 12 PHYSICAL RECORD: n_fields 8; "
-                 "lock mode S; locks rec but not gap; index order id; "
-                 "trx id 4213 lock_mode X locks held but not waiting",
-                 "RECORD LOCKS space id 5 page no 3 len 1024",
-                 "Record lock, heap no 45 PHYSICAL RECORD: n_fields 8; "
-                 "lock mode X; locks rec but not gap; index order id; "
-                 "trx id 4188 lock_mode X locks held but not waiting",
-                 "--- TRANSACTION ---",
-                 "TRANSACTION 4188, ACTIVE 1204 sec",
-                 "mysql tables in use 1, locked 1",
-                 "2 lock struct(s), heap size 1136, row size 16",
-                 "---",
-                 "Thread id: 41, Schema: ecommerce",
-                 "Statistics: Queries executed: 88231",
-                 ""]
+                 "------------",
+                 "TRANSACTIONS",
+                 "------------"]
+        counter = detail.get("trx_id_counter") or (
+            max([int(t.get("trx_id") or 0) for t in trxs], default=4213) + 1)
+        lines.append("Trx id counter %s" % counter)
+        lines.append("Purge done for trx's n:o < %s undo n:o < 0" % counter)
+        lines.append("History list length %s" % detail.get(
+            "history_list_length", 35 if trxs else 12))
+        lines.append("Total number of lock structs in row lock hash table %d"
+                     % sum(int(t.get("lock_structs") or 0) for t in trxs))
+        if trxs:
+            lines.append("LIST OF TRANSACTIONS FOR EACH SESSION:")
+            for t in trxs:
+                lines.extend(_render_innodb_trx(t))
+        lines.append("---")
         if detail.get("innodb_tail"):
             lines.append(detail["innodb_tail"])
-        return "\n".join(lines)
+        return "\n".join(lines) + "\n"
+
+    def _innodb_trx_query(self, inst: Dict[str, Any], sql: str) -> Tuple[str, str, int]:
+        """SELECT ... FROM information_schema.innodb_trx。
+
+        判别"别人的事务是不是显式开的、开了多久"的直接证据：
+        trx_state（RUNNING/LOCK WAIT）、trx_started、trx_mysql_thread_id
+        （连接号，KILL 用它）。自己会话的 autocommit 推断不了别人的事务模式。
+        """
+        detail = inst.get("detail") or {}
+        trxs = list(detail.get("innodb_trx") or [])
+        m = re.search(r"TRX_STATE\s*=\s*'([A-Z ]+)'", sql.upper())
+        if m:
+            want = m.group(1)
+            trxs = [t for t in trxs
+                    if ("LOCK WAIT" if t.get("lock_wait") else "RUNNING") == want]
+        headers = ["trx_id", "trx_state", "trx_started", "trx_mysql_thread_id",
+                   "trx_query", "trx_rows_locked", "trx_tables_locked"]
+        now = datetime(2026, 11, 10, 3, 12, 44)
+        body: List[List[Any]] = []
+        for t in trxs:
+            started = now - timedelta(seconds=int(t.get("active_sec") or 0))
+            query = str(t.get("query") or "")
+            if len(query) > 60:
+                query = query[:57] + "..."
+            body.append([
+                t.get("trx_id"),
+                "LOCK WAIT" if t.get("lock_wait") else "RUNNING",
+                started.strftime("%Y-%m-%d %H:%M:%S"),
+                t.get("conn_id"), query or "NULL",
+                t.get("row_locks") or 0, t.get("tables_locked") or 1,
+            ])
+        if not body:
+            return (_render_table(headers, []) + "\nEmpty set (0.00 sec)\n", "", 0)
+        return (_render_table(headers, body) + "\n", "", 0)
 
     def _replica_status(self, inst: Dict[str, Any]) -> str:
+        """SHOW REPLICA STATUS：两列竖排形态（等价于 \\G 的可读化）。
+
+        位点分两个坐标系：Read/Exec_Source_Log_Pos 在主库 binlog 坐标系
+        （分别与主库 Position、彼此对照）；Relay_Log_Pos 在从库本地
+        relay log 文件坐标系，不能与主库位点直接比相等。
+        """
         metrics = inst.get("metrics") or {}
         lag = metrics.get("seconds_behind_source",
                           metrics.get("seconds_behind_master", "0"))
-        return ("+---------------------------+------------+\n"
-                "| Source_Replica_Server_Id | %s          |\n"
-                "| Replica_IO_Running        | %s        |\n"
-                "| Replica_SQL_Running       | %s        |\n"
-                "| Replica_SQL_Running_State | %s   |\n"
-                "| Seconds_Behind_Source     | %s          |\n"
-                "| Exec_Source_Log_Pos       | 102938441  |\n"
-                "| Relay_Log_Pos             | 102938441  |\n"
-                "+---------------------------+------------+\n"
-                % (metrics.get("server_id", "2"),
-                   metrics.get("replica_io_running", "Yes"),
-                   metrics.get("replica_sql_running", "Yes"),
-                   metrics.get("replica_sql_running_state", "Sending binary log to replica"),
-                   lag))
+        source_log_file = metrics.get("source_log_file", "binlog.000042")
+        rows = [
+            ("Replica_IO_State", metrics.get("replica_io_state",
+                                             "Waiting for source to send event")),
+            ("Source_Host", metrics.get("source_host", "db-primary-01")),
+            ("Replica_IO_Running", metrics.get("replica_io_running", "Yes")),
+            ("Replica_SQL_Running", metrics.get("replica_sql_running", "Yes")),
+            ("Replica_SQL_Running_State", metrics.get(
+                "replica_sql_running_state",
+                "Replica has read all relay log; waiting for more updates")),
+            ("Seconds_Behind_Source", lag),
+            ("Source_Log_File", source_log_file),
+            ("Read_Source_Log_Pos", metrics.get("read_source_log_pos", "102938441")),
+            ("Relay_Log_File", metrics.get("relay_log_file", "relay-bin.000001")),
+            ("Relay_Log_Pos", metrics.get("relay_log_pos", "4")),
+            ("Relay_Source_Log_File", metrics.get("relay_source_log_file", source_log_file)),
+            ("Exec_Source_Log_Pos", metrics.get("exec_source_log_pos", "102938441")),
+            ("Executed_Gtid_Set", metrics.get("executed_gtid_set", "")),
+        ]
+        return _render_table(["Field", "Value"], [[k, v] for k, v in rows]) + "\n"
 
     def _master_status(self, inst: Dict[str, Any]) -> Tuple[str, str, int]:
         detail = inst.get("detail") or {}
@@ -537,7 +645,12 @@ class MySQLSystem:
                                      if str(r.get("id")) != slow_id]
         inst["detail"] = detail
         sim_state.save_world(world)
-        return ("Query OK, 0 rows affected (2.71 sec)\n", "", 0)
+        # 建索引的耗时与行数成正比：八百万行的表是分钟级，不是秒级。
+        # 生产里还要警惕 MDL：ALTER 开始/结束要拿短暂排它元数据锁，
+        # 被长查询卡住时会阻塞其后所有该表查询（关卡正文有告诫）。
+        rows = int(table.get("rows") or 0)
+        seconds = max(0.42, rows / 50000.0)
+        return ("Query OK, 0 rows affected (%.2f sec)\n" % seconds, "", 0)
 
     def _set(self, inst: Dict[str, Any], world: Dict[str, Any],
              sql: str) -> Tuple[str, str, int]:
@@ -565,10 +678,16 @@ class MySQLSystem:
         """KILL 与 KILL QUERY 是两件不同的事。
 
         KILL <id>         断开连接，事务回滚，**锁被释放**。
-        KILL QUERY <id>   只取消当前语句，**事务还开着，锁还在**。
+        KILL QUERY <id>   只取消当前语句，**事务还开着，锁还在**；
+                          连接是 Sleep 时根本没有语句可取消，什么都不会变。
 
         真实事故里分不清这两者的代价很大：只取消语句看起来"不报错了"，
         但事务没提交、锁没释放，下一个查询照样等。
+
+        两个保真约束：
+          - Innodb_row_lock_waits/time 是累计值，KILL 不会把它们清零；
+          - 回滚有代价：未提交事务改过的行要逐行恢复，回滚期间锁仍持有，
+            大事务的回滚比正向执行更慢（关卡正文有告诫）。
         """
         detail = inst.setdefault("detail", {})
         metrics = inst.setdefault("metrics", {})
@@ -579,8 +698,9 @@ class MySQLSystem:
             if str(row.get("id")) == digits:
                 if only_query:
                     detail.setdefault("killed_queries", []).append(row.get("id"))
-                    row["state"] = "Query terminated"
-                    row["info"] = None
+                    if str(row.get("command")) != "Sleep":
+                        row["state"] = "Query terminated"
+                        row["info"] = None
                     metrics["com_kill_query"] = str(
                         int(metrics.get("com_kill_query") or 0) + 1)
                 else:
@@ -589,18 +709,36 @@ class MySQLSystem:
                                             if str(r.get("id")) != digits]
                     metrics["com_kill"] = str(
                         int(metrics.get("com_kill") or 0) + 1)
-                    metrics["active_transactions"] = "1"
-                    metrics["innodb_row_lock_waits"] = "0"
-                    metrics["innodb_row_lock_time"] = "0"
                     connected = int(metrics.get("threads_connected") or 1)
                     metrics["threads_connected"] = str(max(0, connected - 1))
-                    # 主库上的大事务被终止：从库立刻追平，主库的负载也落回去
+                    # 事务现场：被断开连接的事务回滚后从事务列表消失。
+                    detail["innodb_trx"] = [
+                        t for t in (detail.get("innodb_trx") or [])
+                        if str(t.get("conn_id")) != digits]
+                    # 持锁者被断开：等锁者拿到锁、语句执行完回到空闲。
+                    if str(detail.get("lock_holder_id") or "") == digits:
+                        waiter_ids = {str(i) for i in (detail.get("lock_waiter_ids") or [])}
+                        running = int(metrics.get("threads_running") or 0)
+                        for r in detail["processlist"]:
+                            if str(r.get("id")) in waiter_ids:
+                                if str(r.get("command")) == "Query":
+                                    running = max(0, running - 1)
+                                r["command"] = "Sleep"
+                                r["time"] = 0
+                                r["state"] = ""
+                                r["info"] = None
+                        metrics["threads_running"] = str(running)
+                        detail["innodb_trx"] = [
+                            t for t in (detail.get("innodb_trx") or [])
+                            if str(t.get("conn_id")) not in waiter_ids]
+                    # 主库上的清理任务被终止：不再产生新 binlog，
+                    # 从库消化完已提交积压后追平（不是"收到 ROLLBACK"）。
                     big_tx = str(detail.get("big_tx_id") or "")
                     if big_tx and big_tx == digits:
                         metrics["threads_running"] = str(
                             detail.get("after_running") or "3")
                         detail["innodb_tail"] = ""
-                    _clear_replica_lag(world, inst)
+                        _clear_replica_lag(world, inst)
                 inst["detail"] = detail
                 inst["metrics"] = metrics
                 sim_state.save_world(world)
@@ -676,19 +814,29 @@ class MySQLSystem:
 
 
 def _clear_replica_lag(world: Dict[str, Any], inst: Dict[str, Any]) -> None:
-    """主库上的事务被终止后，挂在它下面的从库不再等它。
+    """主库上的清理任务被终止后，从库消化完已提交积压、追平位点。
 
-    复制是串行的：主库那个大事务没提交，从库的 SQL 线程就卡在等 COMMIT。
-    事务一终止（回滚），从库立刻追平。
+    机制要说对：binlog 只记录已提交事务。被 KILL 的是**未提交**的那批，
+    它回滚且不进 binlog，从库根本不会收到这些行；延迟回落是因为
+    **新积压的来源被切断**，从库把已提交的积压回放完——不是"从库收到
+    ROLLBACK 立刻追平"。真实里这段追赶要几分钟，实验里压缩成一步。
     """
     name = str(inst.get("name") or "")
+    p_metrics = inst.get("metrics") or {}
+    p_detail = inst.get("detail") or {}
     for svc in (world.get("services") or {}).values():
         detail = svc.get("detail") or {}
         if detail.get("replica_of") == name:
             metrics = svc.setdefault("metrics", {})
             metrics["seconds_behind_source"] = "0"
             metrics["seconds_behind_master"] = "0"
-            metrics["replica_sql_running_state"] = "Waiting for enough relay log"
+            metrics["replica_sql_running_state"] = (
+                "Replica has read all relay log; waiting for more updates")
+            metrics["exec_source_log_pos"] = str(
+                p_metrics.get("binlog_position")
+                or metrics.get("read_source_log_pos") or "")
+            if p_detail.get("gtid_set"):
+                metrics["executed_gtid_set"] = str(p_detail["gtid_set"])
             svc["metrics"] = metrics
 
 
@@ -728,10 +876,13 @@ def _filter_processlist(rows: List[Dict[str, Any]], sql: str) -> List[Dict[str, 
 def _inject_lock_wait(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     """把"长事务持锁"落到实例上。
 
-    现象要能互相印证：
-      - processlist 里有一个 ACTIVE 很久的事务（持锁者）
-      - 还有一个在等锁的查询
-      - Innodb status 里能看到两把锁的等待关系
+    现象要能互相印证，且机制要真实：
+      - 持锁者：批量 UPDATE 早已执行完，连接 Sleep，但事务没提交——
+        processlist 里是 Sleep + 大 Time，INNODB STATUS 里事务仍 ACTIVE；
+      - 等锁者：改同一批数据的写请求（MVCC 快照读不等行锁，
+        普通 SELECT 不会被行 X 锁阻塞，等锁的必须是 DML/锁定读）；
+      - 行锁等待计入 Query_time：等锁语句会进慢日志（Lock_time 占比高），
+        Slow_queries 不为零，判别靠 Lock_time 与 row_lock 计数器。
     """
     params = fault.get("params") or {}
     svc = world.get("services", {}).get(str(fault.get("target") or ""))
@@ -743,20 +894,60 @@ def _inject_lock_wait(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     waiter = int(params.get("waiter_id") or 4189)
     holder_seconds = int(params.get("holder_seconds") or 1204)
     waiter_seconds = int(params.get("waiter_seconds") or 287)
+    holder_rows = int(params.get("holder_rows") or 1540)
+    holder_trx = int(params.get("holder_trx_id") or 4210)
+    waiter_trx = int(params.get("waiter_trx_id") or 4213)
     sql = str(params.get("sql")
-              or "SELECT * FROM orders WHERE status = 'PAID' "
-                 "ORDER BY created_at DESC LIMIT 200")
-    detail["processlist"] = [
-        {"id": holder, "command": "Query", "time": holder_seconds,
-         "state": "Sending data",
-         "info": "UPDATE orders SET settle_status = 'SETTLED' "
-                 "WHERE batch_no = 'B20261110'"},
+              or "UPDATE orders SET status = 'CLOSED' "
+                 "WHERE order_no = 'NO2026111088231'")
+    holder_sql = str(params.get("holder_sql")
+                     or "UPDATE orders SET settle_status = 'SETTLED' "
+                        "WHERE batch_no = 'B20261110'")
+    rows: List[Dict[str, Any]] = [
+        {"id": holder, "command": "Sleep", "time": holder_seconds,
+         "state": "", "info": None,
+         "user": "settlement_job", "host": "10.20.4.19:51233"},
         {"id": waiter, "command": "Query", "time": waiter_seconds,
-         "state": "Sending data", "info": sql},
+         "state": "updating", "info": sql,
+         "user": "order_app", "host": "10.20.3.11:52330"},
+    ]
+    # 连接池的正常空闲连接：大部分 Sleep 是健康形态，不是问题本身。
+    for i in range(62):
+        rows.append({"id": 4101 + i, "command": "Sleep", "time": 5 + i * 3,
+                     "state": "", "info": None, "user": "order_app",
+                     "host": "10.20.3.%d:%d" % (11 + i % 3, 52000 + i)})
+    rows.sort(key=lambda r: r["id"])
+    detail["processlist"] = rows
+    detail["lock_holder_id"] = str(holder)
+    detail["lock_waiter_ids"] = [waiter]
+    detail["trx_id_counter"] = max(holder_trx, waiter_trx) + 1
+    detail["history_list_length"] = 35
+    detail["innodb_trx"] = [
+        {"trx_id": waiter_trx, "conn_id": waiter, "active_sec": waiter_seconds,
+         "activity": "starting index read", "lock_wait": True,
+         "waiting_sec": waiter_seconds, "lock_structs": 2, "row_locks": 1,
+         "thread_state": "updating", "query": sql,
+         "user": "order_app", "host": "10.20.3.11", "query_id": 882312,
+         "locks": ["RECORD LOCKS space id 5 page no 3 n bits 72 index PRIMARY "
+                   "of table `ecommerce`.`orders` trx id %d lock_mode X "
+                   "locks rec but not gap waiting" % waiter_trx]},
+        {"trx_id": holder_trx, "conn_id": holder, "active_sec": holder_seconds,
+         "lock_wait": False, "lock_structs": 2, "row_locks": holder_rows,
+         "undo_entries": holder_rows, "query": None, "thread_state": None,
+         "user": "settlement_job", "host": "10.20.4.19", "query_id": 881023,
+         "holder_sql": holder_sql,
+         "locks": ["TABLE LOCK table `ecommerce`.`orders` trx id %d lock mode IX"
+                   % holder_trx,
+                   "RECORD LOCKS space id 5 page no 3 n bits 72 index PRIMARY "
+                   "of table `ecommerce`.`orders` trx id %d lock_mode X "
+                   "locks rec but not gap" % holder_trx]},
     ]
     metrics["innodb_row_lock_waits"] = str(params.get("lock_waits") or 37)
-    metrics["innodb_row_lock_time"] = str(params.get("lock_time_ms") or 91204)
+    metrics["innodb_row_lock_time"] = str(params.get("lock_time_ms") or 486213)
     metrics["slow_queries"] = str(params.get("slow_queries") or 1284)
+    metrics["innodb_lock_wait_timeout"] = str(params.get("lock_wait_timeout") or 300)
+    metrics["threads_connected"] = str(params.get("threads_connected") or 64)
+    metrics["threads_running"] = str(params.get("threads_running") or 1)
 
 
 @faults.register("mysql_lock_wait")
@@ -775,7 +966,7 @@ def _resolved_lock_wait(world: Dict[str, Any]) -> Tuple[bool, str]:
     holder = int((world.get("fault") or {}).get("params", {}).get("holder_id") or 4188)
     if holder in killed:
         return True, "持锁的长事务已被终止，锁已释放"
-    return False, "持锁的长事务仍在运行，锁未释放"
+    return False, "持锁事务仍未提交（连接 Sleep 但事务 ACTIVE），锁未释放"
 
 
 # --------------------------------------------------------------------------
@@ -789,7 +980,8 @@ def _inject_slow_query(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     现象要能互相印证：
       - 慢查询计数在涨
       - Processlist 里有一条跑了几十秒的 SELECT
-      - EXPLAIN 显示 type=ALL、possible_keys=NULL、rows 很大
+      - EXPLAIN 显示 type=ALL、key=NULL、rows 很大；possible_keys 列出
+        候选索引（有候选不代表被选中，选择率决定成本）
       - 表上只有 PRIMARY 和另一个无关的索引
     """
     params = fault.get("params") or {}
@@ -823,7 +1015,12 @@ def _inject_slow_query(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     detail["fix_index"] = fix_index
     detail["slow_sql"] = sql
     detail["slow_query_id"] = str(int(params.get("query_id") or 5233))
-    detail["explain_plan"] = _explain_plan_all(rows)
+    # possible_keys 列出候选索引：查询含 created_at 范围条件，
+    # idx_created_at 必然在候选里；优化器因选择率仍可能选 ALL。
+    # "possible_keys=NULL 且表上有可用候选索引"是自相矛盾的读数。
+    possible = ",".join(str(i.get("name")) for i in indexes
+                        if i.get("name") != "PRIMARY") or "NULL"
+    detail["explain_plan"] = _explain_plan_all(rows, possible)
     detail["explain_plan_fixed"] = _explain_plan_ref(fix_index)
     detail["explain"] = detail["explain_plan"]
     detail["processlist"] = [
@@ -833,6 +1030,7 @@ def _inject_slow_query(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     ]
     metrics["slow_queries"] = str(params.get("slow_queries") or 1284)
     metrics["innodb_row_lock_waits"] = "0"
+    metrics["innodb_row_lock_time"] = "0"
     metrics["innodb_buffer_pool_reads"] = str(params.get("buffer_pool_reads") or 98211)
     metrics["threads_connected"] = str(params.get("threads_connected") or 96)
     metrics["threads_running"] = str(params.get("threads_running") or 4)
@@ -840,10 +1038,10 @@ def _inject_slow_query(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     metrics["slow_query_log"] = "ON"
 
 
-def _explain_plan_all(rows: int) -> str:
+def _explain_plan_all(rows: int, possible_keys: str = "NULL") -> str:
     headers = ["id", "select_type", "table", "partitions", "type", "possible_keys",
                "key", "rows", "filtered", "Extra"]
-    body = [["1", "SIMPLE", "orders", "NULL", "ALL", "NULL", "NULL", rows,
+    body = [["1", "SIMPLE", "orders", "NULL", "ALL", possible_keys, "NULL", rows,
              "100.00", "Using where"]]
     return _render_table(headers, body) + "\n"
 
@@ -886,7 +1084,7 @@ def _inject_connection_exhausted(fault: Dict[str, Any], world: Dict[str, Any]) -
     现象要能互相印证：
       - Threads_connected 撞到 max_connections
       - Aborted_connects 在涨（新的连接请求被拒绝）
-      - 绝大多数连接是 Sleep，且有一批来自同一个客户端、空闲了���小时
+      - 绝大多数连接是 Sleep，且有一批来自同一个客户端、空闲了两小时
         ——那是应用侧泄漏出来的空闲连接
     """
     params = fault.get("params") or {}
@@ -963,11 +1161,14 @@ def _resolved_connection_exhausted(world: Dict[str, Any]) -> Tuple[bool, str]:
 def _inject_replication_lag(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     """把"主从延迟"落到实例上。
 
-    现象要能互相印证：
-      - 从库 Seconds_Behind_Source 很大，而且还在涨
-      - 从库的 SQL 线程是 running 的（不是断了，是在等大事务提交）
-      - 主库上有一个跑了很久的大事务（批量 DELETE）
-      - 主库的 binlog 一直在写（所以从库有大量事件要回放）
+    机制按真实复制：binlog 只记录**已提交**事务。
+      - 主库：清理任务分批删除，前几批已提交，行事件涌入 binlog；
+        当前这批还在跑（未提交），它的变更从库根本看不到；
+      - 从库：IO 线程已收全（Read_Source_Log_Pos 追平主库 Position），
+        SQL 线程单线程回放（replica_parallel_workers=0）消化不动
+        已提交积压，Exec_Source_Log_Pos 落后，Seconds_Behind_Source 上涨；
+      - SQL_Running_State 是真实状态 Applying batch of row changes，
+        不存在 "Waiting for the primary to commit" 这种状态。
     """
     params = fault.get("params") or {}
     services = world.get("services", {})
@@ -978,30 +1179,59 @@ def _inject_replication_lag(fault: Dict[str, Any], world: Dict[str, Any]) -> Non
     if not primary or not replica:
         return
     tx_id = int(params.get("tx_id") or 4120)
+    trx_id = int(params.get("trx_id") or 4195)
     tx_seconds = int(params.get("tx_seconds") or 386)
     tx_sql = str(params.get("tx_sql") or
-                 "DELETE FROM order_items WHERE created_at < '2026-01-01'")
+                 "DELETE FROM order_items WHERE created_at < '2026-01-01' "
+                 "LIMIT 500000")
     lag = int(params.get("lag_seconds") or 412)
+    deleted_rows = int(params.get("current_deleted_rows") or 320000)
+    binlog_position = str(params.get("binlog_position") or 912938441)
+    exec_pos = str(params.get("exec_source_log_pos") or 302938441)
+    relay_pos = str(params.get("relay_log_pos") or 302939017)
+    gtid_uuid = str(params.get("gtid_uuid") or "3e2a1f4c-8821-11ef-9a02-0242ac110002")
+    primary_gtid = "%s:%s" % (gtid_uuid, params.get("primary_gtid_range") or "1-88214")
+    replica_gtid = "%s:%s" % (gtid_uuid, params.get("replica_gtid_range") or "1-83214")
 
     p_detail = primary.setdefault("detail", {})
     p_metrics = primary.setdefault("metrics", {})
-    p_detail["processlist"] = [
+    p_rows: List[Dict[str, Any]] = [
         {"id": tx_id, "command": "Query", "time": tx_seconds, "state": "executing",
          "info": tx_sql, "user": "settlement_job", "host": "10.20.4.19:51233"},
     ]
-    p_detail["innodb_tail"] = (
-        "--- TRANSACTION ---\n"
-        "TRANSACTION %d, ACTIVE %d sec, rows deleted 3200000\n"
-        "mysql tables in use 1, locked 1\n"
-        "3 lock struct(s), heap size 1136, row size 16\n"
-        "---" % (tx_id, tx_seconds))
+    for i in range(7):
+        p_rows.append({"id": 4101 + i, "command": "Query", "time": i % 3,
+                       "state": "Sending data",
+                       "info": "SELECT * FROM orders WHERE order_no = 'NO%d'" % (88000 + i),
+                       "user": "order_app", "host": "10.20.3.%d:%d" % (11 + i % 3, 52100 + i)})
+    for i in range(56):
+        p_rows.append({"id": 4201 + i, "command": "Sleep", "time": 5 + i * 2,
+                       "state": "", "info": None, "user": "order_app",
+                       "host": "10.20.3.%d:%d" % (11 + i % 3, 52200 + i)})
+    p_rows.sort(key=lambda r: r["id"])
+    p_detail["processlist"] = p_rows
+    p_detail["trx_id_counter"] = trx_id + 1
+    p_detail["history_list_length"] = 220
+    p_detail["innodb_trx"] = [
+        {"trx_id": trx_id, "conn_id": tx_id, "active_sec": tx_seconds,
+         "lock_wait": False, "lock_structs": 3, "row_locks": deleted_rows,
+         "undo_entries": deleted_rows, "query": tx_sql,
+         "thread_state": "executing", "user": "settlement_job",
+         "host": "10.20.4.19", "query_id": 882400,
+         "locks": ["TABLE LOCK table `ecommerce`.`order_items` trx id %d "
+                   "lock mode IX" % trx_id,
+                   "RECORD LOCKS space id 8 page no 112 n bits 72 index PRIMARY "
+                   "of table `ecommerce`.`order_items` trx id %d lock_mode X "
+                   "locks rec but not gap" % trx_id]},
+    ]
     p_detail["binlog_file"] = str(params.get("binlog_file") or "binlog.000042")
+    p_detail["gtid_set"] = primary_gtid
     p_detail["big_tx_id"] = str(tx_id)
     p_detail["after_running"] = str(params.get("after_running") or "3")
     p_metrics["threads_connected"] = str(params.get("primary_threads") or 64)
     p_metrics["threads_running"] = str(params.get("primary_running") or 8)
     p_metrics["server_id"] = "1"
-    p_metrics["binlog_position"] = str(params.get("binlog_position") or 102938441)
+    p_metrics["binlog_position"] = binlog_position
     p_metrics["slow_queries"] = str(params.get("slow_queries") or 1284)
     p_metrics["uptime"] = str(params.get("primary_uptime") or 86400)
 
@@ -1013,18 +1243,47 @@ def _inject_replication_lag(fault: Dict[str, Any], world: Dict[str, Any]) -> Non
     r_metrics["seconds_behind_master"] = str(lag)
     r_metrics["replica_io_running"] = "Yes"
     r_metrics["replica_sql_running"] = "Yes"
-    r_metrics["replica_sql_running_state"] = "Waiting for the primary to commit"
+    r_metrics["replica_sql_running_state"] = str(
+        params.get("replica_sql_running_state")
+        or "Applying batch of row changes (delete_rows)")
+    r_metrics["replica_parallel_workers"] = str(params.get("replica_parallel_workers") or 0)
+    r_metrics["source_host"] = str(params.get("source_host") or "db-primary-01")
+    r_metrics["source_log_file"] = str(params.get("binlog_file") or "binlog.000042")
+    r_metrics["read_source_log_pos"] = binlog_position
+    r_metrics["relay_log_file"] = str(params.get("relay_log_file") or "relay-bin.000012")
+    r_metrics["relay_log_pos"] = relay_pos
+    r_metrics["relay_source_log_file"] = str(params.get("binlog_file") or "binlog.000042")
+    r_metrics["exec_source_log_pos"] = exec_pos
+    r_metrics["executed_gtid_set"] = replica_gtid
     r_metrics["threads_connected"] = str(params.get("replica_threads") or 58)
     r_metrics["threads_running"] = str(params.get("replica_running") or 4)
     r_metrics["uptime"] = str(params.get("replica_uptime") or 86400)
+    r_rows: List[Dict[str, Any]] = [
+        {"id": 90, "command": "Connect", "time": 63, "state":
+         "Applying batch of row changes (delete_rows)", "info": None,
+         "user": "system user", "host": ""},
+    ]
+    for i in range(3):
+        r_rows.append({"id": 5101 + i, "command": "Query", "time": i % 2,
+                       "state": "Sending data",
+                       "info": "SELECT * FROM product_detail WHERE spu_id = %d" % (1001 + i),
+                       "user": "order_app", "host": "10.20.3.%d:%d" % (11 + i, 53000 + i)})
+    for i in range(54):
+        r_rows.append({"id": 5201 + i, "command": "Sleep", "time": 3 + i * 2,
+                       "state": "", "info": None, "user": "order_app",
+                       "host": "10.20.3.%d:%d" % (11 + i % 3, 53100 + i)})
+    r_rows.sort(key=lambda r: r["id"])
+    r_detail["processlist"] = r_rows
 
 
 @faults.register("mysql_replication_lag")
 def _resolved_replication_lag(world: Dict[str, Any]) -> Tuple[bool, str]:
     """主从延迟的成因消除了吗？
 
-    判据：主库上那个大事务没有了，并且从库的延迟回落到个位数秒。
-    在从库上做优化、重启从库、把读流量切回主库都不改变这两件事。
+    判据：主库上那个持续产生 binlog 的清理任务没有了，
+    并且从库把已提交积压消化完、延迟回落到个位数秒。
+    在从库上加索引（表有主键时）、重启从库、把读流量切回主库
+    都不改变这两件事。
     """
     services = world.get("services", {})
     params = (world.get("fault") or {}).get("params") or {}
@@ -1036,8 +1295,8 @@ def _resolved_replication_lag(world: Dict[str, Any]) -> Tuple[bool, str]:
     tx_id = str(int(params.get("tx_id") or 4120))
     alive = {str(r.get("id")) for r in (p_detail.get("processlist") or [])}
     if tx_id in alive:
-        return False, "主库上的大事务还在跑，从库仍然要等它提交"
+        return False, "清理任务还在主库上产生新的 binlog，从库追不平积压"
     lag = int((replica.get("metrics") or {}).get("seconds_behind_source") or 0)
     if lag > 5:
-        return False, "从库仍然落后 %d 秒" % lag
-    return True, "主库大事务已终止，从库延迟回落到 %d 秒" % lag
+        return False, "从库仍然落后 %d 秒（已提交积压还没回放完）" % lag
+    return True, "清理任务已停止，从库消化完积压，延迟回落到 %d 秒" % lag

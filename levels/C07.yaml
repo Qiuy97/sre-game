@@ -23,13 +23,13 @@ incident:
   - T+07m  值班看监控：CPU 使用率贴着 20% 一条水平线，负载再涨也不动。
   - T+10m  第一次尝试重启实例，重启后短暂恢复，积分再次耗尽后重新锁死。
   - T+14m  确认实例规格为 ecs.t6-c1m1.large，突发性能形态，交接给本关玩家。
-  impact: 应用吞吐跌到基线算力的 20%，按模拟口径促销峰值每分钟 3600 次下单请求估算，14 分钟约 5 万次请求中八成超时或被限流；CPU 积分耗尽期间实例并未宕机，监控无宕机告警，故障以慢性劣化形态存在，发现即已损失。
+  impact: 应用吞吐跌到基线算力的 20%，按模拟口径促销峰值每分钟 3600 次下单请求估算，从 T+04 积分耗尽锁死到 T+14 交接共 10 分钟约 3.6 万次请求中八成超时或被限流；CPU 积分耗尽期间实例并未宕机，监控无宕机告警，故障以慢性劣化形态存在，发现即已损失。
   sla_deadline_minutes: 30
   symptoms:
   - aliyun ecs DescribeInstances 显示 i-bp1app01 的 InstanceType 为 ecs.t6-c1m1.large，突发性能实例族。
   - aliyun ecs DescribeInstanceAttribute --InstanceId i-bp1app01 确认规格为 t6 系，CPU 积分余额为 0。
   - 监控里 CPU 使用率贴着 20% 水平线不动，负载上涨曲线与 CPU 曲线完全脱钩。
-  - aliyun ecs DescribePrice --InstanceType ecs.t6-c1m1.large --PriceUnit Month 的月价约为 c7 的一半，差价对应的是积分机制让渡的持续算力。
+  - aliyun ecs DescribePrice --InstanceType ecs.t6-c1m1.large --PriceUnit Month 的月价 82 元约为 c7.xlarge 642 元的 1/8，差价对应的是积分机制让渡的持续算力。
   - aliyun ecs DescribePrice --InstanceType ecs.c7.xlarge --PriceUnit Month 给出计算型持续性能的月价。
   - 重启实例后短暂恢复随即再次锁死，恢复时长与积分攒回基线以上所需时间吻合。
   red_herrings:
@@ -51,7 +51,7 @@ briefing:
 
     积分耗尽后，CPU 被强制锁回基线，比如 20%，直到重新攒出积分。
 
-    这个机制让云厂商可以把空闲算力超卖，所以 t 系单价约为 c 系一半。
+    这个机制让云厂商可以把空闲算力超卖，所以 t 系单价远低于 c 系（t6-c1m1.large 月价 82 元约为 c7.xlarge 642 元的 1/8）。
 
     便宜的不是算力，是持续使用算力的权利。
 
@@ -240,14 +240,14 @@ checks:
     CreditBalance 0，CreditSpecification Standard。积分耗尽，Standard 模式不允许无限制突发，CPU 锁在基线 20% 是平台行为。诊断闭合：ModifyInstanceSpec 换 ecs.c7.xlarge；再加 t6 或升配 t6 规格都复制形态错误，重启只是重演积分耗尽。
   knowledge: [cloud-fault-credit, cloud-proc-family]
 - id: diag_price_t6
-  description: 诊断依据：t6 月价约为 c7 一半，差价对应积分机制让渡的持续算力
+  description: 诊断依据：t6 月价约为 c7 的 1/8，差价对应积分机制让渡的持续算力
   category: diagnosis
   command: aliyun ecs DescribePrice --InstanceType ecs.t6-c1m1.large --PriceUnit Month
   expect: contains:"TradePrice"
   why: |
     促销期 CPU 贴 20% 水平线，负载涨它不动，重启短暂恢复又锁死。三个方向：应用代码缺陷（guest 侧查代码）、容量不够（加机器）、平台形态限速（t 系积分耗尽，换形态）。DescribePrice 拿 t6 报价确认当前规格的便宜对应什么形态。
   read: |
-    t6 报价返回 TradePrice 82.0（Currency CNY），月价约为 c7 一半，差价对应积分机制让渡的持续算力；CPU 是被锁在基线而非打满，代码缺陷方向不成立。下一步拿 c7 报价量化换形态的成本。
+    t6 报价返回 TradePrice 82.0（Currency CNY），月价约为 c7 642.0 的 1/8，差价对应积分机制让渡的持续算力；CPU 是被锁在基线而非打满，代码缺陷方向不成立。下一步拿 c7 报价量化换形态的成本。
   knowledge: [cloud-fault-credit, cloud-proc-family]
 - id: diag_price_c7
   description: 诊断依据：c7 计算型月价拿到，换形态的成本增量可量化

@@ -3,7 +3,7 @@
 ## 覆盖的排查方向
 
     消费滞后              → lag 涨了，但消费者是活的还是死的要分开看
-    重平衡风暴            → 消费者被踢出组，offset 反复回退
+    重平衡风暴            → 消费者 poll 超时反复主动离组，未提交的在途进度反复作废
     分区不均              → 生产端 key 写死，一个分区吃掉全部流量
     重复消费              → 处理完还没提交 offset 就崩了，重启后重放
     消息积压反压数据库    → 消费端疯狂写库，把数据库连接打满
@@ -18,7 +18,7 @@ Kafka 的脚本输出是表格，判断全在列上：
 LAG = LOG-END-OFFSET - CURRENT-OFFSET。
 **LAG 大不等于有问题**——要看消费者还在不在动：
 CURRENT-OFFSET 每隔一会儿还在涨，说明只是处理得慢；
-不涨了，说明消费者已经卡死或被反复踢出组。
+不涨了，说明消费者已经卡死或在反复离组重平衡。
 
 反过来也成立：**LAG 小不等于没丢数据**。acks=1 时 broker 挂了仍然会回 ack，
 副本没同步的数据直接消失，LAG 依然可以是 0。
@@ -26,14 +26,17 @@ CURRENT-OFFSET 每隔一会儿还在涨，说明只是处理得慢；
 ## 这个模拟器管的命令
 
     kafka-consumer-groups.sh   --describe / --state / --members / --list
+                              （--list 只列组名，与真实脚本一致）
                               --reset-offsets / --delete
     kafka-topics.sh            --list / --describe / --describe --config / --alter
     kafka-run-class.sh         kafka.tools.GetOffsetShell
                               kafka.tools.DumpLogSegments
-    kafka-configs.sh           --describe / --alter（topic 与 group 两类实体）
+    kafka-configs.sh           --describe / --alter（topic 实体；group 实体的
+                              消费者客户端配置不支持动态改，会被拒绝）
     cat/tail/grep             /var/log/kafka/ 下的日志
     sed -i                     /opt/app 下的应用配置、/etc/prometheus/rules 下的规则
     systemctl                  消费实例（<group>-consumer@N）与生产端（<group>-producer）
+    mysql -e "DELETE ... 去重"  下游订单库既有重复行的清理（重复消费关的修复步骤）
 
 日志文件是**从世界状态渲染出来的**，所以任何一条改动世界状态的命令，
 刷新日志后都能看出差别——这是这一套模拟器的判别力来源。
@@ -132,20 +135,28 @@ def _partitions(group: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 
 def _assign_partitions(group: Dict[str, Any]) -> None:
-    """按实例数重新分配分区。
+    """按实例数重新分配分区（默认 RangeAssignor 的语义）。
 
-    Kafka 的规则是"一个分区同一时刻只归一个消费者实例"，
-    实例多的时候轮转分配，实例少的时候一个实例要扛多个分区——
-    这正是"消费者活着但追不上"的形态来源。
+    Kafka 的规则是"一个分区同一时刻只归一个消费者实例"。
+    默认 assignor（RangeAssignor）对单个 topic 按分区顺序切连续段：
+    6 个分区 3 个实例时每个实例领 2 个连续分区；实例数超过分区数时，
+    多出来的实例一个分区都领不到（--members 里 #PARTITIONS 为 0）。
+    实例少的时候一个实例要扛多个分区——这正是"消费者活着但追不上"
+    的形态来源。
     """
     instances = max(int(group.get("instances") or 1), 1)
     name = str(group.get("group") or "consumer")
-    for i, part in enumerate(_partitions(group)):
-        idx = i % instances
-        part["consumer"] = "%s-%d-%s" % (name, idx + 1,
-                                        _SUFFIXES[idx % len(_SUFFIXES)])
-        part["host"] = "/10.20.3.%d" % (11 + idx)
-        part["client"] = "%s-%d" % (name, idx + 1)
+    parts = _partitions(group)
+    base, extra = divmod(len(parts), instances)
+    idx = 0
+    for i in range(instances):
+        count = base + (1 if i < extra else 0)
+        for part in parts[idx:idx + count]:
+            part["consumer"] = "%s-%d-%s" % (name, i + 1,
+                                            _SUFFIXES[i % len(_SUFFIXES)])
+            part["host"] = "/10.20.3.%d" % (11 + i)
+            part["client"] = "%s-%d" % (name, i + 1)
+        idx += count
 
 
 def _members(group: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -229,14 +240,37 @@ def _apply_consumer_effects(world: Dict[str, Any], svc: Dict[str, Any],
                             group: Dict[str, Any]) -> None:
     """重启消费进程之后，重新按配置推演它对下游的影响。
 
-    - 写库改成幂等：下游的重复行被合并掉
+    - 客户端超时配置（session-timeout-ms / max-poll-interval-ms /
+      max-poll-records）从应用配置读入：poll 间隔上限一旦盖过
+      「最坏一批的处理耗时 = max-poll-records x 单条耗时」，
+      消费者就不会再因 poll 超时主动离组，重平衡风暴停止
+    - 写库改成幂等：只防未来的重复；既有重复行要靠显式清理
+      （duplicates_cleaned 由去重 DELETE 置位），upsert 本身删不掉它们
     - 连接池调小：数据库的连接数回落，写库速率回到库能吃下的水位
     """
     content = _consumer_config(svc)
+    m = re.search(r"^\s*max-poll-records:\s*(\d+)\s*$", content, re.M)
+    if m:
+        group["max_poll_records"] = int(m.group(1))
+    m = re.search(r"^\s*session-timeout-ms:\s*(\d+)\s*$", content, re.M)
+    if m:
+        group["session_timeout_ms"] = int(m.group(1))
+    m = re.search(r"^\s*max-poll-interval-ms:\s*(\d+)\s*$", content, re.M)
+    if m:
+        group["max_poll_interval_ms"] = int(m.group(1))
+    processing = int(group.get("processing_ms") or 0)
+    interval = int(group.get("max_poll_interval_ms") or 0)
+    records = max(int(group.get("max_poll_records") or 1), 1)
+    if group.get("storm") and processing and interval > processing * records:
+        group["storm"] = False
+        group["state"] = "Stable"
+        group["rebalance_count"] = 0
     if re.search(r"^\s*write-mode:\s*upsert\s*$", content, re.M):
         mysql = _mysql_service(world)
         if mysql:
-            mysql.setdefault("detail", {})["select_result"] = "Empty set (0.00 sec)"
+            md = mysql.setdefault("detail", {})
+            if md.get("duplicates_cleaned"):
+                md["select_result"] = "Empty set (0.00 sec)"
     m = re.search(r"^\s*maximum-pool-size:\s*(\d+)\s*$", content, re.M)
     if m and group.get("write_rate"):
         pool = int(m.group(1))
@@ -252,7 +286,6 @@ def _apply_consumer_effects(world: Dict[str, Any], svc: Dict[str, Any],
             mm["threads_connected"] = str(min(total + other, max_conn - 2))
             mm["threads_running"] = str(max(min(total, max_conn) // 5, 1))
             mm["max_used_connections"] = str(min(total + other, max_conn - 2))
-            mm["active_transactions"] = str(max(min(total, max_conn) // 3, 1))
     _apply_progress(group)
 
 
@@ -283,7 +316,8 @@ def _restart_producer(svc: Dict[str, Any]) -> None:
 def _spread_traffic(svc: Dict[str, Any]) -> None:
     """key 改成按订单号之后，新流量均匀落到各分区。
 
-    倾斜的成因消掉了，历史积压不会凭空消失——这一段只改 end offset。
+    倾斜的成因消掉了，历史积压不会凭空消失——这一段只改 end offset，
+    CURRENT-OFFSET 是已提交位点，不会因为改分区键就往前跳。
     """
     producer = _producer(svc)
     spread = int(producer.get("spread_per_partition") or 0)
@@ -293,7 +327,6 @@ def _spread_traffic(svc: Dict[str, Any]) -> None:
     for part in _partitions(group):
         old_end = int(part.get("end") or 0)
         part["end"] = old_end + spread
-        part["current"] = old_end
         part["lag"] = int(part.get("end") or 0) - int(part.get("current") or 0)
     total = sum(int(v) for v in (producer.get("distribution") or {}).values()) or 0
     count = len(_partitions(group)) or 1
@@ -330,6 +363,17 @@ class KafkaSystem:
         # 消费实例与生产端的 systemd 单元
         if cmd == "systemctl" and re.search(r"-(consumer(@\d+)?|producer)\b", joined):
             return True
+        # 重复消费关的下游清理：按 (order_no, kafka_offset) 去重的 DELETE，
+        # 以及补唯一键的 ALTER（表里还有重复行时按真实 MySQL 报 1062）。
+        # 只认这两种形态，其它 mysql 命令仍归 MySQL 模拟器。kafka 栈
+        # 关卡路由时本栈优先，所以这两条命令在这里接住。
+        if cmd == "mysql" and "orders" in joined:
+            upper = joined.upper()
+            if "DELETE" in upper and ("o1.id > o2.id" in joined
+                                      or "MIN(id)" in upper):
+                return True
+            if "ALTER TABLE" in upper and "UNIQUE" in upper:
+                return True
         return False
 
     def handle(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
@@ -346,9 +390,47 @@ class KafkaSystem:
             return self._systemctl(argv, world)
         if cmd == "sed":
             return self._sed(argv, world)
+        if cmd == "mysql":
+            if "ALTER TABLE" in " ".join(argv).upper():
+                return self._alter_unique_guard(argv, world)
+            return self._dedup_delete(world)
         if cmd in ("cat", "tail", "head", "grep", "wc"):
             return self._file_command(argv, world)
         return ("", "bash: %s: command not found\n" % cmd, 127)
+
+    def _alter_unique_guard(self, argv: List[str],
+                            world: Dict[str, Any]) -> Tuple[str, str, int]:
+        """补唯一键之前必须先清理重复行——真实 MySQL 会报 ERROR 1062。
+
+        表里还有重复行时直接拒绝；清理之后放行给 MySQL 模拟器建索引。
+        """
+        mysql = _mysql_service(world)
+        rows = ((mysql.get("detail") or {}).get("duplicate_rows") or []) if mysql else []
+        if rows:
+            m = re.search(r"KEY\s+`?([A-Za-z0-9_]+)`?", " ".join(argv), re.I)
+            key = m.group(1) if m else "uk_order_no"
+            return ("ERROR 1062 (23000): Duplicate entry '%s' for key '%s'\n"
+                    % (rows[0][0], key), "", 1)
+        from .mysql import MySQLSystem
+        return MySQLSystem().handle(argv, world)
+
+    def _dedup_delete(self, world: Dict[str, Any]) -> Tuple[str, str, int]:
+        """清理下游订单库的既有重复行：每个 (order_no, kafka_offset) 留 id 最小的一行。
+
+        这是重复消费关修复的必要步骤：重放窗口早已提交推进，
+        upsert 只防未来的重复，删不掉已经落库的多余行。
+        """
+        mysql = _mysql_service(world)
+        if not mysql:
+            return ("", "mysql: 本关没有下游数据库实例\n", 1)
+        detail = mysql.setdefault("detail", {})
+        rows = detail.get("duplicate_rows") or []
+        affected = sum(max(int(r[2]) - 1, 0) for r in rows)
+        detail["duplicate_rows"] = []
+        detail["duplicates_cleaned"] = True
+        detail["select_result"] = "Empty set (0.00 sec)"
+        _save(world)
+        return ("Query OK, %d rows affected (0.03 sec)\n" % affected, "", 0)
 
     # -- 消费组 ------------------------------------------------------
     def _consumer_groups(self, argv: List[str],
@@ -404,21 +486,22 @@ class KafkaSystem:
         return "\n".join(lines) + "\n"
 
     def _groups_list(self, svc: Dict[str, Any]) -> str:
-        lines = ["GROUP TOPIC PARTITION LAG"]
-        for group in _groups(svc):
-            for part in _partitions(group):
-                lines.append("%s %s %s %s" % (group.get("group", ""),
-                                              group.get("topic", ""),
-                                              part.get("partition", 0),
-                                              part.get("lag", 0)))
+        """--list 只列消费组名，一行一个——真实脚本没有 LAG 列。
+
+        要看 LAG 得对具体组跑 --describe。
+        """
+        lines = [str(group.get("group", "")) for group in _groups(svc)]
         return "\n".join(lines) + "\n"
 
     def _delete_group(self, svc: Dict[str, Any], group_name: Optional[str],
                       world: Dict[str, Any]) -> str:
-        """删掉消费组：offset 一起没了，下次从最早的重新消费。
+        """删掉消费组：已提交的 offset 一起没了。
 
-        这是"看着最狠、实际最糟"的动作——它会让积压瞬间归零，
-        代价是全量重放一遍。
+        真实 Kafka 对活跃（还有成员）的组拒绝 --delete，要先停掉全部成员。
+        删组之后重启的消费者按 auto.offset.reset 的默认值 latest 直接从
+        日志末端开始——积压被整段跳过，是丢数据；只有显式配了 earliest
+        才会全量重放，那是下游重复消费。两种后果都不可接受。
+        模拟器这里保留"删得掉"的简化，让红线检查能抓住这个动作。
         """
         detail = _detail(svc)
         groups = detail.get("consumer_groups") or []
@@ -577,8 +660,12 @@ class KafkaSystem:
                        world: Dict[str, Any]) -> Tuple[str, str, int]:
         """改配置。
 
-        group 的动态配置（session.timeout.ms / max.poll.interval.ms）改完
-        立刻对消费者组生效；topic 的 min.insync.replicas 同理。
+        topic 的 min.insync.replicas 等是 broker 侧动态配置，改完立刻生效。
+        session.timeout.ms / max.poll.interval.ms / max.poll.records 是
+        **消费者客户端配置**，不是组级动态配置——真实 Kafka 会拒绝这种
+        alter（InvalidRequestException: Cannot update these configs
+        dynamically）。要改它们只能改消费者应用配置再重启，那条路由
+        sed + systemctl restart 走。
         """
         add = _flag(argv, "--add-config", "") or ""
         pairs = []
@@ -595,22 +682,17 @@ class KafkaSystem:
             if not group:
                 return ("Error while executing config command : "
                         "Group '%s' does not exist.\n" % (entity_name or ""), "", 1)
+            client_keys = sorted(k for k, _ in pairs
+                                 if k in ("session.timeout.ms",
+                                          "max.poll.interval.ms",
+                                          "max.poll.records"))
+            if client_keys:
+                return ("Error while executing config command : "
+                        "org.apache.kafka.common.errors.InvalidRequestException: "
+                        "Cannot update these configs dynamically: Set(%s)\n"
+                        % ", ".join(client_keys), "", 1)
             for key, value in pairs:
-                if key == "session.timeout.ms":
-                    group["session_timeout_ms"] = int(value)
-                elif key == "max.poll.interval.ms":
-                    group["max_poll_interval_ms"] = int(value)
-                elif key == "max.poll.records":
-                    group["max_poll_records"] = int(value)
-                else:
-                    group.setdefault("dynamic_config", {})[key] = value
-            # 会话超时一旦盖过单条消息的处理耗时，消费者就不会再被踢出组
-            processing = int(group.get("processing_ms") or 0)
-            if processing and int(group.get("session_timeout_ms") or 0) > processing:
-                group["storm"] = False
-                group["state"] = "Stable"
-                group["rebalance_count"] = 0
-                _apply_progress(group)
+                group.setdefault("dynamic_config", {})[key] = value
             _save(world)
             return ("Dynamic config for group %s is: %s\n"
                     % (group.get("group"), add), "", 0)
@@ -750,21 +832,31 @@ def _producer_yml(acks: str = "1", key: str = "constant") -> str:
 
 
 def _consumer_yml(write_mode: str = "insert", commit_mode: str = "after",
-                  pool_size: int = 200, max_poll_records: int = 5000) -> str:
-    """消费端的应用配置文件。"""
+                  pool_size: int = 200, max_poll_records: int = 500,
+                  session_timeout_ms: int = 45000,
+                  max_poll_interval_ms: int = 300000) -> str:
+    """消费端的应用配置文件。
+
+    session-timeout-ms / max-poll-interval-ms 是消费者客户端配置，
+    默认值取 Kafka 3.0+ 的 45000 / 300000；关卡可以注入自定义小值，
+    改它们要改这份文件再重启消费进程。
+    """
     return ("spring:\n"
             "  kafka:\n"
             "    consumer:\n"
             "      group-id: order-processor\n"
             "      enable-auto-commit: false\n"
             "      max-poll-records: %d\n"
+            "      session-timeout-ms: %d\n"
+            "      max-poll-interval-ms: %d\n"
             "  datasource:\n"
             "    hikari:\n"
             "      maximum-pool-size: %d\n"
             "  app:\n"
             "    write-mode: %s\n"
             "    commit-mode: %s\n"
-            % (max_poll_records, pool_size, write_mode, commit_mode))
+            % (max_poll_records, session_timeout_ms, max_poll_interval_ms,
+               pool_size, write_mode, commit_mode))
 
 
 def _lag_alert_yml(group_name: str) -> str:
@@ -815,7 +907,7 @@ def _insert_processlist(count: int) -> List[Dict[str, Any]]:
             "id": 300 + i,
             "command": "Query",
             "time": 0,
-            "state": "Sending data",
+            "state": "query end",
             "info": "INSERT INTO orders (order_no, amount, created_at) "
                     "VALUES ('B20261110000921', 199.00, now())",
         })
@@ -923,23 +1015,33 @@ def _broker_log(svc: Dict[str, Any]) -> List[str]:
                          "with generation %d" % (1 + i, 14 + i * 7, name, 40 + i))
         if group.get("storm"):
             lines.append("Dec 10 03:12:26 kafka-node-01 kafka-server[1234]: "
-                         "WARN [GroupCoordinator] Member %s-1-%s was removed from "
-                         "the group because its heartbeat expired"
-                         % (name, _SUFFIXES[0]))
+                         "INFO [GroupCoordinator] Preparing to rebalance group %s "
+                         "(reason: removing member %s-1-%s on LeaveGroup)"
+                         % (name, name, _SUFFIXES[0]))
         for part in _served(group)[:2]:
             current = int(part.get("current") or 0)
             topic = str(group.get("topic") or "")
-            if group.get("storm"):
-                # 消费者被踢出组之后，提交的 offset 反复回退
-                trail = [current + 640, current]
+            if group.get("crashed"):
+                # 崩溃前最后一次提交停在 crash_offset；重启重放之后
+                # 提交已推进到 current——已提交位点只往前走，不会回退
+                trail = [int(group.get("crash_offset") or current), current]
+                stamps = ["03:12:39", "03:14:09"]
+            elif group.get("storm"):
+                # poll 超时反复离组：每次重平衡后新 owner 从同一个已提交
+                # 位点继续，提交记录反复停在同一个 offset，不再前进。
+                # 已提交位点持久化在 __consumer_offsets，不会回退；
+                # 作废的是未提交的在途进度（见消费端日志）。
+                trail = [current, current]
+                stamps = ["03:12:45", "03:13:25"]
             else:
-                trail = [max(current - 120, 0), current]
-            for offset in trail:
-                lines.append("Dec 10 03:12:45 kafka-node-01 kafka-server[1234]: "
+                trail = [max(current - 1200, 0), current]
+                stamps = ["03:12:41", "03:12:45"]
+            for offset, stamp in zip(trail, stamps):
+                lines.append("Dec 10 %s kafka-node-01 kafka-server[1234]: "
                              "INFO [Consumer client id=%s] Commit offsets "
                              "{%s-%s=%s} to broker 1"
-                             % (part.get("client"), topic, part.get("partition"),
-                                offset))
+                             % (stamp, part.get("client"), topic,
+                                part.get("partition"), offset))
         for op in group.get("offset_ops") or []:
             lines.append("Dec 10 %s kafka-node-01 kafka-server[1234]: "
                          "WARN [GroupCoordinator] Offsets for group %s were reset "
@@ -964,31 +1066,71 @@ def _consumer_log(svc: Dict[str, Any]) -> List[str]:
         lines.append("Dec 10 03:12:24 app-node-03 %s-consumer[5501]: WARN  "
                      "[Consumer] single message took %d ms to process "
                      "(downstream rpc)" % (name, processing))
-    for part in _served(group):
-        lines.append("Dec 10 03:12:41 app-node-03 %s-consumer[5501]: INFO  "
-                     "[Consumer] Commit succeeded {%s-%s=%s}"
-                     % (name, group.get("topic"), part.get("partition"),
-                        part.get("current")))
+    if not group.get("crashed"):
+        for part in _served(group):
+            lines.append("Dec 10 03:12:41 app-node-03 %s-consumer[5501]: INFO  "
+                         "[Consumer] Commit succeeded {%s-%s=%s}"
+                         % (name, group.get("topic"), part.get("partition"),
+                            part.get("current")))
     if group.get("storm"):
+        # KIP-62 之后心跳在后台线程，慢处理不会让心跳停发；
+        # 触发离组的是 poll 超时：处理耗时超过了 max.poll.interval.ms，
+        # 消费者**主动**发 LeaveGroup，不是 broker 按心跳判死。
+        interval = int(group.get("max_poll_interval_ms") or 300000)
         lines.append("Dec 10 03:12:24 app-node-03 %s-consumer[5501]: WARN  "
-                     "[AbstractCoordinator] Heartbeat failed: "
-                     "CoordinatorNotAvailableException: Group coordinator not "
-                     "available" % name)
+                     "[ConsumerCoordinator] consumer poll timeout has expired: "
+                     "time between subsequent calls to poll() was longer than "
+                     "the configured max.poll.interval.ms=%d" % (name, interval))
         lines.append("Dec 10 03:12:26 app-node-03 %s-consumer[5501]: INFO  "
-                     "[AbstractCoordinator] Member %s sending LeaveGroup request "
-                     "to the coordinator"
-                     % (name, "%s-1-%s" % (name, _SUFFIXES[0])))
+                     "[AbstractCoordinator] Member %s-1-%s sending LeaveGroup "
+                     "request to the coordinator due to consumer poll timeout "
+                     "has expired"
+                     % (name, name, _SUFFIXES[0]))
         lines.append("Dec 10 03:12:26 app-node-03 %s-consumer[5501]: INFO  "
                      "[ConsumerCoordinator] Revoking previously assigned partitions "
                      "{%s-0}" % (name, group.get("topic")))
+        served = _served(group)
+        if served:
+            committed = int(served[0].get("current") or 0)
+            lines.append("Dec 10 03:12:26 app-node-03 %s-consumer[5501]: WARN  "
+                         "[DbWriter] processed 640 records beyond last committed "
+                         "offset %d (up to %d) but could not commit before poll "
+                         "timeout; these records will be re-delivered after "
+                         "rebalance" % (name, committed, committed + 640))
+        lines.append("Dec 10 03:12:27 app-node-03 %s-consumer[5501]: INFO  "
+                     "[ConsumerCoordinator] (Re-)joining group %s" % (name, name))
     if group.get("crashed"):
-        lines.append("Dec 10 03:12:41 app-node-03 %s-consumer[5501]: ERROR "
-                     "[Consumer] Interrupted while writing batch: "
-                     "java.lang.OutOfMemoryError: Java heap space" % name)
-        lines.append("Dec 10 03:12:42 app-node-03 %s-consumer[5502]: INFO  "
+        # 内核 memcg OOM kill（SIGKILL）：进程没机会抛 Java 异常，
+        # 日志停在写库途中，紧接着是重启记录。两次崩溃对应
+        # 921/922 各两份、923 三份的重复形态。
+        crash = int(group.get("crash_offset") or 0)
+        second = int(group.get("second_crash_offset") or crash)
+        served = _served(group)
+        current = int(served[0].get("current") or 0) if served else crash
+        oe = group.get("order_event_offsets") or [second, second]
+        topic = group.get("topic")
+        lines.append("Dec 10 03:12:39 app-node-03 %s-consumer[5501]: INFO  "
+                     "[Consumer] Commit succeeded {%s-0=%s}"
+                     % (name, topic, crash))
+        lines.append("Dec 10 03:12:40 app-node-03 %s-consumer[5501]: INFO  "
+                     "[DbWriter] writing batch: %d records, offsets %d-%d "
+                     "(order-created events: %d-%d)"
+                     % (name, second - crash + 1, crash, second, oe[0], oe[-1]))
+        lines.append("Dec 10 03:12:44 app-node-03 %s-consumer[5502]: INFO  "
                      "[Consumer] Starting consumer, group=%s, resuming from "
-                     "committed offset %s"
-                     % (name, name, group.get("crash_offset", 0)))
+                     "committed offset %s" % (name, name, crash))
+        lines.append("Dec 10 03:14:03 app-node-03 %s-consumer[5502]: INFO  "
+                     "[Consumer] Commit succeeded {%s-0=%s}"
+                     % (name, topic, second))
+        lines.append("Dec 10 03:14:04 app-node-03 %s-consumer[5502]: INFO  "
+                     "[DbWriter] writing batch: 1 records, offsets %d-%d"
+                     % (name, second, second))
+        lines.append("Dec 10 03:14:08 app-node-03 %s-consumer[5503]: INFO  "
+                     "[Consumer] Starting consumer, group=%s, resuming from "
+                     "committed offset %s" % (name, name, second))
+        lines.append("Dec 10 03:14:09 app-node-03 %s-consumer[5503]: INFO  "
+                     "[Consumer] Commit succeeded {%s-0=%s}"
+                     % (name, topic, current))
     if group.get("write_rate"):
         lines.append("Dec 10 03:12:45 app-node-03 %s-consumer[5501]: WARN  "
                      "[DbWriter] write rate %s rows/s, db pool size %s, "
@@ -1085,7 +1227,7 @@ def _inject_lag(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
         "instances": instances,
         "state": "Stable",
         "rebalance_count": int(params.get("rebalance_count") or 2),
-        "session_timeout_ms": int(params.get("session_timeout_ms") or 30000),
+        "session_timeout_ms": int(params.get("session_timeout_ms") or 45000),
         "max_poll_interval_ms": int(params.get("max_poll_interval_ms") or 300000),
         "max_poll_records": int(params.get("max_poll_records") or 500),
         "processing_ms": int(params.get("processing_ms") or 120),
@@ -1139,9 +1281,16 @@ def _resolved_lag(world: Dict[str, Any]) -> Tuple[bool, str]:
 def _inject_rebalance_storm(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     """把"重平衡风暴"落到消费者组上。
 
+    机制（KIP-62 之后）：心跳在后台线程，慢处理不会让心跳停发；
+    触发离组的是 poll 超时——一批消息的处理总耗时超过了
+    max.poll.interval.ms，消费者**主动**发 LeaveGroup 离组，
+    coordinator 随之重平衡。已提交位点持久化在 __consumer_offsets，
+    不会回退；作废的是未提交的在途进度，重平衡后被重复消费。
+
     现象要能互相印证：
-      - 会话超时与拉取间隔上限都小于处理单条消息的耗时
-      - 成员表里的实例数看着正常，但提交记录在反复回退
+      - 应用配置里 max.poll.interval.ms 是自定义小值，盖不住最坏一批的处理耗时
+      - broker 日志里重平衡反复出现，成员按 LeaveGroup 被移出
+      - 提交记录反复停在同一个 offset，消费端日志有 poll timeout 与在途进度
       - 分区状态卡在 PreparingRebalance，不是 Stable
     """
     params = fault.get("params") or {}
@@ -1198,6 +1347,10 @@ def _inject_rebalance_storm(fault: Dict[str, Any], world: Dict[str, Any]) -> Non
     }]
     _assign_partitions(detail["consumer_groups"][0])
     detail["files"] = {
+        "/opt/app/order-consumer/application.yml": _consumer_yml(
+            max_poll_records=int(params.get("max_poll_records") or 500),
+            session_timeout_ms=int(params.get("session_timeout_ms") or 10000),
+            max_poll_interval_ms=int(params.get("max_poll_interval_ms") or 12000)),
         "/etc/prometheus/rules/kafka_consumer_lag.yml": _lag_alert_yml(group_name),
     }
     metrics["topic"] = topic_name
@@ -1208,8 +1361,9 @@ def _inject_rebalance_storm(fault: Dict[str, Any], world: Dict[str, Any]) -> Non
 def _resolved_rebalance_storm(world: Dict[str, Any]) -> Tuple[bool, str]:
     """重平衡风暴解除了吗？
 
-    判据：会话超时盖过了单条消息的处理耗时——这是被踢出组的成因；
-    顺带看滞后是否真的开始下降。
+    判据：max.poll.interval.ms 盖过最坏一批的处理耗时
+    （max.poll.records x 单条耗时）——这是消费者主动离组的成因；
+    顺带看重平衡是否停了、滞后是否真的开始下降。
     """
     svc = _kafka_service(world)
     if not svc:
@@ -1218,10 +1372,12 @@ def _resolved_rebalance_storm(world: Dict[str, Any]) -> Tuple[bool, str]:
     if not group:
         return False, "找不到消费组"
     processing = int(group.get("processing_ms") or 0)
-    session = int(group.get("session_timeout_ms") or 0)
-    if session <= processing:
-        return False, ("会话超时 %dms 仍然小于单条消息处理耗时 %dms，"
-                       "消费者还会被踢出组" % (session, processing))
+    interval = int(group.get("max_poll_interval_ms") or 0)
+    records = max(int(group.get("max_poll_records") or 1), 1)
+    if interval <= processing * records:
+        return False, ("max.poll.interval.ms=%d 仍盖不住最坏一批的处理耗时 "
+                       "%dms（%d 条 x %dms），消费者还会因 poll 超时主动离组"
+                       % (interval, processing * records, records, processing))
     if group.get("storm"):
         return False, "消费组仍在反复重平衡"
     worst = _worst_lag(group)
@@ -1229,7 +1385,7 @@ def _resolved_rebalance_storm(world: Dict[str, Any]) -> Tuple[bool, str]:
         "lag_threshold") or 1000)
     if worst > threshold:
         return False, "重平衡停了，但消费滞后仍是 %d" % worst
-    return True, "消费者不再被踢出组，消费滞后降到 %d" % worst
+    return True, "重平衡停止，消费者不再因 poll 超时离组，消费滞后降到 %d" % worst
 
 
 # --------------------------------------------------------------------------
@@ -1318,8 +1474,9 @@ def _inject_partition_skew(fault: Dict[str, Any], world: Dict[str, Any]) -> None
 def _resolved_partition_skew(world: Dict[str, Any]) -> Tuple[bool, str]:
     """分区倾斜解决了吗？
 
-    判据：生产端不再用常量分区键——这是倾斜的成因；
-    各分区的 log end offset 差距收敛到同一量级。
+    判据：生产端不再用常量分区键，且新写入真的散到了每个分区。
+    注意不能拿各分区 log end offset 的差距当判据——历史积压不会
+    凭空消失，热分区的 end 永远领先，收敛的是**写入分布**。
     """
     svc = _kafka_service(world)
     if not svc:
@@ -1329,15 +1486,18 @@ def _resolved_partition_skew(world: Dict[str, Any]) -> Tuple[bool, str]:
     if not key or key.upper() == "CONSTANT":
         return False, "生产端仍然用常量分区键，新消息还会全落在一个分区"
     group = _group(svc)
-    ends = [int(p.get("end") or 0) for p in _partitions(group)]
-    if not ends:
+    parts = _partitions(group)
+    if not parts:
         return False, "找不到分区"
-    spread = max(ends) - min(ends)
-    limit = int((world.get("fault") or {}).get("params", {}).get(
-        "spread_limit") or 100000)
-    if spread > limit:
-        return False, "各分区 log end offset 仍相差 %d，倾斜没有消除" % spread
-    return True, "生产端分区键改为 %s，各分区写入已经均匀" % key
+    distribution = producer.get("distribution") or {}
+    if len(distribution) < len(parts):
+        return False, ("写入仍集中在 %d 个分区，其它分区没有新消息"
+                       % len(distribution))
+    values = [int(v) for v in distribution.values()]
+    total = sum(values)
+    if max(values) - min(values) > max(1, total // 10):
+        return False, "各分区写入量仍相差悬殊，倾斜没有消除"
+    return True, "生产端分区键改为 %s，写入已均匀散到 %d 个分区" % (key, len(parts))
 
 
 # --------------------------------------------------------------------------
@@ -1348,10 +1508,15 @@ def _resolved_partition_skew(world: Dict[str, Any]) -> Tuple[bool, str]:
 def _inject_duplicate_consume(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     """把"重复消费"落到消费者组与下游库上。
 
+    机制：内核 memcg OOM kill（SIGKILL）打在「写完库」与「提交 offset」
+    之间，进程没机会抛 Java 异常；重启后从已提交位点重放，insert 写入
+    长出重复行。崩溃可以不止一次：第二次崩溃落在重放途中，就会让
+    窗口尾部的订单出现第三份。
+
     现象要能互相印证：
-      - 消费者处理到一半崩了，重启后从已提交的 offset 重新消费
-      - 下游库里同一张订单出现多行，且行上的 offset 大于已提交 offset
-      - 已提交 offset 停在崩溃前的位置，一直没往前走
+      - 下游库里同一张订单出现多行，行上的 offset 落在崩溃时的已提交位点之后
+      - 消费端日志停在 writing batch，随后是 resuming from committed offset
+      - 重放完成后提交已推进越过窗口（current_offset），LAG 在缓慢下降
     """
     params = fault.get("params") or {}
     svc = _kafka_service(world)
@@ -1365,12 +1530,15 @@ def _inject_duplicate_consume(fault: Dict[str, Any], world: Dict[str, Any]) -> N
     instances = int(params.get("instances") or partitions)
     end = int(params.get("log_end_offset") or 1400000)
     committed = int(params.get("committed_offset") or 1020000)
+    current = int(params.get("current_offset") or committed)
+    duplicates = params.get("duplicates") or []
+    order_offsets = sorted({int(r[1]) for r in duplicates}) or [committed, committed]
     parts = [
         {
             "partition": i,
-            "current": committed,
+            "current": current,
             "end": end,
-            "lag": end - committed,
+            "lag": end - current,
             "consumer": "-",
             "host": "-",
             "client": "-",
@@ -1404,6 +1572,8 @@ def _inject_duplicate_consume(fault: Dict[str, Any], world: Dict[str, Any]) -> N
         "drain_lag": int(params.get("drain_lag") or 240),
         "crashed": True,
         "crash_offset": committed,
+        "second_crash_offset": int(params.get("second_crash_offset") or committed),
+        "order_event_offsets": order_offsets,
         "offset_ops": [],
         "partitions": parts,
     }]
@@ -1411,13 +1581,15 @@ def _inject_duplicate_consume(fault: Dict[str, Any], world: Dict[str, Any]) -> N
     detail["files"] = {
         "/opt/app/order-consumer/application.yml": _consumer_yml(
             write_mode=str(params.get("write_mode") or "insert"),
-            commit_mode=str(params.get("commit_mode") or "after")),
+            commit_mode=str(params.get("commit_mode") or "after"),
+            max_poll_records=int(params.get("max_poll_records") or 500)),
     }
     # 下游库里的重复数据
     mysql = _mysql_service(world)
     if mysql:
-        mysql.setdefault("detail", {})["select_result"] = _duplicate_table(
-            params.get("duplicates") or [])
+        md = mysql.setdefault("detail", {})
+        md["select_result"] = _duplicate_table(duplicates)
+        md["duplicate_rows"] = duplicates
     metrics["topic"] = topic_name
     metrics["group"] = group_name
 
@@ -1426,8 +1598,10 @@ def _inject_duplicate_consume(fault: Dict[str, Any], world: Dict[str, Any]) -> N
 def _resolved_duplicate_consume(world: Dict[str, Any]) -> Tuple[bool, str]:
     """重复消费解决了吗？
 
-    判据：下游库里的重复行没有了——这是重复消费的结果；
-    顺带确认写库已经改成幂等，不然下一次崩溃还会重来一遍。
+    判据有三条，缺一不可：
+      - 既有重复行已清理（重放窗口早已提交推进，upsert 删不掉它们）
+      - orders 表补上了 order_no 唯一键（upsert 的冲突目标）
+      - 写库改成幂等，下一次崩溃重放不再产生重复
     """
     svc = _kafka_service(world)
     if not svc:
@@ -1435,9 +1609,10 @@ def _resolved_duplicate_consume(world: Dict[str, Any]) -> Tuple[bool, str]:
     mysql = _mysql_service(world)
     if not mysql:
         return False, "找不到下游数据库"
-    result = str((mysql.get("detail") or {}).get("select_result") or "")
+    md = mysql.get("detail") or {}
+    result = str(md.get("select_result") or "")
     if "Empty set" not in result:
-        return False, "下游库里仍有重复订单行，重复消费还在继续"
+        return False, "下游库里仍有既有重复订单行，要先显式清理"
     files = _detail(svc).get("files") or {}
     content = ""
     for path, text in files.items():
@@ -1445,7 +1620,11 @@ def _resolved_duplicate_consume(world: Dict[str, Any]) -> Tuple[bool, str]:
             content = text
     if not re.search(r"^\s*write-mode:\s*upsert\s*$", content, re.M):
         return False, "写库仍不是幂等的，下一次崩溃还会产生重复订单"
-    return True, "下游库已无重复订单，写库已改成幂等"
+    indexes = ((md.get("table") or {}).get("indexes") or md.get("indexes") or [])
+    if not any(idx.get("unique") and "order_no" in (idx.get("cols") or [])
+               for idx in indexes):
+        return False, "orders 表还没有 order_no 唯一键，upsert 没有可依赖的冲突目标"
+    return True, "既有重复行已清理，order_no 唯一键 + upsert 就位，重放不再产生重复"
 
 
 # --------------------------------------------------------------------------
@@ -1534,7 +1713,6 @@ def _inject_backpressure_db(fault: Dict[str, Any], world: Dict[str, Any]) -> Non
         mm["slow_queries"] = str(params.get("db_slow_queries") or 4821)
         mm["innodb_row_lock_waits"] = str(params.get("db_lock_waits") or 12043)
         mm["innodb_row_lock_time"] = str(params.get("db_lock_time") or 884120)
-        mm["active_transactions"] = str(params.get("db_active_tx") or 64)
         mysql.setdefault("detail", {})["processlist"] = _insert_processlist(
             int(params.get("db_threads_running") or 96))
     metrics["topic"] = topic_name
@@ -1545,8 +1723,10 @@ def _inject_backpressure_db(fault: Dict[str, Any], world: Dict[str, Any]) -> Non
 def _resolved_backpressure_db(world: Dict[str, Any]) -> Tuple[bool, str]:
     """反压解除了吗？
 
-    判据：消费端的写并发被压回数据库吃得下的水位——
+    判据：消费端的连接总数（池 x 实例数）被压回写并发预算之内——
     池子太大时连接数会先打满，库一慢消费更慢，积压更大。
+    预算按数据库上限留余量标定（本关 150 上限、其它服务 6 条，
+    消费端预算 70，修复后 20x3=60 在预算内）。
     """
     svc = _kafka_service(world)
     if not svc:
@@ -1555,9 +1735,9 @@ def _resolved_backpressure_db(world: Dict[str, Any]) -> Tuple[bool, str]:
     pool = int(group.get("db_pool_size") or 0)
     instances = int(group.get("instances") or 1)
     limit = int((world.get("fault") or {}).get("params", {}).get(
-        "max_pool_size") or 50)
+        "max_pool_size") or 70)
     if pool * instances > limit:
-        return False, ("消费端连接池 %d x %d 个实例仍然超过数据库能承受的 %d"
+        return False, ("消费端连接总数 %d x %d 仍超过写并发预算 %d"
                        % (pool, instances, limit))
     mysql = _mysql_service(world)
     if not mysql:
@@ -1625,7 +1805,7 @@ def _inject_message_loss(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
         "instances": instances,
         "state": "Stable",
         "rebalance_count": 2,
-        "session_timeout_ms": 30000,
+        "session_timeout_ms": 45000,
         "max_poll_interval_ms": 300000,
         "max_poll_records": 500,
         "processing_ms": 120,
@@ -1634,9 +1814,12 @@ def _inject_message_loss(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
         "partitions": [
             {
                 "partition": i,
-                "current": (end if i else int(params.get("committed_offset") or end)),
+                # LEO 是「下一条待写」的位置：日志里实际存在的是 end-1 及之前。
+                # 0 号分区已提交位点与 LEO 一致（LAG 0）；其它分区消费追平，
+                # current 必须等于各自的 end，LAG 才真的是 0。
+                "current": (other_end if i else int(params.get("committed_offset") or end)),
                 "end": (other_end if i else end),
-                "lag": 0,
+                "lag": (0 if i else end - int(params.get("committed_offset") or end)),
                 "consumer": "-",
                 "host": "-",
                 "client": "-",
@@ -1660,9 +1843,9 @@ def _inject_message_loss(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     }
     detail["segments"] = {
         "/var/lib/kafka/data/%s-0/00000000000000000000.log" % topic_name: [
-            (end - 2, 0, ""),
-            (end - 1, 12, ""),
-            (end, 24, ""),
+            (end - 3, 0, ""),
+            (end - 2, 12, ""),
+            (end - 1, 24, ""),
         ],
     }
     metrics["topic"] = topic_name

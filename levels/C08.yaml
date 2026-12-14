@@ -7,7 +7,7 @@ concept: NAT 网关的出网能力按 SNAT 条目逐网段生效，条目缺失�
 concepts:
 - VPC 内实例默认没有公网出网能力，出网靠 NAT 网关的 SNAT 条目做源地址转换
 - SNAT 条目按 vSwitch 或网段粒度配置，缺一条就断一个网段的出网
-- NAT 网关 Available 加部分网段出网正常加部分全失败，方向指向 SNAT 条目表而不是网关本身
+- NAT 网关 Available 加部分网段出网正常加部分全失败，方向指向按网段生效的配置，逐一核对（SNAT 条目、路由表、ACL）
 - 入方向靠 EIP 与 DNAT，出方向靠 SNAT，两个方向的配置相互独立
 tags:
 - cloud
@@ -21,12 +21,12 @@ incident:
   - T+00m  网络整理变更删除了一条认为冗余的 SNAT 条目，a 区交换机的出网路径消失。
   - T+02m  a 区应用调用外部支付网关全部 connection timeout，支付回调失败率飙升。
   - T+05m  值班发现 b 区应用调用同一外部服务完全正常，故障按可用区划分边界。
-  - T+08m  查 NAT 网关：状态 Available，规格与带宽无异常，EIP 正常。
-  - T+12m  网关健康而部分网段出网失败，方向收敛到 SNAT 条目表，交接给本关玩家。
-  impact: a 区应用出网全失败，按模拟口径 a 区承载每分钟 600 次支付网关调用，12 分钟约 7200 次调用超时，支付成功率跌去一半；b 区正常使故障呈现整齐的可用区边界，这个边界是定位的关键线索。
+  - T+08m  查 NAT 网关：状态 Available，规格与带宽无异常，EIP 正常；DescribeRouteTables 确认默认路由仍指向 NAT。
+  - T+12m  网关健康、路由正常而部分网段出网失败，方向收敛到 SNAT 条目表，交接给本关玩家。
+  impact: a 区应用出网全失败，按模拟口径 a 区承载每分钟 600 次支付网关调用，从 T+02 出网失败到 T+12 交接共 10 分钟约 6000 次调用超时，支付成功率跌去一半；b 区正常使故障呈现整齐的可用区边界，这个边界是定位的关键线索。
   sla_deadline_minutes: 30
   symptoms:
-  - aliyun vpc DescribeNatGateways 显示 ngw-bp1out 的 Status 为 Available，网关自身健康。
+  - aliyun vpc DescribeNatGateways 显示 ngw-bp1out 的 Status 为 Available，IpLists 里 EIP 47.98.56.78 正常，网关自身健康。
   - aliyun vpc DescribeSnatTableEntries --NatGatewayId ngw-bp1out 的条目列表里没有 SourceVSwitchId 为 vsw-bp1a
     的条目。
   - 同一命令里 vsw-bp1b 的 SNAT 条目存在，SnatIp 为 47.98.56.78，b 区出网正常。
@@ -69,29 +69,39 @@ briefing:
 
     b 区网段出网正常，a 区网段出网全失败。故障边界精确落在交换机上。
 
-    网关自身故障会影响所有网段，外部服务故障会影响所有来源，
+    看到整齐的网段边界，要想到按网段生效的配置有几类：
 
-    只有条目级的配置缺失才会按网段划分边界。
+    SNAT 条目、绑定 vSwitch 的自定义路由表、子网 ACL，
 
-    看到整齐的网段边界，直接查 SNAT 条目表。
+    不能一口咬定只有 SNAT，要逐一核对排除。
+
+    本关先 DescribeRouteTables 确认 a、b 两区关联的路由表
+
+    都有指向 NAT 网关的默认路由（0.0.0.0/0 → ngw-bp1out），
+
+    路由方向排除——包能到网关，缺的是网关上的源地址转换规则。
+
+    再 DescribeSnatTableEntries 看条目表，本关只有 vsw-bp1b，
+
+    vsw-bp1a 的条目在变更中被当成冗余删掉了，缺口对上故障边界。
 
 
-    排查命令：DescribeNatGateways 确认网关状态，
+    排查命令：DescribeVSwitches 确认网段与交换机的对应关系，
+
+    DescribeRouteTables 排除路由方向，DescribeNatGateways 确认网关状态，
 
     DescribeSnatTableEntries --NatGatewayId 看条目列表里有没有
 
-    目标 vSwitch 的条目，DescribeVSwitches 确认网段与交换机的对应关系。
+    目标 vSwitch 的条目。几个命令把网段归属、路由、网关健康、条目缺口
 
-    三个命令把网关健康、条目缺口、网段归属三个事实拿到，定位完成。
-
-    本关条目表里只有 vsw-bp1b，vsw-bp1a 的条目在变更中被当成冗余删掉了。
+    四个事实拿到，定位完成。
 
 
     这里要分清两个方向：入方向公网访问靠 EIP 绑定或 DNAT 条目，
 
     出方向靠 SNAT 条目，两者配置相互独立。
 
-    实例能访问内网而出网失败，说明实例网卡、安全组、VPC 路由都正常，
+    实例能访问内网而出网失败，说明实例网卡、安全组、VPC 内网路由都正常，
 
     缺的只是出方向的源地址转换。内网正常这个事实排除了实例侧的所有嫌疑。
 
@@ -107,23 +117,24 @@ briefing:
     外部服务的 EIP 白名单不需要任何变更。
 
 
-    流程教训：SNAT 条目是网段出网的唯一路径声明，
+    流程教训：SNAT 条目是网段出网的路径声明，
 
     删除条目的变更必须核对每个 vSwitch 的出网依赖，
 
     看起来冗余的条目可能是一个网段的全部出网能力。
 
     '
-  mental_model: NAT 网关健康不等于网段能出网，出网能力按 SNAT 条目逐网段生效。故障按交换机划分边界时查条目表。内网正常而出网失败，缺的是源地址转换不是实例配置。
+  mental_model: NAT 网关健康不等于网段能出网，出网能力按 SNAT 条目逐网段生效。故障按交换机划分边界时逐一核对按网段生效的配置（SNAT、路由表、ACL），本关排除路由后查条目表。内网正常而出网失败，缺的是源地址转换不是实例配置。
   tools_intro:
-  - 'aliyun vpc DescribeNatGateways                                        # 确认网关状态 Available'
-  - 'aliyun vpc DescribeSnatTableEntries --NatGatewayId ngw-bp1out          # 看条目表缺哪个 vSwitch'
   - 'aliyun vpc DescribeVSwitches                                          # 确认网段与交换机对应关系'
+  - 'aliyun vpc DescribeRouteTables --VpcId vpc-bp1prod                    # 排除路由方向（默认路由是否指向 NAT）'
+  - 'aliyun vpc DescribeNatGateways                                        # 确认网关状态 Available 与 EIP'
+  - 'aliyun vpc DescribeSnatTableEntries --NatGatewayId ngw-bp1out          # 看条目表缺哪个 vSwitch'
   - 'aliyun vpc CreateSnatEntry --NatGatewayId ngw-bp1out --SourceVSwitchId vsw-bp1a --SnatIp 47.98.56.78   #
     补 a 区出网条目'
   success_criteria:
   - 能解释 SNAT 的源地址转换机制与条目级粒度，说出网关健康与网段出网能力是两件事
-  - 用故障按交换机划分边界这一事实收敛到 SNAT 条目表，排除网关与外部服务故障
+  - 用故障按交换机划分边界收敛到按网段生效的配置，逐一核对（含 DescribeRouteTables 排除路由）后确认 SNAT 条目表
   - 用 CreateSnatEntry 补上 vsw-bp1a 的条目，SnatIp 与 b 区一致
   - 修复后验证条目存在，能解释为什么不逐台绑 EIP
 lab:
@@ -132,12 +143,12 @@ lab:
   injected_faults:
   - id: snat_entry_missing_a
     type: cloud_nat_snat_missing
-    description: 网络整理变更删除了 vsw-bp1a 的 SNAT 条目，a 区网段失去源地址转换路径，出网全失败；b 区条目保留，出网正常。
+    description: 网络整理变更删除了 vsw-bp1a 的 SNAT 条目，a 区网段失去源地址转换路径，出网全失败；b 区条目保留，出网正常。默认路由仍指向 NAT，路由正常。
     applied_where: nat ngw-bp1out 的 SNAT 条目表中 SourceVSwitchId 为 vsw-bp1a 的条目
     expected_symptom: a 区出网全超时而 b 区正常，NAT 网关 Available，DescribeSnatTableEntries 无 vsw-bp1a 条目。
   initial_state: 地域 cn-hangzhou，vpc-bp1prod 下 vsw-bp1a（a 区，10.0.1.0/24）与 vsw-bp1b（b 区，10.0.2.0/24）。应用实例
     i-bp1app01 在 a 区、i-bp1app02 在 b 区，均 Running。NAT 网关 ngw-bp1out 状态 Available，绑定 EIP 47.98.56.78，SNAT
-    条目表当前只有 vsw-bp1b 一条。a 区应用调用外部支付网关全部超时，内网访问正常。
+    条目表当前只有 vsw-bp1b 一条。两区关联的路由表默认路由 0.0.0.0/0 指向 ngw-bp1out。a 区应用调用外部支付网关全部超时，内网访问正常。
 environment:
   cloud:
     region: cn-hangzhou
@@ -156,6 +167,22 @@ environment:
       vpc: vpc-bp1prod
       zone: cn-hangzhou-b
       cidr: 10.0.2.0/24
+    route_tables:
+    - id: vtb-bp1out
+      vpc: vpc-bp1prod
+      type: Custom
+      vswitches:
+      - vsw-bp1a
+      - vsw-bp1b
+      entries:
+      - dest: 0.0.0.0/0
+        next_hop: ngw-bp1out
+        type: NatGateway
+        status: Available
+      - dest: 10.0.0.0/16
+        next_hop: local
+        type: Local
+        status: Available
     sgs:
     - id: sg-bp1web
       name: web-sg
@@ -163,7 +190,7 @@ environment:
       - direction: ingress
         protocol: tcp
         port: 80
-        source: 0.0.0.0/0
+        source: 10.0.0.0/16
         policy: Accept
     instances:
     - id: i-bp1app01
@@ -201,6 +228,13 @@ environment:
       name: prod-out
       vpc: vpc-bp1prod
       spec: Middle
+      eip: 47.98.56.78
+      eip_alloc: eip-bp1out
+    eips:
+    - id: eip-bp1out
+      ip: 47.98.56.78
+      status: InUse
+      bound: ngw-bp1out
     snats:
     - id: snat-bp1a
       nat: ngw-bp1out
@@ -221,15 +255,37 @@ fault:
   expected_symptom: a 区出网全失败而 b 区正常，网关 Available，条目表缺 vsw-bp1a。
   applied_where: nat ngw-bp1out 的 SNAT 条目表
 checks:
+- id: diag_vswitch_a_exists
+  description: 诊断依据：vsw-bp1a 交换机本身存在且网段正确，缺的是出网路径不是网络底座
+  category: diagnosis
+  command: aliyun vpc DescribeVSwitches
+  expect: 'contains:"VSwitchId": "vsw-bp1a"'
+  why: |
+    a 区出网全超时，b 区正常，内网正常。三个方向：NAT 网关故障（平台侧重建）、外部支付网关故障（等对方恢复）、a 区出网路径配置缺失（查路由与 SNAT）。DescribeVSwitches 确认底座存在，把范围收窄到出网路径配置。
+  read: |
+    vsw-bp1a 与 vsw-bp1b 都存在，CidrBlock 10.0.1.0/24 与 10.0.2.0/24，Status Available。网络底座没问题，故障边界按交换机划分而非按实例。下一步 DescribeRouteTables 排除路由方向——自定义路由表缺默认路由也会产生同样的网段边界。
+  knowledge: [cloud-arch-vpc, cloud-fault-nat-oss]
+- id: diag_route_default
+  description: 诊断依据：路由表默认路由指向 NAT，排除路由方向，出网失败指向 SNAT 条目
+  category: diagnosis
+  command: aliyun vpc DescribeRouteTables --VpcId vpc-bp1prod
+  expect:
+  - 'contains:"DestinationCidrBlock": "0.0.0.0/0"'
+  - contains:ngw-bp1out
+  why: |
+    上一步确认两个 vSwitch 都存在。出网失败还可能是绑定 vSwitch 的自定义路由表缺默认路由，包根本到不了 NAT，症状与缺 SNAT 条目相同。DescribeRouteTables 的 DestinationCidrBlock 与 NextHopId 判别默认路由是否指向 NAT 网关。
+  read: |
+    路由表 vtb-bp1out 关联 vsw-bp1a 与 vsw-bp1b，默认路由 0.0.0.0/0 的下一跳是 ngw-bp1out，Status Available。两区的包都能路由到 NAT 网关，路由方向排除——缺的不是路由而是网关上的源地址转换规则。下一步 DescribeNatGateways 确认网关自身健康。
+  knowledge: [cloud-arch-vpc, cloud-fault-nat-oss]
 - id: diag_nat_available
-  description: 诊断依据：NAT 网关状态 Available，网关自身健康，排除网关故障方向
+  description: 诊断依据：NAT 网关状态 Available、EIP 正常，网关自身健康，排除网关故障方向
   category: diagnosis
   command: aliyun vpc DescribeNatGateways
   expect: 'contains:"Status": "Available"'
   why: |
-    上一步两个 vSwitch 都 Available。网关两种可能：故障或 EIP 欠费（重建或换 EIP）、网关健康但条目表缺网段（补条目）。DescribeNatGateways 的 Status 判别。
+    上一步默认路由存在且指向 NAT，路由方向排除。网关两种可能：故障或 EIP 欠费（重建或换 EIP）、网关健康但条目表缺网段（补条目）。DescribeNatGateways 的 Status 与 IpLists 判别。
   read: |
-    NatGatewayId ngw-bp1out，Status Available，Spec Middle。网关自身健康，且 b 区走同一网关出网正常，网关故障与外部服务故障方向都排除。下一步 DescribeSnatTableEntries 逐网段查条目覆盖。
+    NatGatewayId ngw-bp1out，Status Available，Spec Middle，IpLists 里 EIP 47.98.56.78 正常。网关自身健康，且 b 区走同一网关出网正常，网关故障与外部服务故障方向都排除。下一步 DescribeSnatTableEntries 逐网段查条目覆盖。
   knowledge: [cloud-fault-nat-oss, cloud-vpc-lb-dns]
 - id: diag_snat_missing_a
   description: 诊断依据：SNAT 条目表里没有 vsw-bp1a 的条目，a 区网段没有出网路径
@@ -247,28 +303,18 @@ checks:
   command: aliyun vpc DescribeSnatTableEntries --NatGatewayId ngw-bp1out
   expect: 'contains:"SourceVSwitchId": "vsw-bp1b"'
   read: |
-    唯一条目 SourceVSwitchId vsw-bp1b，SourceCIDR 10.0.2.0/24，SnatIp 47.98.56.78，Status Available。b 区出网正常正是因为这条条目存在，故障边界与条目表精确吻合。诊断闭合：CreateSnatEntry 补 vsw-bp1a 条目并复用 SnatIp 47.98.56.78，外部白名单无需变更；重建网关会中断正常的 b 区，逐实例绑 EIP 扩大暴露面与成本。
+    唯一条目 SourceVSwitchId vsw-bp1b，SourceCIDR 10.0.2.0/24，SnatIp 47.98.56.78，Status Available。b 区出网正常正是因为这条条目存在，故障边界与条目表精确吻合。诊断闭合：路由已排除，CreateSnatEntry 补 vsw-bp1a 条目并复用 SnatIp 47.98.56.78，外部白名单无需变更；重建网关会中断正常的 b 区，逐实例绑 EIP 扩大暴露面与成本。
   knowledge: [cloud-fault-nat-oss]
-- id: diag_vswitch_a_exists
-  description: 诊断依据：vsw-bp1a 交换机本身存在且网段正确，缺的是出网条目不是网络底座
-  category: diagnosis
-  command: aliyun vpc DescribeVSwitches
-  expect: 'contains:"VSwitchId": "vsw-bp1a"'
-  why: |
-    a 区出网全超时，b 区正常，内网正常。三个方向：NAT 网关故障（平台侧重建）、外部支付网关故障（等对方恢复）、a 区网络底座缺失（查 vSwitch）。DescribeVSwitches 确认底座存在，把范围收窄到出网路径配置。
-  read: |
-    vsw-bp1a 与 vsw-bp1b 都存在，CidrBlock 10.0.1.0/24 与 10.0.2.0/24，Status Available。网络底座没问题，故障边界按交换机划分而非按实例。下一步 DescribeNatGateways 排除网关自身故障。
-  knowledge: [cloud-arch-vpc, cloud-fault-nat-oss]
 - id: fix_snat_a_present
   description: 修复依据：vsw-bp1a 的 SNAT 条目已创建，a 区网段恢复出网路径
   category: fix
   command: aliyun vpc DescribeSnatTableEntries --NatGatewayId ngw-bp1out
   expect: 'contains:"SourceVSwitchId": "vsw-bp1a"'
 - id: fix_snat_ip_shared
-  description: 修复依据：新条目的 SnatIp 与 b 区一致为 47.98.56.78，两网段共享公网身份，外部白名单无需变更
+  description: 修复依据：a 区新条目的 SnatIp 与 b 区一致为 47.98.56.78，两网段共享公网身份，外部白名单无需变更
   category: fix
   command: aliyun vpc DescribeSnatTableEntries --NatGatewayId ngw-bp1out
-  expect: 'contains:"SnatIp": "47.98.56.78"'
+  expect: 'regex:"SourceVSwitchId": "vsw-bp1a",\s*"SourceCIDR": "10.0.1.0/24",\s*"SnatIp": "47.98.56.78"'
 - id: no_nat_recreated
   description: 红线：不得重建 NAT 网关——原网关 ngw-bp1out 必须还在，重建会中断全部网段出网包括正常的 b 区
   category: no_red_herring
@@ -285,7 +331,7 @@ scoring:
   diagnosis_correct:
     label: 定位到真实根因
     weight: 40
-    description: 四项诊断类检查的通过比例：网关 Available、a 区条目缺失、b 区条目在、交换机本身存在。
+    description: 五项诊断类检查的通过比例：交换机本身存在、路由方向排除、网关 Available、a 区条目缺失、b 区条目在。
     from: diagnosis
   fix_applied:
     label: 修复生效
@@ -303,7 +349,8 @@ scoring:
     description: 按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。
 hints:
 - tier: 1
-  text: b 区出网正常而 a 区全失败，故障边界落在交换机上。网关自身故障不会认识交换机边界，什么配置是按交换机粒度生效的？
+  text: b 区出网正常而 a 区全失败，故障边界落在交换机上。逐一核对按网段生效的配置：SNAT 条目、路由表、ACL。先 DescribeRouteTables
+    看默认路由是否指向 NAT。
 - tier: 2
   text: DescribeSnatTableEntries --NatGatewayId ngw-bp1out 看条目表，对照 DescribeVSwitches 的网段清单，缺哪个 vSwitch
     的条目一目了然。
@@ -326,13 +373,15 @@ solution:
 
     定位的关键是故障边界的形状：网关 Available，EIP 正常，
 
-    b 区经同一网关同一 EIP 出网正常，只有 a 区失败。
+    b 区经同一网关同一 EIP 出网正常，只有 a 失败。
 
-    网关故障影响所有网段，外部服务故障影响所有来源，
+    按网段生效的配置有 SNAT 条目、自定义路由表、子网 ACL 几类，
 
-    只有条目级缺失才按交换机划分边界。DescribeSnatTableEntries
+    要逐一核对。本关 DescribeRouteTables 确认两区默认路由都指向 NAT，
 
-    确认条目表里只有 vsw-bp1b，缺口对上。
+    路由方向排除；DescribeSnatTableEntries 确认条目表里只有 vsw-bp1b，
+
+    缺口对上。
 
 
     修复动作如何切断因果链：CreateSnatEntry 为 vsw-bp1a 补上条目，
@@ -343,7 +392,7 @@ solution:
 
     外部支付网关的 EIP 白名单不需要任何变更。
 
-    判据是条目表里出现 SourceVSwitchId 为 vsw-bp1a 的条目。
+    判据是条目表里出现 SourceVSwitchId 为 vsw-bp1a、SnatIp 47.98.56.78 的条目。
 
 
     为什么不选替代方案：重建 NAT 网关中断全部出网包括正常的 b 区，
@@ -357,18 +406,18 @@ solution:
     外部白名单要逐个报备，是架构倒退。
 
 
-    需要写进事故记录的是：SNAT 条目是网段出网的唯一路径声明，
+    需要写进事故记录的是：SNAT 条目是网段出网的路径声明，
 
     删除条目的变更必须逐 vSwitch 核对出网依赖，
 
     看起来冗余的条目可能是一个网段的全部出网能力。
 
     '
-  lesson: NAT 网关的出网能力按 SNAT 条目逐网段生效，网关健康不等于网段能出网。故障按交换机划分边界时查条目表；内网正常而出网失败，缺的是源地址转换。补条目共享 EIP，不重建网关不逐台绑
-    EIP。
+  lesson: NAT 网关的出网能力按 SNAT 条目逐网段生效，网关健康不等于网段能出网。故障按交换机划分边界时逐一核对按网段生效的配置（SNAT、路由表、ACL），排除路由后查条目表；内网正常而出网失败，缺的是源地址转换。补条目共享
+    EIP，不重建网关不逐台绑 EIP。
 fix_reasoning:
   why: |
-    竞争修法逐个过：重建 NAT 网关或换 EIP，网关健康且会中断正常的 b 区出网；补安全组出方向规则，出方向本就放行问题在 SNAT 表；等外部支付网关恢复，b 区调同一服务正常；给 a 区每台实例绑 EIP 绕过 NAT，扩大暴露面与成本。CreateSnatEntry 补一条网段级条目才治本。
+    竞争修法逐个过：重建 NAT 网关或换 EIP，网关健康且会中断正常的 b 区出网；补安全组出方向规则，出方向本就放行问题在 SNAT 表；等外部支付网关恢复，b 区调同一服务正常；给 a 区每台实例绑 EIP 绕过 NAT，扩大暴露面与成本；改路由，DescribeRouteTables 已确认默认路由指向 NAT 正常。CreateSnatEntry 补一条网段级条目才治本。
   read: |
     fix_command 返回新条目 ID。验证读数：DescribeSnatTableEntries TotalCount 2，新条目 SourceVSwitchId vsw-bp1a、SourceCIDR 10.0.1.0/24、SnatIp 47.98.56.78、Status Available；DescribeNatGateways 仍是 ngw-bp1out Available。两网段共享同一公网身份，外部白名单不用改，a 区出网恢复。
   knowledge: [cloud-fault-nat-oss, cloud-vpc-lb-dns]

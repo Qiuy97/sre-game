@@ -39,17 +39,19 @@ questions:
     topic: "sched-resource-requests"
     question: "节点 dashboard 显示 memory 91% usage，Pod 状态是 OOMKilled。这两件事的关系是什么？"
     options:
-      - "是同一件事，节点内存不足导致了容器被杀"
-      - "无关，OOMKilled 指的是容器进程触到了自身 limits.memory 被 cgroup 杀掉"
+      - "必然是同一件事，节点内存不足导致了容器被杀"
+      - "通常是两件事：OOMKilled 最常见是容器触到自身 limits.memory 被 cgroup 杀掉；但节点真正耗尽内存时全局 OOM killer 也可能杀容器进程，要看 dmesg 与 limits 确认"
       - "有关但方向相反，是容器限制了节点内存使用"
       - "无法判断，需要先看节点是否 Ready"
     answer: B
     explanation: |
-      OOMKilled 的判据是容器的 cgroup 限额，与节点整体水位是两件事。
-      节点水位 91% 包含了系统进程和其他 Pod，不构成容器的限额。
-      容器触顶时内核在容器 cgroup 内直接 SIGKILL 该进程，节点层面看不到 memory pressure 事件。
-      真正的节点内存不足表现为 Pending + FailedScheduling，或节点 memory pressure 触发驱逐。
-    interview_note: "这个混淆是排障里最常见的无效耗时来源，判据是 describe pod 里的 reason 字段。"
+      OOMKilled 的判据是内核的 OOM kill，最常见的形态是容器 cgroup 触到自身 limits.memory，
+      这与节点整体水位是两件事：节点水位 91% 包含系统进程和其他 Pod，不构成容器的限额。
+      但不能反过来绝对排除节点内存不足：容器未设 limits 或节点真正耗尽内存时，
+      全局 OOM killer 也可能杀掉容器内进程，kubelet 同样会标记 OOMKilled。
+      区分证据是 dmesg 里的 OOM 记录（memcg OOM 还是全局 OOM）与容器的 limits 配置。
+      真正的节点内存不足在调度层表现为 Pending + FailedScheduling，或节点 memory pressure 触发驱逐。
+    interview_note: "这个混淆是排障里最常见的无效耗时来源，判据是 describe pod 的 reason 字段加 dmesg 的 OOM 记录。"
 
   - id: Q04
     topic: "cfg-env-vs-volume"
@@ -88,20 +90,23 @@ questions:
     question: "Pod 长时间 Pending，Events 里只有一条 'Insufficient cpu'，但集群里明显还有空闲节点。最需要额外确认什么？"
     options:
       - "镜像是否拉取成功"
-      - "命名空间的 ResourceQuota 用量"
+      - "节点的 Allocatable 与已分配 requests 之和（调度按 requests 账本而不是实时使用率）"
       - "Pod 是否配置了 liveness 探针"
       - "Service 是否存在"
     answer: B
     explanation: |
-      命名空间 ResourceQuota 是独立的准入控制对象，它的用量统计通常不出现在 Pod 的 Events 里，
-      需要 kubectl describe quota 单独确认。
-      配额是命名空间级上限，加节点不会改变它——这是"扩节点无效"的典型场景。
+      FailedScheduling Insufficient cpu 是调度阶段的判定：调度器用节点 Allocatable 减去该节点上
+      已分配 requests 之和，与 Pod 的 requests 比较，和实时 CPU 使用率无关。
+      节点使用率不到 30% 但 requests 账本已被记满时照样排不上，这是"空闲节点却排不上"的最常见原因，
+      用 kubectl describe node 对比 Allocatable 与 Allocated resources 段确认。
+      ResourceQuota 是准入控制：超限时 Pod 对象根本不被创建，ReplicaSet 报 FailedCreate/exceeded quota，
+      不会表现为已存在的 Pending Pod 报 Insufficient cpu，所以这个现场与配额无关。
       镜像拉取、探针、Service 都发生在调度成功之后，与 Pending 阶段无关。
     interview_note: "Pending 说明调度未成功，容器从未启动，去查容器日志是错误的时间点。"
 
   - id: Q07
     topic: "scal-hpa-pdb"
-    question: "cluster-autoscaler 触发缩容后节点一直卡在 Terminating，同时集群也不再扩容。此时最可能的原因是？"
+    question: "cluster-autoscaler 触发缩容后节点长时间无法腾空，缩容一直失败。此时最可能的原因是？"
     options:
       - "PDB 的 minAvailable 设得过高，凑不出可驱逐的 Pod"
       - "HPA 的 metrics-server 不可用"
@@ -109,15 +114,18 @@ questions:
       - "Service 的 sessionAffinity 未设置"
     answer: A
     explanation: |
-      PDB 约束的是自愿中断。autoscaler 缩容节点属于自愿中断，
-      必须找到足够多可驱逐的 Pod 才能腾空节点，minAvailable 设得过高就会一直凑不齐，
-      节点卡在 Terminating，扩容流程同时被阻塞。
-      HPA 与 metrics-server 的问题会导致副本数不变化，不会让节点卡在 Terminating。
+      PDB 约束的是自愿中断，且只对 Eviction API 生效。autoscaler 缩容节点要通过 Eviction API
+      驱逐节点上的 Pod，必须找到足够多可驱逐的 Pod 才能腾空节点，minAvailable 设得过高就会一直凑不齐，
+      drain 反复失败，节点无法被移除。
+      注意 PDB 只拦缩容（驱逐），不拦扩容：CA 扩容由 Pending Pod 触发，与 PDB 无关，
+      "缩容卡住连带扩容停摆"不是 PDB 的语义。Deployment 滚动更新直接 DELETE Pod，
+      不走 Eviction API，PDB 同样不参与。
+      HPA 与 metrics-server 的问题会导致副本数不变化，不会让节点腾空失败。
     interview_note: "顺带记住：节点硬件故障导致的驱逐是非自愿中断，PDB 根本不参与。"
 
   - id: Q08
     topic: "coord-leader-election"
-    question: "三个 Kafka 消费者实例同时处理同一批订单，造成重复扣款。最根本的原因是？"
+    question: "订单服务依赖基于 Lease 的 leader election 保证只有一个实例消费 Kafka 订单（而不是靠消费组分区分配）。某凌晨三个实例同时处理了同一批订单，造成重复扣款。最根本的原因是？"
     options:
       - "Kafka 的分区数设置过多"
       - "leader election 的租约续期失败导致出现脑裂窗口，两个实例同时认为自己是 leader"
@@ -125,10 +133,14 @@ questions:
       - "StatefulSet 的副本数配置过多"
     answer: B
     explanation: |
-      重复处理的根因是出现了两个 leader。leader election 依赖 Lease 对象的租约续期，
-      续期失败后其他实例可以接管，但接管方无法确认旧 leader 是否真的已停止，
+      本题前提是排他消费靠 leader election 保证。重复处理的根因是出现了两个 leader：
+      leader election 依赖 Lease 对象的租约续期，续期失败后其他实例可以接管，
+      但接管方无法确认旧 leader 是否真的已停止，
       这个窗口内两个实例同时认为自己持有处理权，重复处理直接发生。
       修复要在选举机制之外加幂等：业务唯一键去重，或用 fence token 让旧 leader 的写入被拒。
+      如果排他消费靠的是 Kafka 消费组本身，同一分区同组内只会分给一个消费者，
+      重复消费的高频真因是 rebalance 后未提交的在途进度被重放（例如单条处理超过
+      max.poll.interval.ms 被踢出组），而不是脑裂，两种机制的判据与修复都不同。
     interview_note: "稳定标识（pod-0/pod-1）不等于协调，StatefulSet 解决的是前者。"
 
   - id: Q09
@@ -148,18 +160,20 @@ questions:
 
   - id: Q10
     topic: "net-dns-resolution"
-    question: "应用在 Pod 内用短名 order-service 访问服务，重启后偶发连到了错误的服务实例。最可能的原因是？"
+    question: "应用在 Pod 内用短名 order-service 访问服务，解析到的却是本命名空间里另一个同名 Service（不是预期目标），而且每次都命中它。最可能的原因是？"
     options:
       - "CoreDNS 的 Corefile 配置语法错误"
-      - "resolv.conf 的 ndots 与 search 域规则导致短名被拼接后命中另一个命名空间的同名 Service"
+      - "resolv.conf 的 search 域把短名先拼接成 <本ns>.svc.cluster.local，命名空间里恰好存在同名 Service，短名确定性地命中它"
       - "Service 的 ClusterIP 被重新分配"
       - "应用没有设置连接超时"
     answer: B
     explanation: |
-      Pod 的 resolv.conf 带 ndots 与 search 域列表，对点数少于 ndots 的名字会先拼接 search 域逐个尝试。
-      如果其它命名空间恰好存在同名 Service，短名就会被解析到那个对象上，
-      表现就是"重启后好一次又坏"这种间歇性现象。
-      规避办法是使用完整 FQDN，或者把集群内同名服务收敛到统一命名规范。
+      Pod 的 resolv.conf 带 ndots 与 search 域列表，对点数少于 ndots 的名字会先拼接 search 域按顺序尝试，
+      第一个 search 域就是 <本命名空间>.svc.cluster.local。
+      如果本命名空间恰好存在同名 Service，短名 order-service 就会确定性地解析到那个对象上——
+      这是解析顺序的固定行为，每次命中的都是同一个对象，不是间歇性抖动；
+      如果现象是"时好时坏"，要另找原因（例如同名服务后端部分实例不健康），不能归给 ndots。
+      规避办法是使用完整 FQDN（<svc>.<ns>.svc.cluster.local），或者把集群内同名服务收敛到统一命名规范。
     interview_note: "短名的便利在多团队共用集群时会变成故障源，这不是配置问题而是设计取舍问题。"
 
   - id: Q11
@@ -208,9 +222,9 @@ questions:
     answer: B
     explanation: |
       load average 回答的是有多少个任务在排队等调度，不回答 CPU 有没有在忙。
-      它把处于运行态和不可中断睡眠态的任务都计入分母，后者是磁盘这类不可打断 IO 等待的关键。
+      它把处于运行态和不可中断睡眠态的任务都计入统计，后者是磁盘这类不可打断 IO 等待的关键。
       CPU 只有 10% 而 load 超过核数，说明这些任务不是在等 CPU，而是在等 IO、等锁或等下游。
-      不可中断睡眠的任务占着 CPU 槽位却不消耗 CPU，所以磁盘打满时表现为 load 升高而 CPU 使用率下降。
+      不可中断睡眠的任务不消耗 CPU 但计入 load，所以磁盘打满时表现为 load 升高而 CPU 使用率下降。
       判据是 vmstat 1 3 的 r 列与 wa 列，以及 iostat -x 1 2 的 %util（接近 100）与 await（达到几百毫秒）。
       为这个现场扩容 CPU 是无效动作，瓶颈不在算力；换成内存方向同样缺依据，换页要看 vmstat 的 si 与 so，load 判断不了这一层。
     interview_note: "load 高加上 CPU 满是算力问题，load 高加上 CPU 空闲是 IO、锁或下游等待问题。这一步分流能把一台 IO 饱和的机器从加 CPU 的路上拽回来。"
@@ -229,7 +243,7 @@ questions:
     answer: B
     explanation: |
       文件描述符有两级上限：进程级 ulimit -n 由 shell 在启动进程时写进进程结构，系统级 fs.file-max 是整机所有进程的总配额。
-      两者独立生效，进程级先撞上。file-nr 的三个数分别是已分配、空闲与系统上限，第一个数离第三个还很远，说明系统级还有余量，撞的是进程自己的 4096。
+      两者独立生效，进程级先撞上。file-nr 的三个数分别是已分配文件句柄、已分配未使用（现代内核恒为 0）与系统上限，第一个数离第三个还很远，说明系统级还有余量，撞的是进程自己的 4096。
       最常见的成因是启动脚本里写死了 ulimit -n 4096，同一个应用在不同机器上表现不同，差别就在启动脚本上。
       file-nr 的三个数是即时读数，不存在延迟语义；调大 fs.file-max 对进程级上限无效；fd 是进程持有的内核对象，进程退出才由内核回收，把责任归给内核会让排查从一开始就跑偏。
       撞上限之后还要继续追问为什么涨到了上限：正常占用是稳定的，泄漏是一直涨的。
@@ -244,14 +258,16 @@ questions:
       - "空间还有 80%，问题出在采集器的权限上，改目录属主就能解决"
       - "还有一层可能是 inode 用完了，用 df -i 看 IUse%，再用 find 数这个目录下的文件个数"
       - "df 统计的是磁盘块，Use% 低说明确实有空间，重试一次就能写进去"
-      - "直接扩容云盘，云盘的 inode 配额会随容量一起放大"
+      - "直接扩容云盘就能一步解决，不需要先确认是不是文件数量失控"
     answer: B
     explanation: |
       磁盘满有两个含义：block 满对应 df 的 Use%，inode 满对应 df -i 的 IUse%。
       日志目录里堆了几十万个小文件时，inode 会先耗尽而 block 还很空，写文件仍然报 No space left on device。
       只看 df 会得出不可能满的错误结论，所以 df -i 这一步不能省；定位到目录用 du -sh 与 find | wc -l 交叉验证。
       权限不足报的是 Permission denied，读错了错误码会把方向带到完全无关的地方；在同一个错误结论上重试不会凭空产生 inode。
-      扩容云盘代价最高，要重做快照与迁移，而根因是文件数量失控，需要改轮转策略（按时间切而不是按大小切）或者给日志目录单独挂一个卷。
+      扩容不是首选：一要先在 guest 内 growpart 加 resize2fs/xfs_growfs 扩分区与文件系统才生效；
+      二 ext4/xfs 扩容后确实会增加可用 inode（ext4 在线扩容新增带 inode 表的块组），但那是治标，
+      根因是文件数量失控，需要改轮转策略（按大小切并抬高单文件阈值，或降低轮转频率）或者给日志目录单独挂一个卷。
     interview_note: "小文件多的场景里 inode 常常比 block 先耗尽，这一层跳过就会把结论定死在不可能发生上。"
 
   - id: Q16
@@ -261,17 +277,17 @@ questions:
     question: "网关对同一个上游既返回 502 也返回 504，这两种错误的排查方向应该怎么分？"
     options:
       - "502 是上游没有回应，504 是上游回了错，方向相同只是状态码写法不同"
-      - "502 是上游回了错，往上游的进程与协议查；504 是上游没回，往上游的耗时与队列查"
+      - "502 是连接上游失败或收到无效响应，往上游的进程与协议查；504 是连上了但限时内没等到完整应答，往上游的耗时与队列查"
       - "两者都先查网关自身是否健康，再看上游"
       - "两者都要先重启上游实例，重启能同时解决这两种情况"
     answer: B
     explanation: |
-      网关能返回 502 说明它成功连接到了上游，是上游的应答有问题，常见于上游进程崩溃、端口没人监听、协议不匹配。
-      返回 504 说明连接建立或等待应答的过程超时了，常见于上游变慢、线程池与队列打满。
+      502 说明网关连接上游失败或收到了无效响应，常见于端口没人监听（Connection refused，此时连接根本没建立）、上游进程崩溃、协议不匹配。
+      返回 504 说明连接已建立但等待完整应答超时，常见于上游变慢、线程池与队列打满。
       最快的分流办法是看错误原文：Connection refused 往进程查，timed out 往耗时查。
       第二个判据在后端日志里：502 时后端日志找不到对应请求，说明请求没进到应用；504 时能看到请求但迟迟没有完成。
       按 502 的方向去查 504 的故障，会一路查到进程头上而找不到答案，这是真实事故里最贵的错误之一。
-    interview_note: "502 与 504 不是同义词，一个是上游回了错，一个是上游没回，方向完全相反。"
+    interview_note: "502 与 504 不是同义词，一个是连接失败或无效响应，一个是连上了但限时内没拿到应答，排查方向不同。"
 
   - id: Q17
     topic: "net-refused-vs-timeout"
@@ -280,36 +296,41 @@ questions:
     question: "同一个下游，客户端 curl 报 Operation timed out（退出码 28），服务端日志里却是 Connection refused（退出码 7）。两端现象矛盾怎么解释？"
     options:
       - "两端日志来自不同时间点，与本次故障无关，不用对齐"
-      - "SYN 没有到达服务端，中间设备替服务端回了拒绝，客户端把这次失败记成了超时"
+      - "两次观察不是同一条连接/路径：客户端的 SYN 被中间设备 DROP 无任何回应（timeout），服务端本机探测无人监听的端口收到 RST（refused）"
       - "服务端进程崩溃又自动重启，所以两次请求的结果不一样"
       - "客户端的 DNS 解析不稳定，两边看的根本不是同一个地址"
     answer: B
     explanation: |
-      refused 与 timeout 发生在完全不同的位置：refused 是对端回了 RST，说明主机在、网络通，但那个端口没有进程监听；timeout 是 SYN 发出后收不到任何回应，说明包被丢弃。
-      两端现象矛盾说明客户端与服务端观察的不是同一次握手，中间有设备参与。常见形态是安全组或负载均衡配了拒绝规则，替服务端回了 RST，而服务端那个端口确实没有进程在监听。
-      这种现场要往网络设备与安全组查，而不是在应用里找矛盾，更不需要在应用侧反复重试。
+      refused 与 timeout 发生在完全不同的位置：refused 是收到了 RST，说明主机在、网络通，但那个端口没有进程监听（或中间设备明确回了 RST）；timeout 是 SYN 发出后收不到任何回应，说明包被 DROP。
+      注意：中间设备若替服务端回 RST，客户端必然看到 refused 而不是 timeout，"设备回 RST、客户端记成超时"不成立。
+      两端矛盾的正解是两次观察不是同一条连接/路径：客户端的 SYN 被安全组或防火墙 DROP，无任何回应，记为 timeout；
+      服务端侧是本机探测（curl/nc 自己的端口）打到无人监听的端口，内核回 RST，记为 refused。两个观察各自为真，但不是同一次握手。
+      这种现场要沿客户端路径查安全组与防火墙的 DROP 规则，并在服务端确认监听，而不是在应用里找矛盾，更不需要在应用侧反复重试。
       把矛盾当成噪声会丢掉唯一的线索；进程重启解释不了客户端侧的 timeout；没有地址证据支撑的 DNS 猜测只会把排查带到更远的地方。
-    interview_note: "两端现象对不上本身就是最强的线索，它指向中间设备，而不是指向应用有 bug。"
+    interview_note: "两端现象对不上本身就是最强的线索：先对齐是不是同一条连接/路径，再查中间设备的 DROP 规则与服务端监听。"
 
   - id: Q18
     topic: "mysql-innodb-row-lock"
     levels:
       - L34
       - L35
-    question: "订单查询接口的 P99 涨到 12 秒，数据库 CPU 只有 6%，最近一小时的慢查询日志是空的。最可能的解释是？"
+    question: "订单写接口（先锁定读再更新状态）的 P99 涨到 12 秒，数据库 CPU 只有 6%，慢查询日志里有一批 Query_time 上百秒的记录，但 EXPLAIN 显示这些语句的执行计划本身并不慢。正确判断是？"
     options:
       - "CPU 只有 6% 说明瓶颈不在数据库，应该去查应用代码"
-      - "这些语句在等锁，而等待锁的时间不计入执行时间，所以进不了慢查询日志"
+      - "这些语句在等行锁：InnoDB 行锁等待计入 Query_time，等锁耗时让语句进了慢日志，计划不慢而 Query_time 巨大正是锁等待的指纹"
+      - "等待锁的时间不计入执行时间，所以这些记录不可能是锁等待"
       - "慢查询日志被清空了，需要打开 general_log 才能看到"
-      - "表上的索引缺失，把慢日志打开并加上索引即可"
     answer: B
     explanation: |
-      CPU 空闲加上慢查询日志为空这个组合，几乎只能由锁等待解释。
-      慢查询日志记录的是语句执行时间超过 long_query_time 的语句，而等待锁的时间不计入执行时间，所以排队的那批语句单看每条都不长；真正持锁的长事务反而可能因为没有超过阈值而根本没被记录。
-      锁由事务持有，事务不提交就一直占着，后来者只能排队等。
-      判据是 SHOW ENGINE INNODB STATUS 的 LOCKS 段与 LOCK WAIT 关系，以及 Innodb_row_lock_waits 的增量。
+      InnoDB 行锁等待计入语句的 Query_time，等锁超过 long_query_time 的语句必进慢查询日志。
+      所以"执行计划不慢但 Query_time 巨大"的记录，配合 CPU 空闲，指向时间花在等行锁上。
+      注意反向判据不成立："CPU 空闲 + 慢日志为空"推不出锁等待，更常见的是应用侧连接池等待、
+      网络问题，或者慢日志未开启、long_query_time 阈值过高。
+      锁由事务持有，事务不提交就一直占着，后来者只能排队等；持锁的长事务自己可能没有慢语句
+      （执行完 DML 后空闲不提交，processlist 里是 Sleep），要靠 SHOW ENGINE INNODB STATUS
+      的 LOCKS 段与 LOCK WAIT 关系、Innodb_row_lock_waits 的增量来确认。
       把数据库当成无关方是这一类故障里最贵的误判，因为它的表现是慢，而原因在锁。
-    interview_note: "CPU 空闲加上慢查询日志为空，是锁等待的强信号，比 CPU 高更能指路。"
+    interview_note: "行锁等待计入 Query_time：慢日志里计划不慢而耗时巨大，加 CPU 空闲，才是锁等待的强信号；慢日志为空不是。"
 
   - id: Q19
     topic: "mysql-explain-type"
@@ -326,7 +347,7 @@ questions:
       type 列描述访问类型，从好到差是 system、const、eq_ref、ref、range、index、ALL。
       key 有值只说明走了索引，type=index 表示走的是全索引扫描，把整个索引树扫一遍，在大表上与全表扫描差别不大；type=ALL 时扫描行数与表的大小成正比，而不是与结果集的大小成正比。
       正确的看图顺序是先看 type，再看 possible_keys 与 key 确认能不能走以及实际走没走，最后看 rows 评估扫描量。
-      possible_keys 为 NULL 通常是最左前缀没匹配上，例如索引是 (status, created_at) 而查询对 created_at 使用了函数。
+      possible_keys 为 NULL 通常是最左前缀没匹配上，例如索引是 (status, created_at) 而查询只按 created_at 过滤、缺了最左列 status；对 created_at 用函数只影响该列能否用上索引，只要前导列 status 在条件里，索引仍会出现在 possible_keys。
       把 key 有值当成充分条件会让优化停在错误的位置，而把估算当成定论则放弃了这条最直接的证据。
     interview_note: "SQL 慢的第一判据不是有没有加索引，而是走的哪条路径，type 与 rows 才是那个答案。"
 
@@ -345,7 +366,7 @@ questions:
     explanation: |
       内存打满这件事有两次伤害：第一次是缓存失效导致 RT 上升，第二次是流量回灌到数据库把数据库压垮。
       排查要同时看两个指标：evicted_keys 在涨说明在淘汰，MySQL 连接数在涨说明回灌已经发生，只看前者会以为只是缓存效率低。
-      把策略改成 noeviction 是把问题从缓存失效换成缓存报错：内存满时写命令直接返回 OOM error，请求照样穿透到数据库，还多一层错误处理。
+      把策略改成 noeviction 是把问题从缓存失效换成缓存报错：内存满时写命令直接返回 OOM error，新数据写不进缓存；读请求仍能命中存量 key，但读不到新 key 的请求照样穿透到数据库，还多一层错误处理。
       两个指标同时上升且比例吻合，指向的是同一条因果链，拆开看只会得到两个互不相干的巧合。
       如果被淘汰的是热点 key，noeviction 至少不会静默踢掉它，错误是显式的，但那仍然只是把选择权交回来。
     interview_note: "缓存的问题会顺着依赖链往回灌，排查时要在同一张图上同时看 Redis 与数据库两侧的指标。"
@@ -413,13 +434,14 @@ questions:
     question: "容器被 OOMKilled，jstat 显示老年代只用了 30%，进程 RSS 却一直在涨。加 -Xmx 有用吗？内存去哪了？"
     options:
       - "有用，堆内确实偏小，调大 -Xmx 之后 GC 压力下降就不会被杀"
-      - "没用，堆外不受 -Xmx 约束也不由 Full GC 回收，进程 RSS 减去堆用量就是堆外内存"
+      - "没用，堆外不受 -Xmx 约束，回收路径也与堆内对象不同，进程 RSS 减去堆用量大致就是堆外量级"
       - "没用，是节点内存不足，给节点扩容后容器就能正常运行"
       - "有用，JVM 会把堆外内存计入堆里，一起扩容即可"
     answer: B
     explanation: |
       堆外包括 Metaspace、DirectByteBuffer（Netty 的堆外缓冲池）、每个线程的栈（默认 1M，几百个线程就是几百 M）、CodeCache 与 GC 自身结构。
-      这一部分既不受 -Xmx 限制，也不由 Full GC 回收，DirectByteBuffer 要等它自己被引用释放。
+      这一部分不受 -Xmx 限制，回收路径也与堆内对象不同：Metaspace 可以靠类卸载释放（类不再被引用时 Full GC 可卸载），
+      DirectByteBuffer 靠 Cleaner 在其 Java 引用对象被回收后释放 native 内存，引用泄漏或 Cleaner 迟迟不执行时 native 内存就一直涨；线程栈要等线程退出才释放。
       所以现场会出现看似自相矛盾的现象：堆很空，进程 RSS 一路上涨，最后被 cgroup 的 OOM killer 干掉。
       定位方法是把堆用量与 RSS 分开对比，jcmd <pid> GC.heap_info 给出堆用量，进程 RSS 是总占用，两者之差就是堆外的量级。
       加 -Xmx 只会抬高堆内占用上限，cgroup 限额不变，反而更早被 OOM killer 选中；扩容节点对单个容器的限额也没有帮助。
@@ -458,7 +480,7 @@ questions:
     answer: B
     explanation: |
       灰度的本质是两版并存，要求新旧两版能同时正确处理同一份数据。写新读旧、读新写旧，以及字段语义变了（两版都能解析但算出来的结果不同，最危险因为不报错）都是不兼容形态。
-      回滚应用只换回代码，数据层的变更留在原地，于是变成旧代码面对新数据，错误从业务异常变成解码异常，看起来像是回滚引入了新问题。
+      回滚应用只换回代码，数据层的变更留在原地，于是变成旧代码面对新数据：灰度期间是新代码读不懂老格式（解码异常），回滚后是老代码读新格式——解析不了就是反序列化失败，勉强能解析但字段语义变了就是算错的业务异常，错误方向掉了个头，看起来像是回滚引入了新问题。
       处置顺序是：先止血（权重回 0 或全量回滚），再判断是本次发布不兼容必须改代码，还是灰度参数配置错了，最后把结论写进发布记录，而不是记一条灰度失败已回滚。
       根因要看依赖树：同一个 artifact 出现两个版本时，实际生效的版本由依赖调解规则决定，行为变化常常落在与本次升级无关的模块上。
     interview_note: "回滚的边界是代码不是数据，回滚之后更糟的情况通常意味着数据层也变了。"

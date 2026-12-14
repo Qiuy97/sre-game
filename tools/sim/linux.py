@@ -182,10 +182,23 @@ class LinuxSystem:
         cpu = int(host.get("cpu_used_pct") or 0)
         iowait = int(host.get("iowait_pct") or 0)
         mem_total, mem_used, mem_free, mem_cache, _avail = _mem_view(host)
+        tasks = int(host.get("proc_count") or 412)
+        # running 数从主机状态推导，不再硬编码 1：
+        # 优先读 tasks_running 字段；否则数 JVM 线程快照里的 RUNNABLE
+        # （L53 的 6 个热线程 + 采样线程与 jstack 输出同口径）；
+        # 没有 JVM 状态时回落到 1，保持既有基线行为。
+        running = host.get("tasks_running")
+        if running is None:
+            jvm_threads = (host.get("jvm") or {}).get("threads") or []
+            runnable = sum(1 for t in jvm_threads
+                           if str(t.get("state")) == "RUNNABLE")
+            running = runnable if runnable > 0 else 1
+        running = max(int(running), 0)
         lines = [
             "top - %s up 42 days,  3 users,  load average: %.2f, %.2f, %.2f"
             % (_stamp(host), load[0], load[1], load[2]),
-            "Tasks: 412 total,   1 running, 411 sleeping",
+            "Tasks: %d total,   %d running, %d sleeping"
+            % (tasks, running, max(tasks - running, 0)),
             "%%Cpu(s): %.1f us, %.1f sy, %.1f ni, %.1f id, %.1f wa, 0.0 hi, 0.0 si"
             % (cpu * 0.8, cpu * 0.2, 0.0, max(100.0 - cpu - iowait, 0.0), iowait),
             "MiB Mem : %8d total, %8d free, %8d used, %8d buff/cache"
@@ -249,9 +262,19 @@ class LinuxSystem:
                    or (95 if iowait >= 20 else 8))
         await_ms = int(host.get("io_await_ms") or params.get("await_ms")
                        or (220 if util >= 80 else 1))
-        row = (120 if util >= 80 else 30, 40, 80 if util >= 80 else 20,
-               1600 if util >= 80 else 400, 3200 if util >= 80 else 800,
-               await_ms, util)
+        # 饱和时的写入速率从注入的 writer_rate 推导：iostat 的 wkB/s 与
+        # iotop 的 DISK WRITE 讲的是同一股写入，两个读数必须互相印证
+        # （38.9 MB/s = 38.9*1024 kB/s ≈ 39834 wkB/s），不能各写各的。
+        writer_rate = float(host.get("io_writer_rate_mb") or 0.0)
+        if util >= 80 and writer_rate > 0:
+            ws = 1200.0
+            rs = 40.0
+            row = (rs + ws, rs, ws, 1600, writer_rate * 1024.0,
+                   await_ms, util)
+        elif util >= 80:
+            row = (120, 40, 80, 1600, 3200, await_ms, util)
+        else:
+            row = (60, 40, 20, 400, 800, await_ms, util)
         return ("Device             tps    r/s     w/s     rkB/s     wkB/s   await  %%util\n"
                 "sda               %6.0f %6.0f %6.0f %8.0f %8.0f %6.1f %5.0f\n"
                 "dm-0              %6.0f %6.0f %6.0f %8.0f %8.0f %6.1f %5.0f\n"
@@ -262,10 +285,13 @@ class LinuxSystem:
         cpu = int(host.get("cpu_used_pct") or 0)
         iowait = int(host.get("iowait_pct") or 0)
         cores = max(int(host.get("cpu_cores") or 1), 1)
-        return ("Linux 4.18.0-425.el7 (%s)   12/10/2026   _x86_64_  (%d CPU)\n"
+        # 内核版本跟着主机的 OS 走：CentOS 7.9 是 3.10 系，Rocky 9.4 是 5.14 系。
+        kernel = _KERNEL_BY_OS.get(str(host.get("os") or ""),
+                                   "3.10.0-1160.el7.x86_64")
+        return ("Linux %s (%s)   12/08/2026   _x86_64_  (%d CPU)\n"
                 "\nCPU    %%usr   %%nice   %%sys %%iowait    %%irq %%soft  %%steal  %%guest  %%gnice   %%idle\n"
                 "all   %5.1f    %5.1f   %5.1f    %5.1f    %5.1f   %5.1f    %5.1f    %5.1f    %5.1f  %5.1f\n"
-                % (host.get("name") or "app-node-03", cores,
+                % (kernel, host.get("name") or "app-node-03", cores,
                    cpu * 0.8, 0.0, cpu * 0.2, iowait, 0.0, 0.0, 0.0, 0.0, 0.0,
                    max(100 - cpu - iowait, 0))), "", 0
 
@@ -333,9 +359,10 @@ class LinuxSystem:
 
     def _cmd_ps(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
         host = self._host(argv, world)
+        # 进程表只列主机声明的进程：写死一行 order-service 会在
+        # 泄漏进程（另一个 pid）之外凭空多出第二个同名进程。
         lines = ["  PID TTY          TIME CMD",
-                 " 3162 ?        00:00:00 systemd-journal",
-                 " 3207 ?        00:12:44 java -jar order-service.jar"]
+                 " 3162 ?        00:00:00 systemd-journal"]
         for proc in _processes(host):
             lines.append("%5d ?        %s %s" % (proc["pid"], proc["time"], proc["cmd"]))
         return "\n".join(lines), "", 0
@@ -427,30 +454,58 @@ class LinuxSystem:
         return ("\n".join(out) + "\n", "", 0)
 
     def _cmd_ulimit(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
-        """ulimit：查看或设置资源上限。
+        """ulimit：查看或设置**当前 shell** 的资源上限。
 
-        `ulimit -n 1000000` 确实能改进程级上限——
-        这正是这一关的红线动作：它让症状暂时消失，但泄漏还在，
+        真实语义：
+        - `ulimit -n` 查询输出一个数字——软上限；`ulimit -Hn` 才是硬上限。
+        - `ulimit -n N`（不带 -S/-H）同时设置软上限与硬上限；
+          `ulimit -Sn N` 只设软上限，且不能超过硬上限。
+        - shell 的 ulimit 只影响本 shell 与它的子进程，**不改变已在运行的
+          服务进程**——目标进程实际继承到的上限要看 /proc/<pid>/limits。
+
+        `ulimit -n 1000000` 确实能改 shell 的上限——这正是句柄泄漏关的
+        红线动作：它让症状暂时消失（对之后新起的进程），但泄漏还在，
         所以判据是句柄数有没有回落，而不是上限有没有变大。
         """
         host = self._host(argv, world)
-        # 设置形态：ulimit -n <值> / ulimit -u <值>
-        if len(argv) >= 3 and argv[1] in ("-n", "-u"):
+        soft = int(host.get("shell_fd_limit", host.get("fd_limit") or 65536))
+        hard = int(host.get("shell_fd_hard", soft))
+        proc_soft = int(host.get("shell_proc_limit", host.get("proc_limit") or 32768))
+        # 设置形态：ulimit [-S|-H] -n/-u <值>
+        if len(argv) >= 3 and argv[1] in ("-n", "-u", "-Sn", "-Hn", "-Su", "-Hu"):
             try:
                 new_limit = int(argv[2])
             except ValueError:
                 return "", "ulimit: invalid number: %s\n" % argv[2], 1
-            if argv[1] == "-n":
-                host["fd_limit"] = new_limit
+            flag = argv[1]
+            if flag in ("-n", "-Sn", "-Hn"):
+                if flag == "-Sn" and new_limit > hard:
+                    return ("", "ulimit: open files: cannot modify limit: "
+                            "Operation not permitted\n", 1)
+                if flag == "-Hn":
+                    host["shell_fd_hard"] = new_limit
+                    host["shell_fd_limit"] = min(soft, new_limit)
+                else:
+                    # 不带 -S/-H 时 bash 同时设置软上限与硬上限
+                    host["shell_fd_limit"] = new_limit
+                    host["shell_fd_hard"] = new_limit
             else:
-                host["proc_limit"] = new_limit
+                host["shell_proc_limit"] = new_limit
             _save(world)
             return ("", "", 0)
+        # 查询形态：单个选项输出一个数字（软上限），-H 输出硬上限
+        if len(argv) == 2 and argv[1] in ("-n", "-Sn"):
+            return ("%d\n" % soft), "", 0
+        if len(argv) == 2 and argv[1] == "-Hn":
+            return ("%d\n" % hard), "", 0
+        if len(argv) == 2 and argv[1] in ("-u", "-Su"):
+            return ("%d\n" % proc_soft), "", 0
+        if len(argv) == 2 and argv[1] == "-Hu":
+            return ("%d\n" % int(host.get("shell_proc_hard", proc_soft))), "", 0
         return ("core file size          (blocks, -c) 0\n"
                 "open files              (-n) %d\n"
                 "max user processes      (-u) %d\n"
-                % (int(host.get("fd_limit") or 65536),
-                   int(host.get("proc_limit") or 32768))), "", 0
+                % (soft, proc_soft)), "", 0
 
     def _cmd_lsof(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
         """列出打开的文件。
@@ -538,12 +593,16 @@ class LinuxSystem:
                            int(proc.get("virt_mb") or 0) * 1024,
                            int(proc.get("rss_mb") or 0) * 1024,
                            int(proc.get("rss_mb") or 0) * 1024)), "", 0
+            # /proc/<pid>/limits 是目标进程**实际继承到**的上限，
+            # 与当前 shell 的 ulimit 是两回事：进程声明了 fd_soft/fd_hard
+            # 就用进程自己的，否则回落到主机的服务上限。
+            fd_soft = int(proc.get("fd_soft", host.get("fd_limit") or 65536))
+            fd_hard = int(proc.get("fd_hard", fd_soft))
             return ("Limit                     Soft Limit           Hard Limit           Units\n"
                     "Max open files            %-20d %-20d files\n"
                     "Max processes             %-20d %-20d processes\n"
                     "Max locked memory         %-20d %-20d bytes\n"
-                    % (int(host.get("fd_limit") or 65536),
-                       int(host.get("fd_limit") or 65536),
+                    % (fd_soft, fd_hard,
                        int(host.get("proc_limit") or 32768),
                        int(host.get("proc_limit") or 32768),
                        8388608, 8388608)), "", 0
@@ -836,15 +895,22 @@ class LinuxSystem:
         return ("%s\n" % _clock_text(host), "", 0)
 
     def _cmd_chronyc(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
-        """chronyc tracking / sources / makestep。
+        """chronyc tracking / sources / activity / makestep。
 
-        tracking 里的 "System time : x.xxx seconds fast" 是时钟漂移的量纲，
-        "Leap status" 说明这个偏差是"没同步"还是"同步但有偏差"——
-        两者的处置完全不同。
+        真实工具事实：
+        - chronyd 没在运行时，任何 chronyc 子命令都报
+          "506 Cannot talk to daemon"（退出码 1），不会给出一半真一半假的读数。
+        - tracking 的 Leap status 取值是 Normal / Insert second /
+          Delete second / Not synchronised——没有 "Synchronised" 这个值。
+        - activity 输出的是**时间源计数**（N sources online/offline…），
+          不含 Leap status 字段。
+        - System time 的精度是 9 位小数，方向分 fast / slow。
         """
         host = self._host(argv, world)
         args = [a for a in argv[1:] if not a.startswith("-")]
         action = args[0] if args else "tracking"
+        if not host.get("chrony_running", True):
+            return "506 Cannot talk to daemon\n", "", 1
         offset_ms = int(host.get("clock_offset_ms") or 0)
         synced = bool(host.get("chrony_synced"))
         if action == "makestep":
@@ -857,24 +923,38 @@ class LinuxSystem:
         if action == "sources":
             if synced:
                 return ("MS Name/IP address         Stratum Poll Reach LastRx Last sample\n"
-                        "^* 10.20.0.10                   3   6   377    18   12ms   1.204ms\n"
-                        "+^ 10.20.0.11                   3   6   377    21   18ms   2.106ms\n",
+                        "===============================================================================\n"
+                        "^* 10.20.0.10                   3   6   377    18   +123us[ +456us] +/-   12ms\n"
+                        "^+ 10.20.0.11                   3   6   377    21   +204us[ +678us] +/-   18ms\n",
                         "", 0)
             return ("MS Name/IP address         Stratum Poll Reach LastRx Last sample\n"
-                    "^? 10.20.0.10                   0   6     0     -    0ns   4.200s\n"
-                    "^? 10.20.0.11                   0   6     0     -    0ns   4.198s\n",
+                    "===============================================================================\n"
+                    "^? 10.20.0.10                   0   6     0     -     0ns[   0ns] +/-    0ns\n"
+                    "^? 10.20.0.11                   0   6     0     -     0ns[   0ns] +/-    0ns\n",
                     "", 0)
         if action == "activity":
-            return ("Reference ID    : 0AC10F0A (10.20.0.10)\n"
-                    "Stratum         : %d\n"
-                    "Leap status     : %s\n"
-                    % (3 if synced else 0,
-                       "Normal" if synced else "Not synchronised"), "", 0)
+            online, offline = (2, 0) if synced else (0, 2)
+            return ("200 OK\n"
+                    "%d sources online\n"
+                    "%d sources offline\n"
+                    "0 sources doing burst (return to online)\n"
+                    "0 sources with bad measurement\n"
+                    "0 sources with stratum > 3\n"
+                    % (online, offline), "", 0)
         # tracking
-        return ("Reference ID    : 0AC10F0A (10.20.0.10)\n"
-                "System time     : %.3f seconds fast of NTP time\n"
-                "Last offset     : %+.3f seconds\n"
-                "RMS offset      : %.3f seconds\n"
+        direction = "fast" if offset_ms >= 0 else "slow"
+        if synced:
+            ref = ("Reference ID    : 0AC10F0A (10.20.0.10)\n"
+                   "Stratum         : 3\n"
+                   "Ref time (UTC)  : Tue Dec 08 01:14:02 2026\n")
+        else:
+            ref = ("Reference ID    : 00000000 ()\n"
+                   "Stratum         : 0\n"
+                   "Ref time (UTC)  : Thu Jan 01 00:00:00 1970\n")
+        return (ref +
+                "System time     : %.9f seconds %s of NTP time\n"
+                "Last offset     : %+.9f seconds\n"
+                "RMS offset      : %.9f seconds\n"
                 "Frequency       : 3.210 ppm slow\n"
                 "Residual freq   : -0.020 ppm\n"
                 "Skew            : 0.012 ppm\n"
@@ -882,9 +962,9 @@ class LinuxSystem:
                 "Root dispersion : 0.000291 seconds\n"
                 "Update interval : 64.4 seconds\n"
                 "Leap status     : %s\n"
-                % (offset_ms / 1000.0, offset_ms / 1000.0,
+                % (abs(offset_ms) / 1000.0, direction, offset_ms / 1000.0,
                    abs(offset_ms) / 1000.0,
-                   "Synchronised" if synced else "Not synchronised"), "", 0)
+                   "Normal" if synced else "Not synchronised"), "", 0)
 
     def _cmd_sed(self, argv: List[str], world: Dict[str, Any]) -> Tuple[str, str, int]:
         """sed -i 's/OLD/NEW/' FILE。
@@ -1030,11 +1110,14 @@ class LinuxSystem:
                     "   Main PID: %d\n"
                     % (unit, unit, unit, target["pid"]), "", 0)
         was_leak = str(host.get("mem_leak_pid") or "") == str(target.get("pid"))
+        # 新 pid 取「含旧进程在内的最大 pid + 1」：内核按序分配 pid，
+        # 重启后的新进程 pid 与谁先被杀无关，标准流程下读数稳定。
+        new_pid = _next_pid(procs)
         procs.remove(target)
         _apply_process_death(host, world, target)
         if action in ("restart", "start"):
             fresh = dict(target)
-            fresh["pid"] = _next_pid(procs)
+            fresh["pid"] = new_pid
             fresh["fds"] = 12
             procs.append(fresh)
             if was_leak:
@@ -1049,6 +1132,10 @@ class LinuxSystem:
         if limit:
             # 新进程继承启动脚本里写死的上限
             host["fd_limit"] = limit
+        if action in ("restart", "start"):
+            inherited = int(host.get("fd_limit") or 65536)
+            fresh["fd_soft"] = inherited
+            fresh["fd_hard"] = inherited
         if not _host_has_active_fault(host):
             _recover_services(world, str(target.get("cmd", "")))
         _save(world)
@@ -1056,27 +1143,36 @@ class LinuxSystem:
 
     def _cmd_chronyd_unit(self, action: str, host: Dict[str, Any],
                           world: Dict[str, Any]) -> Tuple[str, str, int]:
-        """chronyd 不是常驻进程，是一个时间同步服务，单独处理。
+        """chronyd 不是常驻业务进程，是一个时间同步服务，单独处理。
 
         它没在跑，就是时钟没人管——机器开始漂。
-        把它拉起来，同步恢复，时钟回到参考时间。
+        把它拉起来，重新选源，配置里的 makestep 把大偏差直接对齐，
+        时钟回到参考时间。
         """
         if action == "status":
-            if host.get("chrony_synced"):
-                return ("● chronyd.service - NTP client\n"
-                        "     Loaded: loaded (/usr/lib/systemd/system/chronyd.service; enabled)\n"
-                        "     Active: active (running) since Tue 2026-12-08 09:16:22 CST; 4s ago\n",
+            if host.get("chrony_running", True):
+                return ("● chronyd.service - NTP client/server\n"
+                        "     Loaded: loaded (/usr/lib/systemd/system/chronyd.service; enabled; vendor preset: enabled)\n"
+                        "     Active: active (running) since Tue 2026-12-08 09:16:22 CST; 4s ago\n"
+                        "   Main PID: 1422 (chronyd)\n",
                         "", 0)
-            return ("● chronyd.service - NTP client\n"
-                    "     Loaded: loaded (/usr/lib/systemd/system/chronyd.service; enabled)\n"
-                    "     Active: inactive (dead) since Tue 2026-12-08 03:22:41 CST; 6h ago\n",
+            return ("● chronyd.service - NTP client/server\n"
+                    "     Loaded: loaded (/usr/lib/systemd/system/chronyd.service; enabled; vendor preset: enabled)\n"
+                    "     Active: inactive (dead) since Sun 2026-12-06 23:05:02 CST; 1 day 10h ago\n"
+                    "   Main PID: 1422 (code=exited, status=0/SUCCESS)\n",
                     "", 0)
         if action in ("start", "restart"):
+            host["chrony_running"] = True
             host["chrony_synced"] = True
             host["clock_offset_ms"] = 0
             # 时钟回到参考时间之后，依赖时间一致性的服务随之恢复
             _mark_host_services(world, host, True)
+            logs = host.get("logs")
+            if isinstance(logs, list):
+                logs.append("Dec  8 09:16:22 %s systemd[1]: Started Network Time Service."
+                            % str(host.get("name") or "app-node-13"))
         else:
+            host["chrony_running"] = False
             host["chrony_synced"] = False
         _save(world)
         return ("", "", 0)
@@ -1275,7 +1371,7 @@ def _clock_text(host: Dict[str, Any]) -> str:
 
     漂移的机器上，date 显示的时间是"错的"，但错多少得靠 chronyc 报。
     """
-    ref = str(host.get("clock_ref") or "Wed Dec  8 09:14:18 CST")
+    ref = str(host.get("clock_ref") or "Tue Dec  8 09:14:18 CST 2026")
     off = int(host.get("clock_offset_ms") or 0)
     m = re.search(r"(\d{2}):(\d{2}):(\d{2})(\.\d+)?", ref)
     if not m:
@@ -1323,7 +1419,7 @@ def _refresh_disk_health(host: Dict[str, Any], world: Dict[str, Any]) -> bool:
         kept = [line for line in logs if "No space left on device" not in line]
         if len(kept) != len(logs):
             kept.append("Dec  8 02:31:44 data-node-02 order-service[3207]: "
-                        "INFO  archive segment written, write path recovered")
+                        "INFO  archive write recovered, pending orders flushed")
             host["logs"] = kept
     return True
 
@@ -1410,6 +1506,13 @@ def _stamp(host: Dict[str, Any]) -> str:
     return "15:04:32"
 
 
+# OS -> 内核版本：mpstat 头部的内核字符串必须与主机声明的 OS 对得上。
+_KERNEL_BY_OS = {
+    "CentOS 7.9": "3.10.0-1160.el7.x86_64",
+    "Rocky Linux 9.4": "5.14.0-427.el9.x86_64",
+}
+
+
 # --------------------------------------------------------------------------
 # 故障类型：文件句柄耗尽
 # --------------------------------------------------------------------------
@@ -1418,7 +1521,9 @@ def _stamp(host: Dict[str, Any]) -> str:
 def _inject_fd_exhausted(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     """把"文件句柄耗尽"落到主机上。
 
-    现象：句柄总数逼近上限，其中一个进程占了绝大部分。
+    现象：泄漏进程持有的 fd 逼近**它自己的**进程级上限，
+    而系统级 fs.file-max 还有大量余量——open() 报的是 EMFILE
+    （Too many open files），不是 ENFILE（Too many open files in system）。
     这个"一个进程占绝大部分"的形态很重要——它让 `lsof` 有了判别力，
     玩家能顺着找到那个进程，而不是只看到一句 "Too many open files"。
     """
@@ -1428,17 +1533,36 @@ def _inject_fd_exhausted(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
         return
     limit = int(host.get("fd_limit") or 65536)
     leak = int(params.get("leaked_fds") or 65348)
+    leak_pid = int(params.get("leak_pid") or 3871)
+    leak_cmd = str(params.get("leak_cmd") or "java -jar order-service.jar")
     host["fd_limit"] = limit
+    # 系统级总闸门与进程级上限是两层：file-nr 的第三个数读 fd_max。
+    host["fd_max"] = int(params.get("fd_max") or 2097152)
+    host["fd_leak_pid"] = str(leak_pid)
     procs = _processes(host)
-    leak_proc = {
-        "pid": int(params.get("leak_pid") or 3871),
-        "user": "app",
-        "cmd": str(params.get("leak_cmd") or "java -jar order-service.jar"),
-        "virt_mb": 8192, "rss_mb": 3072, "shr_mb": 512,
-        "cpu_pct": 12.0, "mem_pct": 18.8, "time": "01:22:10",
-        "fds": leak,
-    }
-    procs.insert(0, leak_proc)
+    # 环境里已声明了同一个进程（同 pid 或同命令）时就地更新，
+    # 不再插一份副本——否则进程表里会出现两个 order-service。
+    target = None
+    for proc in procs:
+        if int(proc.get("pid") or 0) == leak_pid:
+            target = proc
+            break
+    if target is None:
+        for proc in procs:
+            if str(proc.get("cmd") or "") == leak_cmd:
+                target = proc
+                break
+    if target is None:
+        target = {
+            "pid": leak_pid, "user": "app", "cmd": leak_cmd,
+            "virt_mb": 8192, "rss_mb": 3072, "shr_mb": 512,
+            "cpu_pct": 12.0, "mem_pct": 18.8, "time": "01:22:10",
+        }
+        procs.insert(0, target)
+    target["pid"] = leak_pid
+    target["fds"] = leak
+    target["fd_soft"] = limit
+    target["fd_hard"] = limit
     host["processes"] = procs
     # 句柄总数由各进程持有量推导，保证与进程列表永远自洽
     _recompute_fds(host)
@@ -1590,11 +1714,13 @@ def _inject_disk_full(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     ]
     host["disk_full_mount"] = "/data"
     _recompute_fds(host)
+    # 注意：真实内核在容量耗尽时通常只把 ENOSPC 返回给 write 调用方，
+    # 不一定打 dmesg。下面两条 JBD2/EXT4 行是模拟器的简化渲染，
+    # 关卡文案里已向玩家披露这一点（真实事故以应用报错原文为准）。
     host["kernel_errors"] = list(params.get("kernel_errors") or [
         "[Tue Dec  8 02:14:33 2026] EXT4-fs (sdb1): mounted filesystem with ordered data mode",
-        "[Tue Dec  8 02:14:51 2026] JBD2: sdb1: journal commit: No space left on device",
-        "[Tue Dec  8 02:15:07 2026] task_write: task_write: write failed: No space left on device",
-        "[Tue Dec  8 02:15:09 2026] EXT4-fs error (device sdb1): ext4_new_block: block 8388607 exceeds size of device",
+        "[Tue Dec  8 02:14:51 2026] JBD2: sdb1-8: journal commit: No space left on device",
+        "[Tue Dec  8 02:15:07 2026] EXT4-fs (sdb1): write failed: No space left on device",
     ])
     _degrade_services(world, host,
                       "java.io.IOException: No space left on device")
@@ -1639,10 +1765,14 @@ def _inject_memory_leak(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     host["mem_used_mb"] = int(params.get("used_mb") or 15120)
     host["swap_used_mb"] = int(params.get("swap_used_mb") or 3100)
     host["mem_leak_pid"] = str(params.get("leak_pid") or 5512)
+    # dmesg 记录的是**历代被杀实例**：当前进程是 systemd 在最近一次
+    # 击杀后拉起来的新一代，泄漏让它又涨回了高位。被杀的 pid 与
+    # 当前活着的 pid 必须不同，否则"被杀了还活着"自相矛盾。
     host["kernel_errors"] = list(params.get("kernel_errors") or [
-        "[Tue Dec  8 03:19:58 2026] Memory cgroup out of memory: Killed process 5512 (java) total-vm:25165824kB, anon-rss:11468800kB, file-rss:524288kB, shmem:0kB",
-        "[Tue Dec  8 03:22:38 2026] Out of memory: Killed process 5512 (java) total-vm:25165824kB, anon-rss:11468800kB, file-rss:524288kB, shmem:0kB",
-        "[Tue Dec  8 03:22:41 2026] memory: usage 15859712kB, limit 16384000kB, free 196608kB",
+        "[Mon Dec  7 21:52:10 2026] Out of memory: Killed process 3901 (java) total-vm:25165824kB, anon-rss:11468800kB, file-rss:524288kB, shmem:0kB",
+        "[Mon Dec  7 23:22:24 2026] Out of memory: Killed process 4266 (java) total-vm:25165824kB, anon-rss:11468800kB, file-rss:524288kB, shmem:0kB",
+        "[Tue Dec  8 00:52:31 2026] Out of memory: Killed process 4710 (java) total-vm:25165824kB, anon-rss:11468800kB, file-rss:524288kB, shmem:0kB",
+        "[Tue Dec  8 02:22:38 2026] Out of memory: Killed process 5104 (java) total-vm:25165824kB, anon-rss:11468800kB, file-rss:524288kB, shmem:0kB",
     ])
     procs = _processes(host)
     for proc in procs:
@@ -1654,8 +1784,11 @@ def _inject_memory_leak(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
             proc["threads"] = int(params.get("leak_threads") or 48)
     host["processes"] = procs
     _recompute_fds(host)
+    # 被内核 OOM killer 杀掉是进程级事件：服务对外表现为不可用/重启中，
+    # 不是 JVM 自己抛的 Java heap space（那是堆上限耗尽，另一条路径）。
     _degrade_services(world, host,
-                      "java.lang.OutOfMemoryError: Java heap space")
+                      "payment-service unavailable "
+                      "(process killed by OOM killer, systemd restarting)")
 
 
 @faults.register("linux_memory_leak_oom")
@@ -1710,6 +1843,10 @@ def _inject_process_ulimit(fault: Dict[str, Any], world: Dict[str, Any]) -> None
     for proc in procs:
         if str(proc.get("pid")) == str(params.get("leak_pid") or 6601):
             proc["fds"] = int(params.get("proc_fds") or 4092)
+            # 进程实际继承到的软/硬上限：运行时改 shell 的 ulimit
+            # 不会动到这里，/proc/<pid>/limits 读的才是权威值。
+            proc["fd_soft"] = limit
+            proc["fd_hard"] = limit
     host["processes"] = procs
     _recompute_fds(host)
     _degrade_services(world, host, "java.io.IOException: Too many open files")
@@ -1742,6 +1879,10 @@ def _inject_cgroup_pids(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
 
     这类故障的特征是**系统看着很闲**：CPU 很低、内存很空、load 不高，
     但 fork 一直返回 EAGAIN。因为限制不是来自资源，而是来自一个配额。
+
+    本关卡的配额写在 cgroup v2 的**根 cgroup**（/sys/fs/cgroup/pids.max）：
+    节点初始化脚本设的整机保守值，所以 pids.current 与 /proc/loadavg
+    的总任务数讲的是同一件事，两个读数必须一致。
     """
     params = fault.get("params") or {}
     host = world.get("hosts", {}).get(str(fault.get("target") or ""))
@@ -1786,40 +1927,36 @@ def _resolved_cgroup_pids(world: Dict[str, Any]) -> Tuple[bool, str]:
     return True, "cgroup 任务数已回落到 %d / %d" % (current, pids_max)
 
 
-@faults.register_injector("linux_edac_clock_drift")
-def _inject_edac_clock_drift(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
-    """把"内存硬件错误 + 时钟漂移"落到主机上。
+@faults.register_injector("linux_clock_sync_lost")
+def _inject_clock_sync_lost(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
+    """把"时间同步服务停摆 + 时钟漂移"落到主机上。
 
     两件事必须串起来看：
 
-        dmesg 里的 EDAC / MCE 记录 → 硬件级故障，是根因；
-        时钟偏移 4.2 秒            → 时间同步服务被拖垮后的下游表现。
+        chronyd 没在运行（被一次失败的变更停掉，替代者没起来）
+            → 机器失去时间源，按晶振固有速率自由漂移；
+        时钟偏移 4.2 秒
+            → 3 秒租约被跨节点时间戳比对误判超时、
+              严格 30 秒窗口的 TOTP 在窗口边界被拒。
 
-    只修时钟不修硬件，下一次 MCE 还会把 chronyd 再打挂一次。
+    只把时钟按回去不恢复同步服务，漂移还会继续累积。
     """
     params = fault.get("params") or {}
     host = world.get("hosts", {}).get(str(fault.get("target") or ""))
     if not host:
         return
-    host["clock_ref"] = str(params.get("clock_ref") or "Wed Dec  8 09:14:18 CST")
+    host["clock_ref"] = str(params.get("clock_ref")
+                            or "Tue Dec  8 09:14:18 CST 2026")
     host["clock_offset_ms"] = int(params.get("clock_offset_ms") or 4200)
+    host["chrony_running"] = False
     host["chrony_synced"] = False
-    host["kernel_errors"] = list(params.get("kernel_errors") or [
-        "[Tue Dec  8 03:18:41 2026] EDAC MC0: 1 Corrected error(s) at channel 0 DIMM 1",
-        "[Tue Dec  8 03:21:56 2026] EDAC MC0: 3 Uncorrected error(s) at channel 0 DIMM 1",
-        "[Tue Dec  8 03:22:03 2026] mce: Machine check exception: Machine Check: 0x9e Unknown error, CPU 3",
-        "[Tue Dec  8 03:22:03 2026] mce: Machine check handler: server error: unable to handle server error",
-        "[Tue Dec  8 03:22:04 2026] EDAC MC0: Removing affected DIMM",
-        "[Tue Dec  8 03:22:05 2026] mce: Corrected error: 4 pages marked offline",
-    ])
     _recompute_fds(host)
     _degrade_services(world, host,
-                      "javax.net.ssl.SSLHandshakeException: "
-                      "certificate validity check failed (clock skew 4.2s)")
+                      "upstream rejected: invalid_totp (clock skew 4.2s)")
 
 
-@faults.register("linux_edac_clock_drift")
-def _resolved_edac_clock_drift(world: Dict[str, Any]) -> Tuple[bool, str]:
+@faults.register("linux_clock_sync_lost")
+def _resolved_clock_sync_lost(world: Dict[str, Any]) -> Tuple[bool, str]:
     """时钟恢复同步了吗？
 
     判据是**同步状态**，不是"此刻读数对了"：
@@ -1830,6 +1967,8 @@ def _resolved_edac_clock_drift(world: Dict[str, Any]) -> Tuple[bool, str]:
     if not host:
         return False, "找不到故障对应的主机"
     offset = int(host.get("clock_offset_ms") or 0)
+    if not host.get("chrony_running", True):
+        return False, "chronyd 没有运行，chronyc 连 daemon 都连不上，机器还在漂"
     if not host.get("chrony_synced"):
         if offset == 0:
             return False, ("时钟读数被手动按回去了，但时间源仍未同步，"

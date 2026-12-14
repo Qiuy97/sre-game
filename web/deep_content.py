@@ -46,6 +46,7 @@ if os.path.join(_ROOT, "tools") not in sys.path:
 import engine  # noqa: E402
 
 import cluster_base  # noqa: E402
+import levels_api  # noqa: E402
 
 
 def _root() -> str:
@@ -424,6 +425,8 @@ def deep_briefing(level: Any) -> Dict[str, Any]:
     return {
         "id": level.id,
         "difficulty": level.raw.get("difficulty", 3),
+        "severity": levels_api._level_severity(level),
+        "observation": levels_api._level_observation(level),
         "title": level.title,
         "concept": doc.get("concept", ""),
         "concepts": concept_list(level),
@@ -437,6 +440,7 @@ def deep_briefing(level: Any) -> Dict[str, Any]:
             "impact": inc.get("impact", ""),
             "symptoms": inc.get("symptoms", []) or [],
             "sla_deadline_minutes": inc.get("sla_deadline_minutes", 30),
+            "severity": inc.get("severity", ""),
         },
         # ---- 深度内容四件套 ----
         "criteria_table": criteria_table(level),

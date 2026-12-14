@@ -734,7 +734,7 @@ RES_COMMON_CHOICES = {
 }
 RES_FOCUS = {
     "cascade": "看 AmplifiedTimeoutMs 与 RetryAmplification：超时与重试沿依赖链放大",
-    "show": "看 TimeoutMs 与下游超时的大小关系、RetryMax、Fallback、Bulkhead",
+    "show": "看 TimeoutMs 是否覆盖下游最坏总耗时（WorstTotalMs=单次超时×尝试次数）、RetryMax、Fallback、Bulkhead",
     "drshow": "看 BackupAgeMin 对照 RpoMin、DowntimeMin 对照 RtoMin、DrillLast 有无",
     "other": "看配置与判据的差",
 }
@@ -766,7 +766,7 @@ DEP_COMMON_CHOICES = {
 DEP_FOCUS = {
     "graph": "看 Depends 与 BlastRadius：谁依赖谁、挂掉波及谁",
     "simulate": "看 AffectedUpstream 与 RetryAmplification：挂掉的症状与放大",
-    "show": "看 TimeoutMs 与下游超时的大小关系、RetryMax、Circuit、Fallback、RateLimit、Bulkhead",
+    "show": "看 TimeoutMs 是否覆盖下游最坏总耗时（WorstTotalMs=单次超时×尝试次数）、RetryMax、Circuit、Fallback、RateLimit、Bulkhead",
     "obs": "看 Metrics/Alerts 覆盖：每个故障模式有没有对应告警",
     "other": "看配置与判据的差",
 }

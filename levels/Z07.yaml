@@ -38,7 +38,7 @@ briefing:
     kubectl get configmap <name> -n ecommerce-prod -o yaml：配置源。data 里的 key 在不在、
     值对不对。Pod 的 Environment 段缺项时，来这里对照是「对象缺失」还是「key 缺失」。
 
-    kubectl get resourcequota -n ecommerce-prod：配额。USED/HARD 两列；触顶时新 Pod 建不出来
+    kubectl get resourcequota -n ecommerce-prod：配额。REQUEST/LIMIT/PODS 各列给 used / hard；触顶时新 Pod 建不出来
     （FailedCreate），与节点容量是两层独立限制。
 
     kubectl get nodes：执行侧。STATUS Ready 与否；describe node 看 Allocatable 与
@@ -64,6 +64,8 @@ lab:
       purpose: "健康 Service。"
     - path: "lab/manifests/Z01/node-1.yaml"
       purpose: "健康节点。"
+    - path: "lab/manifests/Z07/resourcequota.yaml"
+      purpose: "命名空间级 ResourceQuota，健康基线 used 低于 hard，配额有余量。"
   injected_faults: []
   initial_state: "健康集群。"
 fault:
@@ -81,9 +83,22 @@ checks:
     why: |
       对象自己全绿但业务坏时，第一个要查的周边是流量路径：可能 Service 选中了就绪后端，路径通、去查别处；也可能 selector 没选中任何 Pod，要修 selector。ENDPOINTS 列判别：有地址说明选中链通，<none> 说明 Service 存在但没有后端。
     read: |
-      ENDPOINTS 列两个地址都带 :8080，流量路径通，selector 不匹配假设排除。下一步 get nodes 看执行侧，节点是所有 Pod 的底层依赖。
+      ENDPOINTS 列两个地址都带 :8080，流量路径通，selector 不匹配假设排除。下一步 get resourcequota 看配额余量，配额是命名空间级的准入边界。
     knowledge:
     - net-service-endpoints
+  - id: "z07_quota"
+    description: "resourcequota 有对象且 USED 低于 HARD：配额有余量"
+    category: "diagnosis"
+    command: "kubectl get resourcequota -n ecommerce-prod"
+    expect:
+    - "contains:ecommerce-prod-quota"
+    - "contains:0 / 8"
+    why: |
+      上一步 endpoints 有地址，流量路径通。配额是另一层独立限制：可能命名空间没设 ResourceQuota、新 Pod 不受准入约束；也可能设了且已触顶，新 Pod 会被准入控制直接拒绝（FailedCreate），要查配额。get resourcequota 的 REQUEST/LIMIT/PODS 三列各给 used / hard，判别有没有余量。
+    read: |
+      ecommerce-prod-quota 行 REQUEST 0 / 8、LIMIT 0 / 16、PODS 0 / 40，used 都低于 hard，配额充足，新 Pod 不会被准入拒绝。触顶时这里会显示 used 贴着 hard、RS 报 FailedCreate exceeded quota。下一步 get nodes 看执行侧，节点容量与配额是两层独立限制。
+    knowledge:
+    - sched-pending-quota
   - id: "z07_configmap"
     description: "configmap 有 database-url key"
     category: "diagnosis"
@@ -92,7 +107,7 @@ checks:
     why: |
       上一步节点 Ready，执行侧无异常。Pod 的 Environment 缺项时配置源有两种可能：ConfigMap 对象缺失，要重建对象；或对象在但 key 缺，要补 key。get configmap -o yaml 展开 data 段，一次判别对象与 key 两层；表格的 DATA 列只给条数不给 key 名。
     read: |
-      在 items 里找到 checkout-service-config 的 data 段：database-url key 在，值是 mysql:// 连接串，另有 payment-gateway-url、feature-flags.yaml、log-level。周边三表认全，进入结算复盘：endpoints 管流量、nodes 管执行、configmap 管配置源。
+      在 items 里找到 checkout-service-config 的 data 段：database-url key 在，值是 mysql:// 连接串，另有 payment-gateway-url、feature-flags.yaml、log-level。周边四表认全，进入结算复盘：endpoints 管流量、quota 管配额、nodes 管执行、configmap 管配置源。
     knowledge:
     - zero-configmap-secret
     - cfg-env-vs-volume
@@ -102,7 +117,7 @@ checks:
     command: "kubectl get nodes"
     expect: "contains:Ready"
     why: |
-      上一步 endpoints 有地址，流量侧通。但执行侧有独立的故障模式：可能节点 Ready、底层稳；也可能节点 NotReady 或带污点，Pod 将被驱逐，要查节点。STATUS 列判别 kubelet 心跳，它与配额、对象状态是互相独立的层。
+      上一步配额有余量，准入侧无遮挡。但执行侧有独立的故障模式：可能节点 Ready、底层稳；也可能节点 NotReady 或带污点，Pod 将被驱逐，要查节点。STATUS 列判别 kubelet 心跳，它与配额、对象状态是互相独立的层。
     read: |
       node-1 STATUS Ready，本关执行侧只有这一台节点，没有 NotReady 或 SchedulingDisabled。下一步 get configmap -o yaml 读配置源，确认 key 在不在。
     knowledge:
@@ -111,7 +126,7 @@ scoring:
   diagnosis_correct:
     label: "周边四表认全"
     weight: 100
-    description: "三项观察检查。"
+    description: "四项观察检查。"
     from: diagnosis
 hints:
   - tier: 1

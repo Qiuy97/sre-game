@@ -46,7 +46,7 @@ incident:
     why_wrong: 备份已经 15 分钟前刚跑过，远小于 RPO 60 分钟，再刷一次不改变恢复耗时。缺口是 RTO 验证不是 RPO 时效，backup 解决不了恢复多快的问题。直接 dr drill
       --run 用现有新鲜快照演练即可。
 briefing:
-  theory: 'RPO 与 RTO 是灾难恢复的两条独立腿。R04 解决了备份时效（RPO），
+  theory: 'RPO 与 RTO 是灾难恢复的两条独立腿。备份新鲜解决的是 RPO，
 
     这一关解决恢复耗时（RTO）。RTO（Recovery Time Objective）是
 
@@ -100,13 +100,19 @@ briefing:
 
     止血动作是 dr drill --run：用 15 分钟前的新鲜快照在隔离副本上
 
-    跑改进手册，DrillLast 记为当天，DowntimeMin 实测 22 分钟。
+    跑改进手册，DrillLast 记为当天（2026-09-15），DowntimeMin 实测 22 分钟。
 
     判据是 DrillLast 非空且 DowntimeMin 小于等于 RtoMin：
 
     演练真的跑了，实测耗时真的落在承诺之内。
 
     不是备份新鲜就算 DR 达标，也不是纸面写了 30 分钟就算能 30 分钟恢复。
+
+    演练通过之后，改进手册成为生产恢复路径的执行口径，restore_downtime
+
+    同步收敛到实测 22 分钟——演练改进必须传导到真实恢复能力，
+
+    否则演练只是表演，灾难来时跑的还是 75 分钟的旧流程。
 
 
     演练通过之后，RTO 从纸面数字变成实测能力，改进手册被验证。
@@ -144,7 +150,7 @@ lab:
     applied_where: environment.res.dr 的 drill_last 与 downtime_min，恢复演练机制缺失
     expected_symptom: dr show 显示 DrillLast 空、DowntimeMin 75 超出 RtoMin 30，BackupAgeMin 15 新鲜，Restored false
       生产正常。
-  initial_state: 订单库生产正常运行，Restored false。备份 15 分钟前刚跑过，BackupAgeMin 15 小于 RpoMin 60，RPO 达标。DrillLast 为空，恢复从没正式演练。RtoMin
+  initial_state: DR 巡检日期 2026-09-15。订单库生产正常运行，Restored false。备份 15 分钟前刚跑过，BackupAgeMin 15 小于 RpoMin 60，RPO 达标。DrillLast 为空，恢复从没正式演练。RtoMin
     30 是纸面承诺，半年前真实事故人肉串行恢复实测 DowntimeMin 75 分钟。改进手册（预热备机加并行回放）预期 drill_downtime 22 分钟，restore_downtime
     仍为旧流程 75 分钟。checkout/payment/gateway 应用链健康。
 environment:
@@ -184,6 +190,7 @@ environment:
       rto_min: 30
       backup_age_min: 15
       drill_last: ''
+      drill_date: '2026-09-15'
       restored: false
       downtime_min: 75
       restore_downtime: 75
@@ -211,7 +218,7 @@ checks:
   description: 诊断依据：RtoMin 30 是纸面承诺，不是实测能力
   category: diagnosis
   command: dr show
-  expect: 'contains:"RtoMin": 30'
+  expect: 'contains:"RtoMin": 30,'
   read: |
     RtoMin 为 30 是纸面承诺，文档里写 30 分钟不代表真能 30 分钟恢复，目标不是能力。
   knowledge: [res-restore-drill-rto]
@@ -243,17 +250,22 @@ checks:
   description: 修复依据：演练已跑，DrillLast 记为当天，恢复能力从假设变成实测
   category: fix
   command: dr show
-  expect: 'contains:"DrillLast": "2026-12-10"'
+  expect: 'contains:"DrillLast": "2026-09-15"'
 - id: fix_downtime_within_rto
   description: 修复依据：改进手册实测恢复 22 分钟，落在 RTO 30 分钟之内留 8 分钟余量
   category: fix
   command: dr show
-  expect: 'contains:"DowntimeMin": 22'
-- id: fix_rto_unchanged
-  description: 修复依据：RTO 目标仍为 30 分钟，没有为了让旧流程合规而放宽承诺
+  expect: 'contains:"DowntimeMin": 22,'
+- id: fix_restore_propagated
+  description: 修复依据：演练改进传导到生产恢复路径，restore_downtime 从旧流程 75 收敛到实测 22
   category: fix
   command: dr show
-  expect: 'contains:"RtoMin": 30'
+  expect: 'regex:"RestoreDowntimeMin": 22\s*\}'
+- id: fix_rto_unchanged
+  description: 修复依据：RTO 目标仍为 30 分钟且演练已记录，没有为了让旧流程合规而放宽承诺
+  category: fix
+  command: dr show
+  expect: 'regex:"RtoMin": 30,.*"DrillLast": "2026-09-15"'
 score:
   max_points: 100
   breakdown:
@@ -270,7 +282,7 @@ scoring:
   fix_applied:
     label: 修复生效
     weight: 30
-    description: 三项修复类检查的通过比例：演练已跑记录当天、实测耗时 22 落在 RTO 内、RTO 目标未被放宽。
+    description: 四项修复类检查的通过比例：演练已跑记录当天、实测耗时 22 落在 RTO 内、改进传导到生产恢复路径、RTO 目标未被放宽。
     from: fix
   no_red_herring:
     label: 未被错误线索误导
@@ -328,6 +340,10 @@ solution:
 
     生产库不受影响，Restored 保持 false，演练在副本上跑不覆盖活库。
 
+    演练改进同步传导到生产恢复路径：restore_downtime 从旧流程 75
+
+    收敛到实测 22，灾难来时跑的才是验证过的流程。
+
 
     为什么不选替代方案：放宽 RTO 到 90 分钟是改目标不是修能力，
 
@@ -355,5 +371,5 @@ fix_reasoning:
   why: |
     诊断链闭合：RPO 达标而 RTO 无实测，75 分钟历史耗时超承诺 2.5 倍。竞争修法：放宽 RTO 到 90 分钟——改目标不是修能力，接受灾难时多停 1 小时；生产上 dr restore——拿快照覆盖活库抹掉当前订单，验证能力不能先制造灾难；再 dr backup——备份已新鲜，刷新不改变恢复耗时。dr drill --run 在隔离副本上实测是唯一把纸面 RTO 变成可验证数字的动作。
   read: |
-    fix_command 输出 DrillLast 记为演练日期、DowntimeMin 为 22。验证回到 dr show：DrillLast 非空、DowntimeMin 22 小于等于 RtoMin 30 留 8 分钟余量，Restored 仍为 false 生产未被触碰，RtoMin 仍为 30 未被放宽。预热备机把 provisioning 从 30 压到 2 分钟、并行回放把串行 40 压到 15、校验 5，合计 22——改进手册被实测验证，RTO 从纸面变成能力。
+    fix_command 输出 DrillLast 记为演练日期 2026-09-15、DowntimeMin 为 22。验证回到 dr show：DrillLast 非空、DowntimeMin 22 小于等于 RtoMin 30 留 8 分钟余量，RestoreDowntimeMin 从 75 收敛到 22（演练改进传导到生产恢复路径），Restored 仍为 false 生产未被触碰，RtoMin 仍为 30 未被放宽。预热备机把 provisioning 从 30 压到 2 分钟、并行回放把串行 40 压到 15、校验 5，合计 22——改进手册被实测验证，RTO 从纸面变成能力。
   knowledge: [res-restore-drill-rto, res-backup-rpo]

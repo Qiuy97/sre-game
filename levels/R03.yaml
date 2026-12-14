@@ -25,8 +25,8 @@ incident:
   - T+08m  payment 与 gateway 本身健康，但 checkout 侧支付 P99 从 400ms 涨到 8s，支付成功率跌到 60%。
   - T+12m  值班怀疑支付链路故障，查 payment/gateway 指标全部正常，方向收敛到 checkout 线程池。
   - T+16m  升级，需要在 SLA 剩余时间内隔离非核心依赖并把准入流量压回容量之内。
-  impact: 支付成功率从 99% 跌到 60%，checkout P99 从 400ms 涨到 8s；按模拟口径大促每分钟 3000 次请求估算，16 分钟约 4.8 万次请求，其中约 1.9 万次支付失败或超时。payment
-    与 gateway 全程健康，损失完全来自 checkout 共享线程池被非核心推荐占满，以及准入流量超出容量。
+  impact: 支付成功率从 99% 跌到 60%，checkout P99 从 400ms 涨到 8s；按模拟口径大促入口 3000 QPS 估算，16 分钟约 288 万次请求，其中按 40% 失败率约 115.2
+    万次支付失败或超时。payment 与 gateway 全程健康，损失完全来自 checkout 共享线程池被非核心推荐占满，以及准入流量超出容量。
   sla_deadline_minutes: 30
   symptoms:
   - res show --service checkout 显示 Bulkhead 为 off，所有依赖共用一个线程池，没有隔离。
@@ -195,7 +195,7 @@ environment:
       drill_last: '2026-12-01'
       restored: true
       downtime_min: 22
-      restore_downtime: 75
+      restore_downtime: 22
       drill_downtime: 22
 fault:
   type: res_no_bulkhead
@@ -263,12 +263,27 @@ checks:
   description: 修复依据：checkout 限流 1200 QPS，落在容量 1600 之下、正常峰 800 之上，留 25% 余量
   category: fix
   command: res show --service checkout
-  expect: 'contains:"RateLimit": 1200'
+  expect: 'contains:"RateLimit": 1200,'
 - id: fix_recommend_breaker
   description: 修复依据：recommend 熔断打开，缓存击穿时快速失败走缓存降级，不再占核心线程
   category: fix
   command: res show --service recommend
   expect: 'contains:"CircuitBreaker": "on"'
+- id: fix_recommend_timeout
+  description: 修复依据：recommend 超时收到 500ms，非核心快速失败不占核心线程
+  category: fix
+  command: res show --service recommend
+  expect: 'contains:"TimeoutMs": 500,'
+- id: fix_recommend_no_retry
+  description: 修复依据：recommend 重试降为 0，慢调用不再叠加放大
+  category: fix
+  command: res show --service recommend
+  expect: 'contains:"RetryMax": 0,'
+- id: fix_recommend_fallback
+  description: 修复依据：recommend 降级到 cached_list，功能降级但线程立即释放
+  category: fix
+  command: res show --service recommend
+  expect: 'contains:"Fallback": "cached_list"'
 score:
   max_points: 100
   breakdown:
@@ -285,7 +300,7 @@ scoring:
   fix_applied:
     label: 修复生效
     weight: 30
-    description: 三项修复类检查的通过比例：checkout 舱壁打开、checkout 限流 1200、recommend 熔断打开。
+    description: 六项修复类检查的通过比例：checkout 舱壁打开、checkout 限流 1200、recommend 熔断打开、超时收 500、重试降 0、降级 cached_list。
     from: fix
   no_red_herring:
     label: 未被错误线索误导

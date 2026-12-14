@@ -42,7 +42,7 @@ briefing:
 
     kubectl get svc -n ecommerce-prod：看访问入口。读 TYPE（ClusterIP/NodePort/LoadBalancer）、
 
-    CLUSTER-IP（稳定虚拟 IP）、PORT(S)「服务端口:目标端口」。
+    CLUSTER-IP（稳定虚拟 IP）、PORT(S)「<port>/<protocol>」（如 80/TCP；NodePort 时是 port:nodePort/protocol）。PORT(S) 从不显示 targetPort，服务端口到容器端口的映射在 describe svc 的 Ports 段（如 http/80 -> 8080）。
 
 
     三个修饰符：-n 指定命名空间（对象住的房间，漏了会在 default 找空）；
@@ -109,21 +109,21 @@ checks:
   command: kubectl get svc -n ecommerce-prod
   expect: contains:ClusterIP
   why: |
-    上一步 Deployment 三数收敛，副本侧无欠账。但副本就绪不代表入口可用：可能 Service 存在且端口正确，流量有入口；也可能 Service 缺失或端口写错，要修 Service。TYPE/CLUSTER-IP/PORT(S) 三字段判别入口形态：ClusterIP 是集群内虚拟 IP，PORT(S) 给服务端口到目标端口的映射。
+    上一步 Deployment 三数收敛，副本侧无欠账。但副本就绪不代表入口可用：可能 Service 存在且端口正确，流量有入口；也可能 Service 缺失或端口写错，要修 Service。TYPE/CLUSTER-IP/PORT(S) 三字段判别入口形态：ClusterIP 是集群内虚拟 IP，PORT(S) 是 <port>/<protocol>（如 80/TCP），不给 targetPort；服务端口到容器端口的映射要看 describe svc 的 Ports 段。
   read: |
     各服务 TYPE 都是 ClusterIP，PORT(S) 80/TCP，EXTERNAL-IP <none> 表示没有对外暴露，是纯集群内入口。三张表读完，进入结算复盘：pods 读实例三列、deployments 读副本三数、svc 读入口三字段。
   knowledge:
   - zero-kubectl-reading
   - net-service-endpoints
 - id: z04_wide
-  description: -o wide 加宽列：看到 Pod IP（NODE 未赋值时为 <none>）
+  description: -o wide 加宽列：看到 Pod IP 与所在 NODE
   category: diagnosis
   command: kubectl get pods -n ecommerce-prod -o wide
   expect: contains:10.244
   why: |
     上一步全量表三列全绿，但普通表格不给网络位置：可能 Pod 有 IP、可被定位，基线完整；也可能 IP 缺失意味着 CNI 没分配，要查网络插件。-o wide 的 IP 与 NODE 列判别：IP 是 Pod 的网络身份，NODE 是它落在哪台主机，跨节点定位时两者缺一不可。
   read: |
-    IP 列每个 Pod 都有 10.244 段地址，网络身份已分配；NODE 列全是 <none>，本环境未赋值主机列，属环境特性而非故障。下一步 get deployments 从实例视角换到副本管理者视角。
+    IP 列每个 Pod 都有 10.244 段地址，网络身份已分配；NODE 列是 node-1/node-2/node-3，Running 的 Pod 必然落在某台主机上。下一步 get deployments 从实例视角换到副本管理者视角。
   knowledge:
   - net-pod-network-model
   - zero-kubectl-reading

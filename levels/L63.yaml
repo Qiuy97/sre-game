@@ -40,10 +40,10 @@ lab:
   namespace: ecommerce-prod
   manifests: []
   injected_faults: []
-  initial_state: 缓存实例 redis-cache-01 跑在 cache-node-01 上，CPU 使用率 3%，内存 1G 主机。key wechat:user:followers:8823
-    是一个 hash，120 万个 field，占 52428800 字节。缓存预热任务到期，这个 key 刚被自动过期删除，删除动作同步释放内存，事件循环被卡住 812 毫秒——慢日志里留有那条 DEL
-    的记录。当前 instantaneous_ops_per_sec 是 0，used_memory 1073741824，maxmemory 1073741824，maxmemory-policy
-    是 allkeys-lru。
+  initial_state: 缓存实例 redis-cache-01 跑在 cache-node-01 上（16G 内存、8 核主机），Redis 的 maxmemory 配了 1G，淘汰策略
+    allkeys-lru。used_memory 524288000，只占上限的一半，evicted_keys 是 0。instantaneous_ops_per_sec
+    8421，connected_clients 218（上限 10000），没有阻塞客户端。keyspace 里 128 万个 key，94%
+    带过期时间。慢日志为空——最近没有超过阈值的慢命令。这是一份健康基线，留作缓存故障时的对照。
 environment:
   hosts:
   - name: cache-node-01
@@ -67,10 +67,10 @@ environment:
       user: redis
       cmd: redis-server /etc/redis/redis.conf --maxmemory 1gb
       virt_mb: 4096
-      rss_mb: 2048
+      rss_mb: 550
       shr_mb: 512
       cpu_pct: 3.0
-      mem_pct: 12.5
+      mem_pct: 3.4
       time: '12:04:19'
       fds: 92
   - name: app-node-03
@@ -106,18 +106,19 @@ environment:
     host: cache-node-01
     port: 6379
     role: 用户中心与商品缓存
-    healthy: false
-    state: degraded
+    healthy: true
+    state: running
     baseline:
       metrics:
-        used_memory: '1073741824'
-        used_memory_human: 1.00G
+        used_memory: '524288000'
+        used_memory_human: 500.00M
+        used_memory_rss: '576716800'
         maxmemory: '1073741824'
         maxmemory_policy: allkeys-lru
         connected_clients: '218'
         blocked_clients: '0'
         maxclients: '10000'
-        instantaneous_ops_per_sec: '0'
+        instantaneous_ops_per_sec: '8421'
         rejected_connections: '0'
         evicted_keys: '0'
         keyspace_hits: '4821330'
@@ -129,8 +130,8 @@ environment:
     host: app-node-03
     port: 8080
     role: 用户中心入口
-    healthy: false
-    state: degraded
+    healthy: true
+    state: running
   links:
   - - user-center
     - redis-cache-01
@@ -149,7 +150,7 @@ checks:
   why: |
     缓存巡检第一步读内存水位与淘汰策略：Redis 变慢有两种局面——内存触顶触发淘汰（evicted_keys 涨、命中率掉）要查容量与策略，内存没满但单条命令阻塞（大 key 操作）要查慢日志。INFO memory 的 used_memory 对 maxmemory 的比值与 maxmemory_policy 是第一组判别读数。
   read: |
-    used_memory:1073741824 恰等于 maxmemory:1073741824（used_memory_human:1.00G），maxmemory_policy:allkeys-lru——内存已贴着上限，任何新写入都会触发 LRU 淘汰，这是需要关注的水位；mem_fragmentation_ratio:1.10 仍健康（大于 1.5 才是碎片高）。若 used_memory 远低于 maxmemory，内存方向排除。下一步 INFO clients 读连接水位。
+    used_memory:524288000 只占 maxmemory:1073741824 的一半（used_memory_human:500.00M），maxmemory_policy:allkeys-lru——水位余量充足，离淘汰线很远；mem_fragmentation_ratio:1.10 仍健康（大于 1.5 才是碎片高）。若 used_memory 贴近或超过 maxmemory 且 evicted_keys 在涨，就要查容量与吃内存的大 key。下一步 INFO clients 读连接水位。
   knowledge: [redis-eviction-policy]
 - id: l63_c1
   description: INFO 读客户端连接
@@ -157,7 +158,7 @@ checks:
   command: redis-cli INFO clients
   expect: contains:connected_clients
   why: |
-    内存触顶不代表服务不可用，连接层要单独判别两种局面：连接数打满（connected_clients 逼近 maxclients，新连接被拒）要查客户端泄漏，阻塞命令占住事件循环（blocked_clients 大于 0）要查 BLPOP 类命令。INFO clients 的三个数是连接层基线。
+    内存水位之外，连接层要单独判别两种局面：连接数打满（connected_clients 逼近 maxclients，新连接被拒）要查客户端泄漏，阻塞命令占住事件循环（blocked_clients 大于 0）要查 BLPOP 类命令。INFO clients 的三个数是连接层基线。
   read: |
     connected_clients:218、maxclients:10000——连接用量仅 2%，远未打满；blocked_clients:0，没有客户端阻塞在阻塞命令上。连接层健康。若 connected_clients 持续逼近 maxclients 查哪个客户端不释放，若 blocked_clients 大于 0 查阻塞命令。下一步 INFO keyspace 读 key 空间构成。
   knowledge: [middleware-depth]
@@ -175,11 +176,11 @@ checks:
   description: SLOWLOG 读慢命令
   category: diagnosis
   command: redis-cli SLOWLOG GET 5
-  expect: contains:(integer)
+  expect: contains:(empty array)
   why: |
-    Redis 单线程事件循环，一条慢命令阻塞所有请求：两种形态要分清——大 key 读写（SMEMBERS/HGETALL 百万级成员，单条几百毫秒）与大 key 删除（DEL 同步释放内存，同样阻塞）。SLOWLOG 的耗时字段（微秒）与命令内容是定位这两者的证据，也是把内存水位与接口抖动连起来的最后一环。
+    Redis 单线程事件循环，一条慢命令阻塞所有请求：两种形态要分清——大 key 全量读（hash 的 HGETALL、set 的 SMEMBERS，百万级成员，单条几百毫秒）与大 key 删除（DEL 同步释放内存，同样阻塞）。SLOWLOG 只记录超过阈值（slowlog-log-slower-than，默认 10 毫秒）的命令，耗时字段单位是微秒。健康基线下慢日志为空；故障时这里的耗时与命令内容就是定位大 key 的证据，也是把内存水位与接口抖动连起来的最后一环。
   read: |
-    两条慢命令：DEL bigkey:session:9f2a 耗时 812000 微秒（812ms），SMEMBERS wechat:user:followers:8823 耗时 645000 微秒（645ms）——一条大 key 删除、一条百万 field hash 的全量读，都会阻塞事件循环几百毫秒，期间所有请求排队。这就是大 key 的代价：修法方向是拆分大 key、用 UNLINK 替代 DEL、用 SSCAN 替代 SMEMBERS。四项读数齐了：内存触顶、连接健康、key 带过期、慢日志有大 key 操作，巡检结算，这份基线留作缓存故障时的对照。
+    SLOWLOG GET 返回 (empty array)——最近没有超过慢日志阈值的命令，没有大 key 全量读或同步删除在阻塞事件循环，这就是健康基线的样子。对照故障现场：若这里出现 DEL/HGETALL 大 key、duration 几十万微秒，就是事件循环被占住的证据，修法方向是拆分大 key、用 UNLINK 替代 DEL、用 HSCAN 替代 HGETALL（set 则用 SSCAN 替代 SMEMBERS）。四项读数齐了：内存余量充足、连接健康、key 带过期、慢日志为空，巡检结算，这份基线留作缓存故障时的对照。
   knowledge: [redis-bigkey]
 scoring:
   diagnosis_correct:

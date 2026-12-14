@@ -26,6 +26,11 @@ spec:
         component: checkout
     spec:
       terminationGracePeriodSeconds: 30
+      # 业务要求 checkout-service 落到大促专用节点组（node-group=promo）。
+      # 这条 nodeSelector 是"扩普通节点无效"的依据：普通节点没有 promo 标签，
+      # 即使没有污点也会被 nodeSelector 排除。
+      nodeSelector:
+        node-group: promo
       # 故障点：Pod 模板没有任何 toleration。
       #
       # 集群里用于大促流量的专用节点组打了 NoSchedule 污点

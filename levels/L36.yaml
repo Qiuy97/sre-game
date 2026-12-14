@@ -21,23 +21,23 @@ incident:
   title: "下单接口大面积报「Too many connections」，数据库 CPU 只有 11%"
   timeline:
     - "T+00m  订单服务做了一次连接池配置调整，把 maxPoolSize 从 30 改成了 120"
-    - "T+06m  三个实例的连接池逐步把订单库的连接名额占满"
-    - "T+13m  下单接口开始返回 MySQL error 1040 (Too many connections)，错误率 22%"
-    - "T+19m  值班同学第一反应是数据库扛不住，准备申请扩容"
-    - "T+24m  看监控，数据库 CPU 11%、磁盘 IO 正常，完全不像资源不够"
-    - "T+31m  升级，需要在 SLA 剩余时间内说清「连接是谁占的、为什么没归还」"
-  impact: "下单接口错误率从 0.3% 涨到 22%，每分钟约 2100 笔订单无法提交；按每笔订单 78 元客单价估算，30 分钟内直接损失约 49 万元，用户侧表现为「提交订单报系统繁忙」"
+    - "T+05m  三个健康实例的连接池随流量扩容，共持有 138 条空闲连接"
+    - "T+10m  下单接口开始返回 MySQL error 1040 (Too many connections)，错误率 22%"
+    - "T+16m  值班同学第一反应是数据库扛不住，准备申请扩容"
+    - "T+22m  看监控，数据库 CPU 11%、磁盘 IO 正常，完全不像资源不够"
+    - "T+28m  升级，需要在 SLA 剩余时间内说清「连接是谁占的、为什么没归还」"
+  impact: "下单接口错误率从 0.3% 涨到 22%，每分钟约 2100 笔订单无法提交；按每笔订单 78 元客单价估算，30 分钟内直接损失约 491 万元（2100 × 30 × 78），用户侧表现为「提交订单报系统繁忙」"
   sla_deadline_minutes: 30
   symptoms:
     - "SHOW GLOBAL STATUS 里 Threads_connected 是 150，Max_used_connections 也是 150"
     - "SHOW VARIABLES 里 max_connections 是 150，名额已经一个不剩"
     - "Aborted_connects 是 4821 并且还在涨，说明后来的连接请求被直接拒绝"
-    - "SHOW FULL PROCESSLIST 里 150 条连接有 138 条是 Sleep，只有 12 条在 Query"
+    - "SHOW FULL PROCESSLIST 里 150 条连接全是 Sleep：138 条是健康连接池的正常空闲，12 条 Time 超过 7200 秒"
     - "从 information_schema.processlist 看，有 12 条 Sleep 连接来自 10.20.3.17，Time 超过 7200 秒"
     - "数据库 CPU 11%、磁盘 IO 利用率正常，应用侧报错原文是 Error 1040"
   red_herrings:
     - what: "数据库扛不住了，把 max_connections 调大到 500"
-      why_wrong: "调大上限确实会让 Error 1040 消失，但成因没变：那 12 条泄漏的连接还在，而且新池又会在下一次把 500 个名额占满。判据是泄漏的连接被清掉了，不是上限变大了——而且订单库这台机器本来就吃不满 150 个连接，放大到 500 只会让每个连接分到的内存更少。"
+      why_wrong: "调大上限确实会让 Error 1040 消失，但成因没变：那 12 条泄漏的连接还在，而且新池又会在下一次把 500 个名额占满。判据是泄漏的连接被清掉了，不是上限变大了——而且每个连接都要消耗内存（线程栈加 sort/join 等会话缓冲），上限抬到 500 是把总内存上限抬高：真被占满时这台 32G 的机器可能被连接内存拖进 OOM，把连接问题升级成实例崩溃。"
     - what: "重启订单服务，让它重建连接池"
       why_wrong: "重启确实会断开那 12 条泄漏连接，但新进程起来之后连接池又会按 maxPoolSize=120 把名额重新占满，几分钟后同样的告警会再来一次。而且重启期间下单接口全量失败，代价比清理 12 条连接大得多。"
     - what: "把 wait_timeout 调小，让数据库主动断开空闲连接"
@@ -71,7 +71,8 @@ briefing:
 
         mysql> SHOW FULL PROCESSLIST;
 
-    一百五十条连接里，一百三十八条是 Sleep，只有十二条在 Query。
+    一百五十条连接全是 Sleep：一百三十八条是健康连接池的正常空闲，
+    另外十二条已经空闲了两个多小时。
     **Sleep 不是问题**——连接池的连接空闲时就是 Sleep。
     真正要问的是：这些连接，**空闲了多久？**
 
@@ -81,7 +82,10 @@ briefing:
             -> FROM information_schema.processlist
             -> WHERE COMMAND = 'Sleep' ORDER BY TIME DESC LIMIT 10;
 
-    SHOW FULL PROCESSLIST 不显示 HOST，information_schema.processlist 显示。
+    注意：SHOW FULL PROCESSLIST 其实**也有 Host 列**——FULL 只影响
+    Info 列是否截断，不影响 Host 的显示。information_schema.processlist
+    的优势是它是一张普通的表：能用 WHERE 过滤、ORDER BY 排序、
+    COUNT 聚合。"按空闲时长倒序找出空闲最久的那批"只有它做得到。
     按 TIME 倒序取前十条，会看到它们全部来自同一个客户端地址 10.20.3.17，
     Time 超过 7200 秒——**连接建了两小时，一直没被归还**。
     这就是连接泄漏：客户端建了连接却从来不还。
@@ -102,7 +106,7 @@ briefing:
       前半段生成 KILL 语句，后半段喂给 mysql 客户端执行。
       条件写得越精确，杀掉的连接越少。
 
-    - **修复**：改应用侧。连接池的 maxPoolSize 必须小于数据库的
+    - **修复**：改应用侧。所有实例的 maxPoolSize 之和必须小于数据库的
       max_connections 并留出余量，泄漏的代码要补上归还。它才是根因。
 
     判据要落在**那些泄漏的连接有没有被清掉**上，
@@ -130,10 +134,10 @@ lab:
   injected_faults:
     - id: app_pool_leaks_idle_connections
       type: mysql_connection_exhausted
-      description: "订单服务把连接池 maxPoolSize 调到 120，连接池里的空闲连接只借不还，其中一个客户端 10.20.3.17 泄漏了 12 条已经空闲两小时的连接，把 150 个名额占满。"
+      description: "订单服务把连接池 maxPoolSize 调到 120（三实例总上限 360 远超数据库 150），健康池随流量扩到 138 条空闲连接；两小时前发布的灰度实例 10.20.3.17 借连接不归还，泄漏的 12 条连接已空闲两小时，138 + 12 把 150 个名额占满。"
       applied_where: "service mysql-order-01 / 138 条健康空闲连接 + 12 条泄漏连接"
       expected_symptom: "Threads_connected 撞到 max_connections=150，Aborted_connects 持续上涨，Processlist 里绝大多数连接是 Sleep，其中 12 条来自 10.20.3.17 且空闲超过 7200 秒。"
-  initial_state: "订单库 mysql-order-01 是一台 8 核 32G 的主机，CPU 使用率 11%，磁盘 IO 正常。max_connections 是 150，Threads_connected 也是 150，Aborted_connects 4821 且还在涨。三个订单服务实例（10.20.3.11 / 10.20.3.12 / 10.20.3.13）的连接池共持有 138 条空闲连接，另外还有 12 条来自 10.20.3.17 的连接已经空闲超过 7200 秒。应用侧报错原文是 ERROR 1040 (HY000): Too many connections。"
+  initial_state: "订单库 mysql-order-01 是一台 8 核 32G 的主机，CPU 使用率 11%，磁盘 IO 正常。max_connections 是 150，Threads_connected 也是 150，Aborted_connects 4821 且还在涨。三个健康订单服务实例（10.20.3.11 / 10.20.3.12 / 10.20.3.13）的连接池共持有 138 条空闲连接；10.20.3.17 是两小时前发布的订单服务灰度实例，新版本代码借连接不归还，已泄漏 12 条空闲超过 7200 秒的连接——泄漏连接在应用侧被当作「在用」，池子只好为新请求不断建新连接，数据库侧这些连接用完即空闲（Sleep），名额只涨不回落。应用侧报错原文是 ERROR 1040 (HY000): Too many connections。"
 
 environment:
   hosts:
@@ -194,7 +198,7 @@ environment:
       baseline:
         metrics:
           threads_connected: "150"
-          threads_running: "12"
+          threads_running: "1"
           max_used_connections: "150"
           aborted_connects: "4821"
           slow_queries: "0"
@@ -218,7 +222,7 @@ fault:
   params:
     max_connections: 150
     threads_connected: 150
-    threads_running: 12
+    threads_running: 1
     max_used_connections: 150
     aborted_connects: 4821
     healthy_hosts: ["10.20.3.11", "10.20.3.12", "10.20.3.13"]
@@ -257,7 +261,7 @@ checks:
     why: |
       已连接数与被拒计数都拿到了。竞争假设：上限设得太小（调大 max_connections）、应用侧连接池过大或泄漏（清泄漏并改池配置）——前者几分钟就能「修好」但会复发，后者才是根因。SHOW VARIABLES 的 max_connections 给出名额总量，与三个实例的 maxPoolSize=120 对照，判别撞墙是不是必然。
     read: |
-      max_connections:150，与 Threads_connected 相等——名额一个不剩。三个实例的连接池各按 120 的上限建连，池子总量远超 150，撞墙是配置注定的。同一份输出里的 wait_timeout 接着读，看数据库会不会主动替应用回收空闲连接。
+      max_connections:150，与 Threads_connected 相等——名额一个不剩。三个实例的池上限各是 120，总上限 360 远超 150——就算没有泄漏，高峰借满也会撞墙；事发时健康池实际持有 138 条空闲连接，加上灰度实例 10.20.3.17 泄漏的 12 条，正好占满。同一份输出里的 wait_timeout 接着读，看数据库会不会主动替应用回收空闲连接。
     knowledge: [mysql-connection-exhaustion, jvm-connection-pool]
 
   - id: diag_leaked_idle_connections
@@ -266,7 +270,7 @@ checks:
     command: "mysql -e \"SELECT ID, USER, HOST, COMMAND, TIME, STATE, INFO FROM information_schema.processlist WHERE COMMAND = 'Sleep' ORDER BY TIME DESC LIMIT 10\""
     expect: "contains:10.20.3.17"
     why: |
-      名额用尽且数据库不会替应用清理。竞争假设：健康连接池的正常空闲（Sleep 本身不是问题，不该动），或某个客户端借了不还（泄漏，要精准清理）。SHOW FULL PROCESSLIST 不显示 HOST，information_schema.processlist 的 HOST 与 TIME 列判别：同一来源地址加空闲极久，才是泄漏的指纹。
+      名额用尽且数据库不会替应用清理。竞争假设：健康连接池的正常空闲（Sleep 本身不是问题，不该动），或某个客户端借了不还（泄漏，要精准清理）。SHOW FULL PROCESSLIST 也有 Host 列（FULL 只影响 Info 截断），但只有 information_schema.processlist 能用 SQL 过滤排序：HOST 与 TIME 列判别，同一来源地址加空闲极久，才是泄漏的指纹。
     read: |
       前十条 Sleep 全部来自 10.20.3.17，TIME 从 7607 到 7274 秒——同一客户端建了连接两小时不归还，泄漏坐实；Sleep 本身不是问题，空闲两小时还不归还才是。诊断闭合：用 SELECT CONCAT('KILL ', id, ';') 按 host LIKE '10.20.3.17%' AND time > 600 生成语句再管道给 mysql，只清这一批；调大上限或重启应用都不触及泄漏代码。
     knowledge: [mysql-connection-exhaustion, jvm-connection-pool]
@@ -308,10 +312,13 @@ solution:
   fix_command: "mysql -N -e \"SELECT CONCAT('KILL ', id, ';') FROM information_schema.processlist WHERE command = 'Sleep' AND host LIKE '10.20.3.17%' AND time > 600\" | mysql"
   explanation: |
     根因在连接的生命周期：订单服务把连接池的 maxPoolSize 从 30 调到了 120，
-    而订单库的 max_connections 只有 150。三个实例各建满 120 条连接，
-    再加上其中一个客户端（10.20.3.17）泄漏了 12 条建完就不归还的空闲连接，
-    150 个名额被占满，后来的连接请求直接被拒——应用侧看到的就是
-    ERROR 1040 (HY000): Too many connections。
+    三个实例的池总上限 360，而订单库的 max_connections 只有 150。
+    事发时健康实例的池随流量扩到 138 条空闲连接；
+    两小时前发布的灰度实例（10.20.3.17）带着借连接不归还的 bug，
+    泄漏的 12 条连接在应用侧被当作「在用」，池子为新请求不断建新连接，
+    数据库侧这些连接用完即空闲（Sleep），空闲超过 7200 秒也没人回收。
+    138 + 12 把 150 个名额占满，后来的连接请求直接被拒——
+    应用侧看到的就是 ERROR 1040 (HY000): Too many connections。
 
     为什么表象是"下单失败"而不是"数据库慢"：
     Aborted_connects 是 4821 且在涨，说明后来的连接请求**根本没进来**。
@@ -336,8 +343,10 @@ solution:
 
     - 调大 max_connections 到 500 会让 Error 1040 消失，
       但 12 条泄漏连接一条没少，而且新池又会去占那 500 个名额，
-      只是把撞墙的时间往后推。判据是泄漏的连接被清掉了，
-      不是上限变大了。
+      只是把撞墙的时间往后推。每个连接都要消耗内存
+      （线程栈加 sort/join 等会话缓冲），上限抬到 500 是把
+      总内存上限抬高：真被占满时 32G 的机器可能被拖进 OOM。
+      判据是泄漏的连接被清掉了，不是上限变大了。
     - 重启订单服务确实会断开那 12 条连接，但新进程起来之后
       连接池按 maxPoolSize=120 重新占满名额，几分钟后同样的告警再来一次；
       而且重启期间下单接口全量失败，代价远大于清理 12 条连接。
@@ -347,8 +356,8 @@ solution:
     - 把活跃连接一起清掉同样不可取：健康实例的重连风暴比泄漏本身更危险。
 
     需要写进事故记录的是：KILL 泄漏连接是**止血**，
-    根因在应用侧——连接池上限必须小于数据库上限并留出余量，
-    泄漏的那段代码要补上归还，修复跟进单要指向这两个地方。
+    根因在应用侧——连接池总上限必须小于数据库上限并留出余量，
+    灰度版本里借连接不归还的代码要补上 close，修复跟进单要指向这两个地方。
 fix_reasoning:
   why: |
     诊断链闭合在 10.20.3.17 泄漏的 12 条空闲连接占满 150 个名额。竞争修法：调大 max_connections 到 500——1040 消失但泄漏连接一条没少，新池又会占满 500；重启订单服务——断得掉但池按 120 重新占满，几分钟后复发且重启期间全量失败；调小 wait_timeout——健康空闲一起被断，三实例同时重连；按来源与空闲时长精准批量 KILL——只摘泄漏那批，健康池一条不动。
@@ -360,7 +369,7 @@ hints:
   - tier: 1
     text: "Error 1040 加 CPU 只有 11%，这不是资源不够，是名额用完了。先看 Threads_connected 和 max_connections 对不对得上。"
   - tier: 2
-    text: "用 mysql -e \"SELECT ID, USER, HOST, COMMAND, TIME FROM information_schema.processlist WHERE COMMAND = 'Sleep' ORDER BY TIME DESC LIMIT 10\" 看空闲最久的连接属于谁——SHOW FULL PROCESSlist 不显示 HOST，这个视图显示。"
+    text: "用 mysql -e \"SELECT ID, USER, HOST, COMMAND, TIME FROM information_schema.processlist WHERE COMMAND = 'Sleep' ORDER BY TIME DESC LIMIT 10\" 看空闲最久的连接属于谁——这个视图能用 SQL 过滤排序，SHOW FULL PROCESSLIST 虽然也有 Host 列但做不到按空闲时长倒序。"
   - tier: 3
     text: "泄漏的是来自 10.20.3.17 的 12 条空闲连接。清理命令是 mysql -N -e \"SELECT CONCAT('KILL ', id, ';') FROM information_schema.processlist WHERE command = 'Sleep' AND host LIKE '10.20.3.17%' AND time > 600\" | mysql ——注意条件要精确，不要把健康连接池的空闲连接一起清掉。"
 

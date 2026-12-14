@@ -11,15 +11,18 @@
 
 ## 为什么 502 与 504 要分开
 
-这两个都是"网关返回的 5xx"，但根因完全相反：
+这两个都是"网关返回的 5xx"，但失败发生在转发链路的不同步骤：
 
-    502 Bad Gateway  上游**回了**一个错（连接被拒、协议不匹配、
-                      后端进程崩了）。上游是"能应答但答错了"。
-    504 Gateway Timeout  上游**没回**（处理超时、队列打满、
-                      后端假死）。上游是"收不到就绪的答复"。
+    502 Bad Gateway  网关**没能从上游拿到有效应答**——最常见是连接
+                      被拒（进程没起、端口没人听），也可能是上游回的
+                      根本不是合法 HTTP。连接这一步就失败了。
+    504 Gateway Timeout  网关**连上了上游**，但在 proxy_read_timeout
+                      内等不到响应头（处理慢、队列打满、后端假死）。
 
-所以它们的排查方向不同：502 往上游的进程与协议查，
-504 往上游的耗时与队列查。把它们混为一谈是真实事故里最贵的错误之一。
+所以它们的排查方向不同：502 往上游的进程与端口查（连得上吗），
+504 往上游的耗时与队列查（连上了为什么慢）。把它们混为一谈是
+真实事故里最贵的错误之一。注意：502 不代表"连上了上游"——
+连接被拒时根本没连上，这正是 502 与 504 的分水岭。
 
 ## 世界里的"网络画像"
 
@@ -91,6 +94,9 @@ NET_FILES = (
     "/var/log/shop-gateway/gateway.log",
     "/etc/nginx/ssl/shop.internal.pem",
     "/var/lib/coredns/zones/internal.ecommerce-prod.zone",
+    "/var/backups/dns/internal.ecommerce-prod.zone",
+    "/etc/coredns/Corefile",
+    "/root/.bash_history",
 )
 
 NET_DIRS = (
@@ -100,6 +106,22 @@ NET_DIRS = (
 
 # 网关把请求转给哪个上游时，超时阈值是多少（毫秒）
 GATEWAY_TIMEOUT_MS = 30000
+
+# 证书 PEM 的 base64 体（示意）。真实 pem 是纯 base64，cat 看不到日期；
+# 有效期要用 openssl x509 -noout -dates 解析，元数据存在 cert_files 里。
+_CERT_B64 = ("MIIDXTCCAkWgAwIBAgIJAKr1MA0GCSqGSIb3DQEBCwUAMBMxGTAXBgNVBAMM\n"
+             "c2hvcC5pbnRlcm5hbDAeFw0yNTExMTkwMzE0MDdaFw0yNjExMTkwMzE0MDda\n"
+             "MBMxGTAXBgNVBAMMc2hvcC5pbnRlcm5hbDCCASIwDQYJKoZIhvcNAQEBBQAD\n"
+             "ggEPADCCAQoCggEBAL7x9c2Vn4mKq3sT8Rf5J1aQwZ0bN6yH4pLmDvCkE9rS\n"
+             "tUvWxYzA1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0u1v2w3x4y5z6\n"
+             "A7B8C9D0E1F2G3H4I5J6K7L8M9N0O1P2Q3R4S5T6U7V8W9X0Y1Z2a3b4c5d6\n"
+             "e7f8g9h0i1j2k3l4m5n6o7p8q9r0s1t2u3v4w5x6y7z8A9B0C1D2E3F4G5H6\n"
+             "I7J8K9L0M1N2O3P4Q5R6S7T8U9V0W1X2Y3Z4a5b6c7d8e9f0g1h2i3j4k5l6\n"
+             "m7n8o9p0q1r2s3t4u5v6w7x8y9z0AgMBAAGjUDBOMB0GA1UdDgQWBBT7x9c2\n"
+             "Vn4mKq3sT8Rf5J1aQwZ0bDAfBgNVHSMEGDAWgBT7x9c2Vn4mKq3sT8Rf5J1a\n"
+             "QwZ0bDAMBgNVHRMEBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBAQAv7x9c2Vn4m\n"
+             "Kq3sT8Rf5J1aQwZ0bN6yH4pLmDvCkE9rStUvWxYzA1b2c3d4e5f6g7h8i9j0\n"
+             "k1l2m3n4o5p6q7r8s9t0u1v2w3x4y5z6A7B8C9D0E1F2G3H4I5J6K7L8M9N0")
 
 
 def net_of(host: Dict[str, Any]) -> Dict[str, Any]:
@@ -133,7 +155,7 @@ class NetSystem:
 
     COMMANDS = (
         "dig", "nslookup", "host", "ping", "traceroute", "mtr", "curl",
-        "openssl", "telnet", "nc", "ss", "netstat", "systemctl",
+        "openssl", "telnet", "nc", "ss", "netstat", "nstat", "systemctl",
         "ssh", "cp", "sed", "echo", "cat", "ls", "date", "ip", "nginx",
     )
 
@@ -143,9 +165,9 @@ class NetSystem:
         cmd = argv[0]
         if cmd not in self.COMMANDS:
             return False
-        # openssl 只有 s_client 形态归这里管
+        # openssl 的 s_client（握手现场）与 x509（读证书字段）归这里管
         if cmd == "openssl":
-            return "s_client" in argv
+            return "s_client" in argv or "x509" in argv
         if cmd == "cat":
             path = self._cat_path(argv)
             return path in NET_FILES or path.startswith("/opt/pki/")
@@ -163,11 +185,28 @@ class NetSystem:
         # 非 net 的现场，linux 也认识的命令原样交回 linux 处理
         if self._belongs_to_linux(first, world):
             return self._delegate(argv, world)
+        # net 巡检关（fault: none）：build 阶段未必加载 sim，主机可能还没有
+        # net 画像。命令进来时懒初始化一份健康基线，避免 dig 落 NODATA。
+        if str(world.get("stack") or "") == "net":
+            ftype = str((world.get("fault") or {}).get("type") or "")
+            if ftype in ("", "none"):
+                target = self._host_of(world)
+                if target and not target.get("net"):
+                    _healthy_baseline(world, target,
+                                      (world.get("fault") or {}).get("params") or {})
+                    sim_state.save_world(world)
         out, err, code = self._run(first, world)
-        if err or code != 0:
+        if len(segments) == 1:
+            if out and not out.endswith("\n"):
+                out += "\n"
             return out, err, code
+        # 管道：后续段处理前一段的 stdout。真实管道里上游退出码非零
+        # 不会中断下游（s_client 校验失败仍会把证书 PEM 交给 x509）。
         for seg in segments[1:]:
-            out, err, code = self._text(seg, out)
+            if seg and seg[0] == "openssl" and "x509" in seg:
+                out, err, code = self._x509_from_pem(seg, out, world)
+            else:
+                out, err, code = self._text(seg, out)
             if err:
                 return out, err, code
         if out and not out.endswith("\n"):
@@ -314,11 +353,19 @@ class NetSystem:
                 explicit = arg[1:]
         short = "+short" in argv
         trace = "+trace" in argv
+        # dig 用自己的 +timeout（默认 5 秒），不采纳 resolv.conf 的
+        # options timeout:——那是应用 getaddrinfo 的参数。两者读数不同。
+        dig_timeout = 5
+        for arg in argv[1:]:
+            if arg.startswith("+timeout="):
+                try:
+                    dig_timeout = max(int(arg.split("=", 1)[1]), 1)
+                except ValueError:
+                    pass
 
         nameservers = list(dns.get("nameservers") or ["10.96.0.10"])
         unreachable = set(dns.get("unreachable") or [])
         fast_ms = int(dns.get("fast_ms") or 3)
-        slow_ms = int(dns.get("slow_ms") or 1003)
         zone_loaded = bool(dns.get("zone_loaded", True))
         status = "NOERROR" if zone_loaded else "SERVFAIL"
         answers = dict(dns.get("answers") or {})
@@ -333,8 +380,8 @@ class NetSystem:
         else:
             server = nameservers[0] if nameservers else "10.96.0.10"
             if server in unreachable:
-                # 第一台不通：解析器会先等它超时，再问下一台
-                query_ms = slow_ms
+                # 第一台不通：dig 先等满自己的 +timeout，再问下一台
+                query_ms = dig_timeout * 1000 + fast_ms
                 rest = [ns for ns in nameservers[1:] if ns not in unreachable]
                 server = rest[0] if rest else nameservers[0]
             else:
@@ -345,14 +392,14 @@ class NetSystem:
                 return (answers[name] + "\n", "", 0)
             return ("", "", 0)
 
+        has_answer = status == "NOERROR" and name in answers
         lines = [
             ";; <<>> DiG 9.11.4-3.1.el8 <<>> %s" % name,
             ";; global options: +cmd",
             ";; Got answer:",
             ";; ->>HEADER<<- opcode: QUERY, status: %s, id: 41822" % status,
-            ";; flags: qr rd ra; QUERY: 1, ANSWER: %d, AUTHORITY: %d, ADDITIONAL: 0"
-            % (1 if status == "NOERROR" and name in answers else 0,
-               0 if status == "NOERROR" else 1),
+            ";; flags: qr rd ra; QUERY: 1, ANSWER: %d, AUTHORITY: 0, ADDITIONAL: 0"
+            % (1 if has_answer else 0),
         ]
         if trace:
             lines += [
@@ -368,13 +415,9 @@ class NetSystem:
             "",
         ]
         if status != "NOERROR":
+            # SERVFAIL 不携带 SOA（它不是可负缓存的否定应答）；
+            # 只有 NXDOMAIN/NODATA 才在 AUTHORITY 段给 SOA。
             lines += [
-                ";; AUTHORITY SECTION:",
-                "%s.\t\t900\tIN\tSOA\t%s. hostmaster.internal. "
-                "2026111001 3600 600 604800 60"
-                % (str(dns.get("zone") or "internal.ecommerce-prod"),
-                   str(dns.get("authoritative_name") or "ns1.internal.ecommerce-prod")),
-                "",
                 ";; Query time: %d msec" % query_ms,
                 ";; SERVER: %s#53(%s)" % (server, server),
             ]
@@ -391,7 +434,35 @@ class NetSystem:
 
     def _cmd_nslookup(self, argv: List[str], world: Dict[str, Any],
                       host: Optional[Dict[str, Any]] = None) -> Tuple[str, str, int]:
-        return self._cmd_dig(argv, world, host)
+        """nslookup：真实输出形态（Server/Address + Name/Address），不是 dig 报文。"""
+        host = self._host_of(world, host)
+        net = net_of(host)
+        dns = net.get("dns") or {}
+        name = self._target(argv)
+        explicit = ""
+        for arg in argv[1:]:
+            if arg.startswith("@"):
+                explicit = arg[1:]
+            elif not arg.startswith("-") and arg != name and "." in arg and not explicit:
+                # nslookup name server 形态
+                if arg.replace(".", "").isdigit():
+                    explicit = arg
+        nameservers = list(dns.get("nameservers") or ["10.96.0.10"])
+        unreachable = set(dns.get("unreachable") or [])
+        zone_loaded = bool(dns.get("zone_loaded", True))
+        answers = dict(dns.get("answers") or {})
+        server = explicit or (nameservers[0] if nameservers else "10.96.0.10")
+        if server in unreachable:
+            return (";; connection timed out; no servers could be reached\n", "", 9)
+        if not zone_loaded:
+            return ("Server:\t\t%s\nAddress:\t%s#53\n\n** server can't find %s: SERVFAIL\n"
+                    % (server, server, name), "", 1)
+        ip = answers.get(name)
+        if not ip:
+            return ("Server:\t\t%s\nAddress:\t%s#53\n\n** server can't find %s: NXDOMAIN\n"
+                    % (server, server, name), "", 1)
+        return ("Server:\t\t%s\nAddress:\t%s#53\n\nNon-authoritative answer:\nName:\t%s\nAddress: %s\n"
+                % (server, server, name, ip), "", 0)
 
     def _cmd_host(self, argv: List[str], world: Dict[str, Any],
                   host: Optional[Dict[str, Any]] = None) -> Tuple[str, str, int]:
@@ -529,8 +600,10 @@ class NetSystem:
         scheme = url.split("://", 1)[0] if "://" in url else "http"
         if scheme == "https" and tls.get("expired"):
             if insecure:
-                # 用 -k 绕过去会留下一条记录：访问日志里会写明这次没有校验证书
-                self._note_insecure(world, host, path)
+                # -k 让这一个客户端跳过校验。服务端无从得知客户端跳过了
+                # 校验（TLS 没有这种信号），所以访问日志里不会有 tls_verify
+                # 之类的字段；绕过校验的痕迹留在客户端自己的命令历史里。
+                self._note_insecure(world, host, argv)
             else:
                 return ("", "curl: (60) SSL certificate problem: "
                         "certificate has expired\n", 60)
@@ -586,13 +659,18 @@ class NetSystem:
         return delay + float(net.get("latency_ms") or 1)
 
     def _note_insecure(self, world: Dict[str, Any], host: Dict[str, Any],
-                       path: str) -> None:
-        """有人用 -k 绕过了证书校验——访问日志里要留痕。"""
+                       argv: List[str]) -> None:
+        """有人用 -k 绕过了证书校验——痕迹留在客户端的命令历史里。
+
+        服务端访问日志不会、也不可能记录"客户端跳过了校验"：TLS 协议
+        没有任何信号把这件事告诉服务端。能查到 bypass 的地方是操作者
+        自己的 shell 历史（这里采样记录 curl -k 这一条，真实 bash 历史
+        记录全部命令，是模拟器的简化）。
+        """
         files = files_of(host)
-        log = files.get("/var/log/nginx/access.log", "")
-        files["/var/log/nginx/access.log"] = log + (
-            "10.20.3.77 - - [10/Dec/2026:03:20:11 +0800] \"GET %s HTTP/1.1\" "
-            "200 16 0.001 \"-\" \"curl/7.61.1\" rt=0.002 tls_verify=off\n" % path)
+        cmd = " ".join(argv)
+        hist = files.get("/root/.bash_history", "")
+        files["/root/.bash_history"] = hist.rstrip("\n") + "\n" + cmd + "\n"
         sim_state.save_world(world)
 
     def _http_response(self, world: Dict[str, Any], target: Dict[str, Any],
@@ -759,41 +837,121 @@ class NetSystem:
 
     def _cmd_openssl(self, argv: List[str], world: Dict[str, Any],
                      host: Optional[Dict[str, Any]] = None) -> Tuple[str, str, int]:
-        """openssl s_client：看证书有效期。"""
+        """openssl s_client（握手现场）与 x509（读证书字段）。
+
+        s_client 默认输出不含 notBefore/notAfter——看有效期要把证书
+        交给 x509：s_client ... | openssl x509 -noout -dates，
+        或直接读磁盘文件 openssl x509 -in <pem> -noout -dates。
+        """
         host = self._host_of(world, host)
+        if "x509" in argv:
+            return self._x509_file(argv, world, host)
         net = net_of(host)
         tls = net.get("tls") or {}
         expired = bool(tls.get("expired"))
-        not_after = str(tls.get("not_after") or "Mar  8 03:14:07 2027 GMT")
-        not_before = str(tls.get("not_before") or "Mar  9 03:14:07 2026 GMT")
         issuer = str(tls.get("issuer") or "CN=shop.internal, O=Ecommerce, C=CN")
         subject = str(tls.get("subject") or "CN=shop.internal")
         lines = [
             "CONNECTED(00000003)",
-            "depth=2 CN=Internal Root CA",
+            "depth=2 CN = Internal Root CA",
+            "verify return:1",
             "depth=1 %s" % issuer,
+            "verify return:1",
             "depth=0 %s" % subject,
+        ]
+        if expired:
+            lines.append("verify error:num=10:certificate has expired")
+        lines += [
+            "verify return:1",
             "---",
-            "Server certificate",
+            "Certificate chain",
+            " 0 s:%s" % subject,
+            "   i:%s" % issuer,
             "-----BEGIN CERTIFICATE-----",
-            "MIIBkTCB+wIJAKr1MA0GCSqGSIb3DQEBCwUAMBMxGTAXBgNVBAMM",
+            _CERT_B64,
             "-----END CERTIFICATE-----",
             "subject=%s" % subject,
             "issuer=%s" % issuer,
-            "notBefore=%s" % not_before,
-            "notAfter=%s" % not_after,
+            "---",
+            "No client certificate CA names sent",
+            "Peer signing digest: SHA256",
+            "Server Temp Key: ECDH, P-256, 256 bits",
+            "---",
+            "SSL handshake has read 2154 bytes and written 431 bytes",
+            "---",
+            "New, TLSv1.2, Cipher is ECDHE-RSA-AES256-GCM-SHA384",
+            "Server public key is 2048 bit",
+            "Secure Renegotiation IS supported",
+            "Compression: NONE",
+            "Expansion: NONE",
+            "No ALPN negotiated",
+            "SSL-Session:",
+            "    Protocol  : TLSv1.2",
+            "    Cipher    : ECDHE-RSA-AES256-GCM-SHA384",
+            "    Session-ID: 5F3A2C1D9E8B7A6F5C4D3E2F1A0B9C8D",
+            "    Verify return code: %s" % ("10 (certificate has expired)"
+                                            if expired else "0 (ok)"),
+            "---",
         ]
-        for san in tls.get("san") or []:
-            lines.append("subjectAltName=DNS:%s" % san)
-        if expired:
-            return ("\n".join(lines) +
-                    "\nverify error:num=10:certificate has expired\n", "", 1)
-        return ("\n".join(lines) +
-                "\nVerify return code: 0 (ok)\n", "", 0)
+        return ("\n".join(lines) + "\n", "", 1 if expired else 0)
+
+    def _x509_dates(self, meta: Dict[str, Any], argv: List[str]) -> str:
+        """按 x509 的 -noout 选项渲染证书字段。"""
+        out = []
+        want_dates = "-dates" in argv
+        want_start = "-startdate" in argv
+        want_end = "-enddate" in argv
+        want_subject = "-subject" in argv
+        want_issuer = "-issuer" in argv
+        if want_dates or want_start:
+            out.append("notBefore=%s" % meta.get("not_before", ""))
+        if want_dates or want_end:
+            out.append("notAfter=%s" % meta.get("not_after", ""))
+        if want_subject:
+            out.append("subject=%s" % meta.get("subject", ""))
+        if want_issuer:
+            out.append("issuer=%s" % meta.get("issuer", ""))
+        if not out:
+            out.append("notBefore=%s" % meta.get("not_before", ""))
+            out.append("notAfter=%s" % meta.get("not_after", ""))
+        return "\n".join(out) + "\n"
+
+    def _x509_file(self, argv: List[str], world: Dict[str, Any],
+                   host: Dict[str, Any]) -> Tuple[str, str, int]:
+        """openssl x509 -in <pem>：读磁盘上那张证书的字段。"""
+        path = ""
+        for i, arg in enumerate(argv):
+            if arg == "-in" and i + 1 < len(argv):
+                path = argv[i + 1]
+        net = net_of(host)
+        cert_files = net.get("cert_files") or {}
+        meta = cert_files.get(path)
+        if meta is None:
+            # 没有单独登记元数据的 pem，回落到正在服务的证书
+            if path and (path in files_of(host) or path.startswith("/opt/pki/")):
+                meta = net.get("tls") or {}
+            else:
+                return ("", "unable to load certificate\n", 1)
+        return (self._x509_dates(meta, argv), "", 0)
+
+    def _x509_from_pem(self, seg: List[str], stdin: str,
+                       world: Dict[str, Any]) -> Tuple[str, str, int]:
+        """管道里的 openssl x509：从 s_client 输出的 PEM 读握手证书字段。"""
+        if "-----BEGIN CERTIFICATE-----" not in stdin:
+            return ("", "unable to load certificate\n", 1)
+        host = self._host_of(world)
+        meta = net_of(host).get("tls") or {}
+        return (self._x509_dates(meta, seg), "", 0)
 
     # -- 连接与端口状态 ----------------------------------------------
     def _cmd_ss(self, argv: List[str], world: Dict[str, Any],
                 host: Optional[Dict[str, Any]] = None) -> Tuple[str, str, int]:
+        """ss：真实的连接表形态（LISTEN/ESTAB 行），不造汇总指标。
+
+        每台上游的连接数用 `ss -tanp | grep -c <ip:port>` 数出来，
+        重传率用 nstat 的 TcpRetransSegs/TcpOutSegs 算——ss 本身
+        不输出 "upstream pool" / p99 / TcpExt retrans% 这类行。
+        """
         host = self._host_of(world, host)
         net = net_of(host)
         listen = list(net.get("listen_ports") or [])
@@ -805,30 +963,51 @@ class NetSystem:
                         % (ip, port))
         pool = net.get("pool") or []
         if pool:
+            counts = self._pool_counts(world, net)
+            up_port = int(net.get("pool_port") or 8080)
+            idx = 0
             for peer_name in pool:
                 peer = self._host_by_name(world, peer_name)
-                pinfo = net_of(peer)
-                pip = str(pinfo.get("ip") or peer_name)
-                rows.append("tcp    ESTAB      0        0          %s:%-15d %s:%d"
-                            % (ip, 443, pip, 41000 + len(rows)))
-            rows.append("")
-            rows.append("upstream pool %s: total_estab=%d"
-                        % (str(net.get("pool_name") or "order-api"),
-                           sum(self._pool_counts(world, net).values())))
-            for peer_name, count in self._pool_counts(world, net).items():
-                peer = self._host_by_name(world, peer_name)
-                pinfo = net_of(peer)
-                rows.append("  %-22s estab=%-6d max_queue=%-4d p99=%dms"
-                            % (str(pinfo.get("ip") or peer_name), count,
-                               int(pinfo.get("max_queue") or 0),
-                               int(pinfo.get("p99_ms") or 13)))
+                pip = str(net_of(peer).get("ip") or peer_name)
+                for _ in range(int(counts.get(peer_name, 0))):
+                    idx += 1
+                    rows.append("tcp    ESTAB      0        0          %s:%-15d %s:%d"
+                                % (ip, 41000 + idx, pip, up_port))
         else:
+            primary = listen[0] if listen else 443
             for peer_ip in net.get("estab_peers") or []:
                 rows.append("tcp    ESTAB      0        0          %s:%-15d %s:%d"
-                            % (ip, 443, peer_ip, 52310))
-        rows.append("")
-        rows.append("TcpExt: retrans %.1f%%" % float(net.get("retrans_pct") or 0.0))
+                            % (ip, primary, peer_ip, 52310))
         return ("\n".join(rows), "", 0)
+
+    def _cmd_nstat(self, argv: List[str], world: Dict[str, Any],
+                   host: Optional[Dict[str, Any]] = None) -> Tuple[str, str, int]:
+        """nstat：内核 SNMP 计数器。第三列是每秒速率。
+
+        重传率 = TcpRetransSegs 速率 / TcpOutSegs 速率。这是丢包在
+        TCP 层的投影，比 ss 的连接表更能说明"真实请求在重传"。
+        """
+        host = self._host_of(world, host)
+        net = net_of(host)
+        retrans = float(net.get("retrans_pct") or 0.0)
+        out_rate = float(net.get("tcp_out_seg_rate") or 480.0)
+        retrans_rate = out_rate * retrans / 100.0
+        counters = [
+            ("IpInReceives", 1284302, 0.0),
+            ("IpInDelivers", 1284290, 0.0),
+            ("TcpActiveOpens", 48213, 0.0),
+            ("TcpInSegs", 1103822, out_rate * 1.12),
+            ("TcpOutSegs", 982144, out_rate),
+            ("TcpRetransSegs", 196429, retrans_rate),
+            ("TcpOutRsts", 1204, 0.0),
+        ]
+        wanted = [a for a in argv[1:] if not a.startswith("-")]
+        lines = ["#kernel"]
+        for name, total, rate in counters:
+            if wanted and name not in wanted:
+                continue
+            lines.append("%-32s%-18d%.1f" % (name, total, rate))
+        return ("\n".join(lines) + "\n", "", 0)
 
     def _cmd_netstat(self, argv: List[str], world: Dict[str, Any],
                      host: Optional[Dict[str, Any]] = None) -> Tuple[str, str, int]:
@@ -912,6 +1091,16 @@ class NetSystem:
                 "   Memory: 48.2M",
             ]
             return ("\n".join(lines), "", 0)
+        if info.get("failed"):
+            lines = [
+                "● %s - %s" % (name, desc),
+                "   Loaded: loaded (/usr/lib/systemd/system/%s; enabled)" % name,
+                "   Active: failed (Result: exit-code) since %s" % info.get("since"),
+                "  Process: %d ExecStart=/usr/local/bin/coredns -conf /etc/coredns/Corefile (code=exited, status=1/FAILURE)" % int(info.get("pid") or 0),
+                " Main PID: -- (0)",
+                "    Tasks: 0",
+            ]
+            return ("\n".join(lines), "", 0)
         lines = [
             "● %s - %s" % (name, desc),
             "   Loaded: loaded (/usr/lib/systemd/system/%s; enabled)" % name,
@@ -924,11 +1113,24 @@ class NetSystem:
     def _unit_action(self, world: Dict[str, Any], host: Dict[str, Any],
                      unit: str, action: str) -> Tuple[str, str, int]:
         info = self._unit_info(world, host, unit)
+        if action == "reload":
+            # reload 不换 master PID，只重载配置与证书
+            self._apply_unit(world, host, unit, True)
+            if unit == "nginx":
+                self._load_staged_cert(world, host)
+            if unit == "coredns":
+                self._propagate_dns(world, host)
+            sim_state.save_world(world)
+            return ("", "", 0)
         if action in ("start", "restart"):
             info["active"] = True
             info["pid"] = int(info.get("pid") or 0) + 1 or 1
             info["since"] = "Thu 2026-12-10 03:12:44 CST"
             self._apply_unit(world, host, unit, True)
+            if unit == "nginx":
+                self._load_staged_cert(world, host)
+            if unit == "coredns":
+                self._propagate_dns(world, host)
         elif action == "stop":
             info["active"] = False
             info["pid"] = 0
@@ -1112,8 +1314,8 @@ class NetSystem:
                 host: Optional[Dict[str, Any]] = None) -> Tuple[str, str, int]:
         """cp：把备份文件放回它该在的位置。
 
-        证书与 zone 文件的恢复都走这条命令——文件一换，
-        握手与解析立刻恢复，不需要重启进程。
+        zone 文件恢复后，权威进程起来才生效；证书文件恢复后，
+        nginx 必须 reload 才会把新证书加载进内存——cp 本身不改运行态。
         """
         host = self._host_of(world, host)
         paths = [a for a in argv[1:] if not a.startswith("-")]
@@ -1136,25 +1338,64 @@ class NetSystem:
         if content is None:
             content = "# restored from %s\n" % src
         files[dst_path] = content
-        self._apply_restore(world, dst_host, dst_path)
+        self._apply_restore(world, dst_host, dst_path, src)
         self._after_file_change(world, dst_host, dst_path)
         sim_state.save_world(world)
         return ("", "", 0)
 
     def _apply_restore(self, world: Dict[str, Any], host: Dict[str, Any],
-                       path: str) -> None:
-        """恢复文件之后，现场要真的变好。"""
+                       path: str, src: str = "") -> None:
+        """恢复文件之后，更新磁盘元数据；运行态何时生效由各自机制决定。
+
+        证书：cp 只换磁盘文件，nginx 仍用内存里的旧证书，必须 reload。
+        zone：cp 只换磁盘文件，权威进程起来（start）后才向转发器生效。
+        """
         net = net_of(host)
         if "/ssl/" in path or path.endswith(".pem"):
-            tls = net.setdefault("tls", {})
-            tls["expired"] = False
-            tls["not_after"] = "Mar  8 03:14:07 2027 GMT"
-            tls["not_before"] = "Dec 10 03:12:44 2026 GMT"
+            cert_files = net.setdefault("cert_files", {})
+            meta = cert_files.get(src) or {
+                "expired": False, "not_after": "Mar  8 03:14:07 2027 GMT",
+                "not_before": "Dec 10 03:12:44 2026 GMT",
+                "issuer": "CN=shop.internal, O=Ecommerce, C=CN",
+                "subject": "CN=shop.internal",
+            }
+            cert_files[path] = dict(meta)
+            # 磁盘换了新证书，但运行态要等 reload 才加载
+            net["tls_pending_reload"] = True
         if "/coredns/zones/" in path or path.endswith(".zone"):
             dns = net.setdefault("dns", {})
             dns["zone_loaded"] = True
             dns["status"] = "NOERROR"
             dns.setdefault("answers", {"shop.internal": "10.20.3.44"})
+
+    def _load_staged_cert(self, world: Dict[str, Any], host: Dict[str, Any]) -> None:
+        """nginx reload/restart：把磁盘上的证书加载进运行态。"""
+        net = net_of(host)
+        cert_path = str(net.get("cert_path") or "/etc/nginx/ssl/shop.internal.pem")
+        meta = (net.get("cert_files") or {}).get(cert_path)
+        if not meta:
+            return
+        tls = net.setdefault("tls", {})
+        tls["expired"] = bool(meta.get("expired"))
+        tls["not_after"] = str(meta.get("not_after") or tls.get("not_after"))
+        tls["not_before"] = str(meta.get("not_before") or tls.get("not_before"))
+        net["tls_pending_reload"] = False
+
+    def _propagate_dns(self, world: Dict[str, Any], auth_host: Dict[str, Any]) -> None:
+        """权威进程起来且 zone 已恢复后，依赖它的转发器随之恢复。"""
+        auth_ip = str(net_of(auth_host).get("ip") or "")
+        auth_dns = net_of(auth_host).get("dns") or {}
+        if not auth_dns.get("zone_loaded"):
+            return
+        for name, peer in (world.get("hosts") or {}).items():
+            if peer is auth_host:
+                continue
+            dns = net_of(peer).get("dns") or {}
+            if str(dns.get("forward_to") or "") == auth_ip:
+                dns["zone_loaded"] = True
+                dns["status"] = "NOERROR"
+                dns["unreachable"] = [u for u in (dns.get("unreachable") or [])
+                                      if u != auth_ip]
 
     def _after_file_change(self, world: Dict[str, Any], host: Dict[str, Any],
                            path: str) -> None:
@@ -1222,59 +1463,98 @@ class NetSystem:
                 return ("", "", 0)
         lines = []
         for route in net.get("routes_table") or []:
-            lines.append("%-16s via %-12s dev %-6s proto static metric %d"
-                         % (str(route.get("dest") or "default"),
-                            str(route.get("via") or ""),
-                            str(route.get("dev") or "eth0"),
-                            int(route.get("metric") or 100)))
+            dest = str(route.get("dest") or "default")
+            dev = str(route.get("dev") or "eth0")
+            via = str(route.get("via") or "")
+            if not via and str(route.get("proto") or "") == "kernel":
+                lines.append("%s dev %s proto kernel scope link src %s"
+                             % (dest, dev, str(route.get("src") or "")))
+            else:
+                lines.append("%-16s via %-12s dev %-6s proto %s metric %d"
+                             % (dest, via, dev,
+                                str(route.get("proto") or "static"),
+                                int(route.get("metric") or 100)))
         return ("\n".join(lines), "", 0)
 
     def _route_change(self, argv: List[str], world: Dict[str, Any],
                       host: Dict[str, Any]) -> None:
-        """改路由：换了下一跳，就换了要走的链路。"""
+        """改路由：恢复直连路由或绕开坏下一跳，丢包随之消失。"""
         net = net_of(host)
         args = argv[3:]
-        dest = ""
-        via = ""
-        dev = ""
+        dest = via = dev = proto = scope = src = ""
+        metric = None
         i = 0
         while i < len(args):
-            if args[i] == "via" and i + 1 < len(args):
-                via = args[i + 1]
-                i += 2
-                continue
-            if args[i] == "dev" and i + 1 < len(args):
-                dev = args[i + 1]
+            a = args[i]
+            if a in ("via", "dev", "proto", "scope", "src", "metric") and i + 1 < len(args):
+                val = args[i + 1]
+                if a == "via":
+                    via = val
+                elif a == "dev":
+                    dev = val
+                elif a == "proto":
+                    proto = val
+                elif a == "scope":
+                    scope = val
+                elif a == "src":
+                    src = val
+                elif a == "metric":
+                    try:
+                        metric = int(val)
+                    except ValueError:
+                        metric = None
                 i += 2
                 continue
             if not dest:
-                dest = args[i]
+                dest = a
             i += 1
         routes = list(net.get("routes_table") or [])
         if argv[2] == "del":
             routes = [r for r in routes if str(r.get("dest")) != dest]
             net["routes_table"] = routes
-            return
-        for route in routes:
-            if str(route.get("dest")) == dest:
-                route["via"] = via or route.get("via")
-                route["dev"] = dev or route.get("dev")
-                break
         else:
-            routes.append({"dest": dest or "default", "via": via, "dev": dev or "eth0",
-                           "metric": 100})
-        net["routes_table"] = routes
-        # 绕开丢包的那一跳之后，链路上的丢包就没有了
-        if via and via != str(net.get("loss_hop") or ""):
+            new_route = {
+                "dest": dest or "default", "via": via, "dev": dev or "eth0",
+                "proto": proto or ("kernel" if not via else "static"),
+                "metric": metric if metric is not None else (0 if not via else 100),
+            }
+            if scope:
+                new_route["scope"] = scope
+            if src:
+                new_route["src"] = src
+            for idx, r in enumerate(routes):
+                if str(r.get("dest")) == dest:
+                    if argv[2] == "replace":
+                        routes[idx] = new_route
+                    else:
+                        r["via"] = via or r.get("via")
+                        r["dev"] = dev or r.get("dev")
+                        if proto:
+                            r["proto"] = proto
+                        if scope:
+                            r["scope"] = scope
+                        if src:
+                            r["src"] = src
+                    break
+            else:
+                routes.append(new_route)
+            net["routes_table"] = routes
+        # 下一跳不再是丢包设备（或恢复了无 via 的直连路由）→ 丢包消失
+        via_now = self._next_hop(net)
+        if via_now != str(net.get("loss_hop") or ""):
             net["loss_pct"] = 0
             net["retrans_pct"] = 0.0
+            if not via_now:
+                # 直连路由：同网段 L2 直达，时延回落到亚毫秒
+                net["delay_ms"] = float(net.get("direct_delay_ms") or 0.31)
 
     def _cmd_nginx(self, argv: List[str], world: Dict[str, Any],
                    host: Optional[Dict[str, Any]] = None) -> Tuple[str, str, int]:
-        """nginx -s reload：重载配置。"""
+        """nginx -s reload：重载配置并加载磁盘上的新证书（master PID 不变）。"""
         host = self._host_of(world, host)
         if "-s" in argv and "reload" in argv:
             net_of(host)["last_reload"] = "Thu 2026-12-10 03:12:44 CST 2026"
+            self._load_staged_cert(world, host)
             sim_state.save_world(world)
             return ("", "", 0)
         return ("", "nginx: invalid option: \"-s\"\n", 1)
@@ -1345,6 +1625,8 @@ def _setup_common(world: Dict[str, Any], host: Dict[str, Any],
     net.setdefault("client_timeout_ms", 30000)
     net.setdefault("routes_table", _routes_table(params))
     net.setdefault("estab_peers", ["10.20.3.77"])
+    net.setdefault("cert_path", str(params.get("cert_path")
+                                    or "/etc/nginx/ssl/shop.internal.pem"))
     tls = net.setdefault("tls", {})
     tls.setdefault("expired", False)
     tls.setdefault("not_after", "Mar  8 03:14:07 2027 GMT")
@@ -1352,6 +1634,25 @@ def _setup_common(world: Dict[str, Any], host: Dict[str, Any],
     tls.setdefault("issuer", "CN=shop.internal, O=Ecommerce, C=CN")
     tls.setdefault("subject", "CN=shop.internal")
     tls.setdefault("san", ["shop.internal", "*.internal.ecommerce-prod"])
+    # 磁盘上证书文件的元数据（x509 -in 读它）；与服务中的 tls 分开，
+    # cp 换文件后需要 reload 才会把磁盘元数据加载进 tls。
+    cert_files = net.setdefault("cert_files", {})
+    cert_files.setdefault(net["cert_path"], {
+        "expired": False,
+        "not_after": "Mar  8 03:14:07 2027 GMT",
+        "not_before": "Dec 10 03:12:44 2026 GMT",
+        "issuer": tls["issuer"], "subject": tls["subject"],
+    })
+    # 健康的 DNS 底子：域名解析到网关自己的地址。故障注入器会按需覆盖。
+    dns = net.setdefault("dns", {})
+    dns.setdefault("nameservers", ["10.96.0.10"])
+    dns.setdefault("answers", {"shop.internal": net["ip"]})
+    dns.setdefault("fast_ms", 3)
+    dns.setdefault("ttl", 300)
+    dns.setdefault("zone_loaded", True)
+    dns.setdefault("zone", "internal.ecommerce-prod")
+    dns.setdefault("authoritative_name", "ns1.internal.ecommerce-prod")
+    dns.setdefault("authoritative_ip", "10.96.0.53")
     units = net.setdefault("units", {})
     units.setdefault("coredns", {
         "active": True,
@@ -1361,7 +1662,7 @@ def _setup_common(world: Dict[str, Any], host: Dict[str, Any],
     })
     units.setdefault("nginx", {
         "active": True,
-        "since": str(params.get("gateway_since") or "Mon 2026-11-04 08:12:33 CST"),
+        "since": str(params.get("gateway_since") or "Wed 2026-11-04 08:12:33 CST"),
         "pid": int(params.get("gateway_pid") or 3312),
         "desc": "Nginx HTTP Server",
     })
@@ -1374,6 +1675,8 @@ def _setup_common(world: Dict[str, Any], host: Dict[str, Any],
     files.setdefault("/etc/shop-gateway/client.conf", _client_conf(params))
     files.setdefault("/var/log/nginx/error.log", _error_log(params))
     files.setdefault("/var/log/nginx/access.log", _access_log(params))
+    files.setdefault("/root/.bash_history",
+                     "systemctl status nginx\n tail -n 50 /var/log/nginx/error.log\n")
 
 
 @faults.register_injector("net_gateway_502")
@@ -1382,8 +1685,9 @@ def _inject_502(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
 
     params 里可以带一个"慢上游"作为对照组：
         slow_upstream_host / slow_upstream_ip / slow_upstream_latency_ms
-    教学上 502 与 504 必须并排看才说得清——502 是上游**回了错**，
-    504 是上游**没回**，两者判据完全不同。
+    教学上 502 与 504 必须并排看才说得清——502 是网关**没拿到有效应答**
+    （连接被拒，根本没连上），504 是**连上了但等不到响应头**，
+    两者判据完全不同。
     """
     params = fault.get("params") or {}
     host = world.get("hosts", {}).get(str(fault.get("target") or ""))
@@ -1469,7 +1773,7 @@ def _inject_504(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
 
 @faults.register_injector("net_tls_expired")
 def _inject_tls(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
-    """证书过期 → 握手失败。"""
+    """证书过期 → 握手失败。网关是 nginx，换证书文件后必须 reload 才生效。"""
     params = fault.get("params") or {}
     host = world.get("hosts", {}).get(str(fault.get("target") or ""))
     if not host:
@@ -1486,12 +1790,38 @@ def _inject_tls(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     tls["san"] = list(params.get("san") or ["shop.internal", "*.internal.ecommerce-prod"])
     files = files_of(host)
     cert_path = str(params.get("cert_path") or "/etc/nginx/ssl/shop.internal.pem")
-    files[cert_path] = _cert_pem(tls)
+    net["cert_path"] = cert_path
+    files[cert_path] = _cert_pem()
+    cert_files = net.setdefault("cert_files", {})
+    cert_files[cert_path] = {
+        "expired": True, "not_after": tls["not_after"],
+        "not_before": tls["not_before"],
+        "issuer": tls["issuer"], "subject": tls["subject"],
+    }
     if params.get("new_cert_path"):
-        files[str(params["new_cert_path"])] = _cert_pem(
-            {"expired": False, "not_after": "Mar  8 03:14:07 2027 GMT",
-             "not_before": "Dec 10 03:12:44 2026 GMT",
-             "issuer": tls["issuer"], "subject": tls["subject"]})
+        new_path = str(params["new_cert_path"])
+        files[new_path] = _cert_pem()
+        cert_files[new_path] = {
+            "expired": False, "not_after": "Mar  8 03:14:07 2027 GMT",
+            "not_before": "Dec 10 03:12:44 2026 GMT",
+            "issuer": tls["issuer"], "subject": tls["subject"],
+        }
+    # 证书过期是握手层故障：握手失败的请求进不了 access.log（那里只有
+    # 过期前的正常记录），失败原文在 error.log 的 SSL handshake alert 里。
+    files["/var/log/nginx/access.log"] = (
+        "10.20.3.77 - - [18/Nov/2026:23:58:01 +0800] \"GET /pay/api HTTP/1.1\" "
+        "200 16 0.002 \"-\" \"Java/1.8.0_281\" rt=0.002\n"
+        "10.20.3.66 - - [18/Nov/2026:23:59:14 +0800] \"GET /pay/api HTTP/1.1\" "
+        "200 16 0.001 \"-\" \"curl/7.61.1\" rt=0.001\n")
+    files["/var/log/nginx/error.log"] = (
+        "2026/12/10 03:12:44 [crit] 3312#0: *12 SSL_do_handshake() failed "
+        "(SSL: error:14094415:SSL routines:ssl3_read_bytes:sslv3 alert "
+        "certificate expired:SSL alert number 45) while SSL handshaking, "
+        "client: 10.20.3.77, server: 0.0.0.0:443\n"
+        "2026/12/10 03:11:58 [crit] 3312#0: *11 SSL_do_handshake() failed "
+        "(SSL: error:14094415:SSL routines:ssl3_read_bytes:sslv3 alert "
+        "certificate expired:SSL alert number 45) while SSL handshaking, "
+        "client: 10.20.3.66, server: 0.0.0.0:443\n")
 
 
 @faults.register_injector("net_dns_slow")
@@ -1539,56 +1869,81 @@ def _inject_dns_slow(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
 
 @faults.register_injector("net_dns_fail")
 def _inject_dns_fail(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
-    """DNS 解析失败：权威区的 zone 丢了，所有解析器都 SERVFAIL。"""
+    """DNS 解析失败：权威 zone 被截断后权威进程重启起不来，转发器全 SERVFAIL。
+
+    真实 file 插件行为：运行中文件被截断，周期 reload 失败会继续用旧
+    zone 服务（不会 SERVFAIL）；只有重启后启动时无 SOA 才直接起不来。
+    所以现场是：清理任务截断 zone 文件并重启了权威 CoreDNS → 权威起不来
+    → 本机与另一台递归器都是 forward 到这台权威的转发器 → 上游不可达
+    → 转发器返回 SERVFAIL（不携带 SOA）。直接问权威则是连接超时。
+    """
     params = fault.get("params") or {}
     host = world.get("hosts", {}).get(str(fault.get("target") or ""))
     if not host:
         return
     _setup_common(world, host, params)
     net = net_of(host)
+    auth_ip = str(params.get("authoritative_ip") or "10.96.0.53")
+    auth_name = str(params.get("authoritative_host") or "dns-node-01")
+    zone = str(params.get("zone") or "internal.ecommerce-prod")
     dns = net.setdefault("dns", {})
     nameservers = list(params.get("nameservers") or ["10.96.0.10", "10.96.0.11"])
     dns["nameservers"] = nameservers
-    dns["unreachable"] = list(params.get("unreachable") or [])
+    dns["forward_to"] = auth_ip
+    dns["unreachable"] = [auth_ip]
     dns["answers"] = dict(params.get("answers") or {"shop.internal": "10.20.3.44"})
     dns["ttl"] = int(params.get("ttl") or 300)
     dns["fast_ms"] = int(params.get("fast_ms") or 3)
-    dns["slow_ms"] = int(params.get("slow_ms") or 1003)
-    dns["zone"] = str(params.get("zone") or "internal.ecommerce-prod")
+    dns["zone"] = zone
     dns["authoritative_name"] = str(params.get("authoritative_name")
                                     or "ns1.internal.ecommerce-prod")
-    dns["authoritative_ip"] = str(params.get("authoritative_ip") or "10.96.0.53")
+    dns["authoritative_ip"] = auth_ip
     dns["zone_loaded"] = False
     dns["status"] = "SERVFAIL"
     files = files_of(host)
     files["/etc/resolv.conf"] = _resolv_conf(nameservers, params)
     files["/etc/hosts"] = _hosts_file(params)
-    # 备份与被清空的 zone 文件：清理任务把记录截掉了，只剩两行注释
-    files["/var/lib/coredns/zones/internal.ecommerce-prod.zone"] = (
-        "; zone file for %s\n"
-        "; truncated by cleanup-job at 2026-12-10 02:03:11\n"
-        % str(params.get("zone") or "internal.ecommerce-prod"))
-    files["/var/backups/dns/internal.ecommerce-prod.zone"] = _zone_file(params)
-    files["/var/log/coredns/error.log"] = (
-        "2026/12/10 02:03:11 [INFO] plugin/file: reading zone %s\n"
-        "2026/12/10 02:03:11 [WARNING] plugin/file: zone %s: no SOA record found, "
-        "zone disabled\n"
-        "2026/12/10 02:03:11 [ERROR] plugin/errors: 2 plugin/reload: 0 "
-        "plugin/ready: 1\n"
-        "2026/12/10 02:03:12 [ERROR] plugin/errors: SERVFAIL: no SOA record for "
-        "zone %s, refusing to answer\n"
-        % (str(params.get("zone") or "internal.ecommerce-prod"),
-           str(params.get("zone") or "internal.ecommerce-prod"),
-           str(params.get("zone") or "internal.ecommerce-prod")))
+    # 本机 CoreDNS 是健康的转发器（forward 到权威），不是它坏了
+    files["/etc/coredns/Corefile"] = (
+        ". {\n    forward . %s\n    cache 30\n    log\n    errors\n}\n" % auth_ip)
+    # 权威服务器：zone 被截断 + 重启后无 SOA 起不来
+    auth = world.get("hosts", {}).get(auth_name)
+    if auth:
+        a_net = net_of(auth)
+        a_net["ip"] = auth_ip
+        a_net["listen_ports"] = []
+        a_dns = a_net.setdefault("dns", {})
+        a_dns["zone_loaded"] = False
+        a_dns["answers"] = dict(params.get("answers") or {"shop.internal": "10.20.3.44"})
+        a_dns["zone"] = zone
+        a_dns["authoritative_name"] = dns["authoritative_name"]
+        a_units = a_net.setdefault("units", {})
+        a_units["coredns"] = {
+            "active": False, "failed": True,
+            "since": str(params.get("down_since") or "Thu 2026-12-10 02:05:02 CST"),
+            "pid": 0, "desc": "CoreDNS DNS Server",
+        }
+        a_files = files_of(auth)
+        a_files["/var/lib/coredns/zones/internal.ecommerce-prod.zone"] = (
+            "; zone file for %s\n"
+            "; truncated by cleanup-job at 2026-12-10 02:03:11\n" % zone)
+        a_files["/var/backups/dns/internal.ecommerce-prod.zone"] = _zone_file(params)
+        a_files["/var/log/coredns/error.log"] = (
+            "2026/12/10 02:05:02 [INFO] plugin/file: reading zone %s from "
+            "/var/lib/coredns/zones/internal.ecommerce-prod.zone\n"
+            "2026/12/10 02:05:02 [ERROR] plugin/file: zone %s: no SOA record found\n"
+            "2026/12/10 02:05:02 [ERROR] plugin/setup: file: zone %s: no SOA "
+            "record found, refusing to start\n" % (zone, zone, zone))
 
 
 @faults.register_injector("net_conn_refused")
 def _inject_conn_refused(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
-    """客户端连接超时，服务端连接被拒。
+    """服务没起、端口没人听 → 两端都看到 Connection refused。
 
-    同一个"连不上"，两端看到的东西不一样：
-        客户端 → SYN 被安全组静默丢弃 → 等到超时
-        服务端 → 内核回了 RST（端口上没人监听）
+    安全组是静态规则，8080 已放通（不是按服务状态动态开关）。所以
+    客户端的 SYN 能到对端内核，内核发现端口没人听就回 RST——客户端
+    看到 refused 而不是 timeout。refused 已经把问题钉在对端主机：
+    路是通的，对面没人接。要到服务端确认是哪个单元、为什么没起。
     """
     params = fault.get("params") or {}
     host = world.get("hosts", {}).get(str(fault.get("target") or ""))
@@ -1604,15 +1959,14 @@ def _inject_conn_refused(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
         s_net["ip"] = str(params.get("peer_ip") or s_net.get("ip") or "10.20.3.44")
         s_net["listen_ports"] = [22]
         s_net["estab_peers"] = ["10.20.3.66"]
-        # 安全组按服务声明的端口放通：服务没起来，那个端口在策略里就是关着的，
-        # 外部访问会被静默丢弃——客户端只看到超时，看不到"连接被拒"
-        s_net["drop_ports"] = [int(params.get("service_port") or 8080)]
+        # 安全组静态放通 8080：包能到内核，端口没人听 → 内核回 RST → refused
+        s_net["drop_ports"] = []
         s_net["service_port"] = int(params.get("service_port") or 8080)
         s_net["service_down"] = True
         s_net.setdefault("units", {})[str(params.get("service") or "payment-service")] = {
             "active": False,
             "since": str(params.get("down_since")
-                         or "Tue 2026-12-10 02:14:07 CST"),
+                         or "Thu 2026-12-10 02:14:07 CST"),
             "pid": 0,
             "desc": "Payment Service",
         }
@@ -1633,6 +1987,7 @@ def _inject_load_imbalance(fault: Dict[str, Any], world: Dict[str, Any]) -> None
     pool = list(params.get("pool") or ["app-node-03", "app-node-04", "app-node-05"])
     net["pool"] = pool
     net["pool_name"] = str(params.get("pool_name") or "order-api")
+    net["pool_port"] = int(params.get("port") or 8080)
     net["pool_total_estab"] = int(params.get("total_estab") or 238)
     net["proxy_read_timeout_ms"] = int(params.get("proxy_read_timeout_ms")
                                        or GATEWAY_TIMEOUT_MS)
@@ -1648,6 +2003,8 @@ def _inject_load_imbalance(fault: Dict[str, Any], world: Dict[str, Any]) -> None
         p_net["listen_ports"] = [int(params.get("port") or 8080)]
         p_net["latency_ms"] = int(params.get("healthy_latency_ms") or 12)
         p_net["p99_ms"] = int(params.get("healthy_p99_ms") or 13)
+        p_net["healthy_latency_ms"] = int(params.get("healthy_latency_ms") or 12)
+        p_net["healthy_p99_ms"] = int(params.get("healthy_p99_ms") or 13)
         p_net["endpoints"] = {
             "/health": {"latency_ms": 2, "status": 200,
                         "body": '{"status":"ok","instance":"%s"}' % name},
@@ -1669,11 +2026,35 @@ def _inject_load_imbalance(fault: Dict[str, Any], world: Dict[str, Any]) -> None
     files["/etc/nginx/conf.d/shop-upstream.conf"] = _upstream_conf(
         pool, params, int(params.get("port") or 8080))
     files["/etc/nginx/nginx.conf"] = _nginx_conf(params)
+    # 访问日志按上游地址分开：卡住的那台 504/30s，健康两台 200/13ms
+    ips = params.get("ips") or {}
+    stuck_ip = str(ips.get(stuck_host) or "10.20.3.44")
+    ok_ips = [str(ips.get(n) or n) for n in pool if n != stuck_host]
+    log = ("10.20.3.66 - - [10/Dec/2026:03:12:31 +0800] \"GET /order/api HTTP/1.1\" "
+           "504 157 30.010 \"-\" \"Java/1.8.0_281\" rt=30.011 "
+           "upstream=\"http://%s:8080/order/api\" status=504\n" % stuck_ip)
+    for i, ip in enumerate(ok_ips):
+        log += ("10.20.3.%d - - [10/Dec/2026:03:12:%d +0800] \"GET /order/api HTTP/1.1\" "
+                "200 16 0.013 \"-\" \"Java/1.8.0_281\" rt=0.013 "
+                "upstream=\"http://%s:8080/order/api\" status=200\n"
+                % (66 + i, 33 + i * 2, ip))
+    files["/var/log/nginx/access.log"] = log
+    files["/var/log/nginx/error.log"] = (
+        "2026/12/10 03:12:31 [error] 8811#8811: *22 upstream timed out "
+        "(110: Connection timed out) while reading response header from upstream, "
+        "client: 10.20.3.66, server: shop.internal, request: \"GET /order/api HTTP/1.1\", "
+        "upstream: \"http://%s:8080/order/api\", host: \"shop.internal\"\n" % stuck_ip)
 
 
 @faults.register_injector("net_packet_loss")
 def _inject_packet_loss(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
-    """链路丢包：某一跳开始丢包，TCP 只好重传。"""
+    """链路丢包：同网段直连路由被删、改写成指向边界防火墙的 static。
+
+    同网段流量本该走 kernel 直连路由（L2 直达，ARP 解析），不经过
+    任何三层设备。一条错误的 static 把 10.20.3.0/24 指到了防火墙，
+    内网东西向流量灌进那台会话表紧张的设备，被静默丢掉 20%。
+    丢包发生在转发路径上，所以 ping 端到端丢、mtr 末跳也丢。
+    """
     params = fault.get("params") or {}
     host = world.get("hosts", {}).get(str(fault.get("target") or ""))
     if not host:
@@ -1684,15 +2065,94 @@ def _inject_packet_loss(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     net["loss_pct"] = loss
     net["retrans_pct"] = float(params.get("retrans_pct") or loss)
     net["delay_ms"] = float(params.get("delay_ms") or 12.4)
+    net["direct_delay_ms"] = float(params.get("direct_delay_ms") or 0.31)
     net["peer_ip"] = str(params.get("peer_ip") or "10.20.3.44")
     net["loss_hop"] = str(params.get("loss_hop") or "10.20.3.2")
-    net["hops_lossy"] = [{"ip": "10.20.3.1", "loss": 0},
-                         {"ip": str(net["loss_hop"]), "loss": loss},
-                         {"ip": str(net["peer_ip"]), "loss": 0}]
-    net["hops_clean"] = [{"ip": "10.20.3.1", "loss": 0},
-                         {"ip": str(net["peer_ip"]), "loss": 0}]
-    net["routes_table"] = _routes_table(params)
+    # 丢包在转发路径上：中间跳与末跳（目标）都丢，与 ping 端到端一致
+    net["hops_lossy"] = [{"ip": str(net["loss_hop"]), "loss": loss},
+                         {"ip": str(net["peer_ip"]), "loss": loss}]
+    # 恢复直连后同网段 L2 直达，traceroute 只有目标一跳
+    net["hops_clean"] = [{"ip": str(net["peer_ip"]), "loss": 0}]
+    # 故障路由表：直连路由被删，同网段被一条 static 指到防火墙
+    net["routes_table"] = [
+        {"dest": "default", "via": "10.20.3.1", "dev": "eth0",
+         "proto": "static", "metric": 100},
+        {"dest": "10.20.0.0/16", "via": "10.20.3.1", "dev": "eth0",
+         "proto": "static", "metric": 100},
+        {"dest": "10.20.3.0/24", "via": str(net["loss_hop"]), "dev": "eth0",
+         "proto": "static", "metric": 100},
+    ]
     net["estab_peers"] = [str(net["peer_ip"])]
+
+
+@faults.register_injector("none")
+def _inject_none(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
+    """巡检关（fault: none）的健康基线——只对 net 栈铺底，其它栈不碰。"""
+    if str(world.get("stack") or "") != "net":
+        return
+    params = fault.get("params") or {}
+    host = _pick_gateway(world, str(fault.get("target") or ""))
+    if host:
+        _healthy_baseline(world, host, params)
+
+
+def _pick_gateway(world: Dict[str, Any], target: str) -> Dict[str, Any]:
+    hosts = world.get("hosts", {})
+    host = hosts.get(target)
+    if host:
+        return host
+    for name in sorted(hosts):
+        if "edge" in name or "gateway" in name:
+            return hosts[name]
+    return {}
+
+
+def _healthy_baseline(world: Dict[str, Any], host: Dict[str, Any],
+                      params: Dict[str, Any]) -> None:
+    """给 net 巡检关铺一份健康现场：解析有答案、80/443 在听、证书有效。
+
+    fault: none 时引擎不会在 build 阶段加载 sim（none 在静态类型表里），
+    注入器未必跑得到；所以命令路由进来时若主机还没有 net 画像，
+    由 handle 懒初始化调用本函数，保证巡检读到的是真正的健康基线。
+    """
+    _setup_common(world, host, params)
+    net = net_of(host)
+    listens = set(net.get("listen_ports") or [])
+    listens.add(80)
+    net["listen_ports"] = sorted(listens)
+    net["latency_ms"] = 12
+    net["peer_ip"] = str(net.get("ip") or "10.20.3.11")
+    net["endpoints"] = {
+        "/api/orders": {"latency_ms": 12, "status": 200, "body": '{"status":"ok"}'},
+        "/pay/api": {"latency_ms": 12, "status": 200, "body": '{"status":"ok"}'},
+        "*": {"latency_ms": 12, "status": 200, "body": '{"status":"ok"}'},
+    }
+    for name, peer in (world.get("hosts") or {}).items():
+        if peer is host:
+            continue
+        p_net = net_of(peer)
+        if not p_net.get("ip"):
+            continue
+        p_net.setdefault("listen_ports", [8080])
+        p_net["latency_ms"] = 12
+        p_net["endpoints"] = {
+            "/health": {"latency_ms": 2, "status": 200,
+                        "body": '{"status":"ok","instance":"%s"}' % name},
+            "*": {"latency_ms": 12, "status": 200, "body": '{"status":"ok"}'},
+        }
+    files = files_of(host)
+    files["/var/log/nginx/access.log"] = (
+        "10.20.3.77 - - [10/Dec/2026:03:12:44 +0800] \"GET /api/orders HTTP/1.1\" "
+        "200 16 0.012 \"-\" \"curl/7.61.1\" rt=0.012\n"
+        "10.20.3.66 - - [10/Dec/2026:03:12:41 +0800] \"GET /pay/api HTTP/1.1\" "
+        "200 16 0.012 \"-\" \"Java/1.8.0_281\" rt=0.012\n")
+    files["/var/log/nginx/error.log"] = ""
+
+
+@faults.register("none")
+def _resolved_none(world: Dict[str, Any]) -> Tuple[bool, str]:
+    """巡检关没有注入故障，成因不存在即视为已消除。"""
+    return True, "本关没有注入故障"
 
 
 # --------------------------------------------------------------------------
@@ -1897,23 +2357,25 @@ def _zone_file(params: Dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _cert_pem(tls: Dict[str, Any]) -> str:
-    return ("-----BEGIN CERTIFICATE-----\n"
-            "MIIBkTCB+wIJAKr1MA0GCSqGSIb3DQEBCwUAMBMxGTAXBgNVBAMM\n"
-            "-----END CERTIFICATE-----\n"
-            "subject=%s\nissuer=%s\nnotBefore=%s\nnotAfter=%s\n"
-            % (tls.get("subject", "CN=shop.internal"),
-               tls.get("issuer", "CN=shop.internal, O=Ecommerce, C=CN"),
-               tls.get("not_before", "Nov 19 03:14:07 2025 GMT"),
-               tls.get("not_after", "Nov 19 03:14:07 2026 GMT")))
+def _cert_pem() -> str:
+    """磁盘上的证书文件：纯 base64 PEM，cat 看不到日期。
+
+    有效期要用 openssl x509 -noout -dates 解析（元数据在 cert_files）。
+    """
+    return ("-----BEGIN CERTIFICATE-----\n" + _CERT_B64 +
+            "\n-----END CERTIFICATE-----\n")
 
 
 def _upstream_conf(pool: List[str], params: Dict[str, Any], port: int) -> str:
+    """上游池配置：默认轮询（无算法指令），max_fails=0 关闭被动健康检查。
+
+    开源 nginx 没有主动 /health 探针；max_fails=0 意味着即使上游持续
+    504 也不会被被动摘除——卡住的实例会一直留在池里按轮询接请求。
+    """
     ips = params.get("ips") or {}
-    lines = ["upstream order-api {",
-             "    least_conn;"]
+    lines = ["upstream order-api {"]
     for name in pool:
-        lines.append("    server %s:%d;" % (ips.get(name, name), port))
+        lines.append("    server %s:%d max_fails=0;" % (ips.get(name, name), port))
     lines += ["    keepalive 32;",
               "}",
               ""]
@@ -2017,10 +2479,9 @@ def _nginx_conf(params: Dict[str, Any]) -> str:
             "error_log /var/log/nginx/error.log warn;\n"
             "http {\n"
             "    upstream order-api {\n"
-            "        least_conn;\n"
-            "        server 10.20.3.44:8080;\n"
-            "        server 10.20.3.45:8080;\n"
-            "        server 10.20.3.46:8080;\n"
+            "        server 10.20.3.44:8080 max_fails=0;\n"
+            "        server 10.20.3.45:8080 max_fails=0;\n"
+            "        server 10.20.3.46:8080 max_fails=0;\n"
             "    }\n"
             "    server {\n"
             "        listen 443 ssl;\n"
@@ -2034,11 +2495,15 @@ def _nginx_conf(params: Dict[str, Any]) -> str:
 
 
 def _routes_table(params: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """健康主机的路由表：同网段是 kernel 直连路由（无 via，L2 直达）。"""
+    ip = str(params.get("ip") or "10.20.3.11")
     return [
-        {"dest": "default", "via": "10.20.3.2", "dev": "eth0", "metric": 100},
-        {"dest": "10.20.3.0/24", "via": str(params.get("loss_hop") or "10.20.3.2"),
-         "dev": "eth0", "metric": 100},
-        {"dest": "10.20.0.0/16", "via": "10.20.3.1", "dev": "eth0", "metric": 100},
+        {"dest": "default", "via": "10.20.3.1", "dev": "eth0",
+         "proto": "static", "metric": 100},
+        {"dest": "10.20.0.0/16", "via": "10.20.3.1", "dev": "eth0",
+         "proto": "static", "metric": 100},
+        {"dest": "10.20.3.0/24", "via": "", "dev": "eth0",
+         "proto": "kernel", "scope": "link", "src": ip, "metric": 0},
     ]
 
 

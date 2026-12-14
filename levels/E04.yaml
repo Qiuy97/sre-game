@@ -1,5 +1,5 @@
 id: E04
-title: 大促扩容靠手抄 wiki：25 分钟 toil 加一次漏步，runbook 必须自动化
+title: 大促扩容靠手抄 wiki：25 分钟 toil 加一次参数填错，runbook 必须自动化
 act: 15
 difficulty: 4
 stack: release
@@ -7,7 +7,7 @@ concept: 手工 runbook 的代价是三重的：执行时间、漏步风险、�
 concepts:
 - toil 是手工、重复、可自动化、无长期价值的操作，大促扩容每次 25 分钟是典型样本
 - 手工步骤的漏步风险不可消除：上次大促第 5 步漏改连接池上限，扩容后数据库连接打满造成二次故障
-- automated 为 off 的 runbook 无法 dry-run 验证，lint 的 manual-step 就是判据
+- automated 为 off 的 runbook 还停留在手工清单形态、从未干跑验证，lint 的 manual-step 是可演练性判据
 - 自动化不是删掉人的判断，是把判断前移到编写与演练阶段，执行交给机器
 tags:
 - release
@@ -17,16 +17,17 @@ tags:
 - dry-run
 - act15
 incident:
-  title: 峰值流量到达，值班照 wiki 手工执行 7 步扩容，25 分钟里还漏了一步
+  title: 峰值流量到达，值班照 wiki 手工执行 7 步扩容，25 分钟里还填错了一个参数
   timeline:
   - T+00m  大促峰值流量到达，order-service 水位超过 85%，触发扩容预案 rb-scale-order。
   - T+02m  值班打开 wiki，照着 runbook 的 7 个步骤手工执行，automated 为 off，每一步靠人敲。
-  - T+14m  执行到第 5 步，连接池上限参数按记忆填写，与预案要求的数值不一致。
-  - T+19m  扩容完成，新实例涌入数据库连接，连接数冲到上限，订单查询开始排队。
+  - T+10m  执行到第 3 步提交扩容，新实例开始拉起。
+  - T+14m  执行到第 5 步「调整数据库连接池上限」，参数按记忆填写，与预案要求的数值不一致。
+  - T+16m  新实例全部就绪、流量涌入，因第 5 步池上限填错，数据库连接数冲到上限，订单查询开始排队。
   - T+25m  手工补改连接池参数后恢复，全程 25 分钟，期间 P99 从 80ms 涨到 2.4s。
-  - T+30m  复盘指向 runbook 手工执行：上次大促同样漏过第 5 步，交接给本关玩家把 rb-scale-order 自动化并通过 dry-run 验证。
+  - T+30m  复盘指向 runbook 手工执行：上次大促第 5 步漏改、本次第 5 步填错，交接给本关玩家把 rb-scale-order 自动化并通过 dry-run 验证。
   impact: order-service 峰值每分钟 9000 次请求，手工扩容 25 分钟约 22.5 万次请求在过载水位下承接，按超时率 8% 的模拟口径估算约 1.8 万次请求超时；P99 从
-    80ms 涨到 2.4s。同类手工扩容每次大促执行 6 次，累计 toil 约 150 分钟，且已两次漏改连接池参数。
+    80ms 涨到 2.4s。同类手工扩容每次大促执行 6 次，累计 toil 约 150 分钟，且第 5 步连接池参数已两次出错（上次漏改、本次填错）。
   sla_deadline_minutes: 30
   symptoms:
   - runbook show --id rb-scale-order 的 Automated 为 off，7 个步骤全部手工执行。
@@ -36,7 +37,7 @@ incident:
   - 复盘记录显示上次大促第 5 步同样漏改连接池上限，手工漏步是重复发生而不是偶发。
   red_herrings:
   - what: 大促当前先手工扩完再说，自动化等大促结束再补。
-    why_wrong: 这次手工执行用了 25 分钟并漏了第 5 步，造成数据库连接打满的二次故障。峰值期间每分钟 9000 次请求在过载水位下承接，止血时间就是损失本身。自动化加 dry-run
+    why_wrong: 这次手工执行用了 25 分钟并填错了第 5 步的参数，造成数据库连接打满的二次故障。峰值期间每分钟 9000 次请求在过载水位下承接，止血时间就是损失本身。自动化加 dry-run
       验证在本关 SLA 内可以完成，等大促结束再补等于让下一次峰值继续付同样的代价。
   - what: 把 wiki 步骤写得更详细，加粗第 5 步，值班就不会漏了。
     why_wrong: 文档加粗对抗的是注意力，而注意力在峰值期间是稀缺资源，上次大促已经证明详细文档挡不住漏步。手工步骤的漏步风险只能靠消除手工来消除：automated 置 on 后参数由机器按预案填写，第
@@ -74,9 +75,9 @@ briefing:
 
     验证参数、顺序、依赖都正确。automated 为 off 时
 
-    步骤里含人工动作，机器无法执行，dry-run 无从谈起，
+    步骤还停留在给人读的清单形态，没有被编译成机器可执行序列，
 
-    DryRunOk 只能是 false。这意味着这条预案的正确性
+    也从未干跑验证过，DryRunOk 是 false。这意味着这条预案的正确性
 
     从未被验证过，每次真实执行都是第一次执行。
 
@@ -100,19 +101,25 @@ briefing:
     支付回滚预案可以在演练里反复验证，大促扩容却只能靠手抄。
 
 
-    本关的处置是把 rb-scale-order 的步骤全部机器可执行化，
+    本关的处置是 runbook execute --id rb-scale-order --dry-run。
 
-    然后通过 runbook execute --id rb-scale-order --dry-run
+    这条命令把两件事合成一步：先把 7 个步骤编译成机器可执行序列
 
-    做干跑验证。干跑会按预案顺序模拟执行全部步骤，
+    （automated 落 on），再按预案顺序在不碰生产的前提下干跑整条链路。
 
-    不触碰生产状态，验证通过则 DryRunOk 落为 true，
+    干跑有真实校验：预案必须存在、步骤非空、每一步都是非空的
 
-    lint 的 manual-step 清零。此后每次大促扩容，
+    可执行描述，缺任何一条 DryRunOk 落 false、automated 不置 on。
 
-    执行时间从 25 分钟压到分钟级以内，
+    验证通过则 DryRunOk 落 true，lint 的 manual-step 清零。
 
-    第 5 步的参数由机器按预案填写，漏步风险归零。
+    这里披露一个简化：真实工程里「编写并评审自动化脚本」与「干跑验证」
+
+    是分开的两步，本关用一条命令代表「自动化落地并验证通过」这个完整动作。
+
+    此后每次大促扩容，执行时间从 25 分钟压到分钟级以内，
+
+    第 5 步的参数由机器按预案填写，填错与漏步的风险归零。
 
 
     验证有三条判据，缺一不可：runbook show 的 Automated 为 on，
@@ -133,7 +140,7 @@ briefing:
   - 'runbook show --id rb-rollback-payment    # 已自动化的对照预案'
   success_criteria:
   - 能说出 toil 的三重代价，并用第 5 步漏改连接池的案例解释漏步为什么是流程必然
-  - 能解释 automated 为 off 时 dry-run 为什么无从谈起，manual-step 是可演练性的判据
+  - 能解释 automated 为 off 为什么意味着预案从未被机器验证，manual-step 是可演练性判据
   - 把 rb-scale-order 自动化并通过 dry-run，而不是加粗文档或跳过演练
   - 修复后验证三条判据：Automated 为 on、DryRunOk 为 true、lint 无 manual-step
 lab:
@@ -269,7 +276,7 @@ hints:
   text: runbook lint --id rb-scale-order 的 Issues 里有 manual-step：只要还有手工步骤，机器就无法干跑，预案的正确性从未被验证。对照 rb-rollback-payment
     已经 automated 为 on。
 - tier: 3
-  text: 把 7 个步骤全部机器可执行化后执行 runbook execute --id rb-scale-order --dry-run 干跑验证。完成判据三条：show 的 Automated
+  text: 执行 runbook execute --id rb-scale-order --dry-run：它把 7 个步骤编译成机器序列并干跑验证。完成判据三条：show 的 Automated
     为 on、DryRunOk 为 true，lint 不再报 manual-step。
 solution:
   fix_command: runbook execute --id rb-scale-order --dry-run
@@ -294,22 +301,20 @@ solution:
 
     手工 runbook 的三重代价在这里全部兑现：
 
-    25 分钟执行时间、漏步引发的二次故障、
+    25 分钟执行时间、第 5 步填错参数引发的二次故障、
 
     以及无法 dry-run 导致预案正确性从未被验证。
 
 
-    修复动作如何切断因果链：把 7 个步骤全部机器可执行化，
+    修复动作如何切断因果链：runbook execute --id rb-scale-order --dry-run
 
-    automated 落为 on，参数由机器按预案填写，
+    把 7 个步骤编译成机器可执行序列（automated 落 on），
 
-    第 5 步不存在按记忆填的机会；随后
+    参数由机器按预案填写，第 5 步不存在按记忆填的机会；
 
-    runbook execute --id rb-scale-order --dry-run
+    同一条命令在不碰生产的前提下把整条链路干跑一遍，
 
-    在不碰生产的前提下把整条链路跑一遍，
-
-    验证参数、顺序、依赖全部正确，DryRunOk 落为 true。
+    校验预案存在、步骤非空、每步可执行，验证通过 DryRunOk 落为 true。
 
     判据三条：show 的 Automated 为 on、DryRunOk 为 true、
 

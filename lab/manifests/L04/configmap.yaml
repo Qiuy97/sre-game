@@ -7,8 +7,10 @@ metadata:
     app: payment-service
 data:
   payment-gateway-url: "https://pay-gateway.internal"
-  order-db-url: "jdbc:mysql://orderdb.ecommerce-prod.svc.cluster.local:3306/orders"
-  # 集群 DNS 的地址。故障发生时，容器没有拿到这个键对应的环境变量。
+  order-db-url: "jdbc:mysql://order-db.ecommerce-prod.svc.cluster.local:3306/orders"
+  # 集群 DNS 的地址。故障发生时，容器没有拿到这个键对应的环境变量，
+  # 应用回退到镜像里默认的公共解析器（223.5.5.5），集群内名字在公共 DNS 上
+  # 不存在，返回 NXDOMAIN（no such host）。补回本键即走集群 DNS，名字可解析。
   dns-resolver-conf: "10.96.0.10"
   application.properties: |
     server.port=8080

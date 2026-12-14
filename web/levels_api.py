@@ -627,8 +627,7 @@ def build_steps(level: Level, salt: str = "") -> List[Dict[str, Any]]:
             "description": "\n".join(c.description or c.name for c in checks),
             "check_ids": [c.id for c in checks],
             "choices": _choices_for(command, rh_cmds, ns, profile, salt, level),
-            "focus": profile["focus"].get(classify(command),
-                                          profile["focus"].get("other", "")),
+            "focus": _step_focus(level, checks, command, profile, classify),
             "hint": hint_texts[0] if idx == 0 and hint_texts else "",
             **_reasoning_fields("\n".join(c.why for c in checks if c.why),
                                 "\n".join(c.read for c in checks if c.read),
@@ -696,8 +695,7 @@ def _decision_steps(level: Level, salt: str, ns: str, profile: Dict[str, Any],
             "description": "\n".join(c.description or c.name for c in checks),
             "check_ids": [c.id for c in checks],
             "choices": _choices_for(command, rh_cmds, ns, profile, salt, level),
-            "focus": profile["focus"].get(classify(command),
-                                          profile["focus"].get("other", "")),
+            "focus": _step_focus(level, checks, command, profile, classify),
             "hint": hint_texts[0] if idx == 0 and hint_texts else "",
             **_reasoning_fields("\n".join(c.why for c in checks if c.why),
                                 "\n".join(c.read for c in checks if c.read),
@@ -793,10 +791,16 @@ def _decision_reasoning(d: Dict[str, Any], level) -> Dict[str, Any]:
 
 
 def reasoning_for_command(level, salt: str, command: str) -> Optional[Dict[str, str]]:
-    """自由命令命中步表时附该步 read；不命中返回 None（宁缺勿造）。"""
+    """命令命中步表时附该步 read/focus；不命中返回 None（宁缺勿造）。
+
+    候选动作路径与自由命令路径共用：注解必须锚定「实际执行的那条命令」
+    对应的步骤，而不是当前期望步——选错干扰项时玩家看到的是干扰项输出，
+    注解若仍讲期望步的字段就与眼前输出错配（审计 A1）。
+    """
     for st in build_steps(level, salt):
         if st["command"] == command:
-            return {"read": st.get("read", ""), "step_id": st["id"]}
+            return {"read": st.get("read", ""), "focus": st.get("focus", ""),
+                    "step_id": st["id"]}
     return None
 
 
@@ -1129,22 +1133,41 @@ def _group_by_command(checks: List[Check],
 # 不知道该盯哪一行——那就还是"泛泛而谈"。
 # 这一层把"看哪里"明确说出来，是从"点命令"到"会看输出"的关键一跳。
 FOCUS: Dict[str, str] = {
-    "get_pods": "看 READY 列（几比几）、STATUS 列（是 Running 还是 CrashLoopBackOff/ Pending/ ImagePullBackOff）、RESTARTS 列（重启了几次）。这三列组合起来能区分故障发生在哪一阶段。",
+    "get_pods": "看 READY 列（几比几）、STATUS 列（Running / CrashLoopBackOff / Pending / ImagePullBackOff）、RESTARTS 列（重启了几次）。故障现场这三列组合能区分故障阶段；健康现场三列是基线读数，留作后续对照。",
     "get_events": "看 REASON 列（BackOff / Failed / ErrImagePull / FailedScheduling / Unhealthy）和 MESSAGE 列的具体措辞。reason 是分类，message 才是病因。",
-    "describe_pod": "看 Status 段的 Last State 里的 Exit Code（1 是应用自己崩的，137 是被 SIGKILL，143 是被 SIGTERM），以及 Events 段末尾的事件。再看 Containers 段的 Environment 与 Mounts。",
+    "describe_pod": "看 Containers 段的 State 与 Restart Count、Conditions 段的 Ready。有 Last State 时看 Exit Code（1 是应用自己崩的，137 是被 SIGKILL，143 是被 SIGTERM）；健康 Pod 没有 Last State，重点核对 Ready 与探针定义。再看 Events 段与 Environment。",
     "describe_deployment": "看 Pod Template 段的 Environment（缺哪个变量）、Containers 段的 Image（tag 对不对）、Ports（容器监听哪个端口）、Probes（探针路径与端口）、Mounts（引用的 ConfigMap/PVC 在不在）。",
     "describe_service": "看 Selector（选中的标签与 Pod 标签是否一致）与 Ports 里的 targetPort（转发到容器的哪个端口）。",
     "get_endpoints": "看 ENDPOINTS 列：有地址说明 Service 选到了 Pod；显示 <none> 说明选择器没匹配上任何 Pod。",
     "get_quota": "看 REQUEST 与 LIMIT 两列的比值：used 已经贴着 limit 就说明配额用满了，新 Pod 会被准入控制直接拒绝。",
     "get_nodes": "看 STATUS（NodeReady/SchedulingDisabled）、TAINTS（污点会挡住没有对应容忍的 Pod）、ALLOCATABLE（真正能分配的量）。",
     "get_configmaps": "看 NAME 列里有没有目标对象。没有就是对象缺失；有的话再看 DATA 列的 key 数量，key 缺了是另一种故障。",
-    "get_leases": "看 HOLDER（当前持有者是谁）与 AGE（距上次续期多久、是否已 expired）。租约过期意味着持有者自己可能还不知道。",
+    "get_leases": "看 HOLDER（当前持有者是谁）；AGE 是对象年龄。租约是否还在续期要 describe lease 看 Renew Time 与 Holder Identity。",
     "logs": "看最后几行：应用启动到哪一步挂的、报的什么异常。堆栈的第一行通常就是根因。",
     "other": "对照现场的其它线索，判断它是否指向本次故障。",
 }
 
 # 修复步骤该关注什么
 FIX_FOCUS = "确认这条动作是否真的改到了根因所在的那一层。改完再观察一次现象是否消失——没消失说明改错地方了。"
+
+
+def _step_focus(level: Level, checks: List[Any], command: str,
+                profile: Dict[str, Any], classify: Callable[[str], str]) -> str:
+    """check 级作者化 focus 优先，缺省回退命令类型通用表。
+
+    通用表只是兜底：它按命令类型写，不区分健康现场与故障现场
+    （审计 A10：健康 Pod 没有 Last State，通用表却让玩家找 Exit Code）。
+    关卡作者可在 check 上写 focus 字段覆盖。
+    """
+    doc = _original_doc(level)
+    raw_checks = {str(c.get("id")): c for c in (doc.get("checks") or [])
+                  if isinstance(c, dict)}
+    for c in checks:
+        rc = raw_checks.get(c.id)
+        if rc and str(rc.get("focus") or "").strip():
+            return str(rc["focus"])
+    return profile["focus"].get(classify(command),
+                                profile["focus"].get("other", ""))
 
 
 def _diagnosis_title(check: Check, profile: Optional[Dict[str, Any]] = None,
@@ -1209,25 +1232,44 @@ def _level_pod_name(level: Level) -> str:
     return ""
 
 
-def _fill_object_names(cmd: str, level: Optional[Level]) -> str:
-    """干扰项模板里 describe pod/logs 等缺对象名会生成必报错的坏命令。
+def _fill_object_names(cmd: str, level: Optional[Level], correct: str = "") -> str:
+    """干扰项模板里 describe pod/logs/set image 等缺对象名会生成必报错的坏命令。
 
     坏命令当干扰项教不了任何东西（玩家点了只看到用法错误），
     按关卡主对象补名，让干扰项是「方向错但命令合法」的真实误判。
+    主对象取不到时从本步正确命令里提取兜底（审计 A8：L01 的 YAML 红鲱鱼
+    缺名且 target 声明取不到，漏补产出必报错命令）。
     """
-    if level is None:
-        return cmd
-    pod = _level_pod_name(level)
-    dep = _level_deployment_name(level)
-    svc = _level_service_name(level)
+    pod = _level_pod_name(level) if level is not None else ""
+    dep = _level_deployment_name(level) if level is not None else ""
+    svc = _level_service_name(level) if level is not None else ""
+    if correct:
+        if not dep:
+            m = re.search(r"deployment/([A-Za-z0-9][A-Za-z0-9.-]*)", correct)
+            if not m:
+                m = re.search(r"describe deployment ([A-Za-z0-9][A-Za-z0-9.-]*)", correct)
+            if m:
+                dep = m.group(1)
+        if not pod:
+            m = re.search(r"(?:describe pod|logs) ([A-Za-z0-9][A-Za-z0-9.-]*)", correct)
+            if m:
+                pod = m.group(1)
+        if not svc:
+            m = re.search(r"(?:describe svc|describe service|get endpoints) ([A-Za-z0-9][A-Za-z0-9.-]*)", correct)
+            if m:
+                svc = m.group(1)
     if pod:
         cmd = cmd.replace("describe pod -n", "describe pod %s -n" % pod)
-        cmd = cmd.replace("logs -n", "logs %s -n" % pod)
+        # selector 形态的 logs（-l app=x）不需要 Pod 名，补名反而破坏命令
+        if not re.search(r"(-l |--selector)", cmd):
+            cmd = cmd.replace("logs -n", "logs %s -n" % pod)
     if dep:
         cmd = cmd.replace("describe deployment -n", "describe deployment %s -n" % dep)
+        cmd = cmd.replace("set image deployment -n", "set image deployment/%s -n" % dep)
     if svc:
         cmd = cmd.replace("describe svc -n", "describe svc %s -n" % svc)
         cmd = cmd.replace("describe service -n", "describe service %s -n" % svc)
+        cmd = cmd.replace("get endpoints -n", "get endpoints %s -n" % svc)
     return cmd
 
 
@@ -1243,14 +1285,22 @@ def _choices_for(correct: str, red_herrings: List[str], ns: str,
         "label": _short_label(correct),
         "correct": True,
     })
-    pool = list(red_herrings)
+    pool = [_fill_object_names(str(rh).replace("{ns}", ns), level, correct)
+            for rh in red_herrings]
     # 再补两条同阶段的常见动作，让选项不至于只有 3 个、也不至于太多
     kind = profile["classify"](correct)
     for extra in profile["common_choices"].get(kind, []):
-        pool.append(_fill_object_names(extra.replace("{ns}", ns), level))
+        pool.append(_fill_object_names(extra.replace("{ns}", ns), level, correct))
     picked: List[str] = []
     for cmd in pool:
         if cmd == correct or cmd in picked:
+            continue
+        # 最终守门：补名后仍缺对象名的命令必报错，不当干扰项
+        # （service 类关卡取不到 Pod 名时 logs 模板补不上，宁可少一个选项）。
+        # logs 带 -l/--selector 时不需要 Pod 名，是合法命令，不剔除。
+        if re.search(r"(describe pod|describe deployment|set image deployment) -n", cmd):
+            continue
+        if re.search(r"logs -n", cmd) and not re.search(r"(-l |--selector)", cmd):
             continue
         picked.append(cmd)
         if len(picked) >= 3:
@@ -1274,6 +1324,23 @@ def _short_label(command: str) -> str:
     return c[:55] + "..."
 
 
+def _level_observation(level: Level) -> bool:
+    """观察关：无故障注入且非决策关（Z 系/巡检关）。复盘与告警面板按此换模板。"""
+    fault = level.raw.get("fault", {}) or {}
+    ftype = str(fault.get("type", "")) if isinstance(fault, dict) else ""
+    return ftype == "none" and level.raw.get("mode") != "decision"
+
+
+def _level_severity(level: Level) -> str:
+    """告警级别以关卡叙事声明为准（incident.severity），难度推导只是兜底。
+
+    审计 A5：L01 叙事 P1→P0 而难度 2 推导出 P2「非核心」，与简报直接矛盾。
+    """
+    inc = level.raw.get("incident", {}) or {}
+    sev = str(inc.get("severity", "")).lower()
+    return sev if sev in ("p0", "p1", "p2") else ""
+
+
 def level_summary(level: Level) -> Dict[str, Any]:
     """关卡列表页要的数据。"""
     steps = build_steps(level)
@@ -1285,6 +1352,8 @@ def level_summary(level: Level) -> Dict[str, Any]:
         "stack": level.raw.get("stack", "k8s"),
         "act": level.raw.get("act", 1),
         "difficulty": level.raw.get("difficulty", 3),
+        "severity": _level_severity(level),
+        "observation": _level_observation(level),
         "concept": level.raw.get("concept", ""),
         "tags": level.raw.get("tags", []) or [],
         "incident_title": level.raw.get("incident", {}).get("title", ""),
@@ -1390,13 +1459,18 @@ def level_review(level: Level) -> Dict[str, Any]:
     sol = level.raw.get("solution", {}) or {}
     if not isinstance(sol, dict):
         sol = {"explanation": str(sol)}
+    inc = level.raw.get("incident", {}) or {}
     review = {
         "id": level.id,
         "title": level.title,
         "fix_command": sol.get("fix_command", "") or level.raw.get("fix_command", ""),
         "explanation": sol.get("explanation", ""),
         "lesson": level.raw.get("lesson", "") or sol.get("lesson", ""),
-        "red_herrings": level.raw.get("incident", {}).get("red_herrings", []) or [],
+        "red_herrings": inc.get("red_herrings", []) or [],
+        # 根因分类是故障的成因归类，不是学习目标（审计 A6）。
+        # 作者未声明时兜底 concept，前端对观察关另行换标签。
+        "root_cause": sol.get("root_cause", "") or inc.get("root_cause", ""),
+        "observation": _level_observation(level),
     }
     if level.raw.get("mode") == "decision":
         review["reference_decisions"] = [

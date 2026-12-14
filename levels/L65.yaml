@@ -25,11 +25,11 @@ incident:
   - jcmd 读堆占用
   red_herrings: []
 briefing:
-  theory: SRE 负责全链路：ECS/容器/k8s/底层服务都要能读。本关把本栈的核心判据命令一次跑全，每条命令读哪个字段见候选动作释义。健康时读基线，故障时这些读数就是判据。
+  theory: SRE 负责全链路：ECS/容器/k8s/底层服务都要能读。本关把本栈的核心判据命令一次跑全，每条命令读哪个字段见候选动作释义。健康时读基线，故障时这些读数就是判据。运行中的进程不可能堆 0K、GC 0、无线程——健康基线是一份非零的、自洽的读数（老年代用量包含在堆用量里、region 数与容量对得上、空闲 worker 栈顶是 getTask park）。
   tools_intro:
   - jstat -gcutil 3871 1000 2：jstat 读 GC 次数与占比
-  - jstack 3871：jstack 读线程状态
   - jcmd 3871 GC.heap_info：jcmd 读堆占用
+  - jstack 3871：jstack 读线程状态
   success_criteria:
   - 本栈核心判据各观察到一次
   mental_model: 全链路每层都有自己的读数与判据。
@@ -37,9 +37,7 @@ lab:
   namespace: ecommerce-prod
   manifests: []
   injected_faults: []
-  initial_state: app-node-03 是 8 核 16G 的应用机，CPU 使用率 42%、内存 4096M/16384M、磁盘 /data 使用率 61%，资源水位全部正常。order-service（Java
-    进程，pid 3871）运行中，堆上限 2g（MaxHeapSize=2147483648），使用 G1。应用日志里每分钟十几条 Full GC (Allocation Failure)，老年代每次只降几十
-    K。
+  initial_state: app-node-03 是 8 核 16G 的应用机，CPU 使用率 42%、内存 4096M/16384M、磁盘 /data 使用率 61%，资源水位全部正常。order-service（Java 进程，pid 3871，JDK 11）运行中，堆上限 2g（MaxHeapSize=2147483648），使用 G1，堆用了约两成，GC 计数稳定不涨，线程池有空闲 worker，无死锁——这是一份健康的运行时基线。
 environment:
   hosts:
   - name: app-node-03
@@ -72,21 +70,18 @@ environment:
       fds: 128
     logs:
     - 'Nov 10 03:05:12 app-node-03 order-service[3871]: INFO  order accepted, orderNo=B20261110000921'
-    - 'Nov 10 03:09:44 app-node-03 order-service[3871]: WARN  Full GC (Allocation Failure) 2147483K->964662K(2097152K)
-      452.318ms'
-    - 'Nov 10 03:10:31 app-node-03 order-service[3871]: WARN  Full GC (Allocation Failure) 2147483K->964662K(2097152K)
-      468.902ms'
-    - 'Nov 10 03:11:18 app-node-03 order-service[3871]: WARN  Full GC (Allocation Failure) 2147483K->964662K(2097152K)
-      455.117ms'
-    - 'Nov 10 03:11:22 app-node-03 order-service[3871]: INFO  order accepted, orderNo=B20261110000924'
+    - 'Nov 10 03:06:01 app-node-03 order-service[3871]: INFO  order accepted, orderNo=B20261110000922'
+    - 'Nov 10 03:07:18 app-node-03 order-service[3871]: INFO  order accepted, orderNo=B20261110000923'
+    - 'Nov 10 03:08:02 app-node-03 order-service[3871]: INFO  order accepted, orderNo=B20261110000924'
+    - 'Nov 10 03:09:11 app-node-03 order-service[3871]: INFO  order accepted, orderNo=B20261110000925'
   services:
   - name: order-service
     kind: service
     host: app-node-03
     port: 8080
     role: 订单主链路入口
-    healthy: false
-    state: degraded
+    healthy: true
+    state: running
   links:
   - - order-service
     - app-node-03
@@ -105,7 +100,7 @@ checks:
   why: |
     运行时巡检第一步读 GC 基线：接口慢有两种 GC 形态——Young GC 过频（YGC 差值大，分配速率高）要查对象创建，Full GC 反复回收不动（FGC 涨且 O 列居高不下）要查堆泄漏。jstat -gcutil 必须采两次算差值：单次快照只是累计数，看不出频率。
   read: |
-    两次采样 FGC 都是 0、FGCT 都是 0.00，YGC 也都是 0——差值为零，采样期间没有发生任何 GC，这是安静基线；O 列 0.0 说明老年代空。若 FGC 差值大于 0 且 O 列回收后仍贴近 100，是堆压力或泄漏信号；若 YGC 每秒加 1 而 YGCT 差值仅 0.01 秒，属正常年轻代回收。下一步 jcmd 读堆占用明细。
+    两次采样 FGC 都是 37、FGCT 都是 41.80——差值为零，采样期间没有新的 Full GC（37 是进程启动以来的累计值，不是当前频率）；YGC 1842→1843、YGCT 每次只涨 0.01 秒，是正常年轻代回收；O 列 29.7→30.0，老年代健康波动。若 FGC 差值大于 0 且 O 列回收后仍贴近 100，才是堆压力或泄漏信号。下一步 jcmd 读堆占用明细。
   knowledge: [jvm-gc-frequency]
 - id: l65_c1
   description: jstack 读线程状态
@@ -115,7 +110,7 @@ checks:
   why: |
     最后一步读线程基线：CPU 高有两种形态——业务线程真在算（RUNNABLE 栈顶集中在同一方法）要查热点代码，锁竞争或死锁（BLOCKED/WAITING 堆在同一把锁上）要查锁顺序。jstack 的线程状态与栈顶方法区分这两者，dump 末尾的 deadlock 段是死锁的直接证据。
   read: |
-    输出以 Full thread dump OpenJDK 64-Bit Server VM (1.8.0_382-b05 mixed mode) 开头——这是线程 dump 的标准头，确认拿到了完整 dump 的入口。在 populated 的 dump 里数 RUNNABLE 与 BLOCKED 的占比：多个 RUNNABLE 栈顶停在同一方法是热点循环信号，大量 BLOCKED 等同一把锁是竞争信号，出现 Found one Java-level deadlock 段直接坐实死锁。三项读数齐了：GC 零事件、堆空、dump 入口正常，运行时健康基线读全，巡检结算，这份基线留作 JVM 故障时的对照。
+    输出以 Full thread dump OpenJDK 64-Bit Server VM (11.0.21+9-LTS mixed mode) 开头——JDK 11 的标准 dump 头。exec-1 RUNNABLE 在业务代码 OrderService.submit；exec-2 WAITING (parking) 栈顶是 Unsafe.park→LockSupport.park→LinkedBlockingQueue.take→ThreadPoolExecutor.getTask——这是空闲 worker 在等任务，是健康形态（不是「栈顶业务代码才健康」）；没有 BLOCKED 堆积、没有 Found one Java-level deadlock 段。三项读数齐了：GC 计数稳定、堆非空且自洽、线程无死锁，运行时健康基线读全，巡检结算，这份基线留作 JVM 故障时的对照。
   knowledge: [jvm-cpu-hotspot, jvm-deadlock]
 - id: l65_c2
   description: jcmd 读堆占用
@@ -123,9 +118,9 @@ checks:
   command: jcmd 3871 GC.heap_info
   expect: contains:heap
   why: |
-    GC 计数器只说明回收没回收，堆结构要另一组读数：两种局面要分清——老年代持续贴近上限（Full GC 后仍降不下来）要查泄漏或扩堆，年轻代过小导致频繁晋升（region 分配失衡）要查 G1 参数。GC.heap_info 的 garbage-first heap total/used、old generation 占比与 Metaspace 是堆健康的判别读数。
+    GC 计数器只说明回收没回收，堆结构要另一组读数：两种局面要分清——老年代持续贴近上限（Full GC 后仍降不下来）要查泄漏或扩堆，年轻代过小导致频繁晋升（region 分配失衡）要查 G1 参数。GC.heap_info 的 garbage-first heap total/used、region 构成与 Metaspace 是堆健康的判别读数（G1 无固定老年代容量行，老年代占比看 jstat O 列）。
   read: |
-    garbage-first heap total 0K、used 0K，old generation used 0K of 1K (0.0%)，Metaspace used 0K——堆完全空，与 jstat 的零计数一致，健康基线；region size 1024K、24 young、3 survivors 给出 G1 的 region 构成。若 old generation used 贴着 total 且 FGC 在涨，是泄漏形态；若 Metaspace 持续涨，查类加载。下一步 jstack 读线程状态分布。
+    garbage-first heap total 2097152K、used 427000K（20.4%），region size 1024K、281 young (287744K)、25 survivors (25600K)——堆非空且 region 数与容量自洽；Metaspace used 184320K、committed 194560K，class space used 40960K，都在健康水位。运行中进程不可能堆 0K，这份非零读数才是真基线。若 used 贴近 total 且 FGC 在涨，是泄漏形态；若 Metaspace 持续涨，查类加载。下一步 jstack 读线程状态分布。
   knowledge: [jvm-offheap-leak, jvm-gc-frequency]
 scoring:
   diagnosis_correct:

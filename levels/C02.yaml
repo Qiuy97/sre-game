@@ -35,12 +35,13 @@ incident:
   - aliyun rds DescribeDBInstances 当前为空，共享型 mysql.n2.small.1c 的草案没有落地，共享型 CPU 与邻居租户争抢，不适合订单库。
   - aliyun slb DescribeLoadBalancers 当前为空，按固定带宽 1Mbps 的草案一旦落地，峰值流量超出部分直接丢弃。
   red_herrings:
-  - what: t6 便宜一半，先买 t6，不够再升配。
+  - what: t6 便宜到只有 c7 的约 1/8，先买 t6，不够再升配。
     why_wrong: t 系的便宜来自 CPU 积分机制：积分耗尽后性能被锁在基线，升配解决的是规格问题，但生产核心链路根本不应该进入积分耗尽这个状态。事后升配要停机或迁移，代价远高于采购时直接选
       c 系。选型错误不是容量错误，加钱的方式不对。
   - what: 磁盘容量买大一点，PL0 也能跑数据库。
-    why_wrong: ESSD 的 IOPS 上限由 PL 等级和容量共同决定，PL0 的天花板是 10000 IOPS，容量再大也突破不了这个上限。数据库随机 IO 密集，触顶后表现为慢查询堆积而
-      CPU 空闲，加容量只是把天花板略微抬高，换 PL1 才是把天花板换一个量级。
+    why_wrong: ESSD 的 IOPS 上限由 PL 等级和容量共同决定，PL0 公式是 min{1800+12×容量GB, 10000}。500GB 时公式值
+      7800 还没触顶，扩到 1TB 也只升到封顶 10000，仍远低于 PL1 同容量的 26800。数据库随机 IO 密集，触顶后表现为慢查询堆积而
+      CPU 空闲，加容量只是把天花板抬到 PL0 的封顶，换 PL1 才是把天花板换一个量级。
   - what: SLB 按固定带宽计费更可控，账单不会超。
     why_wrong: 固定带宽的代价是硬上限：1Mbps 之外的流量直接丢弃，账单可控换来的是业务不可用。电商流量天然是突发形状，按流量计费让带宽弹性到峰值，成本随真实用量走。可控的应该是预算告警，不是把业务掐死在带宽上限上。
   - what: 全部包年包月，折扣最大。
@@ -85,11 +86,13 @@ briefing:
 
     第三个决策是磁盘性能等级。ESSD 的 IOPS 上限由 PL 和容量共同决定，
 
-    官方公式是 min{1800 + 50 × 容量GB, PL上限}，PL0 上限 10000，PL1 上限 50000。
+    官方公式按性能级区分：PL0 是 min{1800 + 12 × 容量GB, 10000}，
 
-    以 500GB 为例，PL0 算出来是 min{26800, 10000} = 10000，
+    PL1 是 min{1800 + 50 × 容量GB, 50000}。
 
-    PL1 是 min{26800, 50000} = 26800，差 2.68 倍。
+    以 500GB 为例，PL0 算出来是 min{7800, 10000} = 7800，
+
+    PL1 是 min{26800, 50000} = 26800，差约 3.44 倍。
 
     数据库是随机 IO 密集型负载，PL0 触顶后的表象是慢查询堆积而 CPU 空闲，
 
@@ -272,7 +275,7 @@ checks:
   command: aliyun rds DescribeDBInstances
   expect: 'contains:"DBInstanceClass": "mysql.x4.large.2c"'
 - id: fix_disk_pl
-  description: 修复依据：数据库主机磁盘为 PL1，IOPS 上限不再是 PL0 的 10000
+  description: 修复依据：数据库主机磁盘为 PL1，IOPS 上限不再是 PL0 的 7800
   category: fix
   command: aliyun ecs DescribeDisks
   expect: 'contains:"PerformanceLevel": "PL1"'
@@ -335,7 +338,7 @@ solution:
 
     数据库吃内存，r 系 1:8 的 CPU 内存比是对的形态；
 
-    PL1 把 IOPS 上限从 PL0 的 10000 提到 500GB 容量下的 26800（官方公式口径），
+    PL1 把 IOPS 上限从 PL0 的 7800 提到 500GB 容量下的 26800（官方公式口径），
 
     随机 IO 不再触顶。第三步创建订单库 RDS：mysql.x4.large.2c 独享型，
 
@@ -354,7 +357,7 @@ solution:
 
     升配要停机迁移，代价高于采购时直接选对；磁盘加容量不换 PL，
 
-    突破不了 PL0 的 10000 IOPS 天花板；全部包年包月锁折扣，
+    500GB 的 PL0 只有 7800 IOPS，扩到 1TB 也才触顶 10000，换 PL1 才有 26800；全部包年包月锁折扣，
 
     是把未知负载曲线变成沉没成本。
 

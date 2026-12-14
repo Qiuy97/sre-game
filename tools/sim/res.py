@@ -1,7 +1,11 @@
 """架构韧性栈 res：超时/重试预算/熔断/降级/舱壁/限流 + 备份恢复演练。
 
 模拟对象是依赖链上的韧性配置与 DR 状态。res cascade --trace 给出
-超时与重试的放大数学（级联故障的核心判据）；dr 命令落备份/恢复/演练状态。
+超时与重试的放大数学（级联故障的核心判据）：RetryAmplification 是
+尝试次数沿链相乘；AmplifiedTimeoutMs 是契约口径合成指标（各层单次
+超时按重试权重加权求和，度量预算超支量级）；UserWorstWaitMs 才是
+用户侧最坏等待（入口尝试次数×入口单次超时，深层等待嵌套不叠加）。
+dr 命令落备份/恢复/演练状态，演练实测耗时传导到生产恢复路径。
 resolver 判配置与演练是否到位：RPO 看备份时效，RTO 看演练实测恢复时长。
 """
 
@@ -47,7 +51,13 @@ def _cascade(world):
         retry = int(s.get("retry_max") or 0)
         amp *= (retry + 1)
         total += int(s.get("timeout_ms") or 0) * ((retry + 1) ** depth)
-    return chain, amp, total
+    # 用户侧最坏等待由入口层决定：入口尝试次数 × 入口单次超时。
+    # 更深层的等待嵌套在入口的单次尝试之内，不叠加到用户等待上。
+    # AmplifiedTimeoutMs 是契约口径合成指标（各层单次超时按重试权重加权
+    # 求和），度量沿链预算超支的量级，不是用户墙钟等待。
+    root_svc = _svc(world, root)
+    user_worst = (int(root_svc.get("retry_max") or 0) + 1) * int(root_svc.get("timeout_ms") or 0)
+    return chain, amp, total, user_worst
 
 
 class ResSystem:
@@ -91,14 +101,16 @@ class ResSystem:
                         s[key] = int(f[flag]) if key in ("threshold", "timeout_ms", "retry_max", "rate_limit") else f[flag]
                 out = {"RequestId": "sim"}
             elif act == "cascade":
-                chain, amp, total = _cascade(world)
-                out = {"Chain": chain, "AmplifiedTimeoutMs": total, "RetryAmplification": amp}
+                chain, amp, total, user_worst = _cascade(world)
+                out = {"Chain": chain, "AmplifiedTimeoutMs": total,
+                       "RetryAmplification": amp, "UserWorstWaitMs": user_worst}
         elif cmd == "dr":
             dr = r.setdefault("dr", {})
             if act == "show":
                 out = {"RpoMin": dr.get("rpo_min"), "RtoMin": dr.get("rto_min"),
                        "BackupAgeMin": dr.get("backup_age_min"), "DrillLast": dr.get("drill_last"),
-                       "Restored": dr.get("restored", False), "DowntimeMin": dr.get("downtime_min")}
+                       "Restored": dr.get("restored", False), "DowntimeMin": dr.get("downtime_min"),
+                       "RestoreDowntimeMin": dr.get("restore_downtime")}
             elif act == "backup":
                 dr["backup_age_min"] = 0
                 out = {"BackupAgeMin": 0}
@@ -107,8 +119,12 @@ class ResSystem:
                 dr["downtime_min"] = dr.get("restore_downtime")
                 out = {"Restored": True, "DowntimeMin": dr["downtime_min"]}
             elif act == "drill":
-                dr["drill_last"] = "2026-12-10"
+                dr["drill_last"] = dr.get("drill_date") or "2026-12-10"
                 dr["downtime_min"] = dr.get("drill_downtime")
+                # 演练验证过的改进流程要传导到生产恢复路径：演练实测耗时
+                # 成为 restore 的执行口径，否则演练只是表演，真实恢复仍是旧流程。
+                if dr.get("drill_downtime") is not None:
+                    dr["restore_downtime"] = dr.get("drill_downtime")
                 out = {"DrillLast": dr["drill_last"], "DowntimeMin": dr["downtime_min"]}
         if out is None:
             return "", "不支持的命令: %s %s" % (cmd, act), 2
@@ -122,11 +138,32 @@ def _params(world):
 
 @faults.register("res_retry_amplification")
 def _retry(world):
+    """超时与重试预算：重试收敛到预算内，单次超时覆盖直接下游的最坏总耗时
+    （下游尝试次数×下游单次超时）加余量，且不超过对端契约上限。
+
+    比较对象是直接下游而非隔层契约：下游仍在合法重试时提前放弃，
+    制造本可避免的失败；超过对端契约上限的等待则永远等不到响应。
+    """
     p = _params(world)
     s = _svc(world, p.get("service") or "")
-    ok = int(s.get("retry_max") or 0) <= int(p.get("max_retry") or 1) and \
-        int(s.get("timeout_ms") or 0) < int(p.get("downstream_timeout") or 1)
-    return ok, "超时与重试预算已收敛（不再放大级联）" if ok else "超时>=下游或重试预算过大：故障会被放大成级联"
+    down = _svc(world, p.get("downstream") or "")
+    retry = int(s.get("retry_max") or 0)
+    t = int(s.get("timeout_ms") or 0)
+    margin = int(p.get("margin_ms") or 100)
+    worst = (int(down.get("retry_max") or 0) + 1) * int(down.get("timeout_ms") or 0)
+    contract = p.get("contract_ms")
+    ok_retry = retry <= int(p.get("max_retry") or 1)
+    ok_cover = t >= worst + margin
+    ok_contract = contract is None or t <= int(contract)
+    if ok_retry and ok_cover and ok_contract:
+        return True, "超时与重试预算已收敛（覆盖直接下游最坏总耗时、落在契约上限内）"
+    if not ok_retry:
+        return False, "重试预算过大：沿链放大下游压力"
+    if not ok_cover:
+        return False, ("单次超时 %dms 未覆盖直接下游最坏总耗时 %dms+余量：下游仍在合法处理时提前放弃，制造本可避免的失败"
+                       % (t, worst))
+    return False, ("单次超时 %dms 超出对端契约上限 %sms：多出的等待永远等不到响应，纯粹占线程"
+                   % (t, contract))
 
 
 @faults.register("res_no_fallback")

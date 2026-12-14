@@ -17,6 +17,7 @@ tags:
 
 incident:
   title: "order-service v3.1.0 灰度发布卡住，两个副本全部 CrashLoopBackOff"
+  severity: p0
   timeline:
     - "T+00m  order-service 发布 v3.1.0，流水线推送镜像并把 Deployment 模板更新到新版本，滚动更新开始。"
     - "T+02m  新版本的 Pod 被创建出来，但两个副本都反复重启，没有任何一个进入就绪状态。"
@@ -31,9 +32,9 @@ incident:
   symptoms:
     - "kubectl get pods -n ecommerce-prod -l app=order-service 两个副本都是 READY 0/1、STATUS CrashLoopBackOff、RESTARTS 6、AGE 12m。"
     - "kubectl describe deployment order-service -n ecommerce-prod 显示 Replicas 为 2 desired | 2 updated | 2 total | 0 ready | 0 available，2 updated 与 0 ready 说明新版本已经全部替换上去却没有一个就绪。"
-    - "kubectl describe deployment order-service -n ecommerce-prod 显示 StrategyType 为 RollingUpdate，RollingUpdateStrategy 为 25% max unavailable, 25% max surge，模板里的镜像已经是 v3.1.0。"
+    - "kubectl describe deployment order-service -n ecommerce-prod 显示 StrategyType 为 RollingUpdate，RollingUpdateStrategy 为 1 max unavailable, 0 max surge，模板里的镜像已经是 v3.1.0。"
     - "kubectl get deployment order-service -n ecommerce-prod -o jsonpath='{.spec.template.spec.containers[0].env[*].name}' 只列出 PAYMENT_GATEWAY_URL、JAVA_OPTS、SPRING_PROFILES_ACTIVE 三项，没有 v3.1.0 新功能所需的两项配置。"
-    - "kubectl logs <pod> -n ecommerce-prod --tail=20 显示 INFO starting app, config loaded，随后是 ERROR Failed to connect to database: connection refused 与 ERROR NullPointerException at com.shop.App.main(App.java:42)。"
+    - "kubectl logs <pod> -n ecommerce-prod --tail=20 显示 INFO starting app, config loaded，随后是 ERROR ORDER_V2_ENDPOINT is not set, v2 gateway client initialized with null endpoint 与 ERROR NullPointerException at com.shop.App.main(App.java:42)。"
     - "kubectl get endpoints order-service -n ecommerce-prod 显示 ENDPOINTS 为 <none>，没有任何后端地址。"
     - "kubectl get events -n ecommerce-prod --sort-by=.lastTimestamp 只有 BackOff、Failed、Started 三类事件，没有任何调度失败、镜像拉取失败或探针失败记录。"
   red_herrings:
@@ -44,14 +45,14 @@ incident:
     - what: "怀疑节点资源不足或调度失败，准备扩容节点并检查调度事件。"
       why_wrong: "调度失败的事件是 FailedScheduling 且 Pod 的 IP 与 Node 为空；当前 Pod 已经拿到了 IP 并且容器反复重启，说明调度早就成功了。事件里没有任何 FailedScheduling 记录，扩容节点对这个现象没有作用。"
     - what: "怀疑是数据库 orderdb 挂了，准备去查数据库实例与连接数。"
-      why_wrong: "日志里的 Failed to connect to database: connection refused 确实指向数据库，但紧跟着的 NullPointerException at com.shop.App.main(App.java:42) 说明应用是在构造数据库连接时拿到了一个空的连接串——这是配置缺失，不是数据库故障。如果数据库真的挂了，连接串是正确但连不上，异常会出现在连接池的获取阶段而不是在 main 的配置初始化阶段。区分的关键是看异常发生在“读配置”还是“用配置”的阶段。"
+      why_wrong: "日志里没有任何数据库连接错误，NullPointerException 紧跟在 ORDER_V2_ENDPOINT is not set, v2 gateway client initialized with null endpoint 之后，落在 App.main 的初始化阶段——这是新链路地址配置缺失导致客户端拿到 null，不是数据库故障。如果数据库真的挂了，日志会出现连接池获取阶段的连接超时/拒绝，而不是 main 里配置初始化的空指针。区分的关键是看异常发生在“读配置”还是“用配置”的阶段。"
     - what: "调整就绪探针的 initialDelaySeconds 或 timeoutSeconds，想让新 Pod 先被判定为就绪。"
       why_wrong: "就绪探针成功与否的前提是容器能正常提供健康检查端点，而容器当前连启动都完成不了，反复退出。放宽探针参数不会让一个起不来的容器变成起得来的容器，只会把“探针失败”和“容器崩溃”两种现象混在一起，让排查更难。"
 briefing:
   theory: |
     滚动更新是 Kubernetes 里最常被使用、也最容易被误解的一种发布方式。这一关要建立的第一个认知是：**滚动更新的推进条件是新 Pod 通过就绪探针，不是新 Pod 被创建出来。**
 
-    先把机制讲清楚。Deployment 的滚动更新有两个参数控制新旧版本的共存比例。`maxSurge` 是超出期望副本数的额外 Pod 数量上限，`maxUnavailable` 是更新期间允许不可用的 Pod 数量上限。以本关的 25% max unavailable、25% max surge、2 个副本为例，控制器最多允许同时存在 2 + 0.5 = 3 个 Pod（取整），并且可以接受 0 个可用副本。也就是说，更新开始后，控制器会先杀掉一个旧 Pod，创建一个新 Pod，然后等这个新 Pod 就绪；就绪了才继续下一个，不就绪就一直卡在这里。
+    先把机制讲清楚。Deployment 的滚动更新有两个参数控制新旧版本的共存比例。`maxSurge` 是超出期望副本数的额外 Pod 数量上限，`maxUnavailable` 是更新期间允许不可用的 Pod 数量上限。本关的策略是 **maxUnavailable 1、maxSurge 0**、2 个副本：maxSurge 0 意味着 Pod 总数不能超过 2，maxUnavailable 1 意味着允许先删掉 1 个旧 Pod 再建新的。也就是说，更新开始后控制器先删旧 Pod、再按新模板建 Pod，然后等新 Pod 就绪；就绪了才继续下一个，不就绪就一直卡在这里。两个旧 Pod 都被删掉、两个新 Pod 都 CrashLoop 时，就呈现 2 updated | 2 total | 0 ready | 0 available。
 
     这个"等就绪"的语义是滚动更新的关键，也是"发布卡住"这个现象的来源。卡住时的典型特征是：`describe deployment` 里 updated 数等于 total 数而 ready 数是 0。这意味着**新版本已经全部替换上去了，但没有任何一个能通过就绪检查**，旧版本又已经被替换掉了，结果可用副本数为 0。这是最糟糕的一种卡法：不是"新版本上线了一半"，而是"旧的下去了新的没上来"。
 
@@ -74,7 +75,7 @@ briefing:
 
     本关的处境属于中间地带：镜像是好的，代码逻辑大体是对的，缺的是配置。回滚能立刻止血（回到 v3.0.2，可用副本恢复），但它解决不了"v3.1.0 缺配置"这个问题，下次发布还会踩。所以正确的处置顺序是：先判断这属于哪一类故障，再决定是先止血还是直接修根因。判据是 `updated` 与 `ready` 的差值加上日志里异常发生的阶段。
 
-    最后留一个容易被忽略的机制细节：滚动更新卡住时，**旧版本可能已经被替换掉了**。这一点与"灰度"这个词给人的直觉相反。灰度通常意味着新老共存、逐步放量，但 Kubernetes 的滚动更新默认是"逐个替换"，只有当 maxUnavailable 大于 0 时才会在替换过程中短暂失去全部可用副本。本关的 maxUnavailable 是 25%，在 2 个副本上取整后允许同时不可用 0 个，但一旦新 Pod 被创建出来替换掉旧的、却始终不就绪，可用副本就归零了。看到 `0 available` 时要先确认旧版本还在不在，这决定了处置的紧迫程度。
+    最后留一个容易被忽略的机制细节：滚动更新卡住时，**旧版本可能已经被替换掉了**。这一点与"灰度"这个词给人的直觉相反。灰度通常意味着新老共存、逐步放量，但 Kubernetes 的滚动更新是"按策略替换"，能不能保住旧版本取决于 maxUnavailable 与 maxSurge。本关 maxUnavailable 1、maxSurge 0：控制器先删旧 Pod 再建新 Pod，新 Pod 却始终不就绪，于是旧版本被删光、可用副本归零。对照一下：若 maxUnavailable 0、maxSurge 1，旧 Pod 会一直保留到新 Pod 就绪，新版本起不来只会让更新停住而不会完全不可用。看到 `0 available` 时要先确认策略与旧版本还在不在，这决定了处置的紧迫程度。
   mental_model: "滚动更新卡住的判据是 updated 等于 total 而 ready 是 0——新版本全部替换上去了却没有一个就绪，旧版本也已经被替换掉。先分清是发布没做完还是发布做完了但坏了：异常出现在读配置阶段是配置缺失，出现在业务逻辑阶段是代码问题。"
   tools_intro:
     - "kubectl get pods -n ecommerce-prod -l app=order-service"
@@ -107,7 +108,7 @@ lab:
       description: "order-service v3.1.0 灰度发布时，Deployment 模板的 env 段被流水线覆盖，缺少 ORDER_V2_FEATURE_FLAG 与 ORDER_V2_ENDPOINT 两项配置，应用启动时配置分支未初始化，进程以退出码 1 结束。"
       applied_where: "deployment.spec.template.spec.containers[0].env"
       expected_symptom: "两个副本反复 CrashLoopBackOff，READY 恒为 0/1，RESTARTS 累积到 6，describe deployment 显示 2 updated | 0 ready | 0 available，容器日志出现 NullPointerException at com.shop.App.main(App.java:42)，Service 端点为空导致订单接口超时。"
-  initial_state: "集群中 ecommerce-prod 命名空间下运行 checkout-service、payment-service、inventory-service、redis-cache 等组件，除 order-service 外全部健康。order-service 的 Deployment 镜像为 registry.internal.ecommerce-prod/order-service:v3.1.0，2 个副本 Pod 均为 READY 0/1、STATUS CrashLoopBackOff、RESTARTS 6、AGE 12m；describe deployment 显示 2 desired | 2 updated | 2 total | 0 ready | 0 available，说明旧版本副本已被替换、新版本一个都没就绪；Pod 模板的 env 段只有 PAYMENT_GATEWAY_URL、JAVA_OPTS、SPRING_PROFILES_ACTIVE 三项；容器日志是 INFO starting app, config loaded 之后紧跟 Failed to connect to database: connection refused 与 NullPointerException at com.shop.App.main(App.java:42)；事件流里只有 BackOff、Failed、Started 三类记录；Service 端点为空，订单列表与详情接口超时；玩家尚未执行任何变更。"
+  initial_state: "集群中 ecommerce-prod 命名空间下运行 checkout-service、payment-service、inventory-service、redis-cache 等组件，除 order-service 外全部健康。order-service 的 Deployment 镜像为 registry.internal.ecommerce-prod/order-service:v3.1.0，2 个副本 Pod 均为 READY 0/1、STATUS CrashLoopBackOff、RESTARTS 6、AGE 12m；describe deployment 显示 2 desired | 2 updated | 2 total | 0 ready | 0 available，说明旧版本副本已被替换、新版本一个都没就绪；Pod 模板的 env 段只有 PAYMENT_GATEWAY_URL、JAVA_OPTS、SPRING_PROFILES_ACTIVE 三项；容器日志是 INFO starting app, config loaded 之后紧跟 ORDER_V2_ENDPOINT is not set, v2 gateway client initialized with null endpoint 与 NullPointerException at com.shop.App.main(App.java:42)；事件流里只有 BackOff、Failed、Started 三类记录；Service 端点为空，订单列表与详情接口超时；玩家尚未执行任何变更。"
 fault:
   type: "crash_loop_backoff"
   namespace: "ecommerce-prod"
@@ -115,6 +116,9 @@ fault:
   target_container: "order-service"
   exit_code: 1
   restart_count: 6
+  crash_error_lines:
+    - "ERROR ORDER_V2_ENDPOINT is not set, v2 gateway client initialized with null endpoint"
+    - "ERROR NullPointerException at com.shop.App.main(App.java:42)"
   description: "order-service v3.1.0 灰度发布时，Deployment 模板的 env 段被流水线覆盖，缺少 ORDER_V2_FEATURE_FLAG 与 ORDER_V2_ENDPOINT 两项配置，应用启动时配置分支未初始化，进程以退出码 1 结束。"
   expected_symptom: "Pod 反复进入 CrashLoopBackOff，日志出现 NullPointerException at com.shop.App.main(App.java:42)，describe deployment 显示 updated 等于 total 而 ready 为 0。"
   applied_where: "deployment.spec.template.spec.containers[0].env"
@@ -162,17 +166,17 @@ checks:
   - id: "diag_nullpointer_in_main"
     description: "诊断依据：异常出现在 App.main 的初始化阶段，说明是配置分支未初始化而不是业务逻辑出错"
     category: "diagnosis"
-    command: "kubectl logs order-service-7c9d4f6b8-x2k4p -n ecommerce-prod --tail=20"
+    command: "kubectl logs order-service-e1b4b21ce-x2k4p -n ecommerce-prod --tail=20"
     expect: "contains:NullPointerException at com.shop.App.main"
     why: |
       新版本镜像已生效但 0 ready，容器反复退出。竞争假设：代码 bug（修法回滚版本）、
       数据库挂了（修法查数据库实例）、配置缺失让初始化走空分支（修法补配置）。
       logs 的异常堆栈位置是判别字段：落在 App.main 初始化阶段指向配置，落在业务方法指向代码；
-      connection refused 若紧跟在配置加载之后又接空指针，则是空连接串而不是数据库宕机。
+      ORDER_V2_ENDPOINT is not set 之后接空指针，则是新链路地址缺失而不是数据库宕机。
     read: |
-      日志反复出现 INFO starting app, config loaded，随后是 ERROR Failed to connect to database: connection refused
+      日志反复出现 INFO starting app, config loaded，随后是 ERROR ORDER_V2_ENDPOINT is not set, v2 gateway client initialized with null endpoint
       与 ERROR NullPointerException at com.shop.App.main(App.java:42)，最后 INFO shutting down。
-      空指针落在 main 的初始化阶段、紧跟配置加载——是配置分支未初始化，不是业务逻辑异常，
+      空指针落在 main 的初始化阶段、紧跟配置加载与新链路地址缺失——是配置分支未初始化，不是业务逻辑异常，
       也不是数据库宕机（那会卡在连接池获取阶段）。下一步列出模板 env 段，确认缺了哪几项。
     knowledge:
       - troubleshoot-exit-code-table

@@ -8,8 +8,15 @@ SRE 的核心不是背命令，是知道「哪个依赖挂了会怎样、怎么�
   dep simulate --kill  推演某依赖挂掉的上游症状与放大倍数
   dep obs --show       指标/告警覆盖清单
   dep obs --add        补指标/告警（可观测性设计决策）
-判定哲学不变：resolver 判决策是否到位（超时<下游、重试预算、熔断在场、降级有路、
-限流舱壁隔离、故障模式有对应告警），不看指标好看与否。
+判定哲学不变：resolver 判决策是否到位（单次超时覆盖下游最坏总耗时且总预算不超上游、
+重试预算、熔断在场、降级有路、限流舱壁隔离、故障模式有对应告警），不看指标好看与否。
+
+超时口径：每个节点的 timeout_ms 是它调用直接下游的**单次出向超时**，
+retry_max 是失败后的额外重试次数。一个节点处理一次入向请求的最坏总耗时
+（WorstTotalMs）= (retry_max+1) × timeout_ms。调用方的单次超时必须覆盖
+被调方的 WorstTotalMs 加网络余量，否则会在被调方仍在合法处理时提前放弃；
+同时调用方自己的总预算 (retry_max+1)×timeout_ms 不得超过上游给的预算。
+失败响应到达即释放调用线程，不存在「下游已失败返回、上游还在干等」。
 """
 
 from __future__ import annotations
@@ -93,8 +100,11 @@ class DepSystem:
                                     "BlastRadius": _blast(world, s)} for s, c in sorted(svcs.items())}}
         elif act == "show":
             c = svcs.get(f.get("service")) or {}
+            retry = int(c.get("retry_max") or 0)
+            timeout = int(c.get("timeout_ms") or 0)
             out = {"Service": f.get("service"), "Depends": c.get("depends") or [],
                    "TimeoutMs": c.get("timeout_ms"), "RetryMax": c.get("retry_max"),
+                   "WorstTotalMs": (retry + 1) * timeout,
                    "Circuit": c.get("circuit"), "Fallback": c.get("fallback"),
                    "RateLimit": c.get("rate_limit"), "Bulkhead": c.get("bulkhead")}
         elif act == "set":
@@ -135,13 +145,63 @@ def _params(world):
     return (world.get("fault") or {}).get("params") or {}
 
 
+def _worst_total(cfg):
+    """一个节点处理一次入向请求的最坏总耗时 = 尝试次数 × 单次出向超时。"""
+    return (int(cfg.get("retry_max") or 0) + 1) * int(cfg.get("timeout_ms") or 0)
+
+
 @faults.register("dep_timeout_inverted")
 def _timeout(world):
+    """超时预算双边界：单次超时 >= 下游最坏总耗时 + 网络余量（下界），
+    自己的总预算 (重试+1)×单次超时 <= 上游给的预算（上界）。
+
+    小于下界会在下游仍在合法处理时提前放弃，制造本可避免的失败与重试放大；
+    超过上界则上游早已放弃，本层还在占线程做无用功。
+    """
     p = _params(world)
     c = _svcs(world).get(p.get("service")) or {}
     down = _svcs(world).get(p.get("downstream")) or {}
-    ok = int(c.get("timeout_ms") or 0) < int(down.get("timeout_ms") or 1)
-    return ok, "超时已小于下游（不再倒挂放大）" if ok else "超时>=下游：故障会被放大成级联"
+    margin = int(p.get("margin_ms") or 500)
+    worst = _worst_total(down)
+    t = int(c.get("timeout_ms") or 0)
+    retry = int(c.get("retry_max") or 0)
+    ok_cover = t >= worst + margin
+    budget = p.get("budget_ms")
+    ok_budget = budget is None or (retry + 1) * t <= int(budget)
+    if ok_cover and ok_budget:
+        return True, "单次超时覆盖下游最坏总耗时+余量，总预算在上游预算内"
+    if not ok_cover:
+        return False, ("单次超时 %dms 未覆盖下游最坏总耗时 %dms+余量 %dms：提前放弃制造本可避免的失败与重试放大"
+                       % (t, worst, margin))
+    return False, ("总预算 (重试%d+1)×单次%dms=%dms 超出上游预算 %sms：上游已放弃，本层仍占线程做无用功"
+                   % (retry, t, (retry + 1) * t, budget))
+
+
+@faults.register("dep_combo_hemostasis")
+def _combo(world):
+    """综合止血：超时覆盖下游最坏、重试预算收敛、总预算在上游预算内、熔断+降级在场。"""
+    p = _params(world)
+    c = _svcs(world).get(p.get("service")) or {}
+    down = _svcs(world).get(p.get("downstream")) or {}
+    margin = int(p.get("margin_ms") or 500)
+    worst = _worst_total(down)
+    t = int(c.get("timeout_ms") or 0)
+    retry = int(c.get("retry_max") or 0)
+    budget = p.get("budget_ms")
+    missing = []
+    if t < worst + margin:
+        missing.append("单次超时未覆盖下游最坏总耗时+余量")
+    if retry > int(p.get("max_retry") or 1):
+        missing.append("重试超预算")
+    if budget is not None and (retry + 1) * t > int(budget):
+        missing.append("总预算超出上游预算")
+    if c.get("circuit") != "on":
+        missing.append("无熔断")
+    if not c.get("fallback"):
+        missing.append("无降级路径")
+    if missing:
+        return False, "组合缺口仍在：" + "、".join(missing)
+    return True, "超时覆盖+重试收敛+总预算受控+熔断降级齐备，组合止血到位"
 
 
 @faults.register("dep_retry_budget")
@@ -178,5 +238,5 @@ def _obs(world):
 
 
 for _t in ("dep_timeout_inverted", "dep_retry_budget", "dep_no_circuit",
-           "dep_no_isolation", "dep_obs_gap"):
+           "dep_no_isolation", "dep_obs_gap", "dep_combo_hemostasis"):
     faults.register_injector(_t)(lambda fault, world: None)

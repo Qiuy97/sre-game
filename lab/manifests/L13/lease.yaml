@@ -7,8 +7,9 @@ metadata:
     app: order-processor
 spec:
   # 持有者：消费者组里当前持有处理权的实例。
-  # 引擎会保留这个值，但 renewTime 会被故障逻辑停在事故之前，
-  # 于是"持有者是谁"与"租约还有效吗"两个问题开始出现矛盾。
+  # 双写脑裂故障逻辑会覆盖这些值：holderIdentity 设为最后一个写入者
+  # order-processor-2，renewTime 设为近期（租约看起来仍有效），
+  # leaseTransitions 设为 47（持有者在两个实例间来回翻转）。
   holderIdentity: order-processor_0
   leaseDurationSeconds: 15
   acquireTime: "2025-12-31T23:59:00Z"

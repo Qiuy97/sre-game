@@ -5,7 +5,7 @@ difficulty: 3
 concept: "ConfigMap 的两种注入方式（env 与 volume）的失败表现完全不同，volume 方式下容器根本创建不出来"
 concepts:
   - "volume 挂载 ConfigMap 时，kubelet 必须在容器创建前把卷准备出来，ConfigMap 缺失会卡在 MountVolume.SetUp"
-  - "env 引用缺失的 ConfigMap 与 volume 挂载缺失的 ConfigMap，症状完全不同：前者容器能起来但拿不到值，后者容器起不来"
+  - "env 引用缺失的 ConfigMap（非 optional）会让容器停在 CreateContainerConfigError 起不来；volume 挂载缺失则卡在 ContainerCreating 的 FailedMount，两者都起不来但阶段不同"
   - "Pod 停在 ContainerCreating 且 Restart Count 为 0，说明容器从未启动过，不要往容器日志方向查"
   - "FailedMount 事件的 Message 里直接写明了缺哪个对象的名字，这是最直接的判据"
   - "Secret 与 ConfigMap 在挂载机制上完全一致，区别只在敏感数据的保护方式"
@@ -18,6 +18,7 @@ tags:
 
 incident:
   title: "order-service 两个副本卡在 ContainerCreating，下单接口无法创建订单"
+  severity: p1
   timeline:
     - "T+00m  14:22 发布平台执行 order-service 的配置变更，把大促相关配置从配置中心迁移到集群内的 ConfigMap。"
     - "T+03m  迁移脚本报告完成，但只更新了 Deployment 模板，没有把 ConfigMap 对象本身创建出来。"
@@ -34,16 +35,17 @@ incident:
   symptoms:
     - "kubectl get pods -n ecommerce-prod -l app=order-service 显示两个副本的 STATUS 是 ContainerCreating，READY 为 0/1"
     - "RESTARTS 列是 0，说明容器从来没有启动过，也没有被重启过"
-    - "kubectl describe pod 显示 State 是 ContainerCreating，Message 是 MountVolume.SetUp failed for volume \"config\""
+    - "kubectl describe pod 显示 State 是 ContainerCreating，Message 是 MountVolume.SetUp failed for volume \"order-config\""
     - "kubectl get events -n ecommerce-prod 里有 FailedMount 事件，Message 写明 configmap \"order-service-config\" not found"
     - "kubectl get endpoints order-service -n ecommerce-prod 显示后端为空"
     - "kubectl logs order-service-7c9d4f6b8-m9z7q -n ecommerce-prod 没有任何输出，容器根本没有运行过"
-    - "kubectl describe deployment order-service 显示 Pod 模板里挂载了名为 config 的卷，来源是 configMap order-service-config"
+    - "kubectl describe deployment order-service 显示 Pod 模板里挂载了名为 order-config 的卷，来源是 configMap order-service-config"
   red_herrings:
     - what: "认为是镜像问题，尝试重新拉取镜像并核对 registry 里的 tag。"
       why_wrong: >
         镜像拉取失败会留下 ErrImagePull 或 ImagePullBackOff 事件，
-        容器状态也会是 ContainerCreating——单看状态确实像，
+        容器状态的 reason 会是 ErrImagePull 或 ImagePullBackOff
+        （只有首次拉取进行中才短暂显示 ContainerCreating）——单看 ContainerCreating 确实像，
         所以必须去看事件的 Reason 才能区分。
         当前事件的 Reason 是 FailedMount，Message 直接写了 MountVolume.SetUp failed，
         说明 kubelet 卡在"准备卷"这一步，根本还没走到拉镜像。
@@ -74,15 +76,20 @@ briefing:
     走错方向就会浪费整段排查时间。
 
     **env / envFrom 方式**：环境变量在容器创建时被注入进程环境。
-    如果引用的 ConfigMap 不存在，kubelet 拿不到值，
-    但它通常不会因此阻止容器启动——容器照样起来，只是那个环境变量是空的。
-    这类故障的表现是"应用起来了但行为不对"，往往要到应用日志里才能看出来。
+    如果引用的 ConfigMap 不存在，且引用是**非 optional**（默认就是非 optional），
+    kubelet 无法解析出环境变量，容器会停在 **CreateContainerConfigError**——根本起不来。
+    只有显式写了 `optional: true` 的引用，才会在对象缺失时跳过、容器照常启动，
+    只是那个环境变量不存在。所以"env 引用缺失 ConfigMap 容器还能起来"这个常见印象是错的，
+    它只在 optional: true 时成立。本关的 ORDER_DB_URL 是非 optional 的 configMapKeyRef，
+    若只有 env 引用缺失而没有卷挂载，症状会是 CreateContainerConfigError 而非 FailedMount。
 
     **volume 挂载方式**：ConfigMap 的内容被挂载成容器里的文件。
     关键区别在于**时机**：kubelet 必须在创建容器之前把所有卷准备出来。
     卷准备的第一步就是确认来源对象存在——ConfigMap 不存在，这一步就失败，
-    kubelet 报 FailedMount 并中止。
-    容器进程从头到尾没有被创建过，所以没有日志、没有重启、没有 IP。
+    kubelet 报 FailedMount 并中止，Pod 停在 ContainerCreating。
+    容器进程从头到尾没有被创建过，所以没有日志、没有重启。
+    注意 Pod 此时**已经被调度、已经有 IP**——卷准备发生在调度之后、容器创建之前，
+    "没有 IP"是错的，FailedMount 不是调度失败。
 
     这就带来了本关最关键的一条判据：
     **Pod 停在 ContainerCreating 且 Restart Count 为 0，说明容器从未启动过。**
@@ -205,7 +212,7 @@ checks:
     command: "kubectl get events -n ecommerce-prod"
     expect: "contains:order-service-config"
     read: |
-      MESSAGE 是 MountVolume.SetUp failed for volume "config" : configmap "order-service-config" not found——缺的是整个 configmap 对象而不是某个 key；key 缺失时挂载能成功、容器能启动，症状要靠应用日志暴露，与当前 ContainerCreating 不符。下一步 get configmaps 验证对象确实不在命名空间里。
+      MESSAGE 是 MountVolume.SetUp failed for volume "order-config" : configmap "order-service-config" not found——缺的是整个 configmap 对象而不是某个 key；key 缺失时挂载能成功、容器能启动，症状要靠应用日志暴露，与当前 ContainerCreating 不符。下一步 get configmaps 验证对象确实不在命名空间里。
     knowledge: [zero-configmap-secret]
   - id: "diag_configmap_absent"
     description: "诊断依据：命名空间里确实查不到 order-service-config 这个 ConfigMap"

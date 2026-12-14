@@ -23,23 +23,23 @@ red_herring_commands:
   - "systemctl restart nginx"
 
 incident:
-  title: "支付服务每隔半小时被重启一次，重启原因是机器内存打满"
+  title: "支付服务约每 90 分钟被 OOM killer 杀一次，重启原因是机器内存打满"
   timeline:
     - "T+00m  值班平台告警：app-node-09 内存使用率 92%，持续 15 分钟"
     - "T+06m  free -m 显示 used 15120M、available 只剩 1264M，swap 换了 3100M"
-    - "T+11m  dmesg 里出现 Out of memory: Killed process 5512 (java)，支付服务被杀"
-    - "T+15m  服务被 systemd 拉起，内存回到 5200M，看起来恢复了"
+    - "T+11m  dmesg 里翻出 Out of memory: Killed process 5104 (java)——那是 02:22:38 被杀的上一代支付服务"
+    - "T+15m  当前实例 5512 是 02:22:41 被 systemd 拉起来的，内存一度回到 5200M，如今又涨回 15120M"
     - "T+22m  同学准备把机器规格从 16G 换成 32G，先申请扩容"
-    - "T+27m  从日志里翻出三次 heap used 记录：1184M、2416M、5968M，一路涨"
+    - "T+27m  从日志里翻出当前实例的三次 heap used 记录：1184M、2416M、5968M，一路涨"
     - "T+29m  SLA 快到了，需要在扩容之前先确认这是泄漏还是正常用量"
-  impact: "支付服务在最近 6 小时内被 OOM killer 杀了 4 次，每次重启期间约 90 秒内支付回调全部积压失败，估算丢失与重试共 1.2 万笔支付回调；同时同机的对账任务受牵连失败 37 次"
+  impact: "支付服务在最近 6 小时内被 OOM killer 杀了 4 次（约每 90 分钟一次），每次重启期间约 90 秒支付回调无法处理；按每分钟 1200 笔回调估算，4 次共 6 分钟中断约积压 7200 笔回调，其中约 1800 笔重试耗尽后最终失败；同时同机的对账任务受牵连失败 37 次"
   sla_deadline_minutes: 30
   symptoms:
     - "free -m 显示 used 15120M、free 0M、available 1264M，swap 用了 3100M"
     - "vmstat 里 si 1200、so 900 非零，机器在持续换页"
-    - "dmesg 里是 Out of memory: Killed process 5512 (java)，并写明 anon-rss:11468800kB"
-    - "top 里 5512 号进程的 RES 是 11200M，占整机内存 68.4%"
-    - "应用日志里 heap used 一路涨：1184M → 2416M → 5968M，同一个进程"
+    - "dmesg 里是 Out of memory: Killed process 5104 (java)（上一代实例），并写明 anon-rss:11468800kB"
+    - "top 里当前实例 5512 号进程的 RES 是 11200M，占整机内存 68.4%"
+    - "应用日志里 heap used 一路涨：1184M → 2416M → 5968M，同一个 5512 进程"
     - "同机其它进程的内存占用都很低，nginx 只有 96M"
   red_herrings:
     - what: "内存不够，机器规格太小，申请扩容到 32G"
@@ -68,7 +68,7 @@ briefing:
         heap used=2416M
         heap used=5968M
 
-    同一个进程，40 分钟涨了 5 倍。业务量在这段时间里没有涨 5 倍——
+    同一个进程，75 分钟涨了 5 倍（02:25 到 03:40）。业务量在这段时间里没有涨 5 倍——
     这就是泄漏。
 
     第二步，看机器的反应。内存不够的时候，Linux 有两级应对。
@@ -82,13 +82,16 @@ briefing:
     **第二级是 OOM killer**：物理内存与 swap 都不够时，
     内核要杀掉一个进程来腾地方。dmesg 里的记录写得很清楚：
 
-        Out of memory: Killed process 5512 (java) total-vm:25165824kB,
+        Out of memory: Killed process 5104 (java) total-vm:25165824kB,
         anon-rss:11468800kB, file-rss:524288kB, shmem:0kB
 
-    被杀的是 5512 号 java 进程，它占掉了 11G。
+    被杀的是 5104 号 java 进程——支付服务的上一代实例，它占掉了 11G。
     OOM killer 的判定逻辑是"谁的占用最离谱就杀谁"——
     所以被杀的往往不是出问题的那个进程，而是碰巧最大的那个。
     看到这条记录，第一反应应该是"谁占了 11G"，而不是"机器内存不够"。
+    还要注意 pid 的对账：dmesg 里被杀的 5104 已经死了，
+    现在 top 里活着的 5512 是 systemd 在它死后拉起来的新一代——
+    同一个服务，两个 pid，泄漏让新一代又涨回了同样的水位。
 
     这一关容易被带偏的地方在于：机器被 OOM 杀了进程，
     表面看是"内存不够"。但内存不够是**结果**。
@@ -101,7 +104,7 @@ briefing:
         泄漏        → 止血是重启进程，根因是那段不释放引用的代码
 
     第三步，区分"泄漏"和"缓存"。free -m 里 buff/cache 是内核的缓存与缓冲，
-    需要时可以直接回收，available 才是还能分给新进程的记忆。
+    需要时可以直接回收，available 才是还能分给新进程的内存。
     这一关里 buff/cache 只有 1264M、used 是 15120M，
     空间都在进程手里，清缓存解决不了问题。
 
@@ -141,10 +144,10 @@ lab:
   injected_faults:
     - id: payment_service_heap_leak
       type: linux_memory_leak_oom
-      description: "支付服务在一次灰度里引入了按订单号缓存结算结果的逻辑，缓存没有淘汰策略也没有上限，进程堆占用从 1.1G 一路涨到 11G；机器先持续换页，最后 OOM killer 杀掉了这个 java 进程，systemd 又把它拉起来，于是形成每半小时被杀一次的循环。"
-      applied_where: "host app-node-09 / process 5512"
-      expected_symptom: "free -m 显示 used 15120M、available 1264M、swap 用了 3100M；vmstat 的 si/so 非零；dmesg 出现 Out of memory: Killed process 5512；应用日志里 heap used 从 1184M 涨到 5968M。"
-  initial_state: "app-node-09 是 16 核 16G 的应用节点，跑着 payment-service（Java，pid 5512，监听 8082）与 nginx worker、node_exporter。基线内存占用 5200M，此刻已经涨到 15120M，swap 换了 3100M。5512 号进程的 RES 是 11200M，占整机 68.4%。同机其它进程加起来不到 200M。"
+      description: "支付服务在一次灰度里引入了按订单号缓存结算结果的逻辑，缓存没有淘汰策略也没有上限，进程堆占用从 1.1G 一路涨到 5.8G、RSS 涨到 11G；机器先持续换页，最后 OOM killer 杀掉进程，systemd 又把它拉起来，于是形成约每 90 分钟被杀一次的循环。最近一次被杀的是上一代实例 5104（02:22:38），当前活着的 5512 是 02:22:41 拉起来的新一代，又涨回了 11G。"
+      applied_where: "host app-node-09 / process 5512 (current generation; predecessor 5104 killed)"
+      expected_symptom: "free -m 显示 used 15120M、available 1264M、swap 用了 3100M；vmstat 的 si/so 非零；dmesg 出现 Out of memory: Killed process 5104（上一代）；应用日志里当前实例 5512 的 heap used 从 1184M 涨到 5968M。"
+  initial_state: "app-node-09 是 16 核 16G 的应用节点，跑着 payment-service（Java，当前实例 pid 5512，监听 8082）与 nginx worker、node_exporter。基线内存占用 5200M，此刻已经涨到 15120M，swap 换了 3100M。5512 号进程的 RES 是 11200M，占整机 68.4%——它是 02:22:41 被 systemd 拉起来的新一代，上一代 5104 在 02:22:38 被 OOM killer 杀掉。同机其它进程加起来不到 200M。"
 
 environment:
   hosts:
@@ -202,10 +205,10 @@ environment:
           fds: 12
           threads: 1
       logs:
-        - "Dec  8 03:05:11 app-node-09 payment-service[5512]: INFO  heap used=1184M, direct buffer=96M, gc pause=41ms"
-        - "Dec  8 03:12:44 app-node-09 payment-service[5512]: INFO  heap used=2416M, direct buffer=96M, gc pause=38ms"
-        - "Dec  8 03:20:02 app-node-09 payment-service[5512]: INFO  heap used=5968M, direct buffer=96M, gc pause=52ms"
-        - "Dec  8 03:22:38 app-node-09 payment-service[5512]: ERROR java.lang.OutOfMemoryError: Java heap space"
+        - "Dec  8 02:25:11 app-node-09 payment-service[5512]: INFO  heap used=1184M, direct buffer=96M, gc pause=41ms"
+        - "Dec  8 03:02:44 app-node-09 payment-service[5512]: INFO  heap used=2416M, direct buffer=96M, gc pause=38ms"
+        - "Dec  8 03:40:02 app-node-09 payment-service[5512]: INFO  heap used=5968M, direct buffer=96M, gc pause=52ms"
+        - "Dec  8 03:41:15 app-node-09 payment-service[5512]: WARN  callback processing slowed, host swap activity high"
   services:
     - name: payment-service
       kind: service
@@ -253,14 +256,14 @@ checks:
     knowledge: [linux-oom-killer]
 
   - id: diag_oom_killer
-    description: "诊断依据：dmesg 里内核确实动过手，杀了 5512 号进程"
+    description: "诊断依据：dmesg 里内核确实动过手，杀了上一代实例 5104"
     category: diagnosis
     command: "dmesg"
-    expect: "contains:Out of memory: Killed process 5512"
+    expect: "contains:Out of memory: Killed process 5104"
     why: |
-      换页坐实，「每半小时被杀一次」还差内核侧证据。竞争假设：进程自己崩溃退出（应用日志应有异常堆栈，修法是修 bug）与 OOM killer 出手（dmesg 应有 Killed process 记录，方向是谁占了内存）。dmesg 的 Out of memory 记录判别两者，并写明被杀的 pid 与它的占用量。
+      换页坐实，「约每 90 分钟被杀一次」还差内核侧证据。竞争假设：进程自己崩溃退出（应用日志应有异常堆栈，修法是修 bug）与 OOM killer 出手（dmesg 应有 Killed process 记录，方向是谁占了内存）。dmesg 的 Out of memory 记录判别两者，并写明被杀的 pid 与它的占用量；被杀的 pid 还要与当前活着的 pid 对账——systemd 拉起的是新一代。
     read: |
-      Out of memory: Killed process 5512 (java)，anon-rss:11468800kB——内核杀的正是 top 里那个 11G 的 payment-service，占用量对得上；另有 Memory cgroup out of memory 记录与 usage 15859712kB, limit 16384000kB，内存确实被顶到限额。「进程自己崩溃」裁掉，但被杀是结果不是原因，下一步翻应用日志，看占用是趋势上涨还是稳定高位。
+      Out of memory: Killed process 5104 (java)，anon-rss:11468800kB——内核杀的是支付服务的上一代实例，占用量与当前 5512 的 11G 同一量级；往前翻还有 3901、4266、4710 三条击杀记录，间隔约 90 分钟，6 小时 4 次对上了。5104 死后 systemd 在 02:22:41 拉起当前实例 5512，所以 top 里活着的是 5512 而不是被杀的 5104——两个 pid 是同一个服务的两代。「进程自己崩溃」裁掉，但被杀是结果不是原因，下一步翻应用日志，看占用是趋势上涨还是稳定高位。
     knowledge: [linux-oom-killer]
 
   - id: diag_leaking_process
@@ -269,7 +272,7 @@ checks:
     command: "top -bn1"
     expect: "contains:11200"
     why: |
-      告警现场是 app-node-09 内存使用率 92% 持续 15 分钟，支付服务每半小时被杀一次又被 systemd 拉起。竞争假设：机器规格太小、正常业务吃满内存（修法是扩容）、单个进程泄漏（修法是重启止血并修代码）、其它进程抢内存（修法是找那个进程）。top -bn1 的 RES 与内存占比列加 MiB Mem 行，判别内存到底在谁手里。
+      告警现场是 app-node-09 内存使用率 92% 持续 15 分钟，支付服务约每 90 分钟被杀一次又被 systemd 拉起。竞争假设：机器规格太小、正常业务吃满内存（修法是扩容）、单个进程泄漏（修法是重启止血并修代码）、其它进程抢内存（修法是找那个进程）。top -bn1 的 RES 与内存占比列加 MiB Mem 行，判别内存到底在谁手里。
     read: |
       5512 号 java -jar payment-service.jar 的 RES 是 11200、占整机内存 68.4%——一个进程占掉 11G；nginx 只有 96M、node_exporter 48M，同机其它进程加起来不到 200M，「别的进程抢内存」裁掉。MiB Mem 行 15120 used、0 free、1264 buff/cache——空间在进程手里不在内核缓存，清缓存方向也裁掉。但单点高占用还不等于泄漏，下一步 free -m 看 available 与 swap，判断压力程度。
     knowledge: [linux-oom-killer]
@@ -280,9 +283,9 @@ checks:
     command: "cat /var/log/app/payment-service.log"
     expect: "contains:heap used=5968M"
     why: |
-      OOM killer 杀了 5512，最后一个问题是泄漏还是正常用量。竞争假设：正常大进程（占用应稳定，修法是评估扩容）与泄漏（同一进程多次采样单调上涨，扩容只是推迟爆炸，修法是重启止血并修代码）。应用日志里多次 heap used 采样是趋势证据，单次 free 或 top 给不出。
+      OOM killer 杀了上一代 5104、当前 5512 又在涨，最后一个问题是泄漏还是正常用量。竞争假设：正常大进程（占用应稳定，修法是评估扩容）与泄漏（同一进程多次采样单调上涨，扩容只是推迟爆炸，修法是重启止血并修代码）。应用日志里多次 heap used 采样是趋势证据，单次 free 或 top 给不出。
     read: |
-      三次采样 heap used=1184M → 2416M → 5968M，同一个 5512 进程 40 分钟涨了 5 倍，而 direct buffer=96M 不变、gc pause 稳定在几十毫秒——增长不在堆外也不是 GC 失效，是堆内引用不释放，泄漏趋势坐实；末尾 ERROR java.lang.OutOfMemoryError: Java heap space 与 dmesg 的击杀记录对上。诊断链闭合：systemctl restart payment-service 释放 11G 止血，扩容只是推迟爆炸，跟进单指向那段没有淘汰策略的结果缓存。
+      三次采样 heap used=1184M → 2416M → 5968M，同一个 5512 进程 75 分钟（02:25 到 03:40）涨了 5 倍，而 direct buffer=96M 不变、gc pause 稳定在几十毫秒——增长不在堆外也不是 GC 失效，是堆内引用不释放，泄漏趋势坐实。注意日志里没有 OutOfMemoryError: Java heap space——JVM 堆还没撞 -Xmx，是整机内存先被吃满、内核 OOM killer 先出手（上一代 5104 就是这么死的），两种机制不要混。诊断链闭合：systemctl restart payment-service 释放 11G 止血，扩容只是推迟爆炸，跟进单指向那段没有淘汰策略的结果缓存。
     knowledge: [linux-oom-killer, troubleshooting-signal-order]
 
   - id: fix_mem_back_to_baseline
@@ -329,9 +332,10 @@ solution:
 
     为什么表象是"偶发重启"：内存先被换页顶着（vmstat 的 si 1200、
     so 900），机器变慢但还能撑；撑不住之后 OOM killer 出手，
-    按"占用最离谱就杀谁"的规则杀了 5512 号 java 进程。
-    systemd 把它拉起来，内存归零，泄漏的代码还在，
-    于是半小时后又被打一遍——这就是"每半小时重启一次"的由来。
+    按"占用最离谱就杀谁"的规则杀了上一代 java 进程 5104。
+    systemd 把它拉起来（新实例 5512），内存归零，泄漏的代码还在，
+    于是约 90 分钟后又被打一遍——这就是"约每 90 分钟重启一次"的由来。
+    dmesg 里被杀的 pid 与 top 里活着的 pid 不同，正是"杀了又拉起"的证据。
 
     修复动作如何切断因果链：重启 payment-service 会关掉旧进程，
     它的 11G 占用随之释放，内存回落到基线 5200M，
@@ -360,18 +364,18 @@ solution:
     只有趋势告警能在内存打满之前抓到它。
 fix_reasoning:
   why: |
-    泄漏坐实：5512 的堆从 1184M 涨到 5968M，OOM 杀了它、systemd 拉起后再涨。竞争修法：扩容到 32G——泄漏速率不变，爆炸只是晚一点；清缓存——buff/cache 只有 1264M，11G 在进程堆里内核回收不了；调大 swappiness——si/so 已经 1200/900，再多换页只添磁盘 IO 压力；杀 nginx——同机其它进程不到 200M，腾不出 11G 的零头还打断流量入口；重启整机——同机服务全被打断。systemctl restart payment-service 只打断泄漏进程，立刻释放 11G，是止血动作；缓存的淘汰策略与容量上限留给跟进单。
+    泄漏坐实：当前实例 5512 的堆 75 分钟从 1184M 涨到 5968M，上一代 5104 已被 OOM 杀掉、systemd 拉起后再涨。竞争修法：扩容到 32G——泄漏速率不变，爆炸只是晚一点；清缓存——buff/cache 只有 1264M，11G 在进程堆里内核回收不了；调大 swappiness——si/so 已经 1200/900，再多换页只添磁盘 IO 压力；杀 nginx——同机其它进程不到 200M，腾不出 11G 的零头还打断流量入口；重启整机——同机服务全被打断。systemctl restart payment-service 只打断泄漏进程，立刻释放 11G，是止血动作；缓存的淘汰策略与容量上限留给跟进单。
   read: |
-    restart 无输出、退出码 0。验收读数：free -m 的 used 从 15120 回落到基线 5200，available 回到 11184；Swap 行变成 4096 0 4096——换页停止；curl 8082 的 health 返回 "status":"ok"；ps 里 5512 消失、payment-service 以新 pid 出现，nginx 的 3295 仍是原进程，vm.swappiness 仍是 60。内存没回基线说明重启错了对象；只有接口恢复而 used 仍高，说明只是被 swap 顶住，泄漏还在。止血之后要补单进程 RSS 趋势、换页速率与 OOM 事件三类告警，并修那段缓存代码。
+    restart 无输出、退出码 0。验收读数：free -m 的 used 从 15120 回落到基线 5200，available 回到 11184；Swap 行变成 4096 0 4096——换页停止；curl 8082 的 health 返回 "status":"ok"；ps 里 5512 消失、payment-service 以新 pid 5513 出现，nginx 的 3295 仍是原进程，vm.swappiness 仍是 60。内存没回基线说明重启错了对象；只有接口恢复而 used 仍高，说明只是被 swap 顶住，泄漏还在。止血之后要补单进程 RSS 趋势、换页速率与 OOM 事件三类告警，并修那段缓存代码。
   knowledge: [linux-oom-killer, ic-mitigation-first]
 
 hints:
   - tier: 1
     text: "内存高本身不是故障，趋势才是。同一进程占用一路上涨才叫泄漏——先翻应用日志里的内存采样，再看 top 里哪个进程的 RES 最大。"
   - tier: 2
-    text: "dmesg 里那条 Out of memory 记录写明了内核杀了哪个进程、占了多少内存。vmstat 的 si/so 非零说明机器早就在换页顶着了。"
+    text: "dmesg 里那条 Out of memory 记录写明了内核杀了哪个进程、占了多少内存。注意被杀的 5104 是上一代，现在活着的 5512 是 systemd 拉起的新一代。vmstat 的 si/so 非零说明机器早就在换页顶着了。"
   - tier: 3
-    text: "被杀的是 5512 号 payment-service，它的堆从 1184M 涨到 5968M。处置用 systemctl restart payment-service——重启是止血，跟进单要指向那段没有淘汰策略的缓存。"
+    text: "当前实例 5512 的堆从 1184M 涨到 5968M，上一代 5104 已被 OOM 杀掉。处置用 systemctl restart payment-service——重启是止血，跟进单要指向那段没有淘汰策略的缓存。"
 
 score:
   max_points: 100

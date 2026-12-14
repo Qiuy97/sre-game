@@ -502,8 +502,9 @@ function repHit(delta, why) {
 function pushEvent(text, bad) {
   const feed = $('eventFeed');
   const line = el('div', 'ev' + (bad ? ' bad' : ''));
-  const d = new Date();
-  line.textContent = pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ' ' + text;
+  // 事件时间用值班经过时间（T+mm:ss），不混入真实墙钟（审计 A11：
+  // 游戏世界是大促夜，真实时刻 16:25 会破坏世界观）
+  line.textContent = 'T+' + mmss(elapsedSec()) + ' ' + text;
   feed.appendChild(line);
   while (feed.children.length > 4) feed.removeChild(feed.firstChild);
 }
@@ -582,7 +583,11 @@ async function loadLevels() {
 }
 
 function sevOf(lv) {
-  const d = Number(lv.difficulty || 3);
+  // 告警级别以关卡叙事声明为准（incident.severity → API severity 字段），
+  // 难度推导只是兜底（审计 A5：L01 叙事 P1→P0，难度 2 却推导出 P2 非核心）。
+  const sev = lv && (lv.severity || (lv.incident && lv.incident.severity));
+  if (sev === 'p0' || sev === 'p1' || sev === 'p2') return sev;
+  const d = Number((lv && lv.difficulty) || 3);
   return d >= 5 ? 'p0' : (d >= 4 ? 'p1' : 'p2');
 }
 
@@ -765,7 +770,8 @@ async function openBrief(levelId) {
   const cl = $('conceptLine');
   cl.innerHTML = '';
   cl.appendChild(el('span', 'concept-tag', b.concept || ''));
-  for (const c of (b.concepts || [])) cl.appendChild(el('span', 'concept-tag', c));
+  // concepts 可能是字符串或 {name, note} 对象（API 归一化形状），直接渲染对象会变 [object Object]
+  for (const c of (b.concepts || [])) cl.appendChild(el('span', 'concept-tag', (c && c.name) ? c.name : c));
 
   $('theoryText').innerHTML = '';
   $('theoryText').appendChild(richText(b.theory || ''));
@@ -1145,8 +1151,10 @@ async function doAction(btn, command, cur) {
   }
 
   const out = res.output || {};
-  appendTerminal(command, out, (cur && cur.focus) || '', (cur && cur.read) || '', cur && cur.id);
-  state.lastFocus = (cur && cur.focus) || '';
+  // 注解锚定实际执行的命令（审计 A1）：服务端按命令匹配 read/focus，
+  // 选错干扰项时不再把期望步的注解套在干扰项输出上。
+  appendTerminal(command, out, res.focus || (cur && cur.focus) || '', res.read || '', cur && cur.id);
+  state.lastFocus = res.focus || (cur && cur.focus) || '';
   state.actionLog.push({ t: elapsedSec(), command: command, correct: !!res.correct,
                          decision: cur.kind === 'decision' });
 
@@ -1157,7 +1165,7 @@ async function doAction(btn, command, cur) {
     state.session = res.state;
     toast(res.message || '决策已记录。');
     if (res.finished) {
-      state.finalElapsed = elapsedSec();
+      state.finalElapsed = (res.state && res.state.elapsed) || elapsedSec();
       runRecoverySequence();
       return;
     }
@@ -1178,7 +1186,7 @@ async function doAction(btn, command, cur) {
     beep(880, 0.09);
     state.session = res.state;
     if (res.finished) {
-      state.finalElapsed = elapsedSec();
+      state.finalElapsed = (res.state && res.state.elapsed) || elapsedSec();
       runRecoverySequence();
       return;
     }
@@ -1446,12 +1454,16 @@ function finishPlay() {
 
   const fields = $('reviewFields');
   fields.innerHTML = '';
+  const obs = !!(state.brief && state.brief.observation);
   const sev = sevOf(state.brief || { difficulty: 3 });
   const rows = [
-    ['故障等级', sev.toUpperCase(), '影响时长', mmss(elapsed)],
+    [obs ? '训练类型' : '故障等级', obs ? '观察训练（无故障）' : sev.toUpperCase(),
+      obs ? '训练用时' : '影响时长', mmss(elapsed)],
     ['影响面', '直接 ' + (impact.direct_impact || []).length + ' 服务 · 间接 ' + (impact.indirect_impact || []).length + ' 服务',
       '资损估算', state.lossRate && state.lossRate.kind === 'money' ? fmtMoney(loss) : (state.lossRate && state.lossRate.kind === 'orders' ? Math.floor(loss) + ' 笔' : '—（观察关）')],
-    ['根因分类', (state.brief && state.brief.concept) || '—', '处置评级', grade + '（' + score.total + '/' + score.max + '）'],
+    [obs ? '训练目标' : '根因分类',
+      (obs ? (state.brief && state.brief.concept) : (review.root_cause || (state.brief && state.brief.concept))) || '—',
+      '处置评级', grade + '（' + score.total + '/' + score.max + '）'],
   ];
   for (const [k1, v1, k2, v2] of rows) {
     const tr = document.createElement('tr');
@@ -1467,7 +1479,7 @@ function finishPlay() {
   tl.innerHTML = '';
   const first = el('li');
   first.appendChild(el('span', 't', '00:00'));
-  first.appendChild(el('span', null, '认领告警，读取事故简报与观察判据表'));
+  first.appendChild(el('span', null, obs ? '开始观察训练，读取简报与观察判据表' : '认领告警，读取事故简报与观察判据表'));
   tl.appendChild(first);
   for (const a of state.actionLog) {
     const li = el('li');
@@ -1725,7 +1737,7 @@ function renderMap() {
         dep: 'DEP' };
       const tag = el('span', 'stack-tag st-' + (l.stack || 'k8s'), STACK_TAG[l.stack || 'k8s'] || (l.stack || 'k8s').toUpperCase());
       node.appendChild(tag);
-      node.appendChild(el('div', 'st', entry ? '★'.repeat(starsOf(entry)) + '☆'.repeat(3 - starsOf(entry)) : (unlocked ? '待挑战' : '锁定')));
+      node.appendChild(el('div', 'st', entry ? (entry.grade || 'C') + ' 级印章' : (unlocked ? '待挑战' : '锁定')));
       node.appendChild(el('div', 'lb', l.title));
       node.title = l.title + '（' + (l.stack || 'k8s') + ' · 难度' + l.difficulty + '）';
       node.addEventListener('click', () => {
@@ -1747,10 +1759,12 @@ function openLevel(levelId) {
   const act = state.acts.find((a) => Number(a.no) === Number(l.act));
   $('ovKicker').textContent = '第 ' + l.id + ' 关 · ' + TIERS[tierOf(l)].name + (act ? ' · ' + act.title : '');
   $('ovTitle').textContent = l.title;
-  $('ovGoal').textContent = impactExcerpt(l) + '。目标：让服务恢复，判定看集群状态不看命令。';
-  $('ovRules').textContent = '限制：SLA ' + (l.sla_minutes || 30) + ' 分钟（超时=挑战失败）· ' + l.steps + ' 步排查 · 可自由敲命令';
+  $('ovGoal').textContent = impactExcerpt(l) + (l.observation
+    ? '。目标：完成全部观察读数，建立判据基线，判定看观察是否完整。'
+    : '。目标：让服务恢复，判定看集群状态不看命令。');
+  $('ovRules').textContent = '限制：SLA ' + (l.sla_minutes || 30) + ' 分钟（超时：升级技术负责人、声誉与资损加压，挑战仍可继续）· ' + l.steps + ' 步排查 · 可自由敲命令';
   const e = state.career.levels[l.id];
-  $('ovStars').textContent = '三星条件：★ 通关 · ★ 零提示 · ★ 零误判' + (e ? '（当前 ' + '★'.repeat(starsOf(e)) + '）' : '');
+  $('ovStars').textContent = '评级条件：通关 · 零提示 · 零误判（S 级印章）' + (e && e.grade ? '（当前最佳 ' + e.grade + ' 级）' : '');
   $('ovIntro').hidden = false;
 }
 function showWin(score, s) {
@@ -1762,7 +1776,7 @@ function showWin(score, s) {
   if (e) e.stars = Math.max(e.stars || 0, stars);
   saveCareer();
   $('winTitle').textContent = s.level_id + ' · ' + (state.brief ? state.brief.title : '');
-  $('winStars').textContent = '★'.repeat(stars) + '☆'.repeat(3 - stars);
+  $('winStars').textContent = '处置评级 ' + gradeOf(score.total, score.max) + ' 级印章';
   $('winSummary').textContent = '训练分 ' + score.total + '/' + score.max + ' · 用时 ' + mmss(state.finalElapsed || s.elapsed) +
     ' · 提示 ' + hints + ' · 误判 ' + wrong + (state.noStar ? ' · 超时不计星' : '');
   $('ovWin').hidden = false;
@@ -1992,9 +2006,16 @@ async function freeRun() {
   try {
     const res = await post('/api/run', { sid: state.session.sid, command });
     state.session = res.state;
-    appendTerminal(command, res.output || {}, focus, res.read || '', res.read_step || 'free');
-    state.lastFocus = focus;
+    appendTerminal(command, res.output || {}, res.focus || focus, res.read || '', res.read_step || 'free');
+    state.lastFocus = res.focus || focus;
     refreshCluster();
+    // 自由输入命中当前步正确动作时与按钮同口径推进（审计 A9）
+    if (res.finished) {
+      state.finalElapsed = (res.state && res.state.elapsed) || elapsedSec();
+      runRecoverySequence();
+    } else if (res.advanced) {
+      renderStep();
+    }
   } catch (e) { toast(e.message); }
 }
 async function freeSolve() {
@@ -2349,13 +2370,17 @@ function renderTermContext() {
 function renderPagerPanel(b, inc) {
   const p = $('pagerPanel');
   p.innerHTML = '';
-  p.appendChild(el('h2', 'panel-title', '你收到的告警'));
+  p.appendChild(el('h2', 'panel-title', b.observation ? '训练通知' : '你收到的告警'));
   const lvSummary = state.levels.find((l) => l.id === b.id) || b;
+  const sevText = b.observation ? '观察训练（无故障告警）'
+    : ({ p0: 'P0（核心链路不可用）', p1: 'P1（核心链路降级）', p2: 'P2（非核心链路异常）' })[sevOf(lvSummary)];
   const items = [
-    ['告警级别', ({ p0: 'P0（核心链路不可用）', p1: 'P1（核心链路降级）', p2: 'P2（非核心链路异常）' })[sevOf(lvSummary)]],
+    [b.observation ? '训练类型' : '告警级别', sevText],
     ['值班角色', '电商 SRE 值班'],
     ['通知渠道', '企业微信告警群 + 电话'],
-    ['处置要求', (inc.sla_deadline_minutes || 30) + ' 分钟内恢复，否则升级到技术负责人'],
+    ['处置要求', b.observation
+      ? (inc.sla_deadline_minutes || 30) + ' 分钟内完成全部观察读数'
+      : (inc.sla_deadline_minutes || 30) + ' 分钟内恢复，否则升级到技术负责人'],
   ];
   const grid = el('div', 'pager-grid');
   for (const [k, v] of items) {

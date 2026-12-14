@@ -96,7 +96,7 @@ def _rule_verdicts(world) -> List[str]:
                           and e["action"] in ("freeze", "rollback")
                           and int(e["turn"]) <= limit]
                 if not frozen:
-                    ok, why = False, "资损事件 %s 未在回合 %d 前冻结" % (name, limit)
+                    ok, why = False, "资损事件 %s 未在最迟回合 %d 内冻结（回合 0 到 %d 落 freeze/rollback 才算）" % (name, limit, limit)
         elif rtype == "core_before_root":
             for name, it in _incidents(world).items():
                 if it.get("kind") != "core":

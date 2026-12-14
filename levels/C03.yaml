@@ -3,10 +3,10 @@ title: 部署顺序：网络先行、计算随后、接入对齐、数据放行�
 act: 11
 difficulty: 4
 stack: cloud
-concept: 云上部署是一条依赖链：安全组决定包能不能进，后端端口决定流量落到哪，白名单决定应用连不连得上库，回源地址决定边缘找不找得到源站
+concept: 云上部署是一条依赖链：安全组决定直连包能不能进（经 SLB 走 100.64.0.0/10 绕过），后端端口决定流量落到哪，白名单决定应用连不连得上库，回源地址决定边缘找不找得到源站
 concepts:
 - 部署顺序是网络先行、计算随后、接入对齐、数据放行、边缘回源，每一步都有独立的验证命令
-- 安全组是实例级防火墙，默认拒绝入方向，漏放一个端口整条链路就断在那一层
+- 安全组是实例级防火墙，默认拒绝入方向，漏放端口断的是绕过 SLB 的直连；CLB 健检与转发走 100.64.0.0/10 不受后端安全组限制
 - SLB 监听端口与后端端口是两回事，前端 80 可以转后端 8080，但两边必须与应用实际监听一致
 - RDS 白名单是数据库自己的访问控制，与安全组相互独立，两层都放行才通
 - CDN 回源地址写错时边缘节点健康而源站健康，502 出在两者之间的指向关系上
@@ -23,10 +23,10 @@ incident:
   - T+00m  新环境按清单部署完成，发布平台宣布上线，流量切入。
   - T+02m  静态资源全部 502，动态接口全部超时，下单成功率 0。
   - T+06m  值班逐层排查：ECS 全部 Running，应用进程在 80 端口正常监听。
-  - T+10m  发现安全组没有放行 80，SLB 健康检查包进不去，后端被全部摘除。
-  - T+14m  补查发现 SLB 后端端口写成 8080、RDS 白名单只有 127.0.0.1、CDN 回源指向一个不存在的内网 IP。
+  - T+10m  发现安全组没有放行 80（断的是绕过 SLB 的直连路径）；再查发现 SLB 后端端口写成 8080，TCP 健康检查探测错端口被拒，后端被全部摘除。
+  - T+14m  补查发现 RDS 白名单只有 127.0.0.1、CDN 回源指向一个不存在的内网 IP。
   - T+20m  四个问题相互独立又相互掩盖，交接给本关玩家，要求按依赖顺序逐层修复并逐层验证。
-  impact: 全站不可用，按模拟口径每分钟 1500 次请求估算，20 分钟约 3 万次请求失败；四个缺陷各自都能独立造成全站故障，叠加后表象互相掩盖，逐层排查耗时是单一缺陷的四倍。
+  impact: 全站不可用，按模拟口径每分钟 1500 次请求估算，从 T+02 全站不可用到 T+20 交接共 18 分钟约 2.7 万次请求失败；四个缺陷各自都能独立造成故障，叠加后表象互相掩盖，逐层排查耗时是单一缺陷的四倍。
   sla_deadline_minutes: 30
   symptoms:
   - aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web 的 Permissions 里没有 PortRange
@@ -41,11 +41,11 @@ incident:
   - what: 应用没起来，先重启 ECS 上的服务进程。
     why_wrong: DescribeInstances 显示实例 Running，应用进程在 80 端口正常监听。四个缺陷全部在应用之外的网络与接入配置上，重启进程不改变安全组规则、后端端口、白名单和回源地址中的任何一项，重启完故障原样复现。
   - what: SLB 坏了，重建一个负载均衡实例。
-    why_wrong: SLB 实例本身状态 active，监听也在。问题是后端端口配置与应用实际监听不一致，以及安全组没放行健康检查。重建 SLB 会丢掉已有配置并引入新的地址变更，CDN 回源还要跟着改，把一个配置问题升级成一次迁移。
+    why_wrong: SLB 实例本身状态 active，监听也在。问题是后端端口配置与应用实际监听不一致，TCP 健康检查探测 8080 被拒。安全组缺 80 断的是直连路径，CLB 探测走 100.64.0.0/10 绕过安全组，不是健康检查失败的原因。重建 SLB 会丢掉已有配置并引入新的地址变更，CDN 回源还要跟着改，把一个配置问题升级成一次迁移。
   - what: RDS 连不上是数据库故障，提交工单让云厂商查实例。
     why_wrong: DescribeDBInstances 显示实例 Running，连接串正常。SecurityIPList 只有 127.0.0.1 说明是白名单配置把应用网段挡在外面，这是用户侧配置问题，云厂商侧实例完全健康，工单只会空转。
   - what: 四个问题一起改，改完一次性验证。
-    why_wrong: 四个缺陷相互掩盖：安全组不放行时，后端端口改对了健康检查照样失败，无法验证端口修复是否生效。按依赖顺序逐层修复逐层验证，每一步的验证结果才可信，否则最后一次性验证失败时无法定位是哪一层没改对。
+    why_wrong: 四个缺陷相互掩盖：后端端口错配时健康检查失败、后端全摘除，业务请求根本到不了应用，白名单与回源改对了也无法通过业务请求验证是否生效。按依赖顺序逐层修复逐层验证，每一步的验证结果才可信，否则最后一次性验证失败时无法定位是哪一层没改对。
 briefing:
   theory: '云上部署是一条依赖链，顺序错了不是慢一点，而是后面的步骤无法验证。
 
@@ -56,17 +56,19 @@ briefing:
 
     第一层是网络。VPC 和 vSwitch 决定资源落在哪个网段哪个可用区，
 
-    安全组决定包能不能进实例。安全组是实例级防火墙，入方向默认拒绝，
+    安全组决定直连包能不能进实例。安全组是实例级防火墙，入方向默认拒绝，
 
-    必须显式放行。这里最容易漏的是 SLB 健康检查：七层监听向后端端口
+    必须显式放行。这里要分清一条关键边界：CLB 健康检查与转发使用的
 
-    发探测包，安全组没放行这个端口，探测全部失败，SLB 把后端全部摘除，
+    100.64.0.0/10 网段不受后端 ECS 安全组入方向限制，
 
-    对外表现为 502，而 ECS 自身完全健康。所以安全组放行的判据不是
+    所以经 SLB 的探测与流量始终通，安全组缺 80 断的是绕过 SLB 的直连路径
 
-    业务端口通了没有，而是 DescribeSecurityGroupAttribute 里有没有
+    （公网直连或 VPC 内其它网段直连），不是经 SLB 的健康检查。
 
-    对应 PortRange 的入方向 Accept 规则。
+    本关先补安全组 80 放行，是为了恢复直连路径、把访问控制层补完整，
+
+    判据是 DescribeSecurityGroupAttribute 里有没有对应 PortRange 的入方向 Accept 规则。
 
 
     第二层是计算。RunInstances 起实例，应用进程监听业务端口。
@@ -82,11 +84,19 @@ briefing:
 
     前提是应用真的监听 8080。本关应用监听 80，后端端口却写成 8080，
 
-    流量被转到一个没有进程监听的端口，连接被拒绝。
+    四层 TCP 健康检查探测 8080，该端口无进程监听被操作系统回 RST，
+
+    后端被全部摘除，动态接口连接被重置或超时——这才是经 SLB 全站不可用的根因。
 
     验证命令是 DescribeLoadBalancerAttribute，同时看 ListenerPortsAndProtocol
 
     里的 BackendServerPort 和 BackendServers 里每个后端的 Port，两处必须一致且等于应用实际监听。
+
+    修复走虚拟服务器组：SetBackendServers 只设权重改不了端口，
+
+    要 CreateVServerGroup 把两台后端 Port 80 一次写全，
+
+    再 SetLoadBalancerTCPListenerAttribute 把监听绑到该组。
 
 
     第四层是数据。RDS 白名单是数据库自己的访问控制层，与安全组相互独立：
@@ -108,37 +118,44 @@ briefing:
 
     回源地址写错时，边缘节点健康、源站健康，502 出在两者之间的指向关系上。
 
-    本关回源指向 10.0.9.99，一个不存在的内网 IP，边缘节点永远连不上。
+    本关回源指向 10.0.9.99，一个部署时写错的内网 IP，边缘节点永远连不上。
 
     验证命令是 DescribeUserDomains 看 Sources 里的 Content 和 Port，
 
     修复用 ModifyDomain 指回源站 SLB 的公网地址。
 
 
-    为什么必须按这个顺序修：安全组不放行时，后端端口改对了健康检查照样失败，
+    为什么必须按这个顺序修：后端端口错配时健康检查失败、后端全摘除，
 
-    你无法验证端口修复是否生效；白名单不放行时，应用起不来，
+    业务请求根本到不了应用，白名单与回源改对了也无法通过业务请求验证；
 
-    接入层修好了也没有健康后端。逐层修复逐层验证，
+    而白名单不放行时应用进程照样能起、端口照样监听（TCP 健康检查探的是端口，与数据库无关，
 
-    每一步的验证结果才可信，这是部署顺序真正的意义。
+    时间线 T+06 应用正常监听就是证据），只是业务请求连库失败。
+
+    所以接入层端口是业务链路能否走通的前置，数据层是业务能否成交的最后一环。
+
+    逐层修复逐层验证，每一步的验证结果才可信，这是部署顺序真正的意义。
 
     '
-  mental_model: 部署五层按依赖排：安全组放行、计算监听、接入端口对齐、白名单放行、回源指向。每层修完立刻用对应 Describe 验证，再进下一层，否则缺陷互相掩盖无法定位。
+  mental_model: 部署五层按依赖排：安全组放行（直连）、计算监听、接入端口对齐（经 SLB 健检）、白名单放行、回源指向。每层修完立刻用对应 Describe 验证，再进下一层，否则缺陷互相掩盖无法定位。CLB
+    探测绕过安全组，经 SLB 不可用的根因在端口不在安全组。
   tools_intro:
   - 'aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web    # 看入方向规则缺哪个端口'
   - 'aliyun ecs AuthorizeSecurityGroup --SecurityGroupId sg-bp1web --IpProtocol tcp --PortRange 80/80
-    --SourceCidrIp 0.0.0.0/0    # 放行 80'
-  - 'aliyun slb SetBackendServers --LoadBalancerId lb-bp1web --BackendServers ''[{"ServerId":"i-bp1app01","Port":"80","Weight":"100"},{"ServerId":"i-bp1app02","Port":"80","Weight":"100"}]''    #
-    后端端口对齐到 80'
+    --SourceCidrIp 10.0.0.0/16    # 放行 80，源仅 VPC 私网网段'
+  - 'aliyun slb CreateVServerGroup --LoadBalancerId lb-bp1web --VServerGroupName app-port80 --BackendServers ''[{"ServerId":"i-bp1app01","Port":"80","Weight":"100"},{"ServerId":"i-bp1app02","Port":"80","Weight":"100"}]''    #
+    建组，两台后端 Port 80'
+  - 'aliyun slb SetLoadBalancerTCPListenerAttribute --LoadBalancerId lb-bp1web --ListenerPort 80 --VServerGroupId rsp-sim01    #
+    监听绑组，后端端口对齐 80'
   - 'aliyun rds ModifySecurityIps --DBInstanceId rm-bp1order --SecurityIps 10.0.1.0/24,10.0.2.0/24    #
     白名单按网段放行'
   - 'aliyun cdn ModifyDomain --DomainName static.example.com --Sources ''[{"content":"47.98.12.34","port":"80","type":"ipaddr"}]''    #
     回源指回源站 SLB'
   success_criteria:
   - 能按网络、计算、接入、数据、边缘的顺序说出每层解决什么问题、用什么命令验证
-  - 安全组补上 80 入方向规则，DescribeSecurityGroupAttribute 可见 PortRange 80/80
-  - SLB 监听后端端口与后端列表端口都对齐到 80，RDS 白名单包含应用网段，CDN 回源指向 47.98.12.34
+  - 安全组补上 80 入方向规则恢复直连，DescribeSecurityGroupAttribute 可见 PortRange 80/80；知道 CLB 探测绕过安全组
+  - SLB 经虚拟服务器组把监听后端端口与两台后端端口都对齐到 80，RDS 白名单包含应用网段，CDN 回源指向 47.98.12.34
   - 每层修复后立刻验证再进下一层，不做一次性改完再验证
 lab:
   namespace: ecommerce-prod
@@ -146,11 +163,11 @@ lab:
   injected_faults:
   - id: deploy_chain_incomplete
     type: cloud_deploy_incomplete
-    description: 部署清单执行漏了四环：安全组未放行 80、SLB 后端端口写成 8080、RDS 白名单只有 127.0.0.1、CDN 回源指向不存在的 10.0.9.99。计算层本身健康。
+    description: 部署清单执行漏了四环：安全组未放行 80（断直连）、SLB 后端端口写成 8080（经 SLB 健检失败）、RDS 白名单只有 127.0.0.1、CDN 回源指向写错的 10.0.9.99。计算层本身健康。
     applied_where: sg-bp1web 入方向规则 / lb-bp1web 监听与后端端口 / rm-bp1order 白名单 / static.example.com 回源配置
     expected_symptom: 静态资源 502、动态接口超时、下单成功率 0；ECS 全部 Running 而 SLB 后端被摘除，四个缺陷相互掩盖。
   initial_state: 地域 cn-hangzhou，vpc-bp1prod 下两个可用区的 vSwitch 已就绪，两台应用实例 i-bp1app01（a 区）与 i-bp1app02（b 区）均
-    Running，应用监听 80。安全组 sg-bp1web 只放行了 443 与 22。SLB lb-bp1web 公网地址 47.98.12.34，监听 80 但后端端口 8080。RDS rm-bp1order
+    Running，应用监听 80。安全组 sg-bp1web 只放行了 443 与 22。SLB lb-bp1web 公网地址 47.98.12.34，四层 TCP 监听 80 但后端端口 8080。RDS rm-bp1order
     高可用跨区，白名单只有 127.0.0.1。CDN static.example.com 状态 online，回源 Content 为 10.0.9.99。
 environment:
   cloud:
@@ -177,7 +194,7 @@ environment:
       - direction: ingress
         protocol: tcp
         port: 443
-        source: 0.0.0.0/0
+        source: 10.0.0.0/16
         policy: Accept
       - direction: ingress
         protocol: tcp
@@ -261,19 +278,19 @@ fault:
     backend_port: 80
     whitelist_cidr: 10.0.1.0/24
     cdn_origin: 47.98.12.34
-  description: 部署链四环缺失：安全组缺 80 入方向规则、SLB 后端端口 8080 与应用监听 80 不一致、RDS 白名单只有 127.0.0.1、CDN 回源指向 10.0.9.99。注入器为空操作，环境以不完整状态开局。
+  description: 部署链四环缺失：安全组缺 80 入方向规则（断直连）、SLB 后端端口 8080 与应用监听 80 不一致（经 SLB 健检失败）、RDS 白名单只有 127.0.0.1、CDN 回源指向 10.0.9.99。注入器为空操作，环境以不完整状态开局。
   expected_symptom: 全站不可用而 ECS 全部 Running，四层缺陷相互掩盖，需按依赖顺序逐层修复逐层验证。
   applied_where: sg-bp1web 规则 / lb-bp1web 监听与后端 / rm-bp1order SecurityIPList / static.example.com Sources
 checks:
 - id: diag_sg_missing_80
-  description: 诊断依据：安全组入方向没有 80/80 规则，健康检查包进不去
+  description: 诊断依据：安全组入方向没有 80/80 规则，绕过 SLB 的直连路径断
   category: diagnosis
   command: aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web
   expect: 'not_contains:"PortRange": "80/80"'
   why: |
     上一步两台实例 Running。安全组三种可能：被整体删除（重建）、丢了特定一条规则（精确补）、安全组没问题（往 SLB 查）。DescribeSecurityGroupAttribute 的 Permissions 里 PortRange 清单判别。
   read: |
-    Permissions 只有 443/443 与 22/22 两条 ingress Accept，没有 80/80。安全组不是整体删除，是部署漏放了 80，健康检查探测包被挡在实例网卡之前。下一步 DescribeLoadBalancerAttribute 看后端端口是否对齐，安全组通了端口错照样不通。
+    Permissions 只有 443/443 与 22/22 两条 ingress Accept，没有 80/80。安全组不是整体删除，是部署漏放了 80，断的是绕过 SLB 的直连路径。CLB 健康检查与转发走 100.64.0.0/10 不受安全组限制，经 SLB 不可用的根因不在这。下一步 DescribeLoadBalancerAttribute 看后端端口是否对齐，那才是经 SLB 的断点。
   knowledge: [cloud-deploy-sg, cloud-fault-sg-slb]
 - id: diag_backend_port_8080
   description: 诊断依据：SLB 监听的后端端口是 8080，与应用实际监听 80 不一致
@@ -281,9 +298,9 @@ checks:
   command: aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web
   expect: 'contains:"BackendServerPort": 8080'
   why: |
-    上一步安全组缺 80/80。接入层两种可能：监听配置正确（502 纯由安全组）、后端端口与应用监听错配（安全组修好流量仍落空）。DescribeLoadBalancerAttribute 的 BackendServerPort 与 BackendServers.Port 对照应用实际监听 80 判别。
+    上一步安全组缺 80/80（断直连）。经 SLB 不可用两种可能：监听配置正确（另查）、后端端口与应用监听错配（健检探测错端口被拒、后端摘除）。DescribeLoadBalancerAttribute 的 BackendServerPort 与 BackendServers.Port 对照应用实际监听 80 判别。
   read: |
-    ListenerPort 80 但 BackendServerPort 8080，两台后端 Port 也是 8080。前端 80 转后端 8080 本身合法，前提是应用真监听 8080，而本关应用监听 80，探测打到一个没有进程的端口。第二环坐实，下一步 DescribeDBInstanceAttribute 查 RDS 白名单，数据层是独立的访问控制。
+    ListenerPort 80 但 BackendServerPort 8080，两台后端 Port 也是 8080。前端 80 转后端 8080 本身合法，前提是应用真监听 8080，而本关应用监听 80，TCP 探测打到一个没有进程的端口被 OS 回 RST，后端全摘除。这是经 SLB 全站不可用的根因。下一步 DescribeDBInstanceAttribute 查 RDS 白名单，数据层是独立的访问控制。
   knowledge: [cloud-fault-sg-slb, net-port-mismatch]
 - id: diag_whitelist_loopback
   description: 诊断依据：RDS 白名单只有 127.0.0.1，应用网段被数据库侧拒绝
@@ -293,7 +310,7 @@ checks:
   why: |
     上一步后端端口 8080 错配。数据库连不上三种可能：RDS 实例故障（平台侧提工单）、白名单来源过滤（用户侧 ModifySecurityIps）、连接串写错（改应用配置）。DescribeDBInstanceAttribute 的 SecurityIPList 与 DBInstanceStatus 判别。
   read: |
-    DBInstanceStatus Running，ConnectionString 正常，SecurityIPList 只有 127.0.0.1。实例健康，工单方向排除；应用网段 10.0.1.0/24 被数据库侧静默丢弃，这是第三环。下一步 DescribeUserDomains 查 CDN 回源，边缘层是最后一环。
+    DBInstanceStatus Running，ConnectionString 正常，SecurityIPList 只有 127.0.0.1。实例健康，工单方向排除；应用网段 10.0.1.0/24 被数据库侧静默丢弃，这是第三环。注意白名单断不影响应用监听端口（TCP 健检与 DB 无关），但业务请求连库失败。下一步 DescribeUserDomains 查 CDN 回源，边缘层是最后一环。
   knowledge: [cloud-deploy-whitelist, net-refused-vs-timeout]
 - id: diag_cdn_origin_wrong
   description: 诊断依据：CDN 回源 Content 是 10.0.9.99，不是源站 SLB 地址
@@ -303,7 +320,7 @@ checks:
   why: |
     上一步白名单只有回环。静态资源 502 两种可能：CDN 服务故障（停用域名）、回源指向错误（两端健康，改 Sources）。DescribeUserDomains 的 DomainStatus 与 Sources.Content 判别。
   read: |
-    DomainStatus online，Sources Content 10.0.9.99 Port 80。边缘健康，回源指向一个不存在的内网 IP，第四环坐实。诊断闭合：四环独立又相互掩盖，修复按依赖顺序 AuthorizeSecurityGroup 放行 80、SetBackendServers 对齐 80、ModifySecurityIps 写两网段、ModifyDomain 指回 47.98.12.34，每层验完再进下一层。
+    DomainStatus online，Sources Content 10.0.9.99 Port 80。边缘健康，回源指向一个部署时写错的内网 IP，第四环坐实。诊断闭合：四环独立又相互掩盖，修复按依赖顺序 AuthorizeSecurityGroup 放行 80（源仅 VPC 网段）、CreateVServerGroup 加 SetLoadBalancerTCPListenerAttribute 对齐 80、ModifySecurityIps 写两网段、ModifyDomain 指回 47.98.12.34，每层验完再进下一层。
   knowledge: [cloud-fault-cdn-ack, cloud-deploy-order]
 - id: diag_instances_running
   description: 诊断依据：两台应用实例均 Running，计算层健康，问题在配置链不在进程
@@ -316,15 +333,22 @@ checks:
     TotalCount 2，i-bp1app01 与 i-bp1app02 Status 均 Running，ZoneId 分属 a、b 两区。计算层健康，重启与平台故障方向排除，四个缺陷只能藏在实例之外的配置链。下一步 DescribeSecurityGroupAttribute 查入方向规则，网络先行。
   knowledge: [cloud-ecs-platform-vs-guest, cloud-deploy-order]
 - id: fix_sg_80
-  description: 修复依据：安全组已放行 80 入方向，健康检查与业务流量可以进入
+  description: 修复依据：安全组已放行 80 入方向，直连路径恢复
   category: fix
   command: aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web
   expect: 'contains:"PortRange": "80/80"'
 - id: fix_backend_port_80
-  description: 修复依据：SLB 监听后端端口已对齐到 80，与应用实际监听一致
+  description: 修复依据：SLB 监听后端端口已对齐到 80（绑虚拟服务器组后的实际转发端口），与应用实际监听一致
   category: fix
   command: aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web
   expect: 'contains:"BackendServerPort": 80,'
+- id: fix_backends_both_80
+  description: 修复依据：两台后端端口都对齐到 80，虚拟服务器组整体语义漏写一台等于摘除一台
+  category: fix
+  command: aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web
+  expect:
+  - 'regex:"ServerId": "i-bp1app01",\s*"Port": "80"'
+  - 'regex:"ServerId": "i-bp1app02",\s*"Port": "80"'
 - id: fix_whitelist_cidr
   description: 修复依据：RDS 白名单已包含应用网段 10.0.1.0/24
   category: fix
@@ -344,47 +368,52 @@ scoring:
   fix_applied:
     label: 修复生效
     weight: 30
-    description: 四项修复类检查的通过比例：安全组放行 80、后端端口对齐 80、白名单含应用网段、回源指回源站。
+    description: 五项修复类检查的通过比例：安全组放行 80、监听后端端口对齐 80、两台后端端口对齐 80、白名单含应用网段、回源指回源站。
     from: fix
 hints:
 - tier: 1
-  text: ECS 全部 Running 而全站不可用，问题在应用之外的配置链上。按网络、接入、数据、边缘的顺序逐层查，每层都有独立的 Describe 命令。
+  text: ECS 全部 Running 而全站不可用，问题在应用之外的配置链上。按网络、接入、数据、边缘的顺序逐层查，每层都有独立的 Describe 命令。CLB
+    探测绕过安全组，经 SLB 不可用先查端口。
 - tier: 2
   text: 四个缺陷各自独立：DescribeSecurityGroupAttribute 看缺哪个 PortRange，DescribeLoadBalancerAttribute 看 BackendServerPort
     是否等于应用监听，DescribeDBInstanceAttribute 看 SecurityIPList，DescribeUserDomains 看回源 Content。
 - tier: 3
-  text: 按顺序修：AuthorizeSecurityGroup 放行 80/80；SetBackendServers 把两台后端端口改为 80；ModifySecurityIps 写入 10.0.1.0/24,10.0.2.0/24；ModifyDomain
-    把回源指到 47.98.12.34 端口 80。每步修完立刻用对应 Describe 验证。
+  text: 按顺序修：AuthorizeSecurityGroup 放行 80/80 源仅 VPC 网段；CreateVServerGroup 把两台后端 Port 80 写全再 SetLoadBalancerTCPListenerAttribute
+    绑组；ModifySecurityIps 写入 10.0.1.0/24,10.0.2.0/24；ModifyDomain 把回源指到 47.98.12.34 端口 80。每步修完立刻用对应 Describe 验证。
 solution:
   fix_command: aliyun ecs AuthorizeSecurityGroup --SecurityGroupId sg-bp1web --IpProtocol tcp --PortRange
-    80/80 --SourceCidrIp 0.0.0.0/0 && aliyun slb SetBackendServers --LoadBalancerId lb-bp1web --BackendServers
-    '[{"ServerId":"i-bp1app01","Port":"80","Weight":"100"},{"ServerId":"i-bp1app02","Port":"80","Weight":"100"}]'
-    && aliyun rds ModifySecurityIps --DBInstanceId rm-bp1order --SecurityIps 10.0.1.0/24,10.0.2.0/24 &&
-    aliyun cdn ModifyDomain --DomainName static.example.com --Sources '[{"content":"47.98.12.34","port":"80","type":"ipaddr"}]'
+    80/80 --SourceCidrIp 10.0.0.0/16 && aliyun slb CreateVServerGroup --LoadBalancerId lb-bp1web --VServerGroupName
+    app-port80 --BackendServers '[{"ServerId":"i-bp1app01","Port":"80","Weight":"100"},{"ServerId":"i-bp1app02","Port":"80","Weight":"100"}]'
+    && aliyun slb SetLoadBalancerTCPListenerAttribute --LoadBalancerId lb-bp1web --ListenerPort 80 --VServerGroupId
+    rsp-sim01 && aliyun rds ModifySecurityIps --DBInstanceId rm-bp1order --SecurityIps 10.0.1.0/24,10.0.2.0/24
+    && aliyun cdn ModifyDomain --DomainName static.example.com --Sources '[{"content":"47.98.12.34","port":"80","type":"ipaddr"}]'
   fix_sequence:
   - aliyun ecs AuthorizeSecurityGroup --SecurityGroupId sg-bp1web --IpProtocol tcp --PortRange 80/80 --SourceCidrIp
-    0.0.0.0/0
-  - aliyun slb SetBackendServers --LoadBalancerId lb-bp1web --BackendServers '[{"ServerId":"i-bp1app01","Port":"80","Weight":"100"},{"ServerId":"i-bp1app02","Port":"80","Weight":"100"}]'
+    10.0.0.0/16
+  - aliyun slb CreateVServerGroup --LoadBalancerId lb-bp1web --VServerGroupName app-port80 --BackendServers '[{"ServerId":"i-bp1app01","Port":"80","Weight":"100"},{"ServerId":"i-bp1app02","Port":"80","Weight":"100"}]'
+  - aliyun slb SetLoadBalancerTCPListenerAttribute --LoadBalancerId lb-bp1web --ListenerPort 80 --VServerGroupId rsp-sim01
   - aliyun rds ModifySecurityIps --DBInstanceId rm-bp1order --SecurityIps 10.0.1.0/24,10.0.2.0/24
   - aliyun cdn ModifyDomain --DomainName static.example.com --Sources '[{"content":"47.98.12.34","port":"80","type":"ipaddr"}]'
   explanation: '根因是部署清单执行漏了四环，四个缺陷相互独立又相互掩盖：
 
-    安全组没放行 80，SLB 健康检查包进不去，后端被全部摘除；
+    安全组没放行 80，断的是绕过 SLB 的直连路径（CLB 探测走 100.64.0.0/10 不受影响）；
 
-    SLB 后端端口写成 8080 而应用监听 80，即使健康检查通了流量也落错端口；
+    SLB 后端端口写成 8080 而应用监听 80，TCP 健康检查探测错端口被拒、后端全摘除，这是经 SLB 全站不可用的根因；
 
     RDS 白名单只有 127.0.0.1，应用网段的连接被数据库侧丢弃；
 
-    CDN 回源指向不存在的 10.0.9.99，边缘节点永远连不上源站。
+    CDN 回源指向写错的 10.0.9.99，边缘节点永远连不上源站。
 
 
-    修复按依赖顺序执行。第一步 AuthorizeSecurityGroup 放行 80 入方向，
+    修复按依赖顺序执行。第一步 AuthorizeSecurityGroup 放行 80 入方向、源仅 VPC 私网网段，
 
-    这是所有后续验证的前提：安全组不通时，后端端口改对了健康检查照样失败。
+    恢复直连路径、补完整访问控制层。第二步对齐接入端口：SetBackendServers 只设权重改不了端口，
 
-    第二步 SetBackendServers 把两台后端的端口对齐到 80，
+    要 CreateVServerGroup 把两台后端 Port 80 一次写全，再 SetLoadBalancerTCPListenerAttribute
 
-    监听后端端口随之对齐，流量落到应用实际监听的端口。
+    把 80 监听绑到该组（VServerGroupId 以返回值为准，本环境首个组 rsp-sim01），
+
+    转发与健康检查改用组内端口 80，流量落到应用实际监听的端口。
 
     第三步 ModifySecurityIps 把应用网段 10.0.1.0/24 与 10.0.2.0/24 写入白名单，
 
@@ -406,7 +435,7 @@ solution:
 
     每步修复后立刻用对应 Describe 验证：安全组看 PortRange 80/80，
 
-    SLB 看 BackendServerPort 与后端 Port 均为 80，白名单看 SecurityIPList
+    SLB 看 BackendServerPort 与两台后端 Port 均为 80，白名单看 SecurityIPList
 
     含应用网段，回源看 Content 为 47.98.12.34。四层全绿，链路才真正恢复。
 
@@ -415,10 +444,11 @@ solution:
     执行完一步验证一步，不允许整单执行完再统一验收。
 
     '
-  lesson: 云上部署是依赖链：安全组放行、计算监听、接入端口对齐、白名单放行、回源指向。逐层修复逐层验证，因为缺陷会相互掩盖，一次性改完再验证时失败无法定位。白名单按网段放行，永远不写 0.0.0.0/0。
+  lesson: 云上部署是依赖链：安全组放行（直连）、计算监听、接入端口对齐（经 SLB 健检）、白名单放行、回源指向。逐层修复逐层验证，因为缺陷会相互掩盖。CLB
+    探测绕过安全组，经 SLB 不可用查端口；改端口走虚拟服务器组并把全部后端一次写全；白名单按网段放行，永远不写 0.0.0.0/0。
 fix_reasoning:
   why: |
-    竞争修法逐个过：重启应用进程不改变任何一层配置；重建 SLB 把配置问题升级成迁移还要连带改 CDN 回源；给 RDS 提工单方向错误，实例健康白名单在用户侧；四个一起改再一次性验证，失败时无法定位哪层没改对。按依赖顺序逐层修逐层验才可信。
+    竞争修法逐个过：重启应用进程不改变任何一层配置；重建 SLB 把配置问题升级成迁移还要连带改 CDN 回源；给 RDS 提工单方向错误，实例健康白名单在用户侧；SetBackendServers 带 Port 改不了端口（只设权重）；四个一起改再一次性验证，失败时无法定位哪层没改对。按依赖顺序逐层修逐层验才可信。
   read: |
-    fix_command 四段输出：AuthorizeSecurityGroup 与 ModifySecurityIps、ModifyDomain 各返回 RequestId，SetBackendServers 返回两台后端 Port 80。验证读数：安全组 Permissions 出现 PortRange 80/80 SourceCidrIp 0.0.0.0/0，BackendServerPort 80 且后端 Port 80，SecurityIPList 含 10.0.1.0/24,10.0.2.0/24，Sources Content 47.98.12.34 Port 80 且 DomainStatus 仍 online。四层全绿链路才真正恢复。
+    fix_command 五段输出：AuthorizeSecurityGroup、ModifySecurityIps、ModifyDomain 各返回 RequestId，CreateVServerGroup 返回 VServerGroupId rsp-sim01 与两台 Port 80，SetLoadBalancerTCPListenerAttribute 返回 RequestId。验证读数：安全组 Permissions 出现 PortRange 80/80，BackendServerPort 80 且两台后端 Port 80，SecurityIPList 含 10.0.1.0/24,10.0.2.0/24，Sources Content 47.98.12.34 Port 80 且 DomainStatus 仍 online。四层全绿链路才真正恢复。
   knowledge: [cloud-deploy-order, cloud-deploy-sg, cloud-deploy-whitelist]

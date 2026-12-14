@@ -30,8 +30,9 @@ incident:
   red_herrings: []
 briefing:
   theory: |
-    有一类故障容器层完全健康：Pod 全绿、节点正常、事件安静，但业务请求全部失败。
+    有一类故障容器层完全健康：Pod 全绿、节点正常，但业务请求全部失败——端点为空。
     这类故障的信号不在容器层，在流量路径上：Service → selector → endpoints → Pod。
+    （本模拟集群会造一条 NoEndpoints Warning 事件提示端点为空；真实上游 Kubernetes 不发这条事件，端点为空要靠 get endpoints 判断，不能指望 events。）
 
     读法是把这条链逐环对照。第一环 Service 存在且有集群 IP，说明入口对象在；
     第二环 endpoints 是否为 <none>：为空说明 selector 没选中任何就绪 Pod，流量无处可去；
@@ -137,7 +138,7 @@ hints:
   - tier: 1
     text: "全绿但坏时不要继续看 Pod。按链读：Service → endpoints → selector 与 labels 对照。"
   - tier: 2
-    text: "endpoints 为 <none> 后，把 describe service 的 selector 和 get pods --show-labels 的标签逐字符比，version 一个差 v1.3 一个 v1.3.0。"
+    text: "endpoints 为 <none> 后，把 describe service 的 selector 和 get pods --show-labels 的标签逐字符比，selector 的 app 键多了 -canary 后缀（app=product-page-service-canary 对 Pod 的 app=product-page-service），version 两边都是 v1.3.0 并不差。"
 solution:
   fix_command: ""
   explanation: "本关为观察训练，不存在修复动作。同一现场的修复版在 L03，读熟之后再去。"

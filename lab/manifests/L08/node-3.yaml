@@ -1,0 +1,27 @@
+# 大促专用节点组成员：带 node-group=promo 标签与 special=true:NoSchedule 污点。
+# checkout-service 的 nodeSelector 要求 node-group=promo，所以普通节点（无此标签）
+# 即使没有污点也排不上——这是"扩普通节点无效"的 manifest 依据。
+apiVersion: v1
+kind: Node
+metadata:
+  name: node-3
+  labels:
+    kubernetes.io/hostname: node-3
+    node-group: promo
+spec:
+  taints:
+    - key: special
+      value: "true"
+      effect: NoSchedule
+status:
+  conditions:
+    - type: Ready
+      status: "True"
+  capacity:
+    cpu: "8"
+    memory: "32Gi"
+    pods: "110"
+  allocatable:
+    cpu: "8"
+    memory: "32Gi"
+    pods: "110"

@@ -64,7 +64,8 @@ class RedisSystem:
         # 裸 redis 命令也归它
         if cmd.upper() in ("INFO", "DBSIZE", "KEYS", "GET", "SET", "DEL",
                            "SLOWLOG", "CONFIG", "CLIENT", "MEMORY", "SCAN",
-                           "TTL", "TYPE", "LLEN", "SMEMBERS", "HLEN",
+                           "TTL", "TYPE", "LLEN", "SMEMBERS", "HGETALL",
+                           "HSCAN", "SSCAN", "HLEN",
                            "UNLINK", "EXPIRE", "EXISTS", "OBJECT", "PING",
                            "FLUSHALL", "FLUSHDB", "SHUTDOWN"):
             return True
@@ -190,11 +191,35 @@ class RedisSystem:
             return ("%d\n" % int(self._key_field(detail, self._key_arg(rest),
                                                  "length", 1200000))), "", 0
         if sub == "SMEMBERS":
-            # 大集合的读取会阻塞事件循环，慢日志里能看到它
+            # SMEMBERS 只作用于 set；对 hash 键真实 Redis 立刻返回 WRONGTYPE，
+            # 不可能慢——大集合的全量读取会阻塞事件循环，慢日志里能看到它
             key = self._key_arg(rest)
+            ktype = str(self._key_field(detail, key, "type", "set"))
+            if ktype != "set":
+                return ("", "WRONGTYPE Operation against a key holding "
+                            "the wrong kind of value\n", 1)
             length = int(self._key_field(detail, key, "length", 1200000))
             return ("1) %d) (integer) %d\n   2) \"member:%d\"\n"
                     % (1, length, length), "", 0)
+        if sub == "HGETALL":
+            # HGETALL 把 hash 的全部 field/value 一次性拉回客户端，
+            # 百万 field 的大 key 会阻塞事件循环几百毫秒
+            key = self._key_arg(rest)
+            ktype = str(self._key_field(detail, key, "type", "hash"))
+            if ktype != "hash":
+                return ("", "WRONGTYPE Operation against a key holding "
+                            "the wrong kind of value\n", 1)
+            length = int(self._key_field(detail, key, "length", 1200000))
+            return ("1) \"follower:1\"\n2) \"1\"\n"
+                    "3) \"follower:2\"\n4) \"1\"\n"
+                    "... (共 %d 个 field 的全量返回，模拟器只列出前 2 对；"
+                    "真实客户端要接收全部数据)\n" % length, "", 0)
+        if sub in ("HSCAN", "SSCAN"):
+            # 游标扫描：每次只返回一小批，不一次性拉全量，不长时间占住事件循环
+            if sub == "HSCAN":
+                return ("1) \"0\"\n2) 1) \"follower:1\"\n   2) \"1\"\n"
+                        "   3) \"follower:2\"\n   4) \"1\"\n", "", 0)
+            return ("1) \"0\"\n2) 1) \"member:1\"\n   2) \"member:2\"\n", "", 0)
         if sub == "SCAN":
             return self._scan(inst, rest), "", 0
         if sub == "PING":
@@ -305,12 +330,9 @@ class RedisSystem:
         detail = inst.get("detail") or {}
         entries = list(detail.get("slowlog") or [])
         if not entries:
-            entries = [
-                {"id": 1, "time": "1731210000", "duration_us": 812000,
-                 "cmd": "DEL bigkey:session:9f2a"},
-                {"id": 2, "time": "1731210030", "duration_us": 645000,
-                 "cmd": "SMEMBERS wechat:user:followers:8823"},
-            ]
+            # 健康基线：没有超过 slowlog-log-slower-than 阈值的命令。
+            # 真实 redis-cli 对空慢日志返回 (empty array)。
+            return "(empty array)\n"
         lines = ["1) 1) (integer) %d" % entries[0].get("id", 1),
                  "   2) %s" % entries[0].get("time", "0"),
                  "   3) %d" % entries[0].get("duration_us", 0),
@@ -364,8 +386,8 @@ class RedisSystem:
                      argv: List[str]) -> Tuple[str, str, int]:
         """CLIENT KILL：清理泄漏的连接。
 
-        Redis 6.2 起支持 USER / ADDR / ID / TYPE 四种匹配方式，
-        其中 USER 是一次清掉某个账号全部连接的办法。
+        ACL 用户是 Redis 6.0 引入的；6.2 给 CLIENT KILL 增加了 USER 过滤，
+        从此可以一次清掉某个账号的全部连接。ADDR / ID / TYPE 是其余匹配方式。
         """
         detail = inst.setdefault("detail", {})
         metrics = inst.setdefault("metrics", {})
@@ -425,15 +447,24 @@ class RedisSystem:
         detail = inst.get("detail") or {}
         name = str(detail.get("bigkey_name") or "wechat:user:followers:8823")
         size = int(detail.get("bigkey_bytes") or 52428800)
+        ktype = str(detail.get("bigkey_type") or "hash")
+        length = int(detail.get("bigkey_length") or 1200000)
+        # 真实 --bigkeys 按类型报元素数（hash 报 fields、set 报 members、
+        # list 报 items），不报字节数；字节数要用 MEMORY USAGE 量。
+        unit = {"hash": "fields", "set": "members", "list": "items",
+                "zset": "members", "string": "bytes"}.get(ktype, "elements")
         lines = ["# Biggest keys found so far",
-                  "[" + name + "]",
-                  "  type: %s" % str(detail.get("bigkey_type") or "hash"),
-                  "  length: %d" % int(detail.get("bigkey_length") or 1200000),
-                  "  bytes: %d" % size,
-                  "",
-                  "Key percent overhead is 0.00%",
-                  "Average biggest key length is 0 with a length of 0",
-                  ""]
+                 "# 注意: 真实 redis-cli --bigkeys 只报元素数(%s)，不报字节数；"
+                 "下面的 bytes 列是模拟器辅助显示，生产用 MEMORY USAGE 量字节"
+                 % unit,
+                 "[" + name + "]",
+                 "  type: %s" % ktype,
+                 "  length: %d %s" % (length, unit),
+                 "  bytes: %d" % size,
+                 "",
+                 "Key percent overhead is 0.00%",
+                 "Average biggest key length is 0 with a length of 0",
+                 ""]
         return "\n".join(lines)
 
     def _scan(self, inst: Dict[str, Any], argv: List[str]) -> str:
@@ -632,9 +663,10 @@ def _inject_bigkey(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     """把"大 key 阻塞"落到实例上。
 
     现象要能互相印证：
-      - SLOWLOG 里有一条耗时几百毫秒的 DEL / SMEMBERS
+      - SLOWLOG 里有一条耗时几百毫秒的 DEL，和一条全量读
+        （hash 是 HGETALL，set 才是 SMEMBERS——命令必须与键类型匹配）
       - MEMORY USAGE 报这个 key 有几十 MB
-      - used_memory 贴近 maxmemory
+      - used_memory 与 maxmemory 的比值可读
     """
     params = fault.get("params") or {}
     svc = world.get("services", {}).get(str(fault.get("target") or ""))
@@ -651,13 +683,16 @@ def _inject_bigkey(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
         "type": detail["bigkey_type"], "ttl": int(params.get("bigkey_ttl") or -1),
         "bytes": detail["bigkey_bytes"], "length": detail["bigkey_length"],
     }
+    read_cmd = {"hash": "HGETALL %s", "set": "SMEMBERS %s",
+                "list": "LRANGE %s 0 -1", "zset": "ZRANGE %s 0 -1"}.get(
+                    detail["bigkey_type"], "HGETALL %s")
     detail["slowlog"] = [
         {"id": 1, "time": "1731210000",
          "duration_us": int(params.get("slowlog_us") or 812000),
          "cmd": "DEL %s" % detail["bigkey_name"]},
         {"id": 2, "time": "1731210030",
          "duration_us": int(params.get("slowlog_us2") or 645000),
-         "cmd": "SMEMBERS %s" % detail["bigkey_name"]},
+         "cmd": read_cmd % detail["bigkey_name"]},
     ]
     used = int(params.get("used_memory") or 1073741824)
     detail["after_used_memory"] = str(int(params.get("after_used_memory")
@@ -700,7 +735,8 @@ def _inject_memory_pressure(fault: Dict[str, Any], world: Dict[str, Any]) -> Non
     现象要能互相印证：
       - used_memory 贴着 maxmemory（占比 98% 以上）
       - maxmemory-policy 是 allkeys-lru
-      - evicted_keys 在涨：被淘汰的已经不全是冷数据
+      - evicted_keys 在涨：LRU 淘汰最久未使用的 key，但大 key 吃掉大半内存后
+        剩余空间装不下工作集，温 key 也被淘汰
       - keyspace_misses 涨得比 hits 快，命中率在塌
       - 有一个 key 的体积大得离谱，而且没有 TTL
     """

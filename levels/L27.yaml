@@ -3,11 +3,11 @@ title: "网关返回 502 和 504：同一个 5xx，根因相反"
 act: 6
 difficulty: 3
 stack: net
-concept: "502 是上游回了错（连接被拒），504 是上游没回（响应超时）；两者都是网关返回的 5xx，判据却相反——先读错误原文，再看上游端口连不连得上，最后才看上游进程"
+concept: "502 是网关没拿到上游的有效应答（最常见连接被拒，根本没连上），504 是连上了上游但等响应超时；两者都是网关返回的 5xx，判据却相反——先读错误原文，再看上游端口连不连得上，最后才看上游进程"
 concepts:
-  - "502 Bad Gateway：网关连上了上游，但上游回了错——最常见的是连接被拒（111）"
+  - "502 Bad Gateway：网关没能从上游拿到有效应答——最常见是连接被拒（111），进程没起、端口没人听，根本没连上；也可能是上游回的不是合法 HTTP"
   - "504 Gateway Time-out：网关连上了上游，但上游迟迟不给出响应头"
-  - "两者的分水岭是「上游有没有应答」，不是状态码本身"
+  - "两者的分水岭是「连没连上、拿没拿到有效应答」：502 连接失败或应答无效，504 连上了但等响应超时"
   - "同一个网关后面可能同时挂着一个拒连接的和一个超时的上游，必须分开定位"
 tags:
   - "net"
@@ -28,10 +28,10 @@ incident:
     - "T+00m  业务反馈下单接口开始报错，页面提示 502 Bad Gateway"
     - "T+05m  监控上又看到一批 504，集中在库存查询接口"
     - "T+11m  值班同学重启了网关，5xx 曲线没有任何变化"
-    - "T+18m  把网关超时时间从 30 秒改成 300 秒，504 变多，502 一条没少"
-    - "T+25m  怀疑是 DNS 或者网络抖动，dig 与 ping 都正常"
-    - "T+32m  升级到二线，需要在 SLA 剩余时间内把两条线分开定位到具体上游"
-  impact: "下单接口 502 错误率 41%，每分钟约 620 笔订单无法提交；库存查询接口 504 超时率 12%，30 分钟内约 5400 次查询超时；两条线合计影响下单链路约 18% 的流量，用户侧表现为「点提交后一直转圈」"
+    - "T+18m  试着把网关超时从 30 秒调到 300 秒：库存接口不再报 504 但每个请求挂满 31 秒才返回，订单 502 一条没少，意识到是掩盖不是修复，把超时改了回去"
+    - "T+24m  怀疑是 DNS 或者网络抖动，dig 与 ping 都正常"
+    - "T+28m  升级到二线，需要在 SLA 剩余时间内把两条线分开定位到具体上游"
+  impact: "下单接口 502 错误率 41%（总提交约 1500 笔/分钟，约 615 笔/分钟无法提交）；库存查询接口 504 超时率 12%（总查询约 1500 次/分钟，约 180 次/分钟超时，30 分钟约 5400 次）；用户侧表现为「点提交后一直转圈」，两条线根因相反须分开处置"
   sla_deadline_minutes: 30
   symptoms:
     - "curl -i https://shop.internal/order/api 返回 HTTP/1.1 502 Bad Gateway"
@@ -39,12 +39,12 @@ incident:
     - "/var/log/nginx/error.log 里今天这两条错误原文完全不同：一个是 connect() failed (111: Connection refused)，一个是 upstream timed out (110: Connection timed out)"
     - "nc -zv 10.20.3.44 8080 报 Connection refused，nc -zv 10.20.3.55 8080 报 succeeded"
     - "网关进程本身活着，ss -lntp 里 443 一直在监听"
-    - "dig shop.internal 返回 NOERROR 但 ANSWER 为 0——status 正常不代表有答案，空答案才是线索"
+    - "dig shop.internal 返回 NOERROR 且 ANSWER 为 1，解析正常——DNS 不是本次故障的原因"
   red_herrings:
     - what: "网关进程有问题，重启一下网关"
       why_wrong: "502 的原文是 connect() failed (111: Connection refused)，这是网关去连上游时被拒了——网关自己没出错，重启它只是换一批 worker 去撞同一堵墙。重启之后 5xx 曲线一条没动，这条事实本身就把「网关进程有问题」这个假设否掉了。"
     - what: "网关超时设得太短，把 proxy_read_timeout 调大"
-      why_wrong: "调大超时只对 504 有意义，而 502 的成因是连接被拒——连接被拒是三次握手阶段就结束了，根本走不到读响应头那一步，超时阈值改成 300 秒也改变不了结果。而且超时调大之后客户端要等满 300 秒才拿到 504，用户侧的观感更差。"
+      why_wrong: "调大超时只对 504 那条线有「效果」，而且是掩盖：库存上游固定慢到 31 秒，阈值放到 300 秒后请求熬过 31 秒拿到 200，504 消失——但每个请求挂满 31 秒、线程占用更久，上游慢的根因一点没动。对 502 则完全无效：连接被拒在三次握手阶段就结束了，根本走不到读响应头那一步，阈值改成 300 秒也改变不了结果。值班实测正是「库存 504 消失但请求挂 31 秒、订单 502 一条没少」。"
     - what: "上游连不上是 DNS 问题或者网络抖动"
       why_wrong: "dig shop.internal 返回 NOERROR 且 IP 正确，解析没有问题；ping 网关与上游都通，没有抖动。DNS 出问题时的现象是解析失败或解析慢，不是连接被拒。"
     - what: "502 和 504 是一回事，一起处理就行"
@@ -59,20 +59,21 @@ briefing:
     取决于失败发生在转发链路的哪一步：
 
         502 Bad Gateway
-            网关**连上了上游**，上游回了错。绝大多数情况是连接被拒：
-            进程没起来、监听在别的端口、端口写错了。
+            网关**没能从上游拿到有效应答**。绝大多数情况是连接被拒：
+            进程没起来、监听在别的端口、端口写错了——根本没连上。
             原文长这样：
                 connect() failed (111: Connection refused) while connecting to upstream
-            还有一种是协议对不上（上游返回的根本不是 HTTP）。
+            还有一种是连上了但上游回的根本不是合法 HTTP（协议对不上）。
 
         504 Gateway Time-out
-            网关连上了上游，但上游迟迟**不给出应答**。
+            网关**连上了上游**，但上游迟迟**不给出应答**。
             原文长这样：
                 upstream timed out (110: Connection timed out) while reading response header from upstream
             成因是上游处理慢、线程池打满、依赖的下游挂了。
 
-    关键在于：两者的分水岭是**上游有没有应答**。502 是上游回了错，
-    504 是上游没回。这决定了排查方向：
+    关键在于：两者的分水岭是**连没连上、拿没拿到有效应答**。
+    502 是连接失败或应答无效（常见连接被拒，根本没连上），
+    504 是连上了但等不到响应头。这决定了排查方向：
 
         502 → 往上游的进程与端口查：进程在不在？监听在哪个端口？
         504 → 往上游的耗时与队列查：它慢在哪一步？依赖是什么？
@@ -113,7 +114,7 @@ briefing:
     处置的时候也有一个坑：**重启网关永远不解决问题**。
     网关没有错，错的是上游。重启网关只是让一批新的 worker
     去撞同一堵墙，还顺手打断了所有正在处理的请求。
-  mental_model: "5xx 先分层：读错误原文，Connection refused 是上游回了错（查进程与端口），upstream timed out 是上游没回（查耗时与队列）；再用 nc 交叉验证上游端口连不连得上——对不上就是看的不是同一个上游。"
+  mental_model: "5xx 先分层：读错误原文，Connection refused 是连接被拒、根本没连上（查进程与端口），upstream timed out 是连上了但等不到响应头（查耗时与队列）；再用 nc 交叉验证上游端口连不连得上——对不上就是看的不是同一个上游。"
   tools_intro:
     - "curl -i https://shop.internal/order/api     # 看状态码与应答"
     - "cat /var/log/nginx/error.log                # 错误原文，502/504 的分水岭"
@@ -260,7 +261,7 @@ fault:
     slow_upstream_latency_ms: 31000
     proxy_read_timeout_ms: 30000
     gateway_pid: 3312
-    gateway_since: "Mon 2026-11-04 08:12:33 CST"
+    gateway_since: "Wed 2026-11-04 08:12:33 CST"
 
 checks:
   - id: diag_order_502
@@ -271,11 +272,11 @@ checks:
     why: |
       告警现场是订单接口大面积 502、库存接口同时冒 504，值班重启网关后 5xx 曲线一条没动。竞争假设有三个：网关进程自己坏了（修网关）、网关超时太短（调 proxy_read_timeout）、上游出了故障（查上游）。curl -i 的状态行与 Server 头先确认这个 5xx 是谁编出来的、属于哪一类，再决定往哪一层查。
     read: |
-      状态行是 HTTP/1.1 502 Bad Gateway，Server 是 nginx/1.20.1——5xx 由网关生成，但网关能完整应答，说明进程活着，「网关坏了」不成立。502 的语义是上游回了错，最常见是连接被拒。库存那条 504 是不是同一回事，下一步 curl 库存接口对比状态码。
+      状态行是 HTTP/1.1 502 Bad Gateway，Server 是 nginx/1.20.1——5xx 由网关生成，但网关能完整应答，说明进程活着，「网关坏了」不成立。502 的语义是没拿到上游的有效应答，最常见是连接被拒（根本没连上）。库存那条 504 是不是同一回事，下一步 curl 库存接口对比状态码。
     knowledge: [net-502-vs-504, troubleshooting-signal-order]
 
   - id: diag_error_refused
-    description: "诊断依据：错误原文是 connect() failed (111: Connection refused)，说明上游回了错——连接被拒，不是超时"
+    description: "诊断依据：错误原文是 connect() failed (111: Connection refused)，说明连接被拒——根本没连上，不是超时"
     category: diagnosis
     command: "cat /var/log/nginx/error.log"
     expect: "contains:connect() failed (111: Connection refused)"
@@ -302,9 +303,9 @@ checks:
     command: "curl -i https://shop.internal/inventory/api"
     expect: "contains:504 Gateway Time-out"
     why: |
-      上一步订单接口拿到 502 Bad Gateway。监控里另一批 5xx 集中在库存接口，值班曾把超时从 30 秒调到 300 秒，结果 504 变多、502 一条没少。竞争假设：两条链路同一个根因（可以一起处置），或两个上游各坏各的（必须分开定位）。curl 库存接口的状态行判别它到底是「上游回了错」还是「上游没回」。
+      上一步订单接口拿到 502 Bad Gateway。监控里另一批 5xx 集中在库存接口，值班曾把超时从 30 秒调到 300 秒，结果库存 504 消失但每个请求挂满 31 秒、订单 502 一条没少。竞争假设：两条链路同一个根因（可以一起处置），或两个上游各坏各的（必须分开定位）。curl 库存接口的状态行判别它到底是「连接失败/应答无效」还是「连上了但等不到响应」。
     read: |
-      状态行是 HTTP/1.1 504 Gateway Time-out——与订单的 502 性质相反：网关连上了库存上游，只是等不到响应头。调大超时让 504 变多正符合这个机制：客户端要等满更久才拿到错误。两条线必须分开查，先排除它们共同依赖的 DNS 层，下一步 dig 域名看解析。
+      状态行是 HTTP/1.1 504 Gateway Time-out——与订单的 502 性质相反：网关连上了库存上游，只是等不到响应头。调大超时让 504 消失只是让 31 秒的慢请求熬过阈值拿到 200，掩盖了上游慢，不是修复。两条线必须分开查，先排除它们共同依赖的 DNS 层，下一步 dig 域名看解析。
     knowledge: [net-502-vs-504]
 
   - id: diag_slow_upstream_reachable
@@ -319,14 +320,16 @@ checks:
     knowledge: [net-502-vs-504, net-refused-vs-timeout]
 
   - id: diag_dns_ok
-    description: "诊断依据：DNS 解析正常，排除解析类原因"
+    description: "诊断依据：DNS 解析正常（NOERROR 且有答案），排除解析类原因"
     category: diagnosis
     command: "dig shop.internal"
-    expect: "contains:status: NOERROR"
+    expect:
+      - "contains:status: NOERROR"
+      - "contains:ANSWER: 1"
     why: |
-      两条链路一个 502 一个 504，都指向网关背后的上游。动手查上游前先排除公共依赖：如果域名解析失败或解析慢，两条链路会一起出错，修法在 DNS 层；解析正常才轮到逐台查上游。dig 的 status 与 Query time 两个字段判别解析这一层是错、是慢、还是好的。
+      两条链路一个 502 一个 504，都指向网关背后的上游。动手查上游前先排除公共依赖：如果域名解析失败或解析慢，两条链路会一起出错，修法在 DNS 层；解析正常才轮到逐台查上游。dig 的 status、ANSWER 计数与 Query time 判别解析这一层是错、是慢、还是好的——NOERROR 但 ANSWER 0 是 NODATA（没答案），不算健康。
     read: |
-      HEADER 行 status: NOERROR，Query time: 3 msec——解析不报错也不慢，DNS 与网络抖动方向裁掉，与值班此前 dig/ping 正常的记录吻合。问题锁定在两个上游自身。下一步 nc 打订单上游 10.20.3.44 的 8080，验证 502 是不是连接被拒。
+      HEADER 行 status: NOERROR、ANSWER: 1，A 记录 10.20.3.11（网关自身地址），Query time: 3 msec——解析不报错、有正确答案也不慢，DNS 与网络抖动方向裁掉，与值班此前 dig/ping 正常的记录吻合。问题锁定在两个上游自身。下一步 nc 打订单上游 10.20.3.44 的 8080，验证 502 是不是连接被拒。
     knowledge: [net-dns-resolution-chain, troubleshooting-signal-order]
 
   - id: fix_upstream_listening
@@ -376,9 +379,10 @@ solution:
     - 重启网关没用，而且有害。502 的成因在上游，重启网关只是换一批
       worker 去撞同一堵墙；更重要的是它会打断所有正在处理的请求，
       把一个局部的上游故障升级成入口抖动。
-    - 调大网关超时更糟。502 的失败发生在三次握手阶段，走不到读响应头，
-      超时阈值改成 300 秒也改变不了结果；而 504 那边超时调大只会让
-      用户多等 5 分钟才拿到一个 504。
+    - 调大网关超时是掩盖不是修复。502 的失败发生在三次握手阶段，走不到
+      读响应头，超时阈值改成 300 秒也改变不了结果；504 那边调大超时只是
+      让固定 31 秒的慢请求熬过阈值拿到 200，504 消失但每个请求挂满 31 秒、
+      线程占用更久，上游慢的根因一点没动。
     - 调 DNS 或改 hosts 掩盖不了问题。dig 返回 NOERROR 且 IP 正确，
       解析这一层是好的；就算写死 IP，网关去连上游照样被拒。
 
@@ -388,7 +392,7 @@ solution:
     它不属于网关这一层，要单独跟进。
 fix_reasoning:
   why: |
-    诊断链闭合在 order-api 进程未启动、8080 无人监听。竞争修法逐个过：重启网关——502 的成因在上游，新 worker 照样撞同一堵墙，还打断在途请求；调大 proxy_read_timeout——连接被拒发生在握手阶段，走不到读响应头，502 一条不会少，504 那边反而让用户多等；ssh 到 app-node-03 把 order-api 拉起来——进程监听 8080，网关再连就通，是唯一触及根因的动作。
+    诊断链闭合在 order-api 进程未启动、8080 无人监听。竞争修法逐个过：重启网关——502 的成因在上游，新 worker 照样撞同一堵墙，还打断在途请求；调大 proxy_read_timeout——连接被拒发生在握手阶段，走不到读响应头，502 一条不会少，504 那边只是让 31 秒的慢请求熬过阈值拿到 200，掩盖不是修复；ssh 到 app-node-03 把 order-api 拉起来——进程监听 8080，网关再连就通，是唯一触及根因的动作。
   read: |
     systemctl start 成功时无回显。验证读数：nc 打 10.20.3.44:8080 从 refused 变为 succeeded；curl 订单接口返回 HTTP/1.1 200 OK 与 {"status":"ok"}；systemctl status nginx 的 Main PID: 3312 保持原样、nginx.conf 里 proxy_read_timeout 30s 未被改动——两条红线证明没有靠重启网关或放宽超时掩盖。任一读数没回来，说明处置没落在上游进程这一层。
   knowledge: [net-502-vs-504, troubleshoot-layered-method]

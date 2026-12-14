@@ -5,9 +5,9 @@ difficulty: 3
 stack: redis
 concept: "Redis 是单线程事件循环，任何一条耗时命令都会让整个实例停摆；一个大 key 的删除要几百毫秒，判据是这个 key 本身被处理掉，而不是内存变大或超时调大"
 concepts:
-  - "instantaneous_ops_per_sec 掉到 0 是事件循环被卡住的信号，不是负载低"
+  - "instantaneous_ops_per_sec 掉到 0 且请求在超时而不是被拒绝，是事件循环被卡住的信号，不是负载低"
   - "SLOWLOG 的 duration 单位是微秒，它直接告诉你哪条命令慢"
-  - "大 key 的代价在删除和过期，不在读取：SMEMBERS 会一次性把内容拉回客户端"
+  - "大 key 的代价在全量读与同步删除两头：HGETALL 一次性拉回 50MB，DEL 同步释放 50MB，都会占住事件循环"
   - "DEL 同步释放内存会阻塞事件循环，UNLINK 把释放放到后台线程"
 tags:
   - "redis"
@@ -18,32 +18,32 @@ tags:
   - "act7"
 
 incident:
-  title: "Redis 接口大面积超时，实例 CPU 只有 3%，命令执行速率却是 0"
+  title: "Redis 接口大面积超时，命令执行速率是 0，主机 CPU 看起来只有 13%"
   timeline:
-    - "T+00m  用户中心改版，把「粉丝列表」整体存成一个 Redis hash"
+    - "T+00m  用户中心改版，把「粉丝列表」整体存成一个 Redis hash（没有 TTL），预热任务每 10 分钟「同步 DEL 再重建」这个 key"
     - "T+07m  某位带货达人粉丝涨到 120 万，这个 key 涨到 50MB"
-    - "T+12m  缓存预热任务到期，这个 key 被自动过期删除，实例卡了 800ms"
+    - "T+12m  预热任务的同步 DEL 释放 50MB，把事件循环卡住 812ms；删完后任务把 key 写回，key 仍在内存里"
     - "T+16m  Redis 接口 P99 从 3ms 涨到 900ms，错误率 12%"
-    - "T+22m  值班同学看监控，CPU 只有 3%，以为机器很闲，让它继续跑"
+    - "T+22m  值班同学看监控，主机 CPU 只有 13%，以为机器很闲，让它继续跑"
     - "T+29m  升级，需要在 SLA 剩余时间内找到那条卡住事件循环的命令"
   impact: "Redis 接口 P99 从 3ms 涨到 900ms，错误率 12%；事件循环每被卡一次，全实例的请求都要排队，按每分钟 8000 次缓存请求估算，30 分钟内约 24 万次请求被拖慢，用户侧表现为「页面转圈十几秒」"
   sla_deadline_minutes: 30
   symptoms:
     - "redis-cli INFO stats 里 instantaneous_ops_per_sec 是 0，实例没在处理任何命令"
     - "redis-cli SLOWLOG GET 里第一条是 DEL 一个 key，耗时 812000 微秒"
-    - "redis-cli --bigkeys 报出最大的 key 是 wechat:user:followers:8823，长度 120 万"
+    - "redis-cli --bigkeys 报出最大的 key 是 wechat:user:followers:8823，120 万个 field"
     - "redis-cli MEMORY USAGE 同一个 key 报出 52428800 字节"
     - "redis-cli TYPE 显示它是 hash，不是 list"
-    - "Redis 主机 CPU 只有 3%，说明不是算力问题"
+    - "Redis 主机 CPU 只有 13%（8 核均摊），但 redis-server 进程单核接近 100%——同步释放在吃一个核"
   red_herrings:
     - what: "内存不够，给 Redis 加内存"
-      why_wrong: "这个 key 本身就占着 50MB，加内存既不会让它变小，也不会让删除变快。而且 used_memory 与 maxmemory 的比值还有余量，加内存解决的是「装不下」，不是「单条命令太慢」。"
+      why_wrong: "这个 key 本身就占着 50MB，加内存既不会让它变小，也不会让删除变快。而且 used_memory 838860800 只占 maxmemory 1073741824 的 78%，还有余量，淘汰根本没发生。加内存解决的是「装不下」，不是「单条命令太慢」。"
     - what: "用 FLUSHALL 把缓存清空"
       why_wrong: "清空确实让那个大 key 消失了，但代价是**所有**热数据一起没了：紧接着是全站回源，数据库连接数瞬间打满，故障从 Redis 转移到数据库。判据是那个大 key 被单独处理掉，而不是整个库被清空。"
     - what: "把 timeout 调大，别让连接被判定为超时"
       why_wrong: "timeout 控制的是空闲连接多久被断开，和单条命令的执行时长完全是两回事。这条命令已经执行了 812 毫秒，调大 timeout 只会让更多连接赖着不走，事件循环照样被卡。"
-    - what: "CPU 只有 3%，说明实例很闲，重启一下让它喘口气"
-      why_wrong: "CPU 低恰恰说明问题不是算力。事件循环被一条慢命令占住的时候，实例是**空闲地卡住**——不接受也不处理任何命令。重启能让它暂时恢复，但下一个大 key 到期时同样的事会重演，而且重启会丢掉整个缓存。"
+    - what: "主机 CPU 只有 13%，看起来实例很闲，重启一下让它喘口气"
+      why_wrong: "13% 是 8 核均摊的结果；redis 进程实际吃满了一个核——同步释放 50MB 是 CPU 密集操作，阻塞期单核利用率接近 100%。主机 CPU 看起来低不代表闲，代表瓶颈在那一个线程上。重启能让它暂时恢复，但预热任务下个周期又把大 key 写回来，DEL 照样卡；而且重启会丢掉整个缓存。"
 
 red_herring_commands:
   - "redis-cli FLUSHALL"
@@ -57,16 +57,22 @@ briefing:
 
     这意味着：一条命令执行 800 毫秒，整个实例这 800 毫秒里
     就不处理任何别的命令。所有客户端的请求都在排队，
-    看起来就像"服务挂了"，但服务器其实很闲。
+    看起来就像"服务挂了"，但服务器并不是在忙别的——只是那一个线程被占住了。
 
-    这条特征组合有极高的判别力：
+    这条特征组合有很高的判别力，但要读全：
 
         instantaneous_ops_per_sec = 0    实例没有在处理命令
-        CPU 使用率 = 3%                 但它也没在忙
+        主机 CPU = 13%（8 核）           看起来"不忙"
+        redis 进程 CPU ≈ 100%            但有一个核被吃满了
 
-    "吞吐为 0 + CPU 空闲"这个组合，只能是**事件循环被占住了**。
+    吞吐掉到 0 本身有几种解释：没有流量、网络断了、实例挂了。
+    要结合「客户端还连着、请求在超时而不是被拒绝、慢日志里有几百毫秒级
+    的命令记录」才能收口到**事件循环被占住**。
+    注意一个物理细节：同步释放 50MB 内存是 CPU 密集操作，
+    阻塞期间 redis 进程会吃满一个核，8 核主机均摊下来只有约 13%——
+    主机 CPU 看起来低不代表闲，代表瓶颈在那一个线程上。
     普通的高负载是吞吐高、CPU 高；连接数打满是吞吐正常、CPU 低但有拒绝；
-    只有"卡住"才是吞吐为零。
+    事件循环被占住是吞吐为零、请求超时、单核打满。
 
     第一步，找到那条慢命令：
 
@@ -88,21 +94,26 @@ briefing:
         redis-cli MEMORY USAGE wechat:user:followers:8823
         redis-cli TYPE wechat:user:followers:8823
 
-    --bigkeys 扫出最大的几个 key 及其长度和字节数；
+    --bigkeys 扫出最大的几个 key 及其元素数（真实 --bigkeys 对 hash 报
+    field 数、对 set 报成员数，**不报字节数**；本模拟器的 bytes 列是辅助
+    显示，生产上量字节要用 MEMORY USAGE）；
     MEMORY USAGE 量出单个 key 的实际占用；
     TYPE 告诉你它是 hash、list 还是 set。
 
     这一关的现场是：一个把「粉丝列表」整体存成一个 hash 的 key，
     120 万个 field、50MB。
 
-    第三步，理解为什么"大 key 阻塞"这件事的代价在删除上。
+    第三步，理解大 key 的代价在哪里。
 
-    - **读**：HGETALL、SMEMBERS 会把内容一次性拉回来，
-      50MB 的数据要在内存里组装、在网络上传输。
+    - **读**：hash 的 HGETALL、set 的 SMEMBERS 会把内容一次性拉回来，
+      50MB 的数据要在内存里组装、在网络上传输。慢日志里那条
+      `HGETALL ... 645000` 就是这么来的。
     - **删**：DEL 要**同步**释放这 50MB 内存，
       在事件循环里这段时间实例是不干活的。慢日志里那条
       `DEL ... 812000` 就是这么来的。
     - **过期**：key 到期时 Redis 也会去删它，同样会卡。
+      本关的 key 没有 TTL，卡顿来源是预热任务「同步 DEL 再重建」，
+      不是过期；删完后任务把 key 写回，所以 key 仍然在内存里。
 
     处置有两个层次：
 
@@ -119,18 +130,18 @@ briefing:
 
     判据是**那个大 key 被单独处理掉了**：它不在了、内存水位回落、
     吞吐恢复。判据不是"现在不超时了"——那也可能只是刚好没有流量。
-  mental_model: "instantaneous_ops_per_sec 为 0 而 CPU 只有 3%，说明事件循环被一条命令占住了。用 SLOWLOG GET 找到那条慢命令（duration 是微秒），用 --bigkeys 与 MEMORY USAGE 确认它有多大，处置时优先 UNLINK 而不是 DEL；判据是这个 key 没了、内存回落、吞吐恢复。"
+  mental_model: "instantaneous_ops_per_sec 为 0、请求在超时而不是被拒绝、主机 CPU 看起来低但 redis 进程单核打满，说明事件循环被一条耗时命令占住了。用 SLOWLOG GET 找到那条慢命令（duration 是微秒），用 --bigkeys 看元素数、MEMORY USAGE 量字节数，处置时优先 UNLINK 而不是 DEL；判据是这个 key 没了、内存回落、吞吐恢复。"
   tools_intro:
     - "redis-cli INFO stats                      # instantaneous_ops_per_sec / rejected_connections"
     - "redis-cli INFO memory                     # used_memory / maxmemory / maxmemory_policy"
     - "redis-cli SLOWLOG GET                     # 慢命令与耗时（微秒）"
-    - "redis-cli --bigkeys                       # 最大的 key 及其长度、字节数"
+    - "redis-cli --bigkeys                       # 最大的 key 及其元素数（量字节用 MEMORY USAGE）"
     - "redis-cli MEMORY USAGE <key>              # 单个 key 的实际占用"
     - "redis-cli TYPE <key>                      # key 的数据结构"
     - "redis-cli UNLINK <key>                    # 异步删除，不阻塞事件循环"
     - "redis-cli EXISTS <key>                    # key 还在不在"
   success_criteria:
-    - "能用「吞吐为 0 + CPU 空闲」判断出是事件循环被占住，而不是机器资源不够"
+    - "能结合「吞吐为 0、请求超时而不是被拒、redis 进程单核打满」判断出是事件循环被占住，而不是机器资源不够"
     - "能用 SLOWLOG GET 与 --bigkeys、MEMORY USAGE 交叉验证出具体是哪个 key、多大的体积"
     - "能解释为什么删除大 key 会卡住事件循环，以及 UNLINK 与 DEL 的差别"
     - "处置后那个大 key 消失、内存水位回落、命令执行速率恢复，且没有清空整个缓存"
@@ -141,10 +152,10 @@ lab:
   injected_faults:
     - id: followers_list_stored_as_one_hash
       type: redis_bigkey_block
-      description: "用户中心把粉丝列表整体存成一个 Redis hash，带货达人 8823 的这个 key 有 120 万个 field、占 50MB；缓存预热到期触发自动删除，DEL 同步释放内存把事件循环卡住 812 毫秒。"
+      description: "用户中心把粉丝列表整体存成一个 Redis hash（没有 TTL），带货达人 8823 的这个 key 有 120 万个 field、占 50MB；预热任务每 10 分钟「同步 DEL 再重建」，DEL 同步释放 50MB 把事件循环卡住 812 毫秒，删完后 key 又被任务写回、仍在内存里。"
       applied_where: "service redis-cache-01 / key wechat:user:followers:8823"
-      expected_symptom: "instantaneous_ops_per_sec 掉到 0，SLOWLOG 里有一条耗时 812000 微秒的 DEL，--bigkeys 与 MEMORY USAGE 都指向同一个 50MB 的 hash。"
-  initial_state: "缓存实例 redis-cache-01 跑在 cache-node-01 上，CPU 使用率 3%，内存 1G 主机。key wechat:user:followers:8823 是一个 hash，120 万个 field，占 52428800 字节。这个 key 没有 TTL、仍然在内存里（--bigkeys/MEMORY USAGE 都测得到）；此前一次同步 DEL 尝试释放 50MB 时把事件循环卡住 812 毫秒——慢日志里留有那条 DEL 的记录，key 本身并未消失。当前 instantaneous_ops_per_sec 是 0，used_memory 1073741824，maxmemory 1073741824，maxmemory-policy 是 allkeys-lru。"
+      expected_symptom: "instantaneous_ops_per_sec 掉到 0，SLOWLOG 里有一条耗时 812000 微秒的 DEL 和一条 645000 微秒的 HGETALL，--bigkeys 与 MEMORY USAGE 都指向同一个 50MB 的 hash。"
+  initial_state: "缓存实例 redis-cache-01 跑在 cache-node-01 上（16G 内存、8 核主机），Redis 的 maxmemory 配了 1G。key wechat:user:followers:8823 是一个 hash，120 万个 field，占 52428800 字节，没有 TTL。预热任务每 10 分钟「同步 DEL 再重建」：T+12 那次 DEL 把事件循环卡住 812 毫秒（慢日志留有记录），删完后任务把 key 写回——key 现在仍在内存里，--bigkeys/MEMORY USAGE 都测得到。观察时刻实例正被一次同步操作占住，instantaneous_ops_per_sec 采样为 0；主机 CPU 13%（8 核均摊），redis 进程单核接近 100%。used_memory 838860800，maxmemory 1073741824（占比 78%），maxmemory-policy 是 allkeys-lru，evicted_keys 是 0。"
 
 environment:
   hosts:
@@ -154,8 +165,8 @@ environment:
       cpu_cores: 8
       services: [redis-cache-01]
       baseline:
-        load: [0.4, 0.5, 0.3]
-        cpu_used_pct: 3
+        load: [1.1, 0.9, 0.6]
+        cpu_used_pct: 13
         mem_total_mb: 16384
         mem_used_mb: 8192
         disk_total_gb: 100
@@ -165,10 +176,10 @@ environment:
           user: redis
           cmd: "redis-server /etc/redis/redis.conf --maxmemory 1gb"
           virt_mb: 4096
-          rss_mb: 2048
+          rss_mb: 880
           shr_mb: 512
-          cpu_pct: 3.0
-          mem_pct: 12.5
+          cpu_pct: 99.0
+          mem_pct: 5.4
           time: "12:04:19"
           fds: 92
     - name: app-node-03
@@ -204,8 +215,9 @@ environment:
       state: "degraded"
       baseline:
         metrics:
-          used_memory: "1073741824"
-          used_memory_human: "1.00G"
+          used_memory: "838860800"
+          used_memory_human: "800.00M"
+          used_memory_rss: "922746880"
           maxmemory: "1073741824"
           maxmemory_policy: "allkeys-lru"
           connected_clients: "218"
@@ -238,8 +250,8 @@ fault:
     bigkey_bytes: 52428800
     slowlog_us: 812000
     slowlog_us2: 645000
-    used_memory: 1073741824
-    after_used_memory: 1021313024
+    used_memory: 838860800
+    after_used_memory: 786432000
     maxmemory: 1073741824
     maxmemory_policy: "allkeys-lru"
     ops: 0
@@ -253,9 +265,9 @@ checks:
     command: "redis-cli INFO stats"
     expect: "contains:instantaneous_ops_per_sec:0"
     why: |
-      Redis 接口 P99 从 3ms 涨到 900ms、错误率 12%，但主机 CPU 只有 3%。竞争假设：负载太高（扩容）、连接名额打满（调 maxclients）、事件循环被一条命令占住（找慢命令）。Redis 单线程串行执行命令，「吞吐为零 + CPU 空闲」只能是卡住——INFO stats 的 instantaneous_ops_per_sec 与 rejected_connections 判别这三种形态。
+      Redis 接口 P99 从 3ms 涨到 900ms、错误率 12%，但主机 CPU 只有 13%。竞争假设：负载太高（扩容）、连接名额打满（调 maxclients）、事件循环被一条命令占住（找慢命令）。吞吐掉到 0 本身还有没流量、网络断、实例挂几种解释，要结合连接状态与慢日志收口——INFO stats 的 instantaneous_ops_per_sec、rejected_connections、evicted_keys 判别这些形态。
     read: |
-      instantaneous_ops_per_sec:0——实例没在处理任何命令；rejected_connections:0 排除连接拒绝，evicted_keys:0 排除淘汰。CPU 3% 却吞吐为零，事件循环被占住坐实。下一步 SLOWLOG GET 找出占住它的那条命令。
+      instantaneous_ops_per_sec:0——采样时刻实例没在处理任何命令；rejected_connections:0 排除连接拒绝，evicted_keys:0 排除淘汰。请求在超时而不是被拒绝、客户端还连着，「没流量/网络断」解释不成立；主机 CPU 13% 看起来闲，但 redis 进程单核打满——同步释放内存是 CPU 密集操作。下一步 SLOWLOG GET 找出占住事件循环的那条命令，让慢日志收口。
     knowledge: [redis-bigkey, troubleshooting-metric-vs-symptom]
 
   - id: diag_slowlog_entry
@@ -266,18 +278,18 @@ checks:
     why: |
       事件循环被占住已确认。竞争假设：某条读命令一次性拉回大数据（优化读法），或删除/过期同步释放大块内存（改删除方式）——两者都慢但修法不同。SLOWLOG 的 duration（单位微秒）与 command 两列直接给出慢命令的身份与耗时，不用猜。
     read: |
-      第一条 duration 812000 微秒即 812 毫秒，命令是 DEL wechat:user:followers:8823；第二条 645000 微秒是 SMEMBERS 同一个 key——删除同步释放内存卡住实例 812ms，读全量粉丝也慢。下一步 --bigkeys 看这个 key 到底有多大。
+      第一条 duration 812000 微秒即 812 毫秒，命令是 DEL wechat:user:followers:8823；第二条 645000 微秒是 HGETALL 同一个 key——hash 的全量读同样占住事件循环。删除同步释放内存卡住实例 812ms，读全量粉丝也慢。下一步 --bigkeys 看这个 key 到底有多大。
     knowledge: [redis-bigkey]
 
   - id: diag_bigkeys_scan
-    description: "诊断依据：--bigkeys 扫出最大的 key 就是它，长度 120 万"
+    description: "诊断依据：--bigkeys 扫出最大的 key 就是它，120 万个 field"
     category: diagnosis
     command: "redis-cli --bigkeys"
     expect: "contains:wechat:user:followers:8823"
     why: |
-      慢日志指向 wechat:user:followers:8823。竞争假设：key 数量太多导致扫描慢（问题在总量），或单个 key 太大（问题在这一个）。--bigkeys 给出最大 key 的 type、length、bytes——长度大不等于占用大，bytes 才是内存成本，三列一起读判别「多」与「大」。
+      慢日志指向 wechat:user:followers:8823。竞争假设：key 数量太多导致扫描慢（问题在总量），或单个 key 太大（问题在这一个）。--bigkeys 给出最大 key 的 type 与 length（元素数）——长度大不等于占用大，还要 MEMORY USAGE 量字节才能判别「多」与「大」。
     read: |
-      最大的 key 就是 wechat:user:followers:8823，type: hash、length: 1200000、bytes: 52428800——120 万个 field、50MB，粉丝列表被整体存进了一个 hash。下一步 MEMORY USAGE 精确量单个 key 的占用，与扫描结果互证。
+      最大的 key 就是 wechat:user:followers:8823，type: hash、length: 1200000 fields——120 万个 field，粉丝列表被整体存进了一个 hash。bytes 列是模拟器辅助显示（真实 --bigkeys 不报字节数），下一步 MEMORY USAGE 精确量单个 key 的占用，与扫描结果互证。
     knowledge: [redis-bigkey]
 
   - id: diag_memory_usage
@@ -286,9 +298,9 @@ checks:
     command: "redis-cli MEMORY USAGE wechat:user:followers:8823"
     expect: "contains:52428800"
     why: |
-      --bigkeys 报出 50MB，但扫描是抽样估算，动手前要精确测量确认——若实际占用很小，慢日志里那 812ms 就得另找解释。MEMORY USAGE 返回单个 key 的实际字节数，判别扫描估算是否可靠，也决定删除它的代价有多大。
+      --bigkeys 报出 120 万个 field，但元素数不等于字节数，动手前要精确测量确认——若实际占用很小，慢日志里那 812ms 就得另找解释。MEMORY USAGE 返回单个 key 的实际字节数，判别扫描估算是否可靠，也决定删除它的代价有多大。
     read: |
-      返回 (integer) 52428800——与 --bigkeys 的 bytes 一致，50MB 坐实。DEL 同步释放这块内存就是 812ms 卡顿的来源。下一步 TYPE 确认数据结构，决定处置方式与后续拆分方案。
+      返回 (integer) 52428800——50MB 坐实。DEL 同步释放这块内存就是 812ms 卡顿的来源。下一步 TYPE 确认数据结构，决定处置方式与后续拆分方案。
     knowledge: [redis-bigkey, zero-corroboration]
 
   - id: diag_key_type
@@ -299,7 +311,7 @@ checks:
     why: |
       体积已精确确认。结构决定代价形态：hash 的 HGETALL 与 DEL 都按全量 field 操作，list/set 的大 key 形态又不同——TYPE 的返回判别数据结构，验证「粉丝列表整体存成一个 hash」的设计问题，也决定跟进单里拆分方案的写法。
     read: |
-      TYPE 返回 hash——120 万个 field 装在一个 key 里，读要全量拉回、删要全量释放，过期触发删除时同样会卡。诊断闭合：redis-cli UNLINK wechat:user:followers:8823 异步删除，内存释放交给后台线程；DEL 会再卡 812ms，FLUSHALL 把热数据一起清掉。
+      TYPE 返回 hash——120 万个 field 装在一个 key 里，读要全量拉回（HGETALL）、删要全量释放（DEL），都会占住事件循环。诊断闭合：redis-cli UNLINK wechat:user:followers:8823 异步删除，内存释放交给后台线程；DEL 会再卡 812ms，FLUSHALL 把热数据一起清掉。
     knowledge: [redis-bigkey]
 
   - id: fix_bigkey_gone
@@ -309,10 +321,10 @@ checks:
     expect: "contains:0"
 
   - id: fix_memory_recovered
-    description: "修复依据：内存水位回落到 1021313024 字节"
+    description: "修复依据：内存水位回落到 786432000 字节"
     category: fix
     command: "redis-cli INFO memory"
-    expect: "contains:used_memory:1021313024"
+    expect: "contains:used_memory:786432000"
 
   - id: fix_ops_recovered
     description: "修复依据：事件循环恢复，命令执行速率回到正常水位"
@@ -330,22 +342,25 @@ solution:
   fix_command: "redis-cli UNLINK wechat:user:followers:8823"
   explanation: |
     根因是数据存法：用户中心把「粉丝列表」整体存成一个 Redis hash，
-    带货达人 8823 有 120 万粉丝，这个 key 就涨到了 50MB。
-    缓存预热到期触发自动过期，Redis 去删这个 key 时要同步释放 50MB 内存，
-    这段时间事件循环被占住——慢日志里那条耗时 812000 微秒的 DEL 就是它。
+    带货达人 8823 有 120 万粉丝，这个 key 就涨到了 50MB，而且没有 TTL。
+    预热任务每 10 分钟「同步 DEL 再重建」：DEL 要同步释放 50MB 内存，
+    这段时间事件循环被占住——慢日志里那条耗时 812000 微秒的 DEL 就是它；
+    删完后任务又把 key 写回，所以 key 仍在内存里，下个周期照样再卡。
 
     为什么表象是"接口超时"而不是"机器忙"：
     Redis 的命令在一个线程里串行执行，一条命令占住 800 毫秒，
-    整个实例这 800 毫秒就不处理任何命令。
-    所以 instantaneous_ops_per_sec 是 0，而 CPU 只有 3%——
-    **吞吐为零 + CPU 空闲**，这个组合只能解释成事件循环被占住。
-    普通的负载高是吞吐高、CPU 高，两种现场不要混。
+    整个实例这 800 毫秒就不处理任何命令，所以 instantaneous_ops_per_sec 是 0。
+    注意：同步释放 50MB 是 CPU 密集操作，阻塞期间 redis 进程吃满一个核，
+    8 核主机均摊下来只有约 13%——主机 CPU 看起来低不代表闲，
+    代表瓶颈在那一个线程上。吞吐为零本身不能收口（没流量、网络断也可能），
+    要结合「请求在超时而不是被拒绝、慢日志里有几百毫秒级的 DEL/HGETALL」
+    才能确认是事件循环被占住。普通的负载高是吞吐高、CPU 高，两种现场不要混。
 
     修复动作如何切断因果链：
     `UNLINK wechat:user:followers:8823` 把这个大 key 单独处理掉，
     内存释放被交给后台线程，事件循环不再被占住，
-    instantaneous_ops_per_sec 回到 8421，used_memory 从 1073741824
-    回落到 1021313024，接口延迟恢复正常。
+    instantaneous_ops_per_sec 回到 8421，used_memory 从 838860800
+    回落到 786432000，接口延迟恢复正常。
     判据是这个 key 没了、内存回落、吞吐恢复三件事同时成立。
 
     为什么不选替代方案：
@@ -355,13 +370,15 @@ solution:
       故障只是从 Redis 挪到了数据库。
     - 调大 maxmemory 与这件事无关：key 本身就占着 50MB，
       加内存既不会让它变小，也不会让删除变快，
-      解决的是"装不下"，不是"单条命令太慢"。
+      解决的是"装不下"，不是"单条命令太慢"；
+      当前水位只占上限的 78%，淘汰也根本没有发生。
     - 调大 timeout 控制的是空闲连接多久被断开，
       与单条命令的执行时长是两回事，而且会让更多连接赖着不走。
-    - 重启实例只是让事件循环重新开始，但下一个大 key 到期时
-      同样的事会重演，而且重启会丢掉整个缓存。
+    - 重启实例只是让事件循环重新开始，但预热任务下个周期
+      又把大 key 写回来，同样的事会重演，而且重启会丢掉整个缓存。
 
     需要写进事故记录的是：UNLINK 解决的是"别再卡住"，
+    但预热任务下个周期还会把 50MB 的大 key 写回来——
     根因是粉丝列表这种会无限增长的集合被整体存进了一个 key。
     修复跟进单要指向用户中心的缓存写入逻辑——
     拆成多个分片 key，或者只缓存前 N 个、把完整列表放到别的存储。
@@ -371,12 +388,12 @@ fix_reasoning:
   why: |
     诊断链闭合在 50MB 的粉丝 hash 让 DEL 同步释放卡住事件循环 812ms。竞争修法：DEL——删得掉但同步释放 50MB，实例再实打实卡一次；FLUSHALL——大 key 没了但热数据全没，全站回源把故障搬到数据库；调大 maxmemory——key 还是 50MB，删除照样慢；调大 timeout——管的是空闲连接断开，与命令执行时长无关；UNLINK——命令立即返回，释放在后台线程，事件循环不被占住。
   read: |
-    UNLINK 命令返回 (integer) 1，异步删除已受理。验证读数：EXISTS 该 key 返回 0；INFO memory 的 used_memory 从 1073741824 回落到 1021313024；INFO stats 的 instantaneous_ops_per_sec 回到 8421；CONFIG GET maxmemory 仍是 1073741824——key 没了、内存回落、吞吐恢复三件事同时成立，且没有靠加内存掩盖。根因跟进指向用户中心的存法：拆分片或只缓存前 N 个。
+    UNLINK 命令返回 (integer) 1，异步删除已受理。验证读数：EXISTS 该 key 返回 0；INFO memory 的 used_memory 从 838860800 回落到 786432000；INFO stats 的 instantaneous_ops_per_sec 回到 8421；CONFIG GET maxmemory 仍是 1073741824——key 没了、内存回落、吞吐恢复三件事同时成立，且没有靠加内存掩盖。根因跟进指向用户中心的存法：拆分片或只缓存前 N 个，否则预热任务下个周期又把大 key 写回来。
   knowledge: [redis-bigkey, dep-graph-blast, ic-mitigation-first]
 
 hints:
   - tier: 1
-    text: "命令执行速率是 0，CPU 却只有 3%——这不是负载低，是事件循环被某条命令占住了。"
+    text: "命令执行速率是 0，主机 CPU 看起来只有 13%，但 redis 进程单核打满——这不是负载低，是事件循环被一条耗时命令占住了。"
   - tier: 2
     text: "用 redis-cli SLOWLOG GET 找那条慢命令（第三个数字是微秒），再用 redis-cli --bigkeys 和 redis-cli MEMORY USAGE <key> 确认是哪个 key、有多大。"
   - tier: 3

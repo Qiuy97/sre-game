@@ -7,7 +7,8 @@ metadata:
     app: order-api
 data:
   # 订单服务期望落在 SSD 节点上。这是"为什么当初会写这条亲和性"的业务背景，
-  # 但集群扩容时三台新节点都只挂了 hdd 标签，这条期望已经没有任何节点能满足。
+  # 但机型置换把旧 SSD 节点排水下线、三台新节点都只挂了 hdd 标签，
+  # 这条期望已经没有任何节点能满足。
   required-disk-tier: ssd
   order-db-host: "orderdb.ecommerce-prod.svc.cluster.local"
   order-db-port: "3306"

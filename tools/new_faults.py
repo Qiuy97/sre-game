@@ -8,7 +8,7 @@ CrashLoopBackOff、OOMKilled、探针写错、selector 不匹配……
 
 但真实生产里更常见、更难查的是**跨对象、跨层**的故障：
 NetworkPolicy 把流量挡了（Pod 全绿但连不上）、
-Ingress 路由指向了不存在的后端（外部 404 但集群内正常）、
+Ingress 路由指向了不存在的后端（外部 503 但集群内正常）、
 PDB 把发布卡住（副本明明够但驱逐不掉）、
 亲和性冲突（副本全 Pending）、
 HPA 抖动（副本反复扩缩，流量一会儿好一会儿坏）、
@@ -40,11 +40,19 @@ import fakek8s
 # ---------------------------------------------------------------------
 # 1. network_policy_denied：NetworkPolicy 把流量挡了
 #
-# 症状：Pod 全绿，但跨命名空间访问超时（不是 refused，是 timeout）。
+# 症状：Pod 全绿，但跨服务访问超时（不是 refused，是 timeout）。
 # 为什么难查：超时比拒绝更模糊，超时可能是网络问题、
 # DNS 问题、Service 问题、也可能是策略问题。
 # 判据：超时（不是 refused） + Pod 全绿 + Service 端点正常
-#      -> 问题在网络策略层
+#      + 有一条选中目标 Pod 却没有放行规则的策略 -> 问题在网络策略层
+#
+# 语义要点（真实 K8s）：NetworkPolicy 是 additive 的——任一策略选中 Pod
+# 即隔离该方向，但所有选中策略的放行规则取并集，任一策略放行即通。
+# 空 ingress 规则 = 默认拒绝，再由其它策略补放行。
+#
+# 保真度披露：上游 K8s 对 netpol 丢包不发任何 Event（静默丢弃）。
+# 下面的 NetworkPolicyDenied 事件是模拟器注入的教学信号，关卡文本必须
+# 披露这一点；生产判据靠 CNI 流日志 / Hubble drop / 抓包。
 # ---------------------------------------------------------------------
 
 NETWORK_POLICY_LABELS = {
@@ -116,28 +124,49 @@ def is_resolved(cfg: Dict[str, Any], ns_data: Dict[str, Any]) -> Tuple[bool, str
                     return True, "Ingress %s 的后端 %s 已能选到 Pod" % (ing_name, svc_name)
         return False, "Ingress %s 的后端仍然选不到任何 Pod" % ing_name
 
-    # ---- PDB：minAvailable 必须降到当前副本数以下 ------------------
+    # ---- PDB：预算必须重新放行至少一个驱逐 --------------------------
+    # 两条等价修法都要认：
+    #   1. minAvailable 降到副本数以下；
+    #   2. 去掉 minAvailable、改用 maxUnavailable >= 1。
+    # disruptionsAllowed = 当前健康数 - desiredHealthy，只要 >= 1 就算修好。
     if ftype == "pdb_blocks_eviction":
         pdb_name = cfg.get("target_pdb") or ""
         pdb = ns_data.get("resources", {}).get("poddisruptionbudgets", {}).get(pdb_name)
         if pdb is None:
             return False, "PodDisruptionBudget %s 不存在" % pdb_name
         spec = pdb.get("spec", {}) or {}
-        min_avail = spec.get("minAvailable")
-        if min_avail is None:
-            # 用了百分比写法，按比例算
-            pct = spec.get("maxUnavailable")
-            if pct is None:
-                return False, "PDB %s 既没有 minAvailable 也没有 maxUnavailable" % pdb_name
-            return False, "PDB %s 仍限制 maxUnavailable=%s" % (pdb_name, pct)
-        # 目标工作负载的副本数
         dep = fakek8s._target_deployment(cfg, ns_data)
         replicas = int(dep.get("spec", {}).get("replicas", 1) or 1) if dep else 1
-        if int(min_avail) < replicas:
-            return True, "PDB %s 的 minAvailable=%s 已低于副本数 %d，驱逐不再被卡住" % (
+        min_avail = spec.get("minAvailable")
+        max_unavail = spec.get("maxUnavailable")
+
+        def _to_count(value: Any, base: int) -> int:
+            text = str(value).strip()
+            if text.endswith("%"):
+                try:
+                    return int(base * float(text[:-1]) / 100.0)
+                except ValueError:
+                    return 0
+            try:
+                return int(text)
+            except (TypeError, ValueError):
+                return 0
+
+        if min_avail is not None:
+            desired = _to_count(min_avail, replicas)
+            if desired < replicas:
+                return True, "PDB %s 的 minAvailable=%s 已低于副本数 %d，驱逐不再被卡住" % (
+                    pdb_name, min_avail, replicas)
+            return False, "PDB %s 的 minAvailable=%s 仍不低于副本数 %d" % (
                 pdb_name, min_avail, replicas)
-        return False, "PDB %s 的 minAvailable=%s 仍不低于副本数 %d" % (
-            pdb_name, min_avail, replicas)
+        if max_unavail is not None:
+            allowed = _to_count(max_unavail, replicas)
+            if allowed >= 1:
+                return True, "PDB %s 的 maxUnavailable=%s 允许同时驱逐 %d 个，预算已放行" % (
+                    pdb_name, max_unavail, allowed)
+            return False, "PDB %s 的 maxUnavailable=%s 仍不允许任何驱逐" % (
+                pdb_name, max_unavail)
+        return False, "PDB %s 既没有 minAvailable 也没有 maxUnavailable" % pdb_name
 
     # ---- 亲和性：约束必须改到能满足 ------------------------------
     if ftype == "affinity_unsatisfiable":
@@ -162,10 +191,9 @@ def is_resolved(cfg: Dict[str, Any], ns_data: Dict[str, Any]) -> Tuple[bool, str
         if hpa is None:
             return False, "HPA %s 不存在" % hpa_name
         spec = hpa.get("spec", {}) or {}
-        # 判据：稳定窗口与冷却窗口拉大到合理范围
-        # （真实修法是调 stabilizationWindowSeconds / 把 behavior 改成
-        #   scaleDown 的 stabilizationWindowSeconds 足够长）
-        min_stab = int(spec.get("minReplicas", 1) or 1)
+        # 判据：缩容稳定窗口拉大到合理范围（>= 300s，Kubernetes 默认值）。
+        # 稳定窗口的语义是两个方向都取保守值：缩容取窗口内最大建议、
+        # 扩容取窗口内最小建议。窗口太短，波谷里的低建议值就会立刻生效。
         behavior = spec.get("behavior", {}) or {}
         down = (behavior.get("scaleDown", {}) or {})
         down_stab = int(down.get("stabilizationWindowSeconds", 0) or 0)
@@ -231,6 +259,15 @@ def event_lines(cfg: Dict[str, Any], pod_name: str,
     不是自己定义的 "object" 字段。
     早前这里用了 "object"，导致 kubectl get events 的 OBJECT 列全是空的，
     玩家看不到事件挂在谁身上——而那恰恰是最关键的信息。
+
+    保真度披露（关卡文本必须同步说明）：
+    - NetworkPolicyDenied：上游 K8s 对 netpol 丢包不发 Event，这是教学信号；
+    - EvictionBlocked：真实形态是 Eviction API 的 429 响应体 / drain 报错，
+      不是 Event，这里渲染成 Warning 便于在事件流里观察；
+    - NoBackend：真实 ingress-nginx 把后端解析失败记在 controller 日志里，
+      事件流不保证有同名事件，这里是教学信号；
+    - "during termination" 后缀：真实 kubelet 的 Unhealthy 消息没有这个
+      限定词，是模拟器加的教学辅助。
     """
     ftype = cfg.get("type", "")
     out: List[Dict[str, Any]] = []
@@ -266,15 +303,31 @@ def event_lines(cfg: Dict[str, Any], pod_name: str,
                 cfg.get("node_count", 3)),
         })
     elif ftype == "hpa_thrashing":
+        # 真实集群里两类事件各挂各的对象：
+        #   - HPA 控制器发 SuccessfulRescale，挂在 HPA 对象上；
+        #   - deployment-controller 发 ScalingReplicaSet，挂在 Deployment 上。
+        # 早前把 ScalingReplicaSet 挂到 HPA 对象上是错的。
+        dep_name = cfg.get("target_deployment", "deployment")
+        rs_name = "%s-%s" % (dep_name, fakek8s._pod_template_hash(dep_name))
         out.append({
-            "type": "Normal", "reason": "ScalingReplicaSet",
+            "type": "Normal", "reason": "SuccessfulRescale",
             "involvedObject": obj("HorizontalPodAutoscaler", cfg.get("target_hpa", "hpa")),
-            "message": "Scaled up replica set to %d" % cfg.get("thrash_max", 8),
+            "message": "New size: %d; reason: cpu resource utilization (percentage of request) above target" % cfg.get("thrash_max", 8),
+        })
+        out.append({
+            "type": "Normal", "reason": "SuccessfulRescale",
+            "involvedObject": obj("HorizontalPodAutoscaler", cfg.get("target_hpa", "hpa")),
+            "message": "New size: %d; reason: All metrics below target" % cfg.get("thrash_min", 2),
         })
         out.append({
             "type": "Normal", "reason": "ScalingReplicaSet",
-            "involvedObject": obj("HorizontalPodAutoscaler", cfg.get("target_hpa", "hpa")),
-            "message": "Scaled down replica set to %d" % cfg.get("thrash_min", 2),
+            "involvedObject": obj("Deployment", dep_name),
+            "message": "Scaled up replica set %s to %d" % (rs_name, cfg.get("thrash_max", 8)),
+        })
+        out.append({
+            "type": "Normal", "reason": "ScalingReplicaSet",
+            "involvedObject": obj("Deployment", dep_name),
+            "message": "Scaled down replica set %s to %d" % (rs_name, cfg.get("thrash_min", 2)),
         })
     elif ftype == "graceful_termination_failed":
         out.append({
@@ -304,17 +357,27 @@ def log_lines(cfg: Dict[str, Any], pod_name: str) -> List[str]:
     now = fakek8s.now_stamp
     out: List[str] = []
     if ftype == "network_policy_denied":
-        out.append("[%s] WARN  upstream request timeout after 3000ms" % now(-60))
-        out.append("[%s] WARN  retrying upstream call, attempt 2" % now(-58))
-        out.append("[%s] ERROR upstream unavailable: context deadline exceeded" % now(-55))
+        # 被挡的是目标服务（pricing-service）：请求根本进不来，所以它的日志
+        # 里没有事故期间的业务处理记录，也没有 ERROR——只有事故开始前的
+        # 历史业务记录和最近的探针访问。超时错误发生在调用方（checkout-service）
+        # 那一侧，不在被挡的目标上。
+        out.append("[%s] INFO  app started, listening on port 8080" % now(-900))
+        out.append("[%s] INFO  request handled GET /api/pricing 200 in 14ms" % now(-895))
+        out.append("[%s] INFO  request handled GET /api/pricing 200 in 12ms" % now(-890))
+        out.append("[%s] INFO  request handled GET /api/pricing 200 in 15ms" % now(-885))
+        out.append("[%s] INFO  GET /actuator/health 200 in 1ms" % now(-120))
+        out.append("[%s] INFO  GET /actuator/health 200 in 1ms" % now(-60))
+        out.append("[%s] INFO  GET /actuator/health 200 in 1ms" % now(-30))
     elif ftype == "tls_certificate_expired":
         out.append("[%s] INFO  starting app, config loaded" % now(-120))
         out.append("[%s] ERROR SSL handshake failed: certificate expired on %s" % (
             now(-115), cfg.get("cert_expiry", "2025-06-01")))
     elif ftype == "graceful_termination_failed":
+        # 本关应用的死法是"收到 SIGTERM 就退，不等在途请求"：
+        # 请求在 SIGTERM 那一刻被切断，不是宽限期耗尽后被 SIGKILL。
+        # 另一种死法（应用不响应 SIGTERM、宽限期耗尽被 SIGKILL）不在本关发生。
         out.append("[%s] INFO  received SIGTERM, shutting down" % now(-30))
         out.append("[%s] WARN  still processing %d in-flight requests" % (
-            now(-28), cfg.get("in_flight_requests", 12)))
-        out.append("[%s] ERROR forced kill after grace period, %d requests dropped" % (
-            now(-2), cfg.get("dropped_requests", 37)))
+            now(-29), cfg.get("in_flight_requests", 12)))
+        out.append("[%s] INFO  shutdown complete, in-flight requests not drained" % now(-28))
     return out

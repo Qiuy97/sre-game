@@ -5,10 +5,10 @@ difficulty: 4
 stack: cloud
 concept: ESSD 的 IOPS 上限由性能等级 PL 与容量共同决定，PL0 触顶后 IO 在存储队列排队，表现为慢查询堆积而 CPU 空闲；加 CPU 加内存都无效，要换磁盘性能等级
 concepts:
-- ESSD IOPS 上限公式 min{1800 + 50 × 容量GB, PL上限}，PL0 封顶 10000，PL1 封顶 50000
+- ESSD IOPS 上限按性能级区分：PL0 是 min{1800 + 12 × 容量GB, 10000}，PL1 是 min{1800 + 50 × 容量GB, 50000}
 - IO 触顶的指纹是慢查询堆积加 CPU 空闲加磁盘 IOPS 贴着上限水平线
 - 数据库慢的瓶颈分算力、内存、存储三层，CPU 空闲直接排除算力层
-- PL 是磁盘的性能形态决策，采购时定对；事后处置走性能等级升级或换盘迁移
+- PL 是磁盘的性能形态决策，采购时定对；事后处置走 ModifyDiskSpec 原地升级性能等级
 tags:
 - cloud
 - ESSD
@@ -19,28 +19,28 @@ tags:
 incident:
   title: 报表库查询全面变慢，CPU 只有 8%，磁盘 IOPS 贴着一条水平线
   timeline:
-  - T+00m  报表库主机 i-bp1db01 的数据盘被一次成本优化变更换成 PL0，容量保持 500GB。
+  - T+00m  报表库主机 i-bp1db01 的系统盘被一次成本优化变更换成 PL0，容量保持 500GB。
   - T+04m  报表查询 P99 从 15ms 涨到 900ms，慢查询日志开始堆积。
   - T+08m  值班查 CPU：只有 8%，内存充足，算力层完全空闲。
-  - T+12m  查磁盘监控：IOPS 贴着 10000 一条水平线不动，IO 等待队列持续有积压。
+  - T+12m  查磁盘监控：IOPS 贴着 7800 一条水平线不动，IO 等待队列持续有积压。
   - T+16m  查磁盘属性：Category cloud_essd、PerformanceLevel PL0，瓶颈定位到存储性能等级，交接给本关玩家。
-  impact: 报表查询 P99 从 15ms 涨到 900ms，按模拟口径每分钟 400 次报表查询估算，16 分钟约 6400 次查询劣化，经营看板刷新超时；数据库未宕机，故障以慢性劣化形态存在，成本优化省下的磁盘差价远小于业务损失。
+  impact: 报表查询 P99 从 15ms 涨到 900ms，按模拟口径每分钟 400 次报表查询估算，从 T+04 劣化到 T+16 交接共 12 分钟约 4800 次查询劣化，经营看板刷新超时；数据库未宕机，故障以慢性劣化形态存在，成本优化省下的磁盘差价远小于业务损失。
   sla_deadline_minutes: 30
   symptoms:
-  - aliyun ecs DescribeDisks 显示 i-bp1db01 的磁盘 Category 为 cloud_essd、PerformanceLevel 为 PL0、Size 500GB。
-  - 磁盘监控 IOPS 贴着 10000 水平线不动，与 PL0 的官方公式上限吻合（模拟口径）。
-  - aliyun ecs DescribeInstanceAttribute --InstanceId i-bp1db01 的 SystemDisk 段确认 Category 为 cloud_essd。
+  - aliyun ecs DescribeDisks 显示 i-bp1db01 的磁盘 Category 为 cloud_essd、PerformanceLevel 为 PL0、Size 500GB、IOPS 7800。
+  - 磁盘监控 IOPS 贴着 7800 水平线不动，与 PL0 在 500GB 下的官方公式值 min{1800+12×500, 10000}=7800 吻合（模拟口径）。
+  - aliyun ecs DescribeInstanceAttribute --InstanceId i-bp1db01 的 SystemDisk 段确认 Category 为 cloud_essd、PerformanceLevel PL0。
   - aliyun ecs DescribeInstances 显示 i-bp1db01 Status 为 Running，实例自身健康。
   - 数据库 CPU 使用率 8%，慢查询日志堆积，IO 等待高而算力空闲，瓶颈不在 CPU。
   red_herrings:
   - what: 数据库算力不够，升配更大规格的 ECS。
-    why_wrong: CPU 只有 8%，算力层完全空闲，慢的原因是 IO 在存储队列排队而不是计算不够。升配 CPU 内存不改变磁盘的 IOPS 上限，PL0 的 10000 封顶原样存在，钱花了查询照样慢。瓶颈分层判断错了，处置就全错。
+    why_wrong: CPU 只有 8%，算力层完全空闲，慢的原因是 IO 在存储队列排队而不是计算不够。升配 CPU 内存不改变磁盘的 IOPS 上限，PL0 的封顶原样存在，钱花了查询照样慢。瓶颈分层判断错了，处置就全错。
   - what: 慢查询是 SQL 问题，去优化 SQL 加索引。
     why_wrong: SQL 优化能减少 IO 需求，但本关的 IO 需求是正常业务量，变更前同样的查询 P99 只有 15ms。变化的是磁盘性能等级而不是查询计划，IOPS 贴上限水平线是平台限速的指纹，与
       SQL 缺陷导致的 IO 放大形态不同。
   - what: 磁盘容量不够，扩容到 1TB。
-    why_wrong: ESSD IOPS 上限是 min{1800 + 50 × 容量, PL上限}，500GB 时公式值 26800 已被 PL0 的 10000 封顶，扩到 1TB 公式值 51800
-      仍被 10000 封顶。容量扩容在 PL0 下对 IOPS 上限没有任何提升，要换的是 PL 不是容量。
+    why_wrong: PL0 公式是 min{1800+12×容量GB, 10000}，500GB 时公式值 7800 还没触顶，扩到 1TB 公式值 14088 被封顶截到
+      10000。也就是说扩容只能把上限从 7800 抬到 10000（约 683GB 就触顶，再扩无效），仍远低于 PL1 同容量的 26800。要换的是 PL 不是容量。
   - what: 重启数据库实例清空队列。
     why_wrong: 重启清空的是瞬时队列，PL0 的上限还在，业务负载回来后 IOPS 再次触顶再次排队。重启还中断全部报表连接，把慢性劣化升级成一次服务中断，且根因一点没动。
 briefing:
@@ -59,23 +59,21 @@ briefing:
 
     云盘的性能不是无限的，ESSD 用性能等级 PL 划分档位。
 
-    IOPS 上限的官方公式是 min{1800 + 50 × 容量GB, PL上限}：
+    IOPS 上限的官方公式按性能级区分：PL0 是 min{1800 + 12 × 容量GB, 10000}，
 
-    PL0 封顶 10000，PL1 封顶 50000，PL2 封顶 100000。
+    PL1 是 min{1800 + 50 × 容量GB, 50000}，PL2 封顶 100000。
 
-    以 500GB 为例，公式值 1800 + 50 × 500 = 26800，
+    以 500GB 为例，PL0 公式值 1800 + 12 × 500 = 7800，未触顶，上限就是 7800；
 
-    PL0 下取 min{26800, 10000} = 10000，
+    PL1 公式值 1800 + 50 × 500 = 26800，取 min{26800, 50000} = 26800，差约 3.44 倍。
 
-    PL1 下取 min{26800, 50000} = 26800，差 2.68 倍。
+    注意公式的两个含义：容量决定公式值，PL 决定封顶值。
 
-    注意这个公式的两个含义：容量决定公式值，PL 决定封顶值，
+    PL0 在约 683GB（(10000-1800)/12）就触顶 10000，再扩容量无效；
 
-    当公式值已经超过 PL 封顶时，扩容量对 IOPS 没有任何提升。
+    本关 500GB 还没触顶，扩到 1TB 也只从 7800 升到封顶 10000，
 
-    本关 500GB 的公式值 26800 早已超过 PL0 的 10000，
-
-    所以扩容到 1TB 也还是 10000，要换的是 PL 不是容量。
+    仍远低于 PL1 的 26800，要换的是 PL 不是容量。
 
 
     IO 触顶的监控指纹与 CPU 积分耗尽同构：IOPS 贴着一条
@@ -86,9 +84,9 @@ briefing:
 
     看到水平线，查磁盘的 PerformanceLevel，对照公式算上限，
 
-    两个数对上，定位完成。本关 DescribeDisks 返回 PL0，
+    两个数对上，定位完成。本关 DescribeDisks 返回 PL0、IOPS 7800，
 
-    监控水平线 10000，与公式封顶值吻合。
+    监控水平线 7800，与 500GB 的公式值吻合。
 
 
     为什么数据库对 PL 特别敏感：数据库是随机 IO 密集型负载，
@@ -99,66 +97,60 @@ briefing:
 
     而 CPU 因为线程都在等 IO 反而空闲。
 
-    慢查询日志堆积但 CPU 空闲，这个组合是存储瓶颈的典型信号，
+    慢查询日志堆积但 CPU 空闲，说明语句在等某种资源而不是算力不够。
 
-    与锁等待的 CPU 空闲加无慢查询要区分开：
+    要进一步区分存储排队与锁等待：两者都会让慢查询日志满
 
-    锁等待是等锁不计入执行时间所以慢查询日志空，
+    （InnoDB 行锁等待计入 Query_time，同样进慢日志），
 
-    IO 排队是语句自己在等存储所以慢查询日志满。
+    差别在存储排队有 IOPS 贴封顶水平线加 IO 等待高，
+
+    锁等待则 IOPS 不贴顶、能看到 innodb 行锁等待。本关 IOPS 水平线锁定存储。
 
 
-    处置路径有两条。真实环境里 ESSD 支持原地升级性能等级，
+    处置路径：ESSD 支持原地升级性能等级，用 ModifyDiskSpec
 
-    用 ModifyDiskSpec 把 PL0 升到 PL1，无需换盘无需迁移，
+    把 PL0 升到 PL1，无需换盘无需迁移，这是首选也是本环境提供的动作。
 
-    这是首选。本演练环境的命令集没有提供原地改 PL 的 Action，
+    判据是 DescribeDisks 里数据库主机的磁盘 PerformanceLevel 为 PL1，
 
-    处置走替换路径：RunInstances 创建一台系统盘 PL1 的同规格
-
-    数据库主机，数据迁移后切换。两条路径的判据相同：
-
-    DescribeDisks 里数据库主机的磁盘 PerformanceLevel 为 PL1，
-
-    IOPS 上限脱离 10000 封顶。
+    IOPS 上限按公式升到 26800，脱离 PL0 的 7800。
 
 
     为什么其它处置无效：升配 CPU 不碰存储上限；
 
     SQL 优化方向错误，IO 需求是正常业务量；
 
-    扩容量在公式值已超封顶时无效；重启清队列不清上限。
+    扩容量只能把 PL0 抬到封顶 10000，换不到 PL1 的量级；重启清队列不清上限。
 
     采购教训：数据库主机的磁盘至少 PL1 起步，
 
     PL 是性能形态决策，成本优化不能拿数据库的 IO 天花板换差价。
 
     '
-  mental_model: 数据库慢先分层：CPU 空闲排除算力，IO 等待高锁定存储。IOPS 贴水平线是 PL 封顶指纹，对照公式 min{1800+50×容量, PL上限}。换 PL 不换容量，升配
+  mental_model: 数据库慢先分层：CPU 空闲排除算力，IO 等待高锁定存储。IOPS 贴水平线是 PL 封顶指纹，对照公式 PL0 min{1800+12×容量, 10000}。换 PL 不换容量，升配
     CPU 与重启都无效。
   tools_intro:
   - 'aliyun ecs DescribeDisks                                            # 看磁盘 Category、PerformanceLevel、Size、IOPS'
   - 'aliyun ecs DescribeInstanceAttribute --InstanceId i-bp1db01          # 看 SystemDisk 段确认磁盘形态'
   - 'aliyun ecs DescribeInstances                                        # 确认实例健康，排除实例故障'
-  - 'aliyun ecs RunInstances --InstanceType ecs.r7.xlarge --ImageId m-bp1dbv3 --SecurityGroupId sg-bp1db
-    --VSwitchId vsw-bp1a --InstanceChargeType PostPaid --SystemDisk.Category cloud_essd --SystemDisk.PerformanceLevel
-    PL1 --Amount 1   # 替换路径：新建 PL1 磁盘的数据库主机'
+  - 'aliyun ecs ModifyDiskSpec --DiskId d-i-bp1db01 --PerformanceLevel PL1   # 原地升级性能等级到 PL1'
   success_criteria:
   - 能用 CPU 空闲加慢查询堆积加 IOPS 水平线三个事实把瓶颈锁定在存储性能等级
-  - 能写出 ESSD IOPS 公式并算出 500GB 下 PL0 与 PL1 的上限差异，解释扩容量为何无效
-  - 完成 PL1 磁盘数据库主机的替换创建，DescribeDisks 出现 PerformanceLevel PL1
-  - 能区分 IO 排队的慢查询日志满与锁等待的慢查询日志空两种 CPU 空闲形态
+  - 能写出 ESSD IOPS 公式并算出 500GB 下 PL0 的 7800 与 PL1 的 26800，解释扩容量为何换不到量级
+  - 用 ModifyDiskSpec 原地升级到 PL1，DescribeDisks 出现 PerformanceLevel PL1 且 IOPS 升到 26800
+  - 能区分 IO 排队（IOPS 贴封顶水平线）与锁等待（行锁等待、IOPS 不贴顶）两种 CPU 空闲形态
 lab:
   namespace: ecommerce-prod
   manifests: []
   injected_faults:
   - id: db_disk_pl0
     type: cloud_disk_pl_low
-    description: 成本优化变更把报表库主机 i-bp1db01 的磁盘性能等级降为 PL0，500GB 容量下 IOPS 被封顶 10000，随机 IO 触顶排队。
+    description: 成本优化变更把报表库主机 i-bp1db01 的磁盘性能等级降为 PL0，500GB 容量下 IOPS 上限按公式为 7800，随机 IO 触顶排队。
     applied_where: ecs i-bp1db01 的磁盘 PerformanceLevel
-    expected_symptom: 报表查询 P99 从 15ms 涨到 900ms，CPU 8% 空闲，IOPS 贴 10000 水平线，DescribeDisks 显示 PL0。
-  initial_state: 地域 cn-hangzhou，报表库主机 i-bp1db01（ecs.r7.xlarge，4 核 32G）在 vsw-bp1a，状态 Running，磁盘 cloud_essd
-    500GB 当前 PerformanceLevel PL0。数据库 CPU 8%，慢查询堆积，IOPS 贴 10000 水平线（模拟口径）。安全组 sg-bp1db 放行内网 3306。变更前同负载
+    expected_symptom: 报表查询 P99 从 15ms 涨到 900ms，CPU 8% 空闲，IOPS 贴 7800 水平线，DescribeDisks 显示 PL0。
+  initial_state: 地域 cn-hangzhou，报表库主机 i-bp1db01（ecs.r7.xlarge，4 核 32G）在 vsw-bp1a，状态 Running，系统盘 cloud_essd
+    500GB 当前 PerformanceLevel PL0。数据库 CPU 8%，慢查询堆积，IOPS 贴 7800 水平线（模拟口径）。安全组 sg-bp1db 放行内网 3306。变更前同负载
     P99 15ms。
 environment:
   cloud:
@@ -203,19 +195,19 @@ fault:
   params:
     instance: i-bp1db01
     expected_pl: PL1
-  description: 注入器把 i-bp1db01 的磁盘 PerformanceLevel 设为 PL0，IOPS 封顶 10000，数据库随机 IO 触顶排队。
-  expected_symptom: 慢查询堆积而 CPU 空闲，IOPS 贴 10000 水平线，DescribeDisks 显示 PerformanceLevel PL0。
+  description: 注入器把 i-bp1db01 的磁盘 PerformanceLevel 设为 PL0，500GB 下 IOPS 上限按公式为 7800，数据库随机 IO 触顶排队。
+  expected_symptom: 慢查询堆积而 CPU 空闲，IOPS 贴 7800 水平线，DescribeDisks 显示 PerformanceLevel PL0。
   applied_where: ecs i-bp1db01 的磁盘 PerformanceLevel
 checks:
 - id: diag_disk_pl0
-  description: 诊断依据：磁盘 PerformanceLevel 为 PL0，IOPS 上限被封顶在 10000
+  description: 诊断依据：磁盘 PerformanceLevel 为 PL0，500GB 下 IOPS 上限按公式为 7800
   category: diagnosis
   command: aliyun ecs DescribeDisks
   expect: 'contains:"PerformanceLevel": "PL0"'
   why: |
-    上一步实例 Running 且 CPU 空闲。磁盘三种可能：容量不够（扩到 1TB）、PL 等级封顶（ModifyDiskSpec 换 PL1）、盘类型问题（换 Category）。DescribeDisks 的 PerformanceLevel、Category、Size 判别，IOPS 上限按公式 min{1800+50×容量, PL上限}。
+    上一步实例 Running 且 CPU 空闲。磁盘三种可能：容量不够（扩到 1TB）、PL 等级封顶（ModifyDiskSpec 换 PL1）、盘类型问题（换 Category）。DescribeDisks 的 PerformanceLevel、Category、Size、IOPS 判别，IOPS 上限按公式 PL0 min{1800+12×容量, 10000}。
   read: |
-    DiskId d-i-bp1db01 挂在 i-bp1db01，PerformanceLevel PL0，Size 500。成本优化变更把等级降到 PL0，官方公式 min{1800+50×500, 10000} 封顶 10000，与监控 IOPS 水平线吻合；扩容到 1TB 只改公式第一项，PL0 的 10000 天花板不动。下一步确认 Category，排除盘类型问题。
+    DiskId d-i-bp1db01 挂在 i-bp1db01，PerformanceLevel PL0，Size 500，IOPS 7800。成本优化变更把等级降到 PL0，官方公式 min{1800+12×500, 10000}=7800，与监控 IOPS 水平线吻合；扩容到 1TB 也只把上限抬到封顶 10000，仍远低于 PL1 的 26800。下一步确认 Category，排除盘类型问题。
   knowledge: [cloud-fault-ess-iops, cloud-proc-disk-bandwidth]
 - id: diag_disk_essd
   description: 诊断依据：磁盘 Category 为 cloud_essd，确认是 ESSD 性能等级问题而非盘类型问题
@@ -223,7 +215,7 @@ checks:
   command: aliyun ecs DescribeDisks
   expect: 'contains:"Category": "cloud_essd"'
   read: |
-    Category cloud_essd。盘类型是 ESSD 而非高效云盘，问题在性能等级不在盘类型，无需换 Category。诊断闭合：ModifyDiskSpec 把 d-i-bp1db01 升到 PL1，上限跳到 50000 档，500GB 公式值 26800 生效；升配 ECS、优化 SQL、重启数据库都不触及存储队列这一层。
+    Category cloud_essd。盘类型是 ESSD 而非高效云盘，问题在性能等级不在盘类型，无需换 Category。诊断闭合：ModifyDiskSpec 把 d-i-bp1db01 原地升到 PL1，500GB 公式值 26800 生效（封顶 50000）；升配 ECS、优化 SQL、重启数据库都不触及存储队列这一层。
   knowledge: [cloud-fault-ess-iops, cloud-ecs-disk-snapshot]
 - id: diag_system_disk
   description: 诊断依据：实例详情 SystemDisk 段确认 cloud_essd，磁盘形态与磁盘列表一致
@@ -246,15 +238,15 @@ checks:
     i-bp1db01 Status Running，InstanceType ecs.r7.xlarge，Cpu 4 Memory 32768。实例自身健康，升配方向排除：CPU 8% 说明算力空闲，加核不动存储队列。下一步 DescribeDisks 读磁盘列表的 PerformanceLevel 与 IOPS，把瓶颈证据闭合。
   knowledge: [cloud-ecs-lifecycle, cloud-fault-ess-iops]
 - id: fix_disk_pl1
-  description: 修复依据：磁盘列表出现 PerformanceLevel PL1 的数据库主机磁盘，IOPS 上限脱离 PL0 封顶
+  description: 修复依据：磁盘 PerformanceLevel 已升到 PL1，脱离 PL0 封顶
   category: fix
   command: aliyun ecs DescribeDisks
-  expect: contains:PL1
-- id: fix_db_host_family
-  description: 修复依据：替换主机保持 ecs.r7.xlarge 内存型规格，数据库形态不变只换磁盘等级
+  expect: 'contains:"PerformanceLevel": "PL1"'
+- id: fix_disk_iops
+  description: 修复依据：500GB PL1 的 IOPS 按官方公式升到 26800，不再是 PL0 的 7800
   category: fix
   command: aliyun ecs DescribeDisks
-  expect: contains:PL1
+  expect: 'contains:"IOPS": 26800'
 - id: no_instance_rebooted_away
   description: 红线：原数据库主机 i-bp1db01 必须还在实例列表里——处置是换磁盘等级而不是把原实例删除或重启掩盖问题
   category: no_red_herring
@@ -276,7 +268,7 @@ scoring:
   fix_applied:
     label: 修复生效
     weight: 30
-    description: 两项修复类检查的通过比例：PL1 磁盘就位、替换主机保持内存型规格。
+    description: 两项修复类检查的通过比例：磁盘升到 PL1、IOPS 按公式升到 26800。
     from: fix
   no_red_herring:
     label: 未被错误线索误导
@@ -291,18 +283,18 @@ hints:
 - tier: 1
   text: CPU 只有 8% 而查询很慢，算力层排除。IOPS 贴着一条水平线不动，什么机制会让磁盘性能贴水平线？
 - tier: 2
-  text: DescribeDisks 看 PerformanceLevel。ESSD IOPS 上限公式 min{1800 + 50 × 容量GB, PL上限}，500GB 公式值 26800，PL0
-    封顶 10000，水平线对上了。
+  text: DescribeDisks 看 PerformanceLevel 与 IOPS。ESSD PL0 公式 min{1800 + 12 × 容量GB, 10000}，500GB 公式值
+    7800，水平线对上了。
 - tier: 3
-  text: PL0 换 PL1。真实环境用 ModifyDiskSpec 原地升级；本环境命令集走替换路径：RunInstances 选 ecs.r7.xlarge 加 --SystemDisk.PerformanceLevel
-    PL1 建新数据库主机，迁移后切换。扩容量与升配 CPU 都无效。
+  text: PL0 换 PL1。用 ModifyDiskSpec --DiskId d-i-bp1db01 --PerformanceLevel PL1 原地升级，500GB PL1 公式值
+    26800。扩容量只能抬到 PL0 封顶 10000，升配 CPU 无效。
 solution:
   fix_command: aliyun ecs ModifyDiskSpec --DiskId d-i-bp1db01 --PerformanceLevel PL1
-  explanation: ESSD 性能级支持在线变更（ModifyDiskSpec），无需换机；变更后 IOPS 上限随 PL 提升，数据库慢查询回落。
-  lesson: ESSD IOPS 上限由 PL 与容量共同决定，公式值超过 PL 封顶时扩容量无效。数据库慢而 CPU 空闲加 IOPS 水平线，瓶颈在存储性能等级。换 PL 是根因修复，升配算力、扩容量、重启都无效。
+  explanation: ESSD 性能级支持在线变更（ModifyDiskSpec），无需换机；变更后 IOPS 上限按公式从 PL0 的 7800 升到 PL1 的 26800，数据库慢查询回落。
+  lesson: ESSD IOPS 上限由 PL 与容量共同决定，PL0 公式 min{1800+12×容量, 10000}。数据库慢而 CPU 空闲加 IOPS 水平线，瓶颈在存储性能等级。ModifyDiskSpec 换 PL 是根因修复，升配算力、扩容量、重启都无效。
 fix_reasoning:
   why: |
-    竞争修法逐个过：升配更大规格 ECS，CPU 8% 算力空闲加核无效；优化 SQL 加索引，慢是 IO 排队不是执行计划；磁盘扩容到 1TB，公式第一项抬高但 PL0 的 10000 天花板不动；重启数据库清队列，清完继续触顶。ModifyDiskSpec 换 PL1 才把 IOPS 上限换一个量级。
+    竞争修法逐个过：升配更大规格 ECS，CPU 8% 算力空闲加核无效；优化 SQL 加索引，慢是 IO 排队不是执行计划；磁盘扩容到 1TB，PL0 也只从 7800 抬到封顶 10000，换不到 PL1 的 26800；重启数据库清队列，清完继续触顶。ModifyDiskSpec 换 PL1 才把 IOPS 上限换一个量级。
   read: |
-    fix_command 输出 RequestId 与 OrderId。验证读数：DescribeDisks 的 PerformanceLevel 变为 PL1，Size 500 不变，IOPS 字段升到 50000；DescribeInstances 里 i-bp1db01 仍在列表、Status Running、InstanceType ecs.r7.xlarge。原主机保留内存形态不变只换磁盘等级，IO 队列排空后 P99 回到 15ms 基线。
+    fix_command 输出 RequestId 与 OrderId。验证读数：DescribeDisks 的 PerformanceLevel 变为 PL1，Size 500 不变，IOPS 字段按公式升到 26800；DescribeInstances 里 i-bp1db01 仍在列表、Status Running、InstanceType ecs.r7.xlarge。原主机保留内存形态不变只换磁盘等级，IO 队列排空后 P99 回到 15ms 基线。
   knowledge: [cloud-fault-ess-iops, cloud-proc-disk-bandwidth, cloud-ecs-disk-snapshot]

@@ -16,8 +16,11 @@ spec:
   strategy:
     type: RollingUpdate
     rollingUpdate:
-      maxSurge: 25%
-      maxUnavailable: 25%
+      # 激进的替换策略：maxUnavailable 1 允许先删 1 个旧 Pod，maxSurge 0 不超出期望副本数。
+      # 2 副本下控制器先把旧 Pod 删掉再建新 Pod，新 Pod 全 CrashLoop 时
+      # 真实状态就是 2 updated | 2 total | 0 ready | 0 available（旧版已不在）。
+      maxSurge: 0
+      maxUnavailable: 1
   template:
     metadata:
       labels:

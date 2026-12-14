@@ -35,7 +35,7 @@ incident:
   symptoms:
     - "kubectl get pods -n ecommerce-prod -l app=order-processor 显示三个副本全部 Running，READY 为 1/1，RESTARTS 为 0"
     - "kubectl logs <pod> -n ecommerce-prod 显示应用启动正常，在监听端口上有请求处理日志"
-    - "kubectl get events -n ecommerce-prod 里有 Unhealthy 事件，Message 是 Readiness probe failed: connection refused"
+    - "kubectl get svc order-processor -n ecommerce-prod -o jsonpath='{.spec.ports[0].targetPort}' 精确返回 8080；集群事件流是干净的（探针直连 Pod IP 通过，targetPort 错配不会触发任何 readiness 事件）"
     - "kubectl describe deployment order-processor 显示容器 ports 的 containerPort 是 9090"
     - "kubectl describe service order-processor 显示 targetPort 是 8080"
     - "kubectl get endpoints order-processor -n ecommerce-prod 显示后端地址存在，但端口是 8080"
@@ -104,13 +104,12 @@ briefing:
     所以调用方看到的是 connection refused 而不是超时。
     如果是超时，那更可能是网络策略或路由问题，方向不同。
 
-    还有一个反直觉的地方：**就绪探针失败不等于容器不健康。**
-    探针失败会让 Pod 退出 Service 的后端列表，
-    但如果探针本身配的是对的端口（像本关这样 9090），
-    探针应该是通过的。
-    本关里探针确实通过了（READY 1/1），
-    而 Endpoints 里的端口是错的（8080）——
-    这两件事的差别要能从事件和端口配置里读出来。
+    还有一个反直觉的地方：**探针通过与流量进得来是两回事。**
+    kubelet 探针直连 Pod IP 的端口（本关是 9090），根本不经过 Service，
+    所以探针通过（READY 1/1）只证明容器自己的端口有人监听。
+    而 Endpoints 里的转发端口是错的（8080）——流量被转到没人监听的端口。
+    这两件事的差别要从端口配置里读出来（targetPort vs containerPort vs 探针 port），
+    而不是从事件里读：targetPort 错配不会触发任何 readiness 事件，集群事件流是干净的。
 
     第二个主题是协调，也就是这一关标题里的另一半。
 
@@ -162,7 +161,7 @@ briefing:
     - "kubectl describe deployment order-processor -n ecommerce-prod"
     - "kubectl describe pod <pod-name> -n ecommerce-prod"
     - "kubectl get svc order-processor -n ecommerce-prod -o yaml"
-    - "kubectl get events -n ecommerce-prod"
+    - "kubectl get svc order-processor -n ecommerce-prod -o jsonpath='{.spec.ports[0].targetPort}'"
     - "kubectl logs <pod-name> -n ecommerce-prod"
   success_criteria:
     - "定位到 Service 的 targetPort 与容器实际监听的端口不一致"
@@ -184,7 +183,7 @@ lab:
     - id: "wrong_port"
       description: "Service order-processor 的 targetPort 是 8080，而 v4.0.0 的容器监听 9090，kube-proxy 按 8080 写转发规则，流量被转到没有进程监听的端口上，所有连接被拒绝；Pod 自身探针直连 9090 因此依然通过，READY 保持 1/1。"
       applied_where: "service/order-processor.spec.ports[0].targetPort"
-      expected_symptom: "三个副本全部 Running 且 READY 1/1、RESTARTS 为 0，日志显示应用启动正常；describe deployment 显示 containerPort 是 9090；describe service 显示 targetPort 是 8080；get endpoints 显示后端地址存在但端口是 8080；事件里有 Unhealthy（Readiness probe failed: connection refused）。"
+      expected_symptom: "三个副本全部 Running 且 READY 1/1、RESTARTS 为 0，日志显示应用启动正常；describe deployment 显示 containerPort 是 9090；describe service 显示 targetPort 是 8080；get endpoints 显示后端地址存在但端口是 8080；集群事件流干净（探针直连 Pod IP 通过，targetPort 错配不触发 readiness 事件）。"
   initial_state: >
     ecommerce-prod 命名空间下运行着 order-processor 的 Deployment（3 副本）、
     同名的 ClusterIP Service、order-processor-config ConfigMap，
@@ -218,7 +217,7 @@ checks:
       全 Running 且 1/1 就把应用崩溃方向裁掉，排查转向流量链路。
     read: |
       三个副本 STATUS 全是 Running、RESTARTS 0——容器进程活着且从未崩溃，"应用挂了"假设裁掉。
-      但 Running 只描述容器自身，不描述 Service 能不能寻址到它。下一步看 events 里有没有连接层面的措辞。
+      但 Running 只描述容器自身，不描述 Service 能不能寻址到它。下一步对照 Service 与容器两侧的端口配置。
     knowledge:
       - troubleshoot-state-branching
       - probe-liveness-readiness
@@ -278,28 +277,29 @@ checks:
       探针 port 与版本标签，先确立"容器实际在哪个端口活着"，再去 Service 侧对照。
     read: |
       Liveness 与 Readiness Probe 都是 HTTP GET (port 9090)，Labels 的 version 是 v4.0.0——
-      v4.0.0 把管理端口改到了 9090，探针直连它所以通过，READY 1/1 与 refused 事件并存就不矛盾了。
+      v4.0.0 把管理端口改到了 9090，探针直连它所以通过，READY 1/1 与网关侧 connection refused 并存就不矛盾了（两条链路）。
       容器侧基准是 9090。下一步 describe svc 读 Service 的 targetPort 与 selector。
     knowledge:
       - net-port-mismatch
       - probe-liveness-readiness
-  - id: "diag_connection_refused"
-    description: "诊断依据：事件里是 connection refused，指向没有进程监听的端口，而不是超时"
+  - id: "diag_targetport_field"
+    description: "诊断依据：Service 的 targetPort 字段精确等于 8080，与容器监听的 9090 错配，网关侧 connection refused 由此而来"
     category: "diagnosis"
-    command: "kubectl get events -n ecommerce-prod"
-    expect: "contains:connection refused"
+    command: "kubectl get svc order-processor -n ecommerce-prod -o jsonpath='{.spec.ports[0].targetPort}'"
+    expect: "equals:8080"
     why: |
-      Pod 全绿但网关连不上，竞争假设收窄到链路层：网络策略或路由不通（表现为超时，修法是查网络）、
-      端口上没人监听（表现为拒绝，修法是核对端口）。get events 的 Message 措辞是判别字段：
-      connection refused 是内核直接回 RST，与 timeout 指向完全不同的修法。
+      Pod 全绿但网关连不上，竞争假设收窄到链路层：网络策略或路由不通（表现为超时）、
+      端口上没人监听（表现为拒绝）。describe svc 已看到 targetPort 8080，再用 jsonpath 精确取字段值确认，
+      与容器侧 9090 对照。网关侧的 connection refused 是内核对该端口回 RST——拒绝发生在 Service 转发链路，
+      与探针无关（探针直连 Pod IP 的 9090，是通过的）。
     read: |
-      三条 Unhealthy 事件的 Message 都是 Readiness probe failed: connection refused——
-      措辞是拒绝而不是超时，网络不通假设裁掉，指向"被寻址的端口上没有进程监听"。
-      结合 READY 1/1（探针直连的端口是通的），被拒的只能是另一条链路——Service 转发用的端口。
-      下一步读 Deployment 侧容器与探针实际用的端口号。
+      targetPort 字段精确等于 8080——与容器实际监听的 9090 错配实锤。kube-proxy 按 8080 写转发规则，
+      流量打到没人监听的端口，内核回 RST，网关侧看到 connection refused（不是超时，网络不通假设裁掉）。
+      探针直连 Pod IP 的 9090 是通过的，所以 READY 1/1 与网关 refused 并存不矛盾——两条链路各走各的。
+      诊断闭合：patch Service 把 targetPort 改成 9090。
     knowledge:
       - net-refused-vs-timeout
-      - obs-events-logs
+      - net-port-mismatch
 
   # ---- 修复类：断言"修好之后"的样子 ----
   - id: "fix_endpoints_port_corrected"
@@ -312,16 +312,16 @@ checks:
     category: "fix"
     command: "kubectl describe svc order-processor -n ecommerce-prod"
     expect: "contains:9090"
+  - id: "fix_targetport_field"
+    description: "Service 的 targetPort 字段精确等于 9090（字段级断言，避免子串假阳性）"
+    category: "fix"
+    command: "kubectl get svc order-processor -n ecommerce-prod -o jsonpath='{.spec.ports[0].targetPort}'"
+    expect: "equals:9090"
   - id: "fix_pods_still_ready"
     description: "三个副本保持 Running 且就绪，工作负载本身没有被破坏"
-    category: "fix"
+    category: "no_red_herring"
     command: "kubectl get pods -n ecommerce-prod -l app=order-processor"
     expect: "contains:1/1"
-  - id: "fix_no_connection_refused"
-    description: "事件里不再有 connection refused"
-    category: "fix"
-    command: "kubectl get events -n ecommerce-prod"
-    expect: "not_contains:connection refused"
 
 solution:
   fix_command: "kubectl patch service/order-processor -n ecommerce-prod -p '{\"spec\":{\"ports\":[{\"name\":\"http\",\"port\":80,\"targetPort\":9090,\"protocol\":\"TCP\"}]}}'"
@@ -392,7 +392,7 @@ fix_reasoning:
   read: |
     patch 返回 services/order-processor patched 后，describe svc 的 Ports 行应变为 http/80 -> 9090；
     get endpoints 三个地址的端口全部变为 :9090；get pods 三副本保持 Running、READY 1/1
-    （Service 改动不碰 Pod）；events 回到 No resources found，refused 不再出现。
+    （Service 改动不碰 Pod）；get svc -o jsonpath targetPort 精确返回 9090，网关侧 connection refused 随之消失。
     若 Endpoints 端口仍是 8080，说明 patch 没写进 spec.ports[0].targetPort，改错层了。
   knowledge:
     - net-port-mismatch

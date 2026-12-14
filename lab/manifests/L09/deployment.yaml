@@ -26,6 +26,11 @@ spec:
         component: order
     spec:
       terminationGracePeriodSeconds: 30
+      # 两个副本钉在同一节点：ReadWriteOnce 卷允许同一节点上的多个 Pod 挂载，
+      # 所以共挂一个 RWO PVC 在本关是成立的。若副本分散到不同节点，
+      # 第二个 Pod 才会因为卷不能跨节点同时挂而绑不上。
+      nodeSelector:
+        kubernetes.io/hostname: node-1
       containers:
         - name: order-service
           image: registry.internal.ecommerce-prod/order-service:v3.2.0
@@ -65,5 +70,6 @@ spec:
           persistentVolumeClaim:
             # 故障点：引用的 PVC order-data 在集群里不存在。
             # 调度器要把 Pod 放到节点上之前，必须先确认卷能绑定，
-            # 绑定不上就报 PVCNotBound，Pod 排不上去。
+            # 绑不上就报 FailedScheduling（pod has unbound immediate
+            # PersistentVolumeClaims），Pod 排不上去。
             claimName: order-data

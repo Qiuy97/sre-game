@@ -3,12 +3,12 @@ title: "请求全在等连接，数据库却一条查询都没在跑"
 act: 9
 difficulty: 4
 stack: jvm
-concept: "连接池耗尽和数据库慢是两件事：数据库空闲说明瓶颈在应用的池子上；判据是池的 active/idle/pending 三列加上「谁把连接借走没还」，而不是先动数据库的 max_connections"
+concept: "连接池耗尽和数据库慢是两件事：数据库空闲说明瓶颈在应用的池子上；判据是池的 active/idle/pending 三列加上「谁把连接借走没人 close」，而不是先动数据库的 max_connections"
 concepts:
   - "连接池的三个数：active（借出去的）、idle（空闲可借）、pending（在等的请求数）"
   - "pending 高、idle 为 0，说明池里的连接被占住了，不是池子太小"
   - "数据库侧空闲（无运行中查询、连接数远低于 max_connections）说明瓶颈不在数据库"
-  - "连接泄漏最常见的形态：连接被借出后跨线程使用或忘记归还，池子慢慢被吃空"
+  - "连接泄漏最常见的形态：连接被借出后没有人 close——异步任务持有连接、异常路径漏了归还，池子慢慢被吃空；HikariCP 没有线程亲和性，任何线程拿到引用都能 close"
   - "把池子开到超过数据库承载，只会把「排队等连接」变成「被数据库拒绝」"
 tags:
   - "jvm"
@@ -26,26 +26,26 @@ incident:
   title: "order-service 查询接口大面积超时，数据库 CPU 只有 3%"
   timeline:
     - "T+00m  下午 14:05 促销开始，order-service 查询接口 P99 从 45ms 涨到 30s"
-    - "T+03m  值班同学看数据库监控：CPU 3%、活跃连接 12、慢查询 0 条"
-    - "T+07m  第一次怀疑数据库连不上，去看连接数，发现 max_connections=500 只用了 12 个"
+    - "T+03m  值班同学看数据库监控：CPU 3%、活跃连接 48、慢查询 0 条"
+    - "T+07m  第一次怀疑数据库连不上，去看连接数，发现 max_connections=500 只用了 48 个"
     - "T+12m  第二次怀疑池子太小，把应用的连接池上限从 10 开到 500"
     - "T+17m  改完更糟了：日志里开始刷 Too many connections，错误率从 6% 涨到 21%"
-    - "T+23m  重启实例，接口恢复，但十分钟后再次打满"
+    - "T+23m  把池上限改回 10，但已经被借走不还的连接回不来，接口依旧超时"
     - "T+29m  升级到二线，需要在 SLA 剩余时间内说清「连接去哪了」"
-  impact: "查询接口 P99 从 45ms 涨到 30s，超时率 6.2%；按每分钟 2600 次查询估算，30 分钟内约 4.8 万次查询超时；下游对账任务大面积积压，对账差异率从 0.01% 涨到 0.7%，按日均 8000 万 GMV 估算，30 分钟内的差异敞口约 2400 万元"
+  impact: "查询接口 P99 从 45ms 涨到 30s，超时率 6.2%；按每分钟 2600 次查询估算，30 分钟 7.8 万次查询里约 4836 次超时（78000×6.2%）；下游对账任务大面积积压，对账差异率从 0.01% 涨到 0.7%；30 分钟窗口 GMV 约 167 万元（按日均 8000 万、高峰集中估算），差异敞口约 1.2 万元（167 万×0.7%），需人工对账核销"
   sla_deadline_minutes: 30
   symptoms:
-    - "jstack 3871 里 http-nio-8080-exec-88 到 exec-92 全部 WAITING 在 com.zaxxer.hikari.pool.HikariPool.getConnection"
+    - "jstack 3871 里 http-nio-8080-exec-88 到 exec-92 全部 WAITING (parking)，栈顶 LockSupport.park，往下是 com.zaxxer.hikari.pool.HikariPool.getConnection"
     - "as.sh 3871 dashboard 显示连接池 active / idle / pending 是 10 / 0 / 187，max 是 10"
-    - "同一个 dashboard 里 DB 侧已用连接只有 12 / 500，说明数据库根本没用满"
-    - "jcmd 3871 PerfCounter.print 里 com.zaxxer.hikari.HikariPool.pending.connections = 187"
+    - "同一个 dashboard 里 DB 侧已用连接只有 48 / 500，说明数据库根本没用满"
+    - "as.sh 3871 mbean com.zaxxer.hikari:type=Pool 里 ThreadsAwaitingConnection = 187"
     - "as.sh 3871 sysprop 显示 order.jdbc.pool.max-size=10、order.report.async-enabled=true"
-    - "数据库 CPU 3%、慢查询 0 条、活跃连接 12，机器资源全部正常"
+    - "数据库 CPU 3%、慢查询 0 条、活跃连接 48，机器资源全部正常"
   red_herrings:
     - what: "数据库连接数不够，把数据库 max_connections 调大"
-      why_wrong: "数据库的 max_connections 是 500，活跃连接只有 12，也就是数据库一次连接都没在忙。瓶颈不在数据库，调它的上限对「等连接」这件事毫无影响——连接池根本没有连接可以借出去。"
+      why_wrong: "数据库的 max_connections 是 500，活跃连接只有 48，也就是数据库一次查询都没在忙。瓶颈不在数据库，调它的上限对「等连接」这件事毫无影响——连接池根本没有空闲连接可以借出去。"
     - what: "把应用连接池从 10 开到 500"
-      why_wrong: "池子开到 500 之后，4 个实例一共要 2000 条连接，而数据库只允许 500 条。数据库开始直接拒绝，日志里刷 Too many connections，错误率从 6% 涨到 21%。把池子开大必须先算清楚数据库的承载：单实例上限 × 实例数 ≤ max_connections。"
+      why_wrong: "池子开到 500 之后，4 个实例一共要 2000 条连接，而数据库只允许 500 条。数据库开始直接拒绝，日志里刷 Too many connections，错误率从 6% 涨到 21%。把池子开大必须先算清楚数据库的承载：单实例上限 × 实例数 ≤ max_connections。而且泄漏还在，开多大都会被借走不还。"
     - what: "加几个应用实例分摊压力"
       why_wrong: "加实例不会让连接归还。每个新实例有自己的池，也一样会把连接借走不还——泄漏速率随实例数一起涨，数据库侧的连接预算还更快被吃光。现象上错误率不降反升。"
     - what: "把连接等待超时从 30 秒调到 60 秒，耐心等一等"
@@ -73,7 +73,7 @@ briefing:
 
         池子里的连接被占住不还（idle = 0，pending 高）
             → 加多少连接都会被借走
-            → 真正的动作是找出「谁借了没还」
+            → 真正的动作是找出「谁借了没人 close」
 
     这一关是第二种。判据是连接池的三个数字：
 
@@ -88,10 +88,10 @@ briefing:
 
     再看同一块输出里的另一行：
 
-        DB 侧已用连接              12 / 500
+        DB 侧已用连接              48 / 500
 
-    数据库一共只有 12 条连接在用，上限是 500。
-    也就是说数据库一次查询都没在跑，它很闲。
+    数据库一共只有 48 条连接在用（4 个实例各 10 条 + 其它服务 8 条），
+    上限是 500，而且 threads_running=0，一条查询都没在跑。
     这条数据是这一关的分水岭：
     **瓶颈在应用自己的池子上，不在数据库**。
 
@@ -101,28 +101,43 @@ briefing:
 
             "http-nio-8080-exec-88" #88 daemon prio=5 ...
                java.lang.Thread.State: WAITING (parking)
+                at jdk.internal.misc.Unsafe.park(Native Method)
+                at java.util.concurrent.locks.LockSupport.park(LockSupport.java:194)
+                at com.zaxxer.hikari.util.ConcurrentBag.borrow(ConcurrentBag.java:151)
                 at com.zaxxer.hikari.pool.HikariPool.getConnection(HikariPool.java:196)
                 at com.ecommerce.order.dao.OrderDao.select(OrderDao.java:41)
-                at com.ecommerce.order.OrderService.submit(OrderService.java:118)
 
-    一片线程停在 HikariPool.getConnection 上，
+    一片线程 park 在 HikariPool.getConnection（ConcurrentBag.borrow）上，
     说明它们连门都没进去，更没有到数据库那一层。
+    pending 计数也可以用 JMX 核实：as.sh mbean com.zaxxer.hikari:type=Pool
+    的 ThreadsAwaitingConnection 就是排队数（这是 MBean，不是 PerfCounter）。
 
-    最后一环是找出**谁把连接借走没还**。
+    最后一环是找出**谁把连接借走没人 close**。
     配置里有一行 order.report.async-enabled=true：
     异步上报这条路径在请求线程里借了数据库连接，
-    然后把连接交给异步线程去用。HikariCP 的连接是**绑定线程**的，
-    连接必须在借出的那个线程上归还，
-    跨线程使用会导致归还失败——连接从此消失在池子里。
+    然后把连接对象交给异步任务去用。请求线程随即返回，
+    而异步任务长期持有连接（任务积压/挂起），没有任何代码路径再 close 它——
+    连接借出后无人归还，从此消失在池子里。
+
+    这里要澄清一个常见误解：**HikariCP 没有线程亲和性**，
+    任何线程拿到连接引用都可以 close，跨线程归还本身不会失败。
+    "连接绑定线程"是 Spring TransactionSynchronizationManager 的语义
+    （事务上下文绑线程），不是连接池的语义。本关的泄漏成因是
+    **生命周期管理缺失**：借出点与归还点不在同一个调用栈里，
+    异步任务持有期间没人负责 close，异常/超时路径也漏了归还。
     池子只有 10 条，被吃掉 10 条之后就彻底堵死。
 
-    处置上分清两件事：
+    处置上分清两件事，而且**两步缺一不可**：
 
-    - **止血**：把借走不还的那条路径关掉（order.report.async-enabled=false），
-      连接不再外借，池子恢复，请求立刻正常。
-    - **修复**：跨线程借还连接这个写法本身要改，
-      连接必须在借它的线程上用完就还（try-with-resources），
-      这一条必须写成跟进单。
+    - **切断泄漏源**：把借走不还的那条路径关掉
+      （order.report.async-enabled=false），不再有新连接被借走。
+    - **释放已借出的连接**：关开关不会让已经借走的连接自动回池。
+      HikariCP 的 maxLifetime 只驱逐**空闲**连接，在用（被借走）的连接
+      不会被池自动收回；leakDetectionThreshold 只告警不收回。
+      所以那 10 条已泄漏的连接只能靠重启释放。
+      只重启不关开关，几分钟后重新泄漏；只关开关不重启，已借出的回不来。
+    - **修复跟进单**：异步任务的连接生命周期要改——
+      用 try-with-resources 保证用完即还，异步任务持有连接要有超时与兜底 close。
 
     顺便记住两个"不要"：
 
@@ -131,31 +146,33 @@ briefing:
       超过的部分会被数据库直接拒绝，错误率反而更高。
     - 不要加实例。泄漏是每个实例各自发生的，
       实例越多，泄漏越快，数据库的连接预算也越紧张。
-  mental_model: "连接池耗尽先看三个数：active、idle、pending。idle=0 而 pending 高，说明连接被借走没还，不是池子小。再看 DB 侧连接数——远低于 max_connections 就说明数据库很闲，瓶颈在应用侧。找出谁借了没还（跨线程用连接），关掉那条路径才是修复；盲目调大池子会撞上数据库的连接上限。"
+  mental_model: "连接池耗尽先看三个数：active、idle、pending。idle=0 而 pending 高，说明连接被借走没人 close，不是池子小。再看 DB 侧连接数——远低于 max_connections 就说明数据库很闲，瓶颈在应用侧。找出谁借了不还（异步任务持有连接），关开关切断泄漏源 + 重启释放已借出的连接，两步缺一不可；盲目调大池子会撞上数据库的连接上限。"
   tools_intro:
     - "as.sh 3871 dashboard           # 连接池 active / idle / pending 与 DB 侧连接数"
     - "jstack 3871                    # 线程是不是堵在 HikariPool.getConnection 上"
-    - "jcmd 3871 PerfCounter.print    # HikariCP 的 MBean 计数器"
+    - "as.sh 3871 mbean com.zaxxer.hikari:type=Pool   # JMX：ThreadsAwaitingConnection 等池计数"
     - "as.sh 3871 sysprop             # 池大小、连接超时、异步开关这些运行时参数"
     - "as.sh 3871 sysprop order.report.async-enabled false   # 关掉借走不还的那条路径"
+    - "systemctl restart order-service   # 释放已被借走的连接（关开关后仍需这一步）"
     - "curl -s http://127.0.0.1:8080/api/order/query        # 验证接口是否恢复"
   success_criteria:
     - "能从 active/idle/pending 三个数判断出「连接是被占住了」而不是「池子太小」"
     - "能用 DB 侧连接数说明瓶颈在应用侧而不在数据库，排除掉调大 max_connections 的方向"
     - "能从 jstack 确认线程堵在 HikariPool.getConnection 上，而不是在执行 SQL"
-    - "能说清跨线程借还连接为什么会造成泄漏，以及正确的归还方式是什么"
+    - "能说清异步任务持有连接、无人 close 为什么会造成泄漏，并澄清 HikariCP 没有线程亲和性"
+    - "能解释为什么关开关后已借出的连接不会自动回池（maxLifetime 只驱逐空闲连接），需要重启释放"
     - "能算出「单实例池上限 × 实例数 ≤ 数据库 max_connections」这条账，并解释盲目调大池子的后果"
 
 lab:
   namespace: ecommerce-prod
   manifests: []
   injected_faults:
-    - id: cross_thread_connection_leak
+    - id: async_connection_leak
       type: jvm_connection_pool
-      description: "order-service 的异步上报路径在请求线程里借走 HikariCP 连接后交给异步线程使用，连接无法在原线程归还，池里 10 条连接被吃光（active=10、idle=0），187 个请求堵在 getConnection 上。数据库侧只有 12 条连接、零运行中查询，max_connections=500 完全没用满。"
+      description: "order-service 的异步上报路径在请求线程里借走 HikariCP 连接后交给异步任务长期持有，没有任何代码路径再 close 它，池里 10 条连接被吃光（active=10、idle=0），187 个请求堵在 getConnection 上。数据库侧 48 条连接（4 实例各 10 + 其它 8）、零运行中查询，max_connections=500 完全没用满。"
       applied_where: "host app-node-03 / process order-service (pid 3871)"
-      expected_symptom: "jstack 里大批线程 WAITING 在 HikariPool.getConnection；dashboard 显示连接池 10 / 0 / 187、DB 侧 12 / 500；PerfCounter 的 pending.connections=187；sysprop 里 order.report.async-enabled=true。"
-  initial_state: "app-node-03 是 8 核 16G 的应用机，CPU 14%、内存 4096M/16384M。order-service（Java 进程，pid 3871）运行中，堆与 GC 正常。数据库 mysql-order-01 是 8 核 32G，CPU 3%、活跃连接 12、慢查询 0 条，max_connections=500。应用侧 HikariCP 连接池上限只有 10。"
+      expected_symptom: "jstack 里大批线程 WAITING (parking) 在 HikariPool.getConnection；dashboard 显示连接池 10 / 0 / 187、DB 侧 48 / 500；mbean 的 ThreadsAwaitingConnection=187；sysprop 里 order.report.async-enabled=true。"
+  initial_state: "app-node-03 是 8 核 16G 的应用机，CPU 14%、内存 4096M/16384M。order-service（Java 进程，pid 3871，JDK 11）运行中，堆与 GC 正常。数据库 mysql-order-01 是 8 核 32G，CPU 3%、活跃连接 48、慢查询 0 条，max_connections=500。应用侧 HikariCP 连接池上限只有 10。"
 
 environment:
   hosts:
@@ -223,12 +240,12 @@ environment:
       kind: mysql
       host: db-node-01
       port: 3306
-      role: "订单与支付数据库，max_connections=500，当前只用了 12 条"
+      role: "订单与支付数据库，max_connections=500，当前只用了 48 条"
       healthy: true
       state: "running"
       baseline:
         metrics:
-          threads_connected: "12"
+          threads_connected: "48"
           threads_running: "0"
           max_connections: "500"
           slow_queries: "0"
@@ -247,7 +264,7 @@ fault:
     active: 10
     pending: 187
     max: 10
-    db_used: 12
+    db_used: 48
     db_max: 500
     instances: 4
 
@@ -260,9 +277,9 @@ checks:
       - "contains:com.zaxxer.hikari.pool.HikariPool.getConnection(HikariPool.java:196)"
       - "contains:java.lang.Thread.State: WAITING (parking)"
     why: |
-      上一步 pending 187、idle 0。排队有两种解释：线程卡在 SQL 执行（栈顶应是 socket read、数据库侧应有活跃查询，修法查库）、卡在借连接这一步（栈顶应是 HikariPool.getConnection、根本没到数据库，修法查池的借还）。jstack 的栈顶帧判别线程堵在哪一层。
+      查询接口大面积超时，而数据库 CPU 只有 3%、慢查询 0 条。排队有两种解释：线程卡在 SQL 执行（栈顶应是 socket read、数据库侧应有活跃查询，修法查库）、卡在借连接这一步（栈顶应是 HikariPool.getConnection、根本没到数据库，修法查池的借还）。jstack 的栈顶帧判别线程堵在哪一层。
     read: |
-      exec-88 到 exec-92 全是 WAITING (parking)，栈顶都是 com.zaxxer.hikari.pool.HikariPool.getConnection(HikariPool.java:196)，下面是 OrderDao.select——线程堵在借连接，SQL 根本没发出去，与数据库 CPU 3% 吻合。下一步 dashboard 看池的 active/idle/pending 与数据库侧连接的对比。
+      exec-88 到 exec-92 全是 WAITING (parking)，栈顶 LockSupport.park，往下是 ConcurrentBag.borrow→com.zaxxer.hikari.pool.HikariPool.getConnection(HikariPool.java:196)→OrderDao.select——线程堵在借连接，SQL 根本没发出去，与数据库 CPU 3% 吻合。下一步 dashboard 看池的 active/idle/pending 与数据库侧连接的对比。
     knowledge: [jvm-connection-pool, jvm-thread-pool]
 
   - id: diag_pool_exhausted
@@ -273,17 +290,28 @@ checks:
     why: |
       上一步确认线程堵在 getConnection。池耗尽有两种成因：池太小、正常并发就超了（扩池即可恢复，修法调 max-size）、连接被借走不还、泄漏占住（数据库侧连接应很少，修法找借走者）。dashboard 的池三计数与 DB 侧已用连接对比判别是容量问题还是泄漏问题。
     read: |
-      active / idle / pending 10 / 0 / 187、max 10——池满且零空闲，187 个在等；扩池只是让更多连接被借走不还，泄漏不变。
+      active / idle / pending 10 / 0 / 187、max 10——池满且零空闲，187 个在等；扩池只是让更多连接被借走不还，泄漏不变。同一屏还要看 DB 侧已用连接。
     knowledge: [jvm-connection-pool, mysql-connection-exhaustion]
 
   - id: diag_db_idle
-    description: "诊断依据：数据库侧只用了 12 / 500 条连接，瓶颈不在数据库"
+    description: "诊断依据：数据库侧只用了 48 / 500 条连接，瓶颈不在数据库"
     category: diagnosis
     command: "as.sh 3871 dashboard"
-    expect: 'regex:DB 侧已用连接\s+12 / 500'
+    expect: 'regex:DB 侧已用连接\s+48 / 500'
     read: |
-      同一屏 DB 侧已用连接 12 / 500——数据库上限 500 只用了 12，瓶颈不在数据库容量；连接是被应用借走不还，不是数据库拒绝。下一步 sysprop 看池上限与哪个开关可能借走不还。
+      同一屏 DB 侧已用连接 48 / 500——4 个实例各 10 条 + 其它服务 8 条，数据库上限 500 只用了 48 且 threads_running=0，瓶颈不在数据库容量；连接是被应用借走不还，不是数据库拒绝。下一步 mbean 用 JMX 核实 pending 计数。
     knowledge: [jvm-connection-pool, troubleshooting-metric-vs-symptom]
+
+  - id: diag_pending_counter
+    description: "诊断依据：HikariCP 的 JMX MBean 确认有 187 个连接在排队"
+    category: diagnosis
+    command: "as.sh 3871 mbean com.zaxxer.hikari:type=Pool"
+    expect: "contains:ThreadsAwaitingConnection: 187"
+    why: |
+      上一步池 10 满、数据库只用 48/500。pending 计数有两种来源：dashboard 的汇总口径（应与 JMX 一致）、HikariCP 注册的 MBean（ThreadsAwaitingConnection 是真实排队数）。池计数是 JMX MBean 不是 PerfCounter，用 as.sh mbean 读 com.zaxxer.hikari:type=Pool 核实，与 dashboard 互相印证。
+    read: |
+      ActiveConnections 10、IdleConnections 0、TotalConnections 10、ThreadsAwaitingConnection 187——10 条连接全被借走、187 个请求在排队，与 dashboard 一致。数据库无辜，瓶颈在应用侧的池出口。下一步 sysprop 看池上限与哪个开关可能借走不还。
+    knowledge: [jvm-connection-pool, mysql-connection-exhaustion]
 
   - id: diag_pool_size_and_switch
     description: "诊断依据：池上限只有 10，而异步上报那条路还开着，它就是借走不还的来源"
@@ -293,21 +321,10 @@ checks:
       - 'regex:order\.jdbc\.pool\.max\-size\s+10'
       - 'regex:order\.report\.async\-enabled\s+true'
     why: |
-      上一步确认池 10 满、数据库只用 12/500。借走不还有两种来源：主路径借还逻辑缺陷（修法查 DAO 代码）、旁路开关开着额外借连接（sysprop 的运行时开关应能指认，修法关开关）。sysprop 的 order.jdbc.pool.max-size 与 order.report.async-enabled 判别池上限与可疑旁路。
+      上一步确认池 10 满、187 排队、数据库只用 48/500。借走不还有两种来源：主路径借还逻辑缺陷（修法查 DAO 代码）、旁路开关开着额外借连接（sysprop 的运行时开关应能指认，修法关开关）。sysprop 的 order.jdbc.pool.max-size 与 order.report.async-enabled 判别池上限与可疑旁路。
     read: |
-      order.jdbc.pool.max-size=10、order.report.async-enabled=true——异步上报那条路开着，它在主路径之外借连接不还，10 条连接被它占死。诊断闭合：as.sh sysprop order.report.async-enabled false 关掉泄漏路径，连接回池；扩池或重启只是推迟，泄漏源还在。
+      order.jdbc.pool.max-size=10、order.report.async-enabled=true——异步上报那条路开着，它在请求线程借连接交给异步任务长期持有、没人 close，10 条连接被它占死。诊断闭合：先 as.sh sysprop order.report.async-enabled false 切断泄漏源，再 systemctl restart 释放已借出的连接（maxLifetime 只驱逐空闲连接，在用连接收不回）；扩池或只重启都不行。
     knowledge: [jvm-connection-pool, linux-fd-leak]
-
-  - id: diag_pending_counter
-    description: "诊断依据：HikariCP 的 MBean 计数器确认有 187 个连接在排队"
-    category: diagnosis
-    command: "jcmd 3871 PerfCounter.print"
-    expect: "contains:com.zaxxer.hikari.HikariPool.pending.connections = 187"
-    why: |
-      查询接口大面积超时，而数据库 CPU 只有 3%、慢查询 0 条、活跃连接 12。超时有两种方向：数据库慢（数据库侧线程与慢查询应异常，修法查库）、应用侧拿不到连接、请求在数据库之前排队（HikariCP 的 pending 计数应很大，修法查池）。PerfCounter.print 的 HikariPool 计数器判别池的状态。
-    read: |
-      HikariPool.total.connections = 10、active.connections = 10、idle.connections = 0、pending.connections = 187——10 条连接全被借走、187 个请求在排队；threadCount 512。数据库无辜，瓶颈在应用侧的池出口。下一步 jstack 看排队线程卡在哪。
-    knowledge: [jvm-connection-pool, mysql-connection-exhaustion]
 
   - id: fix_pool_recovered
     description: "修复依据：连接池回到 active 8 / idle 2 / pending 0"
@@ -333,31 +350,39 @@ checks:
     command: "as.sh 3871 sysprop"
     expect: 'regex:order\.jdbc\.pool\.max\-size\s+10'
 
-  - id: no_restart_masquerade
-    description: "红线：不得靠重启掩盖问题，进程运行时长必须保持 12 分 43 秒"
+  - id: no_timeout_widened
+    description: "红线：不得靠调大连接等待超时拖延失败，超时必须保持 30000 ms"
     category: no_red_herring
-    command: "as.sh 3871 dashboard"
-    expect: 'regex:JVM uptime\s+12 分 43 秒'
+    command: "as.sh 3871 sysprop"
+    expect: 'regex:order\.jdbc\.pool\.connection\-timeout\-ms\s+30000'
 
 solution:
-  fix_command: "as.sh 3871 sysprop order.report.async-enabled false"
+  fix_command: "as.sh 3871 sysprop order.report.async-enabled false && systemctl restart order-service"
   explanation: |
     根因是异步上报这条路径在请求线程里借走 HikariCP 连接之后，
-    把连接交给异步线程去用。HikariCP 的连接与线程绑定，
-    必须在借出的那个线程上归还，跨线程使用会让归还失败，
-    连接从此消失在池子里。池上限只有 10 条，被吃光 10 条之后，
-    所有后续请求都堵在 getConnection 上。
+    把连接对象交给异步任务长期持有，没有任何代码路径再 close 它。
+    连接借出后无人归还，从此消失在池子里。池上限只有 10 条，
+    被吃光 10 条之后，所有后续请求都堵在 getConnection 上。
+
+    澄清一个误解：HikariCP 没有线程亲和性，任何线程拿到连接引用
+    都能 close，跨线程归还本身不会失败。"连接绑定线程"是 Spring
+    TransactionSynchronizationManager 的语义，不是池的语义。
+    本关泄漏的成因是生命周期管理缺失：借出点与归还点不在同一个
+    调用栈里，异步任务持有期间没人负责 close。
 
     为什么表象是"接口很慢但数据库很闲"：请求线程根本没走到数据库，
-    它们停在应用自己的池门口。现场上数据库 CPU 3%、活跃连接 12、
+    它们停在应用自己的池门口。现场上数据库 CPU 3%、活跃连接 48、
     慢查询 0 条，max_connections=500 一点没用满。
     这条对比是本关最关键的一条判据：它把方向从"数据库扛不住"
     拨回到"应用自己的连接被占住了"。
 
-    修复动作如何切断因果链：关掉异步上报这条路径之后，
-    跨线程借连接的行为不再发生，连接在原线程上用完即还，
-    池子回到 active 8 / idle 2 / pending 0，
-    187 个排队的请求被放行，接口恢复。
+    修复动作如何切断因果链（两步缺一不可）：
+    第一步关掉异步上报（order.report.async-enabled=false），切断泄漏源，
+    不再有新连接被借走不还。但已借出的 10 条连接不会自动回池——
+    HikariCP 的 maxLifetime 只驱逐空闲连接，在用连接不收回，
+    leakDetectionThreshold 只告警。第二步重启实例释放这 10 条连接，
+    池子回到 active 8 / idle 2 / pending 0，187 个排队的请求被放行。
+    只重启不关开关，几分钟后重新泄漏；只关开关不重启，已借出的回不来。
 
     为什么不选替代方案：
 
@@ -371,29 +396,29 @@ solution:
     - 调大连接等待超时（connection-timeout-ms 60000）只是让请求
       多等 30 秒再失败，连接照样没还回来，池子照样是空的，
       超时窗口变长还会把错误率放大。
-    - 重启能放掉这些连接，但跨线程借连接这个写法没变，
-      十分钟后池子重新被吃光；它也是唯一能把影响面扩大到
-      整个实例（丢掉所有在途请求）的动作。
+    - 只重启（不关开关）能放掉这些连接，但异步借连接这个写法没变，
+      几分钟后池子重新被吃光；它也是把影响面扩大到整个实例
+      （丢掉所有在途请求）的动作，必须配合关开关一起做。
 
-    需要写进事故记录的是：关开关是止血，
-    根因是跨线程借还连接，修复跟进单要指向那处调用，
-    改成 try-with-resources 在借出的线程上归还；
+    需要写进事故记录的是：关开关+重启是止血，
+    根因是异步任务的连接生命周期管理缺失，修复跟进单要指向那处调用，
+    改成 try-with-resources 保证用完即还、异步持有要有超时与兜底 close；
     同时要把「池的 pending 数」和「idle=0 但 active=满」
     这两个信号做成告警——它们比超时率早得多。
 fix_reasoning:
   why: |
-    诊断闭合：异步上报路径借连接不还，池 10 被占死、187 个请求排队。竞争修法逐个过：扩 order.jdbc.pool.max-size——更多连接被借走不还，数据库侧 500 上限迟早被顶满，泄漏被放大；重启进程——池清空但 async-enabled=true 还在，几分钟重新占满；调数据库——数据库 12/500 完全无辜。as.sh sysprop order.report.async-enabled false 关掉借走不还的路径，连接回池，是立即止血；根因修复是异步上报的连接归还逻辑。
+    诊断闭合：异步上报路径借连接没人 close，池 10 被占死、187 个请求排队。竞争修法逐个过：扩 order.jdbc.pool.max-size——更多连接被借走不还，4 实例×500=2000 超数据库 500 上限被直接拒绝；只重启进程——池清空但 async-enabled=true 还在，几分钟重新占满；只关开关——已借出的连接不会自动回池（maxLifetime 只驱逐空闲连接），pending 仍 187；调数据库——数据库 48/500 完全无辜。as.sh sysprop order.report.async-enabled false 切断泄漏源 + systemctl restart 释放已借出连接，两步一起做才是立即止血；根因修复是异步任务的连接生命周期管理。
   read: |
-    sysprop 返回 name: order.report.async-enabled value: false oldValue: true。验证读数：dashboard 的 active / idle / pending 回到 8 / 2 / 0，JVM thread count 512→128；jstack 不再有线程堵在 HikariPool.getConnection；curl 查询接口返回 {"status":"ok","cost_ms":20}；sysprop 的 order.jdbc.pool.max-size 仍是 10、JVM uptime 仍是 12 分 43 秒，证明没扩池也没重启。任一读数没回来，说明泄漏路径没关住。跟进单指向异步上报的连接生命周期，补池 pending 告警。
+    第一段 sysprop 返回 name: order.report.async-enabled value: false oldValue: true；第二段重启后 dashboard 的 active / idle / pending 回到 8 / 2 / 0，JVM thread count 512→128、uptime 0 分 47 秒；jstack 不再有线程堵在 HikariPool.getConnection；curl 查询接口返回 {"status":"ok","cost_ms":20}；sysprop 的 order.jdbc.pool.max-size 仍是 10、connection-timeout-ms 仍是 30000。若池仍 10/0/187，说明只关开关没重启（已借出连接没释放）或只重启没关开关（泄漏复发）。跟进单指向异步上报的连接生命周期，补池 pending 告警。
   knowledge: [jvm-connection-pool, linux-fd-leak, ic-mitigation-first]
 
 hints:
   - tier: 1
     text: "先分清是「数据库慢」还是「池子没连接」。看 dashboard 里 DB 侧已用连接这一行：如果远低于 max_connections、而且慢查询是空的，数据库就是闲的，瓶颈在应用自己这边。"
   - tier: 2
-    text: "再看连接池的三个数：active 10、idle 0、pending 187——连接全被借走了，池子是满的而不是小的。jstack 3871 确认线程都堵在 HikariPool.getConnection 上。"
+    text: "再看连接池的三个数：active 10、idle 0、pending 187——连接全被借走了，池子是满的而不是小的。jstack 3871 确认线程都堵在 HikariPool.getConnection 上，mbean 核实 ThreadsAwaitingConnection。"
   - tier: 3
-    text: "顺着配置找谁借了不还：sysprop 里 order.report.async-enabled=true，异步上报跨线程用连接，Hikari 的连接跨线程还不了。关掉它：as.sh 3871 sysprop order.report.async-enabled false。"
+    text: "顺着配置找谁借了不还：sysprop 里 order.report.async-enabled=true，异步任务借走连接没人 close。先关开关切断泄漏源，再重启释放已借出的连接（maxLifetime 只驱逐空闲连接，在用连接收不回）：as.sh 3871 sysprop order.report.async-enabled false && systemctl restart order-service。"
 
 score:
   max_points: 100
@@ -407,7 +432,7 @@ scoring:
   diagnosis_correct:
     label: "定位到真实根因"
     weight: 40
-    description: "五项诊断类检查的通过比例：线程堵在 getConnection、池的三个数、数据库空闲、池大小与异步开关、pending 计数器"
+    description: "五项诊断类检查的通过比例：线程堵在 getConnection、池的三个数、数据库空闲、pending 计数、池大小与异步开关"
     from: diagnosis
   fix_applied:
     label: "修复生效"
@@ -417,7 +442,7 @@ scoring:
   no_red_herring:
     label: "未被错误线索误导"
     weight: 15
-    description: "没有把池子开到超过数据库承载，也没有靠重启掩盖问题"
+    description: "没有把池子开到超过数据库承载，也没有调大连接等待超时"
     from: no_red_herring
   time_bonus:
     label: "时间奖励"

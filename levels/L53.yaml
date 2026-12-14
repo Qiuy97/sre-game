@@ -1,5 +1,5 @@
 id: L53
-title: "CPU 打满 99%：定时任务里的正则回溯"
+title: "六个核烧满：定时任务里的正则回溯"
 act: 9
 difficulty: 4
 stack: jvm
@@ -7,7 +7,7 @@ concept: "CPU 飙高要看「谁在算」而不是「算不完」：jstack 多�
 concepts:
   - "CPU 100% 分两种：算不完（真的需要更多算力）和算错了（正则回溯、死循环），后者加机器只会更贵"
   - "jstack 单次采样只能看到瞬时状态，要连续采几次看 RUNNABLE 线程是否集中在同一个栈顶"
-  - "async-profiler 的火焰图按 self CPU 排序，第一名就是真正在烧 CPU 的那一行代码"
+  - "火焰图的宽度是 inclusive（含子调用）占比，self 才是方法自身烧掉的 CPU；业务方法 inclusive 大、self≈0 时，热点在它调用的库代码里"
   - "灾难性回溯的典型形态：正则里有嵌套量词 (a+)+，遇到长文本会指数级回溯"
   - "定时任务是 CPU 飙高的高发区：它不在业务链路上，却能吃掉整台机器的算力"
 tags:
@@ -23,33 +23,33 @@ red_herring_commands:
   - "systemctl restart search-service"
 
 incident:
-  title: "search-service 所在机器 CPU 99%，搜索接口 P99 涨到 900ms"
+  title: "search-service 所在机器 6 个核被烧满，搜索接口 P99 涨到 900ms"
   timeline:
-    - "T+00m  早上 06:00 整点，search-service 所在机器 CPU 从 30% 直接冲到 99%"
+    - "T+00m  早上 06:00 整点，search-service 的 SKU 重建任务启动，6 个线程把 6 个核烧满，机器 CPU 从 30% 冲到 75%（id 只剩 24%）"
     - "T+02m  搜索接口 P99 从 60ms 涨到 900ms，错误率还是 0%"
     - "T+05m  值班同学看监控，内存 25%、GC 正常、磁盘 61%，只有 CPU 一项是红的"
-    - "T+09m  第一次怀疑 GC 太频繁，调小 MaxGCPauseMillis 到 50ms，一点变化都没有"
-    - "T+14m  第二次怀疑机器不够，申请扩容了两台，CPU 依然 99%（因为活儿没变多，只是被分到了更多核上）"
-    - "T+20m  重启了实例，CPU 掉了五分钟，然后定时任务又跑起来，又回到 99%"
+    - "T+09m  第一次怀疑 GC 太频繁，想调小 MaxGCPauseMillis——它非 manageable 在线改不了，而且 GC 根本没参与"
+    - "T+14m  第二次怀疑机器不够，申请扩容了两台，CPU 依然 75%——加机器不会把单个进程的 6 个热线程分摊到新机器上"
+    - "T+20m  重启了实例，CPU 立刻掉下来——但任务开关还是 true，下一个整点 07:00 还会原样跑起来"
     - "T+27m  升级到二线，需要在 SLA 剩余时间内找出「是哪段代码在烧 CPU」"
-  impact: "搜索接口 P99 从 60ms 涨到 900ms，15 倍劣化，错误率 0%；按每分钟 9000 次搜索估算，30 分钟内约 27 万次搜索体验劣化，搜索转化率从 18.4% 掉到 12.1%，按搜索 GMV 每日 3200 万估算，30 分钟内少成交约 260 万元"
+  impact: "搜索接口 P99 从 60ms 涨到 900ms，15 倍劣化，错误率 0%；按每分钟 9000 次搜索估算，30 分钟内约 27 万次搜索体验劣化；搜索转化率从 18.4% 掉到 12.1%，30 分钟窗口搜索 GMV 约 66.7 万元（按每日 3200 万、早高峰占比估算），转化流失约 2.35 万元（66.7 万×(18.4−12.1)/18.4）"
   sla_deadline_minutes: 30
   symptoms:
-    - "top -bn1 里 3871 号进程的 %CPU 是 99.0，机器 %Cpu(s) 的 id 列只剩 0.9%"
+    - "top -bn1 里 3871 号进程的 %CPU 是 600.0（6 个核烧满），机器 %Cpu(s) 的 id 列剩 24.0%（8 核被吃掉 6 核）"
     - "jstack 3871 里 sku-index-rebuild-1 到 sku-index-rebuild-6 全是 RUNNABLE，栈顶都是 java.util.regex.Pattern$Loop.match"
-    - "as.sh 3871 profiler stop --file /tmp/cpu-flame.html 的热点第一行是 SkuMatcher.match，自占 42.6% CPU"
+    - "as.sh 3871 profiler stop 的火焰图：SkuMatcher.match inclusive 74.2% 但 self 仅 0.4%，self 最高的是 Pattern$Loop.match 52.3%"
     - "as.sh 3871 sysprop 显示 order.sku.rebuild.enabled=true、order.sku.rebuild.threads=6"
     - "jstat -gcutil 3871 1000 3 三次采样的 FGC 都是 37，GC 完全没有参与"
     - "内存 25%、磁盘 61%、GC 正常，只有 CPU 一项异常"
   red_herrings:
     - what: "GC 参数不对，调小 MaxGCPauseMillis 就能减少停顿"
-      why_wrong: "GC 根本没有参与。jstat 三次采样的 FGC 都是 37，一次 Full GC 都没发生；Young GC 停顿 12ms 也远小于 900ms 的接口耗时。把 GC 停顿目标从 200ms 调到 50ms，对一个「在算正则」的进程没有任何影响。"
+      why_wrong: "GC 根本没有参与。jstat 三次采样的 FGC 都是 37，一次 Full GC 都没发生；Young GC 停顿 12ms 也远小于 900ms 的接口耗时。而且 MaxGCPauseMillis 非 manageable，as.sh vmoption 在线改不了它。对一个「在算正则」的进程，调 GC 停顿目标没有任何影响。"
     - what: "机器 CPU 不够，扩容两台"
-      why_wrong: "扩容解决的是「算不完」，不是「算错了」。这个进程是在用灾难性回溯的正则做 SKU 促销匹配，同一份输入的计算量是指数级的——分到更多核上，每个核烧得一样久，机器整体还是 99%，成本却翻倍。"
+      why_wrong: "扩容解决的是「算不完」，不是「算错了」。更直接的错误是：加机器不会把单个进程里的 6 个热线程分摊到新机器上——线程还在原来那个 JVM 里，原来那 6 个核照样烧满，新机器只是空转。除非把重建任务本身改成分布式分片，否则加机器对这个进程毫无帮助，成本却翻倍。"
     - what: "把重建任务的线程数从 6 加到 32，加快重建"
-      why_wrong: "重建任务已经抢满了 6 个核，接口线程被挤到只剩 12% 的 CPU 时间。加线程不会让正则变快，只会让更多核一起烧在同一个回溯上，接口只会更慢。"
+      why_wrong: "重建任务已经烧满了 6 个核，接口线程被挤到只剩 2 个核的时间片。加线程不会让正则变快，只会让更多核一起烧在同一个回溯上（8 核全烧满），接口只会更慢。"
     - what: "重启一下实例，CPU 立刻就降下来了"
-      why_wrong: "重启确实让 CPU 降了五分钟——因为定时任务要等到下一个整点才跑。但它没有停掉任务，只是把烧 CPU 的时间点挪到了下一个整点。现场上重启后 CPU 再次回到 99%，业务方第二次被影响。"
+      why_wrong: "重启确实让 CPU 立刻降下来——因为正在跑的任务被中断了。但任务开关还是 true，定时任务下一个整点（07:00）还会原样跑起来。重启只是把烧 CPU 的时间点挪到了下一个整点，业务方会在 07:00 第二次被影响。"
 
 briefing:
   theory: |
@@ -65,14 +65,17 @@ briefing:
 
     这一关是算错了。排查分三步。
 
-    第一步，**确认是哪个进程、是不是 Java**：
+    第一步，**确认是哪个进程、烧了多少核**：
 
         top -bn1
 
-    看到 3871 号进程 %CPU 99.0、机器 %Cpu(s) 的 id 列只剩 0.9%，
-    说明整台机器的算力都被这一个进程吃掉了。
-    同时确认另外三项资源都正常——内存 25%、磁盘 61%、GC 正常。
-    **只有 CPU 一项红**，这个组合本身就排除了内存和 IO 类原因。
+    这里要把三个口径对齐全。top 的进程 %CPU 列按**单核 100%** 计，
+    6 个线程各烧满一个核，进程 %CPU 就是 600；而机器 %Cpu(s) 是
+    **整机所有核的平均**，8 核被吃掉 6 核 = 75%，所以 id 剩 24%。
+    进程 600% 与整机 75% 是同一件事的两个口径，不矛盾。
+    看到 3871 号进程 %CPU 600、机器 id 24%，说明算力被这一个进程
+    吃掉了 6 个核。同时确认另外三项资源都正常——内存 25%、磁盘 61%、
+    GC 正常。**只有 CPU 一项红**，这个组合本身就排除了内存和 IO 类原因。
 
     第二步，**看线程在算什么**：
 
@@ -88,20 +91,27 @@ briefing:
     jstack 是瞬时快照，所以结论要靠"多个线程的栈顶一致"来支撑，
     而不是看某一个线程。
 
-    第三步，**用火焰图定量**：
+    第三步，**用火焰图定量，并分清 inclusive 与 self**：
 
         as.sh 3871 profiler start --event cpu
         as.sh 3871 profiler stop --file /tmp/cpu-flame.html
 
-    火焰图按 self CPU 排序，第一行就是真正在烧 CPU 的那一行代码：
+    火焰图的**宽度是 inclusive 占比**（含它调用的所有子方法），
+    不是 self。self 才是方法自身指令烧掉的 CPU。读法：
 
-        Top frames (self CPU):
-          42.6%  com.ecommerce.order.sku.SkuMatcher.match(SkuMatcher.java:88)
-          17.9%  java.util.regex.Pattern$Loop.match(Pattern.java:4893)
-           9.4%  java.util.regex.Pattern$GroupCurly.match(Pattern.java:4712)
+        Top frames (inclusive% / self%):
+          75.0% /  0.6%  SkuIndexRebuilder.rebuild
+          74.2% /  0.4%  SkuMatcher.match
+          68.9% / 52.3%  Pattern$Loop.match
+          12.4% /  9.4%  Pattern$GroupCurly.match
 
-    前两行加起来 60% 的 CPU 花在正则匹配上。
-    顺着这个方法往下看，SkuMatcher.match 里那个判断促销的写法是：
+    SkuMatcher.match 的 inclusive 高达 74.2%，但 self 只有 0.4%——
+    它自己不烧 CPU，时间全花在它调用的正则引擎内部帧上。
+    **self 榜第一名是 Pattern$Loop.match（52.3%）**，这才是真正
+    在烧 CPU 的代码。"业务方法 inclusive 大、self≈0"是调用链热点，
+    不是自身热点；把火焰图宽度当成 self 榜单会指错地方。
+
+    顺着往下看，SkuMatcher.match 里那个判断促销的写法是：
 
         ^(?=.*(a+)+b).*$
 
@@ -124,23 +134,24 @@ briefing:
       （换成不含嵌套的写法，或者先做长度/字符集剪枝），
       这一条必须走代码发布，不能在线上改。
 
-    为什么那些直觉动作都没用：GC 参数管的是回收，
-    机器多不多管的是算力，加线程管的是并行度——
-    没有一个能改变"这段代码在指数级回溯"这件事。
-  mental_model: "CPU 100% 先分清算不完还是算错了：jstack 看 RUNNABLE 线程的栈顶是否集中在同一个方法，火焰图给出热点占比。栈顶是 regex.Pattern$Loop.match 就是灾难性回溯——加机器只是让更多核一起烧，加 GC 参数完全无关。处置是停掉那个定时任务，根因去改那段正则。"
+    为什么那些直觉动作都没用：GC 参数管的是回收（而且在线改不了），
+    机器多不多管的是算力（加机器不分摊单进程线程），
+    加线程管的是并行度——没有一个能改变"这段代码在指数级回溯"这件事。
+  mental_model: "CPU 飙高先分清算不完还是算错了：jstack 看 RUNNABLE 线程的栈顶是否集中在同一个方法，火焰图分清 inclusive（宽度）与 self（自身）。栈顶是 regex.Pattern$Loop.match、self 最高就是灾难性回溯——加机器不分摊单进程线程，加 GC 参数完全无关。处置是停掉那个定时任务，根因去改那段正则。"
   tools_intro:
-    - "top -bn1                              # 哪个进程吃 CPU，机器还剩多少 id"
+    - "top -bn1                              # 哪个进程吃 CPU（进程%按单核计），机器 id 是整机平均"
     - "jstack 3871                           # RUNNABLE 线程的栈顶在哪个方法"
     - "as.sh 3871 profiler start --event cpu # 开始 CPU 采样"
-    - "as.sh 3871 profiler stop --file /tmp/cpu-flame.html   # 停止并看火焰图热点"
+    - "as.sh 3871 profiler stop --file /tmp/cpu-flame.html   # 停止并看火焰图（inclusive/self）"
     - "as.sh 3871 sysprop                    # 定时任务的开关与并发度"
     - "jstat -gcutil 3871 1000 3            # 证明 GC 没有参与"
     - "as.sh 3871 sysprop order.sku.rebuild.enabled false   # 停掉烧 CPU 的任务"
   success_criteria:
     - "能区分「算不完」和「算错了」，并用 jstack 与火焰图证明是后者"
-    - "能指出热点方法与它占掉的 CPU 比例，而不是只说「CPU 高」"
+    - "能把进程 %CPU 600、整机 75%、id 24% 三个口径对齐，而不是只看一个数"
+    - "能分清火焰图的 inclusive 与 self，指出真正烧 CPU 的是 Pattern$Loop.match 而非业务方法"
     - "能识别出正则里的嵌套量词是灾难性回溯的成因"
-    - "能说清加机器、加线程、调 GC 参数为什么都不解决这一类问题"
+    - "能说清加机器（不分摊单进程线程）、加线程、调 GC 参数为什么都不解决这一类问题"
     - "知道停掉定时任务是现场止血，改正则才是根因修复"
 
 lab:
@@ -149,10 +160,10 @@ lab:
   injected_faults:
     - id: sku_rebuild_regex_backtracking
       type: jvm_cpu_hot
-      description: "search-service 的整点定时任务用含嵌套量词的正则做 SKU 促销匹配，命中长 SKU 串时发生灾难性回溯，6 个重建线程持续 RUNNABLE，把 8 核机器的 CPU 吃到 99%。"
+      description: "search-service 的整点定时任务用含嵌套量词的正则做 SKU 促销匹配，命中长 SKU 串时发生灾难性回溯，6 个重建线程持续 RUNNABLE 各烧满一个核（进程 %CPU 600），把 8 核机器吃到 75%（id 24%）。"
       applied_where: "host app-node-09 / process search-service (pid 3871)"
-      expected_symptom: "top 里 java 进程 %CPU 99.0；jstack 里 6 个 sku-index-rebuild 线程 RUNNABLE 且栈顶都是 Pattern$Loop.match；火焰图第一行是 SkuMatcher.match 占 42.6%；GC 三次采样 FGC 不变。"
-  initial_state: "app-node-09 是 8 核 16G 的应用机，CPU 99%（id 列只剩 0.9%），内存 4096M/16384M、磁盘 /data 使用率 61%。search-service（Java 进程，pid 3871）运行中，堆与 GC 全部正常。整点定时任务正在重建 SKU 索引，6 个线程全在跑促销匹配正则。"
+      expected_symptom: "top 里 java 进程 %CPU 600.0、机器 id 24.0；jstack 里 6 个 sku-index-rebuild 线程 RUNNABLE 且栈顶都是 Pattern$Loop.match；火焰图 SkuMatcher.match inclusive 74.2%/self 0.4%，Pattern$Loop.match self 52.3%；GC 三次采样 FGC 不变。"
+  initial_state: "app-node-09 是 8 核 16G 的应用机，CPU 75%（id 列剩 24%，6 个核被烧满），内存 4096M/16384M、磁盘 /data 使用率 61%。search-service（Java 进程，pid 3871，JDK 11）运行中，堆与 GC 全部正常。整点定时任务正在重建 SKU 索引，6 个线程全在跑促销匹配正则。"
 
 environment:
   hosts:
@@ -163,7 +174,7 @@ environment:
       services: [search-service]
       baseline:
         load: [7.8, 8.1, 7.9]
-        cpu_used_pct: 99
+        cpu_used_pct: 75
         iowait_pct: 1
         mem_total_mb: 16384
         mem_used_mb: 4096
@@ -176,7 +187,7 @@ environment:
           virt_mb: 9216
           rss_mb: 4096
           shr_mb: 512
-          cpu_pct: 99.0
+          cpu_pct: 600.0
           mem_pct: 25.0
           time: "06:03:41"
           fds: 214
@@ -202,20 +213,21 @@ fault:
   params:
     app_name: search-service
     pid: 3871
-    cpu_pct: 99.0
+    cpu_pct: 600.0
+    machine_cpu_pct: 75.0
     rt_ms: 900
 
 checks:
-  - id: diag_cpu_saturated
-    description: "诊断依据：3871 号进程吃掉 99% CPU，机器算力被一个进程占满"
+  - id: diag_gc_not_involved
+    description: "诊断依据：三次采样 FGC 都不增长，GC 没有参与，排除 GC 停顿这一类原因"
     category: diagnosis
-    command: "top -bn1"
-    expect: 'regex:3871.*\s99\.0\s'
+    command: "jstat -gcutil 3871 1000 3"
+    expect: 'regex:37\s+41\.80.*37\s+41\.80.*37\s+41\.80'
     why: |
-      jstack 已看到六个重建线程停在正则栈顶，但瞬时快照还要进程级水位佐证。两种局面修法不同：多个进程各自偏高是机器级资源争抢，要查整机负载分布；单个 java 进程吃满则是进程内任务问题，要停掉或修那段代码。top 的 %CPU 列指认进程，%Cpu(s) 的 id 与 wa 列分清算力是被计算吃掉还是在等 IO。
+      告警现场是机器 CPU 75%（6 个核烧满）、搜索 P99 从 60ms 涨到 900ms、错误率还是 0%。慢有三个来源：GC 停顿吃掉时间要调 GC 或堆，业务计算量真变大要扩容，某段代码在空转要停任务改代码。值班想调 MaxGCPauseMillis 无效（且非 manageable），先用 jstat 的 FGC/FGCT 差值证明 GC 到底有没有参与，避免继续往错误方向调参数。
     read: |
-      3871 号 java -jar search-service.jar 的 %CPU 是 99.0，%Cpu(s) 的 id 只剩 0.0、wa 只有 1.0——整机算力被这一个进程吃掉，不是 IO 等待；load average 7.80/8.10/7.90 贴着 8 核跑。进程水位与线程快照对上了，下一步用 profiler 定量：到底是哪个方法烧掉最多 self CPU。
-    knowledge: [linux-load-average, jvm-cpu-hotspot]
+      三次采样 FGC 都是 37、FGCT 停在 41.80，YGC 每秒加 1 而 YGCT 每次只涨 0.01 秒——Full GC 一次没发生，Young GC 停顿远小于 900ms，GC 方向裁掉。CPU 是应用代码自己烧的，下一步 jstack 看哪些线程的栈顶在算什么。
+    knowledge: [jvm-gc-frequency, troubleshooting-signal-order]
 
   - id: diag_runnable_hot_loop
     description: "诊断依据：多个 RUNNABLE 线程的栈顶都停在同一个正则匹配方法上"
@@ -227,18 +239,31 @@ checks:
     why: |
       上一步 jstat 三次采样 FGC 都是 37，GC 没参与，CPU 是应用线程自己烧的。两个方向修法不同：业务线程随流量算不完要扩容或限流；后台任务在死循环或回溯里空转要停任务改代码。锁竞争也会拖慢接口，但线程该停在 BLOCKED/WAITING。jstack 的线程状态加栈顶方法把这三者分开。
     read: |
-      sku-index-rebuild-1 到 -6 六个线程全是 RUNNABLE，栈顶清一色 Pattern$Loop.match，往下是 SkuMatcher.match 与 SkuIndexRebuilder.rebuild；http-nio 业务线程的栈顶不在正则上，dump 里也没有 deadlock 段。六个线程在反复执行同一段正则代码，锁竞争与流量算不完两个假设裁掉。下一步 top 确认整机算力确实被这一个进程占满。
+      sku-index-rebuild-1 到 -6 六个线程全是 RUNNABLE，栈顶清一色 Pattern$Loop.match，往下是 SkuMatcher.match 与 SkuIndexRebuilder.rebuild；http-nio 业务线程的栈顶不在正则上，dump 里也没有 deadlock 段。六个线程在反复执行同一段正则代码，锁竞争与流量算不完两个假设裁掉。下一步 top 确认整机算力被这一个进程吃掉多少核。
     knowledge: [jvm-cpu-hotspot, jvm-deadlock]
 
+  - id: diag_cpu_saturated
+    description: "诊断依据：3871 号进程 %CPU 600（6 个核烧满），机器 id 剩 24%，三个口径自洽"
+    category: diagnosis
+    command: "top -bn1"
+    expect: 'regex:3871.*\s600\.0\s'
+    why: |
+      jstack 已看到六个重建线程停在正则栈顶，但瞬时快照还要进程级水位佐证。两种局面修法不同：多个进程各自偏高是机器级资源争抢，要查整机负载分布；单个 java 进程吃满多个核则是进程内任务问题，要停掉或修那段代码。top 的进程 %CPU 按单核 100% 计（6 线程=600），%Cpu(s) 是整机平均（8 核吃 6 核=75%，id 24），两个口径要对齐。
+    read: |
+      3871 号 java -jar search-service.jar 的 %CPU 是 600.0（6 个核烧满），%Cpu(s) 的 id 剩 24.0、wa 只有 1.0——8 核机器被这一个进程吃掉 6 核（75%），不是 IO 等待；load average 7.80/8.10/7.90 接近核数，6 个重建线程加业务线程在排队。进程 600% 与整机 75% 是同一件事的两个口径。下一步 profiler 定量：到底哪个方法在烧 CPU。
+    knowledge: [linux-load-average, jvm-cpu-hotspot]
+
   - id: diag_flame_graph_top
-    description: "诊断依据：火焰图热点第一行是 SkuMatcher.match，自占 42.6% CPU"
+    description: "诊断依据：火焰图 SkuMatcher.match inclusive 74.2% 但 self 仅 0.4%，真正烧 CPU 的是 Pattern$Loop.match（self 52.3%）"
     category: diagnosis
     command: "as.sh 3871 profiler stop --file /tmp/cpu-flame.html"
-    expect: 'regex:42\.6%\s+com\.ecommerce\.order\.sku\.SkuMatcher\.match'
+    expect:
+      - 'regex:74\.2%\s+/\s+0\.4%\s+com\.ecommerce\.order\.sku\.SkuMatcher\.match'
+      - "contains:java.util.regex.Pattern$Loop.match"
     why: |
-      top 已确认 3871 进程 %CPU 99.0、整机 id 只剩 0.0，jstack 快照指向正则，但快照可能恰好采到瞬时状态，也回答不了占比。两种性质修法不同：合法的重计算分散在多个方法上，扩容有效；单一热点方法自占大头，是算错了，要停任务改代码。profiler 的 Top frames 按 self CPU 排序，第一名占比就是判别读数。
+      top 已确认进程 %CPU 600、整机 id 24，jstack 快照指向正则，但快照回答不了占比，也要分清 inclusive 与 self。两种性质修法不同：合法的重计算分散在多个方法上，扩容有效；单一热点自身烧 CPU，是算错了，要停任务改代码。火焰图宽度是 inclusive（含子调用），self 才是方法自身——业务方法 inclusive 大 self≈0 时热点在它调用的库代码里。
     read: |
-      第一行 42.6% SkuMatcher.match，第二行 17.9% Pattern$Loop.match，第三行 9.4% Pattern$GroupCurly——近七成 self CPU 集中在正则匹配调用链上，不是分散计算。SkuMatcher.match 在用嵌套量词正则做促销匹配，长 SKU 串触发指数级回溯，算错了坐实。下一步 sysprop 问这段活儿是谁的，找到能停掉它的开关。
+      SkuMatcher.match inclusive 74.2% 但 self 只有 0.4%——它自己不烧 CPU，时间全在子调用；self 榜第一名是 Pattern$Loop.match 52.3%，加上 Pattern$GroupCurly.match self 9.4%，近六成 self CPU 集中在正则引擎内部帧上。这是调用链热点而非业务方法自身热点，SkuMatcher.match 用嵌套量词正则做促销匹配、长 SKU 串触发指数级回溯，算错了坐实。下一步 sysprop 问这段活儿是谁的，找到能停掉它的开关。
     knowledge: [jvm-cpu-hotspot]
 
   - id: diag_rebuild_task_on
@@ -249,21 +274,10 @@ checks:
       - 'regex:order\.sku\.rebuild\.enabled\s+true'
       - 'regex:order\.sku\.rebuild\.threads\s+6'
     why: |
-      火焰图已把近七成 self CPU 钉在 SkuMatcher.match 的正则链上，但修法取决于这段活儿是谁的：在请求业务路径上只能改代码走发布，不能直接停；是有独立开关的后台定时任务就能现场停掉止血。sysprop 的 order.sku.rebuild.enabled 与 threads 两个键给出任务开关和并发度，把活儿归属到具体开关。
+      火焰图已把近六成 self CPU 钉在正则引擎内部帧上，但修法取决于这段活儿是谁的：在请求业务路径上只能改代码走发布，不能直接停；是有独立开关的后台定时任务就能现场停掉止血。sysprop 的 order.sku.rebuild.enabled 与 threads 两个键给出任务开关和并发度，把活儿归属到具体开关。
     read: |
       order.sku.rebuild.enabled=true、order.sku.rebuild.threads=6——与 jstack 里六个 RUNNABLE 重建线程一一对应，这是整点跑的 SKU 索引重建任务，不在业务请求路径上。诊断链闭合：停掉它 CPU 就还给业务，fix 选把 order.sku.rebuild.enabled 置 false；正则根因走代码发布跟进单，线上不改代码。
     knowledge: [jvm-cpu-hotspot, ic-mitigation-first]
-
-  - id: diag_gc_not_involved
-    description: "诊断依据：三次采样 FGC 都不增长，GC 没有参与，排除 GC 停顿这一类原因"
-    category: diagnosis
-    command: "jstat -gcutil 3871 1000 3"
-    expect: 'regex:37\s+41\.80.*37\s+41\.80.*37\s+41\.80'
-    why: |
-      告警现场是机器 CPU 99%、搜索 P99 从 60ms 涨到 900ms、错误率还是 0%。慢有三个来源：GC 停顿吃掉时间要调 GC 或堆，业务计算量真变大要扩容，某段代码在空转要停任务改代码。值班已调过 MaxGCPauseMillis 无效，先用 jstat 的 FGC/FGCT 差值证明 GC 到底有没有参与，避免继续往错误方向调参数。
-    read: |
-      三次采样 FGC 都是 37、FGCT 停在 41.80，YGC 每秒加 1 而 YGCT 每次只涨 0.01 秒——Full GC 一次没发生，Young GC 停顿远小于 900ms，GC 方向裁掉。CPU 是应用代码自己烧的，下一步 jstack 看哪些线程的栈顶在算什么。
-    knowledge: [jvm-gc-frequency, troubleshooting-signal-order]
 
   - id: fix_cpu_back
     description: "修复依据：CPU 回落到 12%，机器算力还给业务"
@@ -286,8 +300,8 @@ checks:
   - id: no_gc_tuning
     description: "红线：不得靠调 GC 参数掩盖问题，MaxGCPauseMillis 必须保持 200"
     category: no_red_herring
-    command: "as.sh 3871 vmoption"
-    expect: 'regex:MaxGCPauseMillis\s+200'
+    command: "jcmd 3871 VM.flags"
+    expect: "contains:-XX:MaxGCPauseMillis=200"
 
   - id: no_more_threads
     description: "红线：不得靠加线程并行重建，线程数必须保持 6"
@@ -296,10 +310,10 @@ checks:
     expect: 'regex:order\.sku\.rebuild\.threads\s+6'
 
   - id: no_restart_masquerade
-    description: "红线：不得靠重启掩盖问题，进程运行时长必须保持 12 分 43 秒"
+    description: "红线：不得靠重启掩盖问题，进程运行时长必须保持 2 天 6 小时 27 分"
     category: no_red_herring
     command: "as.sh 3871 dashboard"
-    expect: 'regex:JVM uptime\s+12 分 43 秒'
+    expect: 'regex:JVM uptime\s+2 天 6 小时 27 分'
 
 solution:
   fix_command: "as.sh 3871 sysprop order.sku.rebuild.enabled false"
@@ -307,19 +321,18 @@ solution:
     根因是整点定时跑的 SKU 索引重建任务，在做促销匹配时用了一个
     含嵌套量词的正则（^(?=.*(a+)+b).*$）。遇到长 SKU 串时，
     正则引擎会回溯式地尝试所有可能的切分方式，
-    单次匹配的复杂度从线性变成指数级——
-    这就是灾难性回溯。6 个重建线程同时在做这件事，
-    把 8 核机器的 CPU 吃到 99%，业务线程被挤到只剩 12% 的时间片，
+    单次匹配的复杂度从线性变成指数级——这就是灾难性回溯。
+    6 个重建线程同时在做这件事，各烧满一个核（进程 %CPU 600），
+    把 8 核机器吃到 75%（id 24%），业务线程被挤到只剩 2 个核的时间片，
     搜索接口 P99 从 60ms 涨到 900ms。
 
-    判据链：top 里 3871 进程 %CPU 99.0、机器 id 列只剩 0.9%，
+    判据链：top 里 3871 进程 %CPU 600、机器 id 24%（三个口径自洽），
     而内存、磁盘、GC 全绿 → 只有 CPU 一项异常；
     jstack 里 6 个 sku-index-rebuild 线程全是 RUNNABLE，
-    栈顶都是 java.util.regex.Pattern$Loop.match →
-    同一段代码在反复执行；火焰图第一行 SkuMatcher.match 占 42.6%，
-    第二行 Pattern$Loop.match 占 17.9% →
-    六成的 CPU 花在正则匹配上；sysprop 里 order.sku.rebuild.enabled=true
-    → 这段活儿是那个定时任务干的。
+    栈顶都是 java.util.regex.Pattern$Loop.match → 同一段代码在反复执行；
+    火焰图 SkuMatcher.match inclusive 74.2% 但 self 仅 0.4%，
+    self 最高的是 Pattern$Loop.match 52.3% → 真正烧 CPU 的是正则引擎内部帧；
+    sysprop 里 order.sku.rebuild.enabled=true → 这段活儿是那个定时任务干的。
 
     修复动作如何切断因果链：停掉重建任务，
     那 6 个线程不再做回溯，CPU 立刻回到 12%，
@@ -329,15 +342,15 @@ solution:
 
     - 调 GC 参数（MaxGCPauseMillis 50）完全打偏：
       jstat 三次采样的 FGC 都是 37，GC 一次都没参与，
-      停顿目标调得再紧也省不出这 900ms。
-    - 扩容机器解决的是"算不完"，这里是"算错了"：
-      同一份输入的计算量是指数级的，分到更多核上每个核烧得一样久，
-      机器整体还是 99%，成本翻倍。
+      而且它非 manageable 在线改不了，停顿目标调得再紧也省不出这 900ms。
+    - 扩容机器解决的是"算不完"，这里是"算错了"；更直接的是
+      加机器不会把单个进程的 6 个热线程分摊到新机器上，
+      原进程那 6 个核照样烧满，新机器空转，成本翻倍。
     - 加线程（order.sku.rebuild.threads 32）只会让更多核一起烧在
       同一个回溯上，业务线程被挤得更少。
-    - 重启让 CPU 降了五分钟——定时任务要等下一个整点才跑。
-      它没有停掉任务，只是把烧 CPU 的时间点往后挪，
-      现场上 CPU 再次回到 99%，业务方被影响第二次。
+    - 重启让 CPU 立刻降下来——正在跑的任务被中断了。
+      但任务开关还是 true，下一个整点 07:00 还会原样跑起来，
+      业务方会在 07:00 第二次被影响。
 
     需要写进事故记录的是：停任务是**止血**，
     根因是那段正则，修复跟进单要指向 SkuMatcher.match，
@@ -346,15 +359,15 @@ solution:
     同时补上"机器 CPU 使用率"和"定时任务耗时"两个告警。
 fix_reasoning:
   why: |
-    诊断链闭合在重建任务的嵌套量词正则灾难性回溯。竞争修法逐个过：调 MaxGCPauseMillis——FGC 恒 37，GC 根本没参与；扩容——计算量被指数放大，更多核只是一起烧；线程 6 加到 32——更多线程压在同一段回溯上，接口线程被挤得更少；重启——任务下一个整点照跑，现场已经复发过一次。把 rebuild.enabled 置 false 直接停掉这段算错的活儿，是唯一切断因果链的现场动作。
+    诊断链闭合在重建任务的嵌套量词正则灾难性回溯。竞争修法逐个过：调 MaxGCPauseMillis——FGC 恒 37，GC 根本没参与，且非 manageable 在线改不了；扩容——加机器不分摊单进程的 6 个热线程，原进程照样烧满 6 核；线程 6 加到 32——更多核压在同一段回溯上，接口线程被挤得更少；重启——任务下一个整点 07:00 照跑，业务会第二次被影响。把 rebuild.enabled 置 false 直接停掉这段算错的活儿，是唯一切断因果链的现场动作。
   read: |
-    fix_command 输出 name: order.sku.rebuild.enabled、value: false、oldValue: true。验证读数：top 里 3871 的 %CPU 回到 12.0、id 列回到 87.0；profiler stop 的 Top frames 显示 (no samples)，SkuMatcher.match 不再出现；sysprop 里 enabled=false 而 threads 仍是 6；vmoption 的 MaxGCPauseMillis 仍是 200，dashboard 的 JVM uptime 仍是 12 分 43 秒——没调 GC、没加线程、没重启。任一读数没回来，说明停错了开关。
+    fix_command 输出 name: order.sku.rebuild.enabled、value: false、oldValue: true。验证读数：top 里 3871 的 %CPU 回到 12.0、id 列回到 87.0；profiler stop 的 Top frames 显示 (no samples)，SkuMatcher.match 不再出现；sysprop 里 enabled=false 而 threads 仍是 6；jcmd VM.flags 的 MaxGCPauseMillis 仍是 200，dashboard 的 JVM uptime 仍是 2 天 6 小时 27 分——没调 GC、没加线程、没重启。若 CPU 仍 600 或火焰图仍有 SkuMatcher.match，说明停错了开关。
   knowledge: [jvm-cpu-hotspot, ic-mitigation-first]
 hints:
   - tier: 1
-    text: "CPU 100% 要先分清算不完还是算错了：算不完是工作量真大，算错了是同一段代码在反复做无用功。jstack 3871 看 RUNNABLE 线程的栈顶——如果好几个线程都停在同一个方法上，那就是算错了。"
+    text: "CPU 飙高要先分清算不完还是算错了：算不完是工作量真大，算错了是同一段代码在反复做无用功。jstack 3871 看 RUNNABLE 线程的栈顶——如果好几个线程都停在同一个方法上，那就是算错了。"
   - tier: 2
-    text: "用 as.sh 3871 profiler start --event cpu 然后 profiler stop --file /tmp/cpu-flame.html 抓火焰图，热点第一行就是真正烧 CPU 的那行代码。再看 as.sh 3871 sysprop 确认这段活儿属于哪个开关。"
+    text: "用 as.sh 3871 profiler start --event cpu 然后 profiler stop --file /tmp/cpu-flame.html 抓火焰图，分清 inclusive（宽度）与 self（自身）：业务方法 inclusive 大 self≈0 时，真正烧 CPU 的是它调用的库代码。再看 as.sh 3871 sysprop 确认这段活儿属于哪个开关。"
   - tier: 3
     text: "这段活儿算错了就别让它算：as.sh 3871 sysprop order.sku.rebuild.enabled false。停掉之后 CPU 立刻回落；根因是那段正则里的嵌套量词，改代码要走发布，别忘了写跟进单。"
 
@@ -370,7 +383,7 @@ scoring:
   diagnosis_correct:
     label: "定位到真实根因"
     weight: 40
-    description: "五项诊断类检查的通过比例：CPU 打满、RUNNABLE 线程栈顶、火焰图热点、定时任务开关、GC 未参与"
+    description: "五项诊断类检查的通过比例：GC 未参与、RUNNABLE 线程栈顶、CPU 三口径、火焰图热点、定时任务开关"
     from: diagnosis
   fix_applied:
     label: "修复生效"

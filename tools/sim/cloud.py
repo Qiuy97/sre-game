@@ -39,6 +39,33 @@ PRICE: Dict[str, Dict[str, float]] = {
 DISK_PRICE_PER_GB_MONTH = {"cloud_essd": 1.0, "cloud_efficiency": 0.35}
 PL_MULTIPLIER = {"PL0": 0.5, "PL1": 1.0, "PL2": 2.0, "PL3": 4.0}
 
+# 实例规格 -> (vCPU, 内存GB)。按官方规格族总表推导，r 系 1:8、c 系 1:2。
+SPEC: Dict[str, Tuple[int, int]] = {
+    "ecs.c7.xlarge": (4, 8),
+    "ecs.c7.large": (2, 4),
+    "ecs.r7.xlarge": (4, 32),
+    "ecs.g7.xlarge": (4, 16),
+    "ecs.t6-c1m1.large": (2, 2),
+}
+
+
+def _spec(family: str) -> Tuple[int, int]:
+    return SPEC.get(family, (4, 8))
+
+
+# ESSD 单盘 IOPS 官方公式：min{1800 + 系数×容量GB, PL封顶}。
+# PL0 系数 12、封顶 10000；PL1/PL2/PL3 系数 50、封顶 50000/100000/1000000。
+ESSD_COEF = {"PL0": 12, "PL1": 50, "PL2": 50, "PL3": 50}
+ESSD_CAP = {"PL0": 10000, "PL1": 50000, "PL2": 100000, "PL3": 1000000}
+
+
+def _disk_iops(category: str, pl: str, size_gb: int) -> int:
+    size = int(size_gb)
+    if category == "cloud_essd":
+        return min(1800 + ESSD_COEF.get(pl, 50) * size, ESSD_CAP.get(pl, 50000))
+    # 高效云盘：min{1800 + 8×容量, 5000}
+    return min(1800 + 8 * size, 5000)
+
 
 def _cloud(world: Dict[str, Any]) -> Dict[str, Any]:
     return world.setdefault("cloud", {})
@@ -94,7 +121,7 @@ def _perm_json(r): return {"Direction": r.get("direction", "ingress"), "IpProtoc
 def _inst_json(o):
     return {"InstanceId": o.get("id"), "InstanceName": o.get("name"), "ZoneId": o.get("zone"),
             "EipAddress": {"IpAddress": o.get("eip", ""), "AllocationId": o.get("eip_alloc", "")},
-            "PublicIpAddress": {"IpAddress": [o.get("eip")] if o.get("eip") else []},
+            "PublicIpAddress": {"IpAddress": list(o.get("public_ip") or [])},
             "VSwitchId": o.get("vswitch"), "SecurityGroupIds": {"SecurityGroupId": list(o.get("sg") or [])},
             "InstanceType": o.get("family"), "InstanceChargeType": o.get("billing", "PostPaid"),
             "Status": o.get("status", "Running"), "OSName": "Alibaba Cloud Linux 3",
@@ -102,23 +129,37 @@ def _inst_json(o):
 def _disk_json(o):
     d = o.get("disk") or {}
     pl = d.get("pl", "PL1")
-    base = int(d.get("size_gb", 100)) * 100
-    return {"DiskId": "d-" + str(o.get("id")), "InstanceId": o.get("id"), "Category": d.get("category", "cloud_essd"),
-            "PerformanceLevel": pl, "Size": d.get("size_gb", 100),
-            "IOPS": int(base * PL_MULTIPLIER.get(pl, 1.0))}
+    category = d.get("category", "cloud_essd")
+    size = int(d.get("size_gb", 100))
+    return {"DiskId": "d-" + str(o.get("id")), "InstanceId": o.get("id"), "Category": category,
+            "Type": "system", "PerformanceLevel": pl, "Size": size,
+            "IOPS": _disk_iops(category, pl, size)}
 def _slb_json(o):
     return {"LoadBalancerId": o.get("id"), "LoadBalancerName": o.get("name"), "Address": o.get("address"),
             "AddressType": o.get("address_type", "internet"), "InternetChargeType": o.get("internet_charge_type", "paybytraffic"),
             "Bandwidth": o.get("bandwidth_mbps", 5), "LoadBalancerStatus": "active"}
+def _listener_effective(slb, listener):
+    """监听的实际转发后端与端口：绑了虚拟服务器组就用组内后端（各自带 Port），
+    否则用默认后端服务器组（转发端口取监听的 BackendServerPort）。"""
+    gid = listener.get("vserver_group")
+    if gid:
+        g = _find(slb.get("vserver_groups") or [], "id", gid)
+        if g:
+            bs = g.get("backends") or []
+            port = bs[0].get("port") if bs else listener.get("backend_port")
+            return bs, port
+    return slb.get("backends") or [], listener.get("backend_port")
 def _slb_attr(o):
     base = _slb_json(o)
+    listeners = o.get("listeners") or []
     base["ListenerPortsAndProtocol"] = {"ListenerPortAndProtocol": [
         {"ListenerPort": l.get("port"), "ListenerProtocol": l.get("protocol", "tcp"),
-         "BackendServerPort": l.get("backend_port"), "Status": l.get("status", "running")}
-        for l in o.get("listeners") or []]}
+         "BackendServerPort": _listener_effective(o, l)[1], "Status": l.get("status", "running")}
+        for l in listeners]}
+    bs = _listener_effective(o, listeners[0])[0] if listeners else (o.get("backends") or [])
     base["BackendServers"] = {"BackendServer": [
         {"ServerId": b.get("instance"), "Port": str(b.get("port")), "Weight": str(b.get("weight", 100))}
-        for b in o.get("backends") or []]}
+        for b in bs]}
     return base
 def _rds_json(o):
     return {"DBInstanceId": o.get("id"), "Engine": o.get("engine", "MySQL"), "EngineVersion": o.get("version", "8.0"),
@@ -137,12 +178,25 @@ def _ess_cfg(o):
     c = o.get("config") or {}
     return {"ScalingConfigurationId": c.get("id", "asc-" + str(o.get("id"))), "InstanceType": c.get("family"),
             "ImageId": c.get("image"), "SystemDiskCategory": c.get("disk", "cloud_essd")}
-def _nat_json(o): return {"NatGatewayId": o.get("id"), "Name": o.get("name"), "VpcId": o.get("vpc"), "Spec": o.get("spec", "Middle"), "Status": "Available"}
+def _nat_json(o):
+    base = {"NatGatewayId": o.get("id"), "Name": o.get("name"), "VpcId": o.get("vpc"), "Spec": o.get("spec", "Middle"), "Status": "Available"}
+    if o.get("eip"):
+        base["IpLists"] = {"IpList": [{"IpAddress": o.get("eip"), "AllocationId": o.get("eip_alloc", ""), "UsingStatus": "UsedBySnatTable"}]}
+    return base
 def _snat_json(o): return {"SnatEntryId": o.get("id"), "SourceVSwitchId": o.get("vswitch"), "SourceCIDR": o.get("source_cidr", ""), "SnatIp": o.get("eip"), "Status": "Available"}
+def _route_json(o):
+    return {"RouteTableId": o.get("id"), "VpcId": o.get("vpc"), "RouteTableType": o.get("type", "Custom"),
+            "VSwitchIds": {"VSwitchId": list(o.get("vswitches") or [])},
+            "RouteEntrys": {"RouteEntry": [
+                {"DestinationCidrBlock": e.get("dest"), "NextHopId": e.get("next_hop", ""),
+                 "Type": e.get("type", "Custom"), "Status": e.get("status", "Available")}
+                for e in o.get("entries") or []]}}
 def _ack_json(o):
     return {"ClusterId": o.get("id"), "Name": o.get("name"), "Version": o.get("version"), "State": "running",
             "NodePools": [{"NodepoolId": p.get("id"), "Name": p.get("name"), "InstanceType": p.get("family"),
-                           "DesiredSize": p.get("desired", 3), "VSwitchIds": list(p.get("vswitches") or [])}
+                           "DesiredSize": p.get("desired", 3), "VSwitchIds": list(p.get("vswitches") or []),
+                           "Nodes": [{"InstanceId": n.get("id"), "InstanceType": n.get("family"), "Status": n.get("status", "Ready")}
+                                     for n in p.get("nodes") or []]}
                           for p in o.get("nodepools") or []]}
 def _cdn_json(o):
     return {"DomainName": o.get("domain"), "DomainStatus": o.get("status", "online"), "OriginType": o.get("origin_type", "ipaddr"),
@@ -173,6 +227,12 @@ def _bill(world: Dict[str, Any]) -> Dict[str, Any]:
                       "InstanceSpec": o.get("storage_class", "Standard"),
                       "SubscriptionType": "PostPaid",
                       "PretaxAmount": round(int(o.get("size_gb", 500)) * 0.12, 2), "Usage": "storage"})
+        # 外网下行流量费按暴露状态推导：公开读时匿名直连下载激增（模拟口径 120 倍基线）。
+        acl = o.get("acl", "private")
+        egress_gb = 1200 if acl in ("public-read", "public-read-write") else 10
+        items.append({"InstanceID": o.get("bucket"), "ProductCode": "oss",
+                      "InstanceSpec": "internet-egress", "SubscriptionType": "PostPaid",
+                      "PretaxAmount": round(egress_gb * 0.5, 2), "Usage": "internet_traffic"})
     for o in c.get("slbs") or []:
         charge = o.get("internet_charge_type", "paybytraffic")
         amount = round(o.get("bandwidth_mbps", 5) * 23.0, 2) if charge == "paybybandwidth" else 154.0
@@ -222,6 +282,11 @@ class CloudSystem:
                 if f.get("VpcId"):
                     rows = [r for r in rows if r["VpcId"] == f["VpcId"]]
                 return _wrap("VSwitches", "VSwitch", rows)
+            if action == "DescribeRouteTables":
+                rows = [_route_json(o) for o in c.get("route_tables") or []]
+                if f.get("VpcId"):
+                    rows = [r for r in rows if r["VpcId"] == f["VpcId"]]
+                return {"TotalCount": len(rows), "RouterTableList": {"RouterTableListType": rows}}
             if action == "CreateVpc":
                 o = {"id": _next_id(c.setdefault("vpcs", []), "vpc-bp1"), "name": f.get("VpcName", "vpc"),
                      "cidr": f["CidrBlock"], "region": c.get("region", "cn-hangzhou")}
@@ -285,12 +350,13 @@ class CloudSystem:
             if action == "RunInstances":
                 n = int(f.get("Amount", "1"))
                 vsw = _find(c.get("vswitches") or [], "id", f.get("VSwitchId", ""))
+                vcpu, mem_gb = _spec(f["InstanceType"])
                 ids = []
                 for _ in range(n):
                     o = {"id": "i-bp1app%02d" % (len(c.setdefault("instances", [])) + 1), "name": f.get("InstanceName", "app"),
                          "zone": vsw.get("zone", c.get("region", "cn-hangzhou") + "-a"), "vswitch": f.get("VSwitchId", ""),
                          "sg": [f["SecurityGroupId"]] if f.get("SecurityGroupId") else [],
-                         "family": f["InstanceType"], "vcpu": 4, "mem_gb": 8,
+                         "family": f["InstanceType"], "vcpu": vcpu, "mem_gb": mem_gb,
                          "billing": f.get("InstanceChargeType", "PostPaid"),
                          "disk": {"category": f.get("SystemDisk.Category", "cloud_essd"),
                                   "pl": f.get("SystemDisk.PerformanceLevel", "PL1"),
@@ -304,6 +370,7 @@ class CloudSystem:
                 if not o:
                     return "", "InstanceId 不存在", 1
                 o["family"] = f["InstanceType"]
+                o["vcpu"], o["mem_gb"] = _spec(f["InstanceType"])
                 o["credit_balance"] = None
                 return {"RequestId": "sim"}
             if action == "ModifyInstanceChargeType":
@@ -376,19 +443,59 @@ class CloudSystem:
                     servers = json.loads(f.get("BackendServers", "[]"))
                 except ValueError:
                     return "", "BackendServers 必须是 JSON 数组", 2
-                parsed = [{"instance": s.get("ServerId"), "port": int(s.get("Port", 80)), "weight": int(s.get("Weight", 100))} for s in servers]
+                # 官方 SetBackendServers/AddBackendServers 只设置权重，参数无 Port，
+                # 也不改变监听的 BackendServerPort。转发端口由监听或虚拟服务器组决定。
+                default_port = (o.get("listeners") or [{}])[0].get("backend_port", 80)
+                parsed = [{"instance": s.get("ServerId"), "weight": int(s.get("Weight", 100))} for s in servers]
                 if action == "SetBackendServers":
-                    o["backends"] = parsed
-                    if parsed:
-                        for l in o.get("listeners") or []:
-                            l["backend_port"] = parsed[0]["port"]
+                    old = {b["instance"]: b for b in o.get("backends") or []}
+                    o["backends"] = [{"instance": p["instance"], "weight": p["weight"],
+                                      "port": old.get(p["instance"], {}).get("port", default_port)} for p in parsed]
                 elif action == "AddBackendServers":
                     have = {b["instance"] for b in o.get("backends") or []}
-                    o.setdefault("backends", []).extend([p for p in parsed if p["instance"] not in have])
+                    o.setdefault("backends", []).extend(
+                        [{"instance": p["instance"], "weight": p["weight"], "port": default_port}
+                         for p in parsed if p["instance"] not in have])
                 else:
                     drop = {p["instance"] for p in parsed}
                     o["backends"] = [b for b in o.get("backends") or [] if b["instance"] not in drop]
                 return {"BackendServers": {"BackendServer": [{"ServerId": b["instance"], "Port": b["port"], "Weight": b["weight"]} for b in o.get("backends") or []]}}
+            if action == "CreateVServerGroup":
+                o = _find(c.get("slbs") or [], "id", f["LoadBalancerId"])
+                if not o:
+                    return "", "LoadBalancerId 不存在", 1
+                try:
+                    servers = json.loads(f.get("BackendServers", "[]"))
+                except ValueError:
+                    return "", "BackendServers 必须是 JSON 数组", 2
+                parsed = [{"instance": s.get("ServerId"), "port": int(s.get("Port", 80)), "weight": int(s.get("Weight", 100))} for s in servers]
+                g = {"id": _next_id(o.setdefault("vserver_groups", []), "rsp"),
+                     "name": f.get("VServerGroupName", "vsg"), "backends": parsed}
+                o["vserver_groups"].append(g)
+                return {"VServerGroupId": g["id"], "RequestId": "sim",
+                        "BackendServers": {"BackendServer": [{"ServerId": b["instance"], "Port": b["port"], "Weight": b["weight"]} for b in parsed]}}
+            if action == "DescribeVServerGroups":
+                o = _find(c.get("slbs") or [], "id", f["LoadBalancerId"])
+                if not o:
+                    return "", "LoadBalancerId 不存在", 1
+                rows = [{"VServerGroupId": g.get("id"), "VServerGroupName": g.get("name"), "LoadBalancerId": o.get("id")}
+                        for g in o.get("vserver_groups") or []]
+                return _wrap("VServerGroups", "VServerGroup", rows)
+            if action == "SetLoadBalancerTCPListenerAttribute":
+                o = _find(c.get("slbs") or [], "id", f["LoadBalancerId"])
+                if not o:
+                    return "", "LoadBalancerId 不存在", 1
+                l = _find(o.get("listeners") or [], "port", f["ListenerPort"])
+                if not l:
+                    return "", "ListenerPort 不存在: %s" % f["ListenerPort"], 1
+                if f.get("VServerGroupId"):
+                    g = _find(o.get("vserver_groups") or [], "id", f["VServerGroupId"])
+                    if not g:
+                        return "", "VServerGroupId 不存在: %s" % f["VServerGroupId"], 1
+                    l["vserver_group"] = g["id"]
+                if f.get("HealthCheckConnectPort"):
+                    l["hc_port"] = int(f["HealthCheckConnectPort"])
+                return {"RequestId": "sim"}
             if action == "CreateLoadBalancer":
                 o = {"id": _next_id(c.setdefault("slbs", []), "lb-bp1"), "name": f.get("LoadBalancerName", "slb"),
                      "address": "47.98.12.%d" % (34 + len(c["slbs"])), "address_type": f.get("AddressType", "internet"),
@@ -480,6 +587,30 @@ class CloudSystem:
                                 p["family"] = f["InstanceType"]
                             if f.get("DesiredSize"):
                                 p["desired"] = int(f["DesiredSize"])
+                            # 配置更新只作用于新增节点：按期望数量补节点时用当前规格，
+                            # 存量节点规格不变（换规格须扩新节点再排水移除旧节点）。
+                            nodes = p.setdefault("nodes", [])
+                            desired = p.get("desired", len(nodes))
+                            while len(nodes) < desired:
+                                nodes.append({"id": "i-bp1node%02d" % (len(nodes) + 1),
+                                              "family": p.get("family"), "status": "Ready"})
+                            while len(nodes) > desired:
+                                nodes.pop()
+                            return {"RequestId": "sim"}
+                return "", "ClusterId 或 NodepoolId 不存在", 1
+            if action == "RemoveNodePoolNodes":
+                try:
+                    ids = json.loads(f.get("InstanceIds", "[]"))
+                except ValueError:
+                    return "", "InstanceIds 必须是 JSON 数组", 2
+                for o in c.get("acks") or []:
+                    if o.get("id") != f.get("ClusterId"):
+                        continue
+                    for p in o.get("nodepools") or []:
+                        if p.get("id") == f.get("NodepoolId"):
+                            nodes = p.get("nodes") or []
+                            p["nodes"] = [n for n in nodes if n.get("id") not in ids]
+                            p["desired"] = len(p["nodes"])
                             return {"RequestId": "sim"}
                 return "", "ClusterId 或 NodepoolId 不存在", 1
         if product == "cdn":
@@ -517,6 +648,18 @@ def _sg_has(sg, port):
                for r in sg.get("rules") or [])
 
 
+def _slb_aligned(slb, want):
+    """所有监听的实际转发端口与后端端口都对齐到 want，且后端非空。"""
+    listeners = slb.get("listeners") or []
+    if not listeners:
+        return False
+    for l in listeners:
+        bs, port = _listener_effective(slb, l)
+        if port != want or not bs or any(b.get("port") != want for b in bs):
+            return False
+    return True
+
+
 @faults.register("cloud_design_multi_az")
 def _design_multi_az(world):
     c = _cloud(world)
@@ -546,9 +689,7 @@ def _deploy(world):
     p = _fault_params(world)
     c = _cloud(world)
     sg_ok = any(_sg_has(s, p.get("sg_port")) for s in c.get("sgs") or [])
-    slb_ok = any(any(l.get("backend_port") == p.get("backend_port") for l in s.get("listeners") or [])
-                 and any(b.get("port") == p.get("backend_port") for b in s.get("backends") or [])
-                 for s in c.get("slbs") or [])
+    slb_ok = any(_slb_aligned(s, p.get("backend_port")) for s in c.get("slbs") or [])
     wl_ok = any(p.get("whitelist_cidr") in (r.get("whitelist") or []) for r in c.get("rds") or [])
     cdn_ok = any(d.get("content") == p.get("cdn_origin") for d in c.get("cdns") or [])
     ok = sg_ok and slb_ok and wl_ok and cdn_ok
@@ -575,9 +716,7 @@ def _slb_port(world):
     p = _fault_params(world)
     s = _find(_cloud(world).get("slbs") or [], "id", p.get("slb"))
     want = p.get("expected_port")
-    ok = (all(l.get("backend_port") == want for l in s.get("listeners") or [])
-          and all(b.get("port") == want for b in s.get("backends") or [])
-          and bool(s.get("backends")))
+    ok = _slb_aligned(s, want)
     return ok, "SLB 监听与后端端口已对齐应用端口" if ok else "SLB 端口仍与应用端口不一致"
 
 
@@ -604,7 +743,8 @@ def _rds_wl(world):
 def _rds_wl_inject(fault, world):
     p = fault.get("params") or {}
     r = _find(_cloud(world).get("rds") or [], "id", p.get("rds"))
-    r["whitelist"] = ["127.0.0.1"]
+    keep = p.get("keep_cidr")
+    r["whitelist"] = [keep] if keep else ["127.0.0.1"]
 
 
 @faults.register("cloud_burstable_credit")
@@ -623,7 +763,7 @@ def _credit_inject(fault, world):
     i["vcpu"] = 2
     i["mem_gb"] = 2
     i["credit_balance"] = 0
-    i["cpu_baseline_pct"] = 15
+    i["cpu_baseline_pct"] = 20
 
 
 @faults.register("cloud_nat_snat_missing")
@@ -668,7 +808,7 @@ def _cdn_origin(world):
 def _cdn_origin_inject(fault, world):
     p = fault.get("params") or {}
     d = _find(_cloud(world).get("cdns") or [], "domain", p.get("domain"))
-    d["content"] = "10.0.9.99"
+    d["content"] = p.get("stale_origin", "47.98.12.30")
 
 
 @faults.register("cloud_ack_nodepool_small")
@@ -679,8 +819,12 @@ def _ack_pool(world):
             continue
         for np in a.get("nodepools") or []:
             if np.get("id") == p.get("nodepool"):
-                ok = np.get("family") == p.get("expected_family")
-                return ok, "节点池规格已满足工作负载" if ok else "节点池规格仍小于工作负载需求"
+                nodes = np.get("nodes") or []
+                ok = (np.get("family") == p.get("expected_family")
+                      and bool(nodes)
+                      and all(n.get("family") == p.get("expected_family") for n in nodes)
+                      and len(nodes) >= np.get("desired", 0))
+                return ok, "节点池规格已满足工作负载且存量节点已替换" if ok else "节点池规格或存量节点仍小于工作负载需求"
     return False, "节点池不存在"
 
 
@@ -693,6 +837,8 @@ def _ack_pool_inject(fault, world):
         for np in a.get("nodepools") or []:
             if np.get("id") == p.get("nodepool"):
                 np["family"] = "ecs.c7.large"
+                for n in np.get("nodes") or []:
+                    n["family"] = "ecs.c7.large"
 
 
 @faults.register("cloud_ess_config_wrong")

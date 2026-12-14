@@ -102,7 +102,7 @@ checks:
   description: 读当前舱壁 off
   category: diagnosis
   command: dep show --service checkout
-  expect: contains:off
+  expect: 'contains:"Bulkhead": "off"'
   why: |
     checkout 同时依赖 payment 与 inventory，一个慢依赖会不会拖垮另一个，取决于资源池是否隔离。竞争假设：线程池共享、慢依赖占满全池（开舱壁按依赖隔离）；入口无限制、突发流量压垮下游（配限流）；两者都缺（组合配置）。dep show 的 Bulkhead 与 RateLimit 两个字段判别隔离与限速各自的有无。
   read: |
@@ -112,12 +112,12 @@ checks:
   description: 限流已配置
   category: fix
   command: dep show --service checkout
-  expect: contains:200
+  expect: 'contains:"RateLimit": 200,'
 - id: d05_c2
   description: 舱壁已开启
   category: fix
   command: dep show --service checkout
-  expect: contains:on
+  expect: 'contains:"Bulkhead": "on"'
 fix_reasoning:
   why: |
     共享池加无限速，慢依赖与突发流量都能把爆炸半径扩到整个 checkout。竞争修法：只开舱壁——池隔离了但突发仍会压垮下游；只配限流——入口速率受控但慢依赖照样占满共享池；舱壁 on 加限流 200 一起落——横向隔离资源池、纵向控制入口速率，两道闸各管一个方向，阈值按下游可承受压力定。

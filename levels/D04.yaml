@@ -105,11 +105,11 @@ checks:
   description: 读当前熔断 off
   category: diagnosis
   command: dep show --service checkout
-  expect: contains:off
+  expect: 'contains:"Circuit": "off"'
   why: |
     推演警告线程池级联，配置侧要确认保护是否真的缺位。竞争假设：Circuit off 且 Fallback 空（既无快速失败也无退路，两者都补）；Circuit on 但 Fallback 空（熔断后全失败，只补降级）；两者齐全只是阈值问题（调阈值）。dep show 的 Circuit 与 Fallback 组合判别缺的是哪一半。
   read: |
-    Circuit 是 off、Fallback 是空串：快速失败与降级退路两半都缺，payment 坏时 checkout 只能干等加反复重试。单开熔断不配降级，只是把线程池级联换成全量失败——决策要把两半一起补齐。
+    Circuit 是 off、Fallback 是空串：快速失败与降级退路两半都缺，payment 坏时 checkout 只能等满超时加反复重试。单开熔断不配降级，只是把线程池级联换成全量失败——决策要把两半一起补齐。
   knowledge: [dep-circuit-fallback, res-circuit-breaker]
 - id: d04_c1
   description: 推演无熔断的级联后果
@@ -125,12 +125,12 @@ checks:
   description: 熔断已开启
   category: fix
   command: dep show --service checkout
-  expect: contains:on
+  expect: 'contains:"Circuit": "on"'
 - id: d04_c3
   description: 降级路径已配置
   category: fix
   command: dep show --service checkout
-  expect: contains:cached
+  expect: 'contains:"Fallback": "cached"'
 fix_reasoning:
   why: |
     Circuit off 加 Fallback 空，意味着 payment 坏时 checkout 既不停手也无退路。竞争修法：只开熔断——快速失败但请求全报错，级联变全灭；只配降级不开熔断——慢调用仍占线程，降级被拖死；熔断加 cached 降级一起上——错误率超阈值即快速失败转读缓存，核心下单链路有损但保得住。熔断与降级缺一不可。

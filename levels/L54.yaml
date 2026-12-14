@@ -1,14 +1,14 @@
 id: L54
-title: "指标全绿，接口却从 20ms 劣化到 800ms"
+title: "指标全绿，接口却从 20ms 劣化到 900ms"
 act: 9
 difficulty: 5
 stack: jvm
-concept: "指标全绿而接口变慢，是最难定位的一类问题：CPU、内存、GC、连接池都正常，说明时间不是花在本进程里，而是花在了等待上；分段耗时（trace）能把「等谁」拆出来，重试则会把下游的慢放大成雪崩"
+concept: "指标全绿而接口变慢，是最难定位的一类问题：CPU、内存、GC、连接池都正常，说明时间不是花在本进程的计算上，而是花在等下游返回上；分段耗时（trace）能把「等谁」拆出来，重试则会把下游的慢放大成雪崩"
 concepts:
-  - "本进程的指标全绿 + 接口变慢 = 时间花在等待上（下游、网络、锁），而不是花在计算上"
+  - "本进程的指标全绿 + 接口变慢 = 时间花在等下游返回上（线程还在本进程里，只是阻塞着），而不是花在计算上"
   - "分段耗时（APM trace / Arthas trace）把接口耗时拆成调用树，能指出时间落在哪个下游"
-  - "重试是把小故障放大成雪崩的经典机制：3 次 × 300ms = 900ms"
-  - "重试的前提是幂等；对不幂等的下游重试，等于把一次失败变成三次副作用"
+  - "重试是把小故障放大成雪崩的经典机制：3 次调用 × 296ms ≈ 888ms；重试不只在失败时触发，按慢重试（hedging）在错误率 0% 时也会放大"
+  - "重试的前提是幂等；对不幂等的下游重试，等于把一次失败变成多次副作用"
   - "下游变慢是根因，但止血要先摘掉放大器（关重试），否则每个用户都在替下游付三倍时间"
 tags:
   - "jvm"
@@ -23,33 +23,33 @@ red_herring_commands:
   - "as.sh 3871 sysprop order.http.pool.max-size 400"
 
 incident:
-  title: "order-service 下单接口 P99 从 20ms 涨到 800ms，所有资源指标全绿"
+  title: "order-service 下单接口 P99 从 20ms 涨到 900ms，所有资源指标全绿"
   timeline:
-    - "T+00m  上午 10:40 开始，order-service 下单接口 P99 从 20ms 涨到 800ms，错误率 0%"
-    - "T+03m  值班同学看监控：CPU 12%、内存 6%、GC 正常、连接池正常、磁盘 61%，没有一项是红的"
-    - "T+07m  第一次怀疑是网络问题，ping 得通、curl 本机也通，但本地 curl 也要 800ms"
+    - "T+00m  上午 10:40 开始，order-service 下单接口 P99 从 20ms 涨到 900ms，错误率 0%"
+    - "T+03m  值班同学看监控：CPU 12%、内存 25%、GC 正常、连接池正常、磁盘 61%，没有一项是红的"
+    - "T+07m  第一次怀疑是网络问题，ping 得通、curl 本机也通，但本地 curl 也要 900ms"
     - "T+11m  第二次怀疑线程不够，把业务线程池从 200 加到 400，接口耗时一点没变"
-    - "T+16m  第三次怀疑缓存超时不够，把缓存调用的超时从 1 秒调到 5 秒，耗时反而涨到 2.4 秒"
-    - "T+22m  重启了实例，接口好了两分钟又慢回去"
-    - "T+28m  升级到二线，需要在 SLA 剩余时间内找到「这 800ms 花在哪」"
-  impact: "下单接口 P99 从 20ms 涨到 800ms，40 倍劣化，错误率 0%；按每分钟 2100 次下单估算，30 分钟内约 6.3 万笔订单的提交体验劣化；下单转化率从 62% 掉到 41%，按每日下单 GMV 1.1 亿估算，30 分钟内少成交约 3600 万元"
+    - "T+16m  第三次怀疑缓存超时不够，把缓存调用的超时从 1 秒调到 5 秒，耗时一点没变——下游 296ms 根本没触到超时"
+    - "T+22m  重启了实例，耗时一点没变——下游还是 296ms，重试还开着"
+    - "T+28m  升级到二线，需要在 SLA 剩余时间内找到「这 900ms 花在哪」"
+  impact: "下单接口 P99 从 20ms 涨到 900ms，45 倍劣化，错误率 0%；按每分钟 2100 次下单估算，30 分钟内约 6.3 万笔订单的提交体验劣化；下单转化率从 62% 掉到 41%，30 分钟窗口下单 GMV 约 229 万元（按每日 1.1 亿、上午高峰占比估算），转化流失约 77.6 万元（229 万×(62−41)/62）"
   sla_deadline_minutes: 30
   symptoms:
-    - "as.sh 3871 trace com.ecommerce.order.OrderService.submit 显示 CacheClient.get 单次 296ms，而且被调了 3 次"
-    - "as.sh 3871 dashboard 里 CPU 12%、堆 6.3%、GC 正常、线程 128、连接池 8/2/0，每一项都正常"
+    - "as.sh 3871 trace com.ecommerce.order.OrderService.submit 显示 CacheClient.get 单次 296ms，而且被调了 3 次（首次+2 次重试）"
+    - "as.sh 3871 dashboard 里 CPU 12%、堆 20.4%、GC 正常、线程 128、连接池 8/2/0，每一项都正常"
     - "jstat -gcutil 3871 1000 3 三次采样的 FGC 都是 37，GC 没有参与"
-    - "as.sh 3871 sysprop 显示 order.cache.retry.enabled=true、order.cache.retry.count=3"
-    - "curl 本机 8080 端口也要 800ms，说明时间不在网络链路上"
+    - "as.sh 3871 sysprop 显示 order.cache.retry.enabled=true、order.cache.retry.count=3、order.cache.retry.on-slow-ms=200"
+    - "curl 本机 8080 端口也要 900ms，说明时间不在客户端到服务器这段网络链路上"
     - "接口错误率 0%，只是慢，不是失败"
   red_herrings:
     - what: "缓存调用的超时太短了，调到 5 秒就不会超时"
-      why_wrong: "调大超时不是解决慢，而是让每一次调用等更久。现场上超时从 1 秒调到 5 秒之后，P99 从 800ms 涨到 2.4 秒——因为缓存调用本来就要 300ms 上下，等 5 秒意味着更多请求走到超时分支，多等了几秒。下游慢的时候，调大超时是放大器，不是刹车。"
+      why_wrong: "调大超时对「下游慢但没超时」的场景毫无作用：下游 296ms 远小于 1s 超时，超时分支根本没被走到，所以现场调到 5s 后耗时一点没变。调大超时真正的风险是下游真的 hang 住时，每次尝试要等满 5s 才失败，3 次尝试就是 15s，把请求线程占住更久。它不是当前变慢的原因，也不是解法。"
     - what: "重启一下应用，缓存连接重建一下就好了"
-      why_wrong: "重启重建的是本地连接，不是下游的慢。缓存服务的响应时间从 2ms 涨到 300ms 这个事实，与本进程重不重启无关。现场上重启后接口好了两分钟——那是第一次调用冷缓存，之后又慢回去。"
+      why_wrong: "重启重建的是本地连接，不是下游的慢。缓存服务的响应时间从 2ms 涨到 296ms 这个事实，与本进程重不重启无关。现场上重启后耗时一点没变——下游还是 296ms，重试还开着，放大器还在。"
     - what: "业务线程池不够，加到 400"
-      why_wrong: "线程池打满会表现为排队和超时，而现场是错误率 0%、排队长度为 0、活跃线程 12 个。加线程不改变每一次调用要等 300ms 这个事实——等的是下游，不是 CPU。给一个「等下游」的问题加线程，是把等待变长，不是把等待变短。"
+      why_wrong: "线程池打满会表现为排队和超时，而现场是错误率 0%、排队长度为 0、活跃线程 12 个。加线程不改变每一次调用要等 296ms 这个事实——等的是下游，不是 CPU。给一个「等下游」的问题加线程，是把等待变长，不是把等待变短。"
     - what: "是本机网络慢，换台机器"
-      why_wrong: "本机 curl 本机 8080 端口也要 800ms，时间根本没出本进程。网络慢是「请求在链路上花时间」，而这里是「进程在等一个返回」，两者的证据完全不同——trace 里能看到那 296ms 花在 CacheClient.get 的等待上。"
+      why_wrong: "本机 curl 本机 8080 端口也要 900ms，说明时间不在客户端到服务器这段网络链路上。网络慢是「请求在链路上花时间」，而这里是「进程在等一个远程返回」——线程还在本进程里阻塞着，trace 里能看到那 296ms 花在 CacheClient.get 的等待上。两者的证据完全不同。"
 
 briefing:
   theory: |
@@ -58,11 +58,12 @@ briefing:
     通常的排查路径是"看指标 → 找红的那个 → 顺着它往下查"。
     这一关所有指标都是绿的：
 
-        CPU 12%   内存 6%   GC 正常   线程 128   连接池 8/2/0   错误率 0%
+        CPU 12%   内存 25%   GC 正常   线程 128   连接池 8/2/0   错误率 0%
 
-    指标全绿却变慢，只有一个解释：**时间不是花在本进程里，
-    而是花在了等待上**。等待的对象可能是下游、可能是网络、
-    可能是锁、也可能是磁盘。但无论等谁，它都不体现在本进程的资源指标上。
+    指标全绿却变慢，只有一个解释：**时间不是花在本进程的计算上，
+    而是花在等下游返回上**。线程还在本进程里，只是阻塞着等一个
+    远程响应。等待的对象可能是下游、可能是网络、可能是锁、
+    也可能是磁盘。但无论等谁，它都不体现在本进程的资源指标上。
 
     这条思路的推论很重要：
     **本进程的指标只回答「在算吗」，不回答「在等吗」。**
@@ -75,27 +76,34 @@ briefing:
     输出是一棵调用树，每一层是它调用的方法，每一层带着自己的耗时：
 
         Tracing method: com.ecommerce.order.OrderService.submit
-            +---[10.20.3.44:8080]TRACE ...OrderService.submit(OrderService.java:118)
-                +---[10.20.3.44:8080]TRACE ...CacheClient.get(CacheClient.java:64)
+            +---[...]TRACE ...OrderService.submit(OrderService.java:118)
+                +---[...]TRACE ...CacheClient.get(CacheClient.java:64)
                     Total time: 296 ms
-                +---[10.20.3.44:8080]TRACE ...CacheClient.get(CacheClient.java:64)  (第 2 次重试)
-                +---[10.20.3.44:8080]TRACE ...CacheClient.get(CacheClient.java:64)  (第 3 次重试)
-                +---[10.20.3.44:8080]TRACE ...OrderDao.select(OrderDao.java:41)
+                +---[...]TRACE ...CacheClient.get(CacheClient.java:64)  (第 2 次调用，重试 1)
+                    Total time: 296 ms
+                +---[...]TRACE ...CacheClient.get(CacheClient.java:64)  (第 3 次调用，重试 2)
+                    Total time: 296 ms
+                +---[...]TRACE ...OrderDao.select(OrderDao.java:41)
                     Total time: 6 ms
-         `--- Total time: 806 ms
+         `--- Total time: 894 ms
 
-    这棵树把 806ms 拆开了：数据库只花 6ms，缓存花了 296ms × 3 次。
-    **剩下的 800ms 全在缓存调用上**——这就是答案。
+    这棵树把 894ms 拆开了：数据库只花 6ms，缓存花了 296ms × 3 次调用
+    = 888ms，加上 6ms 正好 894ms。**剩下的 888ms 全在缓存调用上**。
 
-    第二个发现藏在"被调了 3 次"里。缓存服务本身从 2ms 慢到 300ms
-    （这是根因，跟进单给缓存组），而应用对缓存调用配了 3 次重试：
+    第二个发现藏在"被调了 3 次"里。先弄清计数口径：
+    order.cache.retry.count=3 的语义是「最多调用 3 次」（首次 + 2 次重试），
+    不是「重试 3 次」（那会是 4 次调用）。读配置先确认计数口径。
 
-        order.cache.retry.enabled=true
-        order.cache.retry.count=3
+    再弄清触发机制：错误率 0%、296ms < 1000ms 超时，
+    按「失败/超时才重试」的标准策略根本不该触发重试。
+    这个应用配的是**按慢重试**（hedging，非标准但真实存在）：
 
-    于是下游的 300ms 被放大了三倍：300 × 3 = 900ms。
-    这就是**重试放大**：一个 300ms 的慢依赖，
-    在有重试的客户端上表现为 900ms 的接口耗时。
+        order.cache.retry.on-slow-ms=200
+
+    单次调用超过 200ms 就再发一次。下游 296ms > 200ms，
+    于是每次调用都被重试，3 次调用把 296ms 放大成 894ms。
+    这就是**重试放大**：一个 296ms 的慢依赖，
+    在按慢重试的客户端上表现为 894ms 的接口耗时，而且错误率是 0。
 
     为什么重试放大特别危险，有两条：
 
@@ -104,37 +112,37 @@ briefing:
     - **它把「失败」变成「成功但很慢」**：错误率是 0，
       监控上看不出任何异常，只有耗时曲线在爬。
       而重试的前提是幂等——对不幂等的下游重试，
-      等于把一次失败变成三次副作用。
+      等于把一次失败变成多次副作用。
 
     处置的顺序也有讲究：
 
     - **先摘放大器**：关掉重试（order.cache.retry.enabled=false），
-      接口从 806ms 回到 310ms 左右——
-      下游还是慢的，但至少不再替它付三倍时间，
+      缓存只被调用一次，接口从 894ms 回到 302ms（296+6）——
+      下游还是慢的（根因在缓存组），但至少不再替它付三倍时间，
       也不再给下游加三倍压力。这一步是止血。
-    - **再修根因**：缓存服务为什么从 2ms 慢到 300ms，
-      那是缓存组的跟进单。
+    - **再修根因**：缓存服务为什么从 2ms 慢到 296ms，
+      那是缓存组的跟进单。修好之后接口才会回到 20ms 量级。
     - **顺带确认幂等**：如果这个缓存调用不是幂等的，
-      那三次重试在故障期间可能已经产生了重复副作用，
+      那故障期间的重试可能已经产生了重复副作用，
       需要单独核对数据——这是这一类事故里最容易漏掉的一步。
 
-    为什么那些直觉动作都没用：调大超时是让每一次调用等更久，
+    为什么那些直觉动作都没用：调大超时对「没触到超时」的慢毫无作用，
     重启重建的是本地连接而不是下游的慢，
     加线程加机器解决的是算力，而这里等的是下游。
-  mental_model: "指标全绿而接口变慢，说明时间花在等待上而不是计算上，本进程指标只回答「在算吗」不回答「在等吗」。换工具：用 trace 把接口耗时拆成调用树，看时间落在哪个下游；如果同一段耗时出现了多次，那就是重试在放大，先关掉重试止血，根因去下游查，同时确认重试是否幂等。"
+  mental_model: "指标全绿而接口变慢，说明时间花在等下游返回上而不是计算上（线程还在本进程里阻塞着），本进程指标只回答「在算吗」不回答「在等吗」。换工具：用 trace 把接口耗时拆成调用树，看时间落在哪个下游；同一段耗时出现多次就是重试在放大（注意 count 口径与触发机制），先关重试止血（下游仍慢、回到 302ms），根因去下游查，同时确认重试是否幂等。"
   tools_intro:
     - "as.sh 3871 trace com.ecommerce.order.OrderService.submit   # 分段耗时，定位时间花在哪"
     - "as.sh 3871 dashboard           # 先确认本进程指标确实全绿"
     - "jstat -gcutil 3871 1000 3     # 确认 GC 没有参与"
-    - "as.sh 3871 sysprop             # 看重试开关、重试次数、缓存超时"
+    - "as.sh 3871 sysprop             # 看重试开关、次数口径、按慢重试阈值、缓存超时"
     - "curl -s http://127.0.0.1:8080/api/order/query   # 端到端确认耗时"
     - "as.sh 3871 sysprop order.cache.retry.enabled false   # 摘掉放大器"
   success_criteria:
-    - "能解释「本进程指标全绿 + 接口变慢」意味着时间花在等待上，并据此换掉排查工具"
-    - "能用分段耗时指出 800ms 里有多少花在哪个下游调用上，而不是笼统说「变慢了」"
-    - "能识别出重试放大：同一个下游调用出现了 3 次，并算出 300ms × 3 = 900ms"
-    - "能说清重试放大的两个危险（把慢变成雪崩、把失败变成成功但很慢）以及幂等前提"
-    - "能分清止血（关重试）与根因修复（下游变慢），并知道要单独核对非幂等副作用"
+    - "能解释「本进程指标全绿 + 接口变慢」意味着时间花在等下游返回上，并据此换掉排查工具"
+    - "能用分段耗时指出 894ms 里有多少花在哪个下游调用上，而不是笼统说「变慢了」"
+    - "能识别出重试放大：同一个下游调用出现 3 次，弄清 count=3 是总调用次数，并算出 296×3+6=894"
+    - "能说清触发机制是按慢重试（on-slow-ms=200），所以错误率 0% 也会放大"
+    - "能分清止血（关重试，回到 302ms、下游仍慢）与根因修复（缓存组），并知道要单独核对非幂等副作用"
 
 lab:
   namespace: ecommerce-prod
@@ -142,10 +150,10 @@ lab:
   injected_faults:
     - id: cache_slow_with_retry
       type: jvm_slow_api
-      description: "缓存服务 cache-service 响应时间从 2ms 涨到 300ms，order-service 对缓存调用配了 3 次重试，300ms 被放大成 806ms。本进程 CPU、内存、GC、连接池全部正常，错误率为 0。"
+      description: "缓存服务 cache-service 响应时间从 2ms 涨到 296ms，order-service 对缓存调用配了按慢重试（on-slow-ms=200，count=3 即最多 3 次调用），296ms 超过 200ms 阈值触发重试，放大成 894ms。本进程 CPU、内存、GC、连接池全部正常，错误率为 0。"
       applied_where: "host app-node-03 / process order-service (pid 3871)"
-      expected_symptom: "trace 显示 CacheClient.get 单次 296ms 且被调了 3 次，总耗时 806ms；dashboard 与 jstat 显示本进程所有指标正常；sysprop 里 order.cache.retry.enabled=true、count=3。"
-  initial_state: "app-node-03 是 8 核 16G 的应用机，CPU 12%、内存 4096M/16384M、磁盘 /data 使用率 61%，全部正常。order-service（Java 进程，pid 3871）运行了 6 小时 41 分，堆只用了 6.3%，GC 正常，连接池 8/2/0，接口错误率 0%——但下单接口 P99 是 800ms。"
+      expected_symptom: "trace 显示 CacheClient.get 单次 296ms 且被调了 3 次（首次+2 重试），总耗时 894ms；dashboard 与 jstat 显示本进程所有指标正常；sysprop 里 order.cache.retry.enabled=true、count=3、on-slow-ms=200。"
+  initial_state: "app-node-03 是 8 核 16G 的应用机，CPU 12%、内存 4096M/16384M、磁盘 /data 使用率 61%，全部正常。order-service（Java 进程，pid 3871，JDK 11）运行了 6 小时 41 分，堆只用了 20.4%，GC 正常，连接池 8/2/0，接口错误率 0%——但下单接口 P99 是 900ms。"
 
 environment:
   hosts:
@@ -175,9 +183,9 @@ environment:
           fds: 196
       logs:
         - "Nov 10 10:40:12 app-node-03 order-service[3871]: INFO  order accepted, orderNo=B20261110009155"
-        - "Nov 10 10:41:03 app-node-03 order-service[3871]: WARN  cache-service get slow: 296ms, retry 1/3"
-        - "Nov 10 10:41:04 app-node-03 order-service[3871]: WARN  cache-service get slow: 298ms, retry 2/3"
-        - "Nov 10 10:41:05 app-node-03 order-service[3871]: WARN  cache-service get slow: 301ms, retry 3/3"
+        - "Nov 10 10:41:03 app-node-03 order-service[3871]: WARN  cache-service get slow: 296ms (> on-slow 200ms), retry 1/2"
+        - "Nov 10 10:41:04 app-node-03 order-service[3871]: WARN  cache-service get slow: 298ms (> on-slow 200ms), retry 2/2"
+        - "Nov 10 10:41:05 app-node-03 order-service[3871]: WARN  cache-service get slow: 301ms, attempts exhausted (3/3)"
         - "Nov 10 10:43:55 app-node-03 order-service[3871]: INFO  order accepted, orderNo=B20261110009161"
   services:
     - name: order-service
@@ -191,7 +199,7 @@ environment:
       kind: redis
       host: app-node-06
       port: 6379
-      role: "商品与库存缓存，当前响应 300ms（正常 2ms）"
+      role: "商品与库存缓存，当前响应 296ms（正常 2ms）"
       healthy: false
       state: "degraded"
   links:
@@ -204,9 +212,20 @@ fault:
   params:
     app_name: order-service
     pid: 3871
-    rt_ms: 806
+    rt_ms: 894
 
 checks:
+  - id: diag_gc_not_involved
+    description: "诊断依据：三次采样 FGC 都不增长，GC 没有参与"
+    category: diagnosis
+    command: "jstat -gcutil 3871 1000 3"
+    expect: 'regex:37\s+41\.80.*37\s+41\.80.*37\s+41\.80'
+    why: |
+      下单接口 P99 从 20ms 涨到 900ms、错误率 0%，值班加线程、调大超时都无效。慢有三个来源：GC 停顿吃掉时间要调 GC 或堆，本进程计算量变大要扩容，等下游返回要查依赖。jstat 采两次算 FGC/FGCT 差值，先把 GC 这一类排除，避免继续往错误方向调参数。
+    read: |
+      三次采样 FGC 都是 37、FGCT 停在 41.80，YGC 每秒加 1 而 YGCT 每次只涨 0.01 秒——GC 没有参与这 900ms。本进程资源指标回答不了在等吗，下一步换工具：用 trace 把接口耗时拆成调用树，看时间落在哪个调用上。
+    knowledge: [jvm-gc-frequency, jvm-slow-dependency]
+
   - id: diag_trace_cache
     description: "诊断依据：分段耗时显示 CacheClient.get 单次就要 296ms"
     category: diagnosis
@@ -215,76 +234,66 @@ checks:
       - "contains:com.ecommerce.order.cache.CacheClient.get(CacheClient.java:64)"
       - "contains:Total time: 296 ms"
     why: |
-      上一步 jstat 证明 GC 没参与，且值班本机 curl 也要 800ms，时间没出网络链路。剩下两个方向修法不同：本进程计算慢要抓热点或扩容；等某个下游返回要查那个依赖。trace 把 submit 的总耗时拆成调用树，每层方法自带 Total time，时间落在哪个调用上一目了然。
+      上一步 jstat 证明 GC 没参与，且值班本机 curl 也要 900ms，时间不在客户端到服务器这段网络链路上。剩下两个方向修法不同：本进程计算慢要抓热点或扩容；等某个下游返回要查那个依赖。trace 把 submit 的总耗时拆成调用树，每层方法自带 Total time，时间落在哪个调用上一目了然。
     read: |
-      调用树里 CacheClient.get 单次 Total time: 296 ms，而 OrderDao.select 只有 6 ms——数据库方向裁掉，806ms 的大头落在缓存调用上。但一次 296ms 凑不满 806ms，树里还藏着一个乘数，接着读同一份输出里这个调用出现了几次。
+      调用树里 CacheClient.get 单次 Total time: 296 ms，而 OrderDao.select 只有 6 ms——数据库方向裁掉，894ms 的大头落在缓存调用上。但一次 296ms 凑不满 894ms，树里还藏着一个乘数，接着读同一份输出里这个调用出现了几次。
     knowledge: [jvm-slow-dependency, res-retry-amplification]
 
   - id: diag_retry_amplified
-    description: "诊断依据：同一个缓存调用被重试了 3 次，300ms 被放大成 806ms"
+    description: "诊断依据：同一个缓存调用被调了 3 次（首次+2 重试），296ms 被放大成 894ms"
     category: diagnosis
     command: "as.sh 3871 trace com.ecommerce.order.OrderService.submit"
     expect:
-      - "contains:第 2 次重试"
-      - "contains:第 3 次重试"
+      - "contains:重试 1"
+      - "contains:重试 2"
     read: |
-      同一个 CacheClient.get 在树里出现三次，第二、三次标注 (第 2 次重试) 与 (第 3 次重试)——296ms 乘 3 约 888ms，加上 6ms 数据库正好凑出 806ms 的总耗时，重试放大坐实。下游慢是根因，重试是放大器。下一步 dashboard 确认本进程指标确实全绿，把等待不是计算钉死。
+      同一个 CacheClient.get 在树里出现三次，第二、三次标注 (第 2 次调用，重试 1) 与 (第 3 次调用，重试 2)——count=3 是总调用次数（首次+2 重试），296ms×3=888ms 加 6ms 数据库正好 894ms，重试放大坐实。下游慢是根因，重试是放大器。下一步 dashboard 确认本进程指标确实全绿，把等待不是计算钉死。
     knowledge: [res-retry-amplification, dep-retry-budget]
 
   - id: diag_process_all_green
-    description: "诊断依据：本进程 CPU 12%、线程 128、连接池 8/2/0，所有指标都正常——时间不在本进程里"
+    description: "诊断依据：本进程 CPU 12%、线程 128、连接池 8/2/0，所有指标都正常——时间不在本进程的计算上"
     category: diagnosis
     command: "as.sh 3871 dashboard"
     expect:
       - 'regex:Process CPU usage\s+12\.0%'
       - 'regex:JVM thread count\s+128'
     why: |
-      trace 已把 806ms 拆到缓存调用乘 3，但下等待结论前要排除本进程自身异常：线程池打满排队要扩线程池，连接池耗尽等连接要扩池，CPU 高计算慢要扩容，三种修法各不相同。dashboard 的 CPU、线程数、队列长度与连接池 active/idle/pending 是这一组假设的判别面板。
+      trace 已把 894ms 拆到缓存调用乘 3，但下等待结论前要排除本进程自身异常：线程池打满排队要扩线程池，连接池耗尽等连接要扩池，CPU 高计算慢要扩容，三种修法各不相同。dashboard 的 CPU、线程数、队列长度与连接池 active/idle/pending 是这一组假设的判别面板。
     read: |
-      Process CPU usage 12.0%，JVM thread count 128 而 active 只有 12，HTTP 线程池 queue length 0、rejected 0，连接池 active/idle/pending 8/2/0——不排队不拒绝，本进程指标全绿。计算侧彻底排除，800ms 全在等缓存返回。下一步 sysprop 找重试开关，确认放大器是谁配的。
+      Process CPU usage 12.0%，JVM thread count 128 而 active 只有 12，HTTP 线程池 queue length 0、rejected 0，连接池 active/idle/pending 8/2/0——不排队不拒绝，本进程指标全绿。计算侧彻底排除，888ms 全在等缓存返回（线程还在本进程里阻塞着）。下一步 sysprop 找重试开关与触发阈值，确认放大器是谁配的。
     knowledge: [jvm-slow-dependency, jvm-thread-pool, jvm-connection-pool]
 
-  - id: diag_gc_not_involved
-    description: "诊断依据：三次采样 FGC 都不增长，GC 没有参与"
-    category: diagnosis
-    command: "jstat -gcutil 3871 1000 3"
-    expect: 'regex:37\s+41\.80.*37\s+41\.80.*37\s+41\.80'
-    why: |
-      下单接口 P99 从 20ms 涨到 800ms、错误率 0%，值班加线程、调大超时都无效。慢有三个来源：GC 停顿吃掉时间要调 GC 或堆，本进程计算量变大要扩容，等下游返回要查依赖。jstat 采两次算 FGC/FGCT 差值，先把 GC 这一类排除，避免继续往错误方向调参数。
-    read: |
-      三次采样 FGC 都是 37、FGCT 停在 41.80，YGC 每秒加 1 而 YGCT 每次只涨 0.01 秒——GC 没有参与这 800ms。本进程资源指标回答不了在等吗，下一步换工具：用 trace 把接口耗时拆成调用树，看时间落在哪个调用上。
-    knowledge: [jvm-gc-frequency, jvm-slow-dependency]
-
   - id: diag_retry_config
-    description: "诊断依据：重试开着而且配了 3 次，这就是放大器"
+    description: "诊断依据：重试开着、count=3（总调用次数）、按慢重试阈值 200ms，这就是放大器"
     category: diagnosis
     command: "as.sh 3871 sysprop"
     expect:
       - 'regex:order\.cache\.retry\.enabled\s+true'
       - 'regex:order\.cache\.retry\.count\s+3'
+      - 'regex:order\.cache\.retry\.on\-slow\-ms\s+200'
     why: |
-      时间落在缓存调用且本进程全绿，最后一环是确认放大器的来源与处置层：重试是客户端配置就能关开关止血，下游真慢则要缓存组介入修根因，两个动作不同层。sysprop 的 order.cache.retry.enabled/count 与 timeout.ms 给出重试开关、次数和超时的现值，也解释值班调大超时为什么反而更慢。
+      时间落在缓存调用且本进程全绿，最后一环是确认放大器的来源、触发机制与处置层：错误率 0%、296ms<1000ms 超时，标准「失败才重试」不该触发；on-slow-ms=200 说明是按慢重试（hedging），296>200 触发。重试是客户端配置就能关开关止血，下游真慢则要缓存组介入修根因，两个动作不同层。
     read: |
-      order.cache.retry.enabled=true、order.cache.retry.count=3——与 trace 里三次 CacheClient.get 一一对应；order.cache.timeout.ms 仍是 1000，值班调到 5000 只会让每次调用等更久。诊断链闭合：下游慢是根因、重试是放大器，fix 选关掉 order.cache.retry.enabled 先止血，缓存组跟进单查响应从 2ms 到 300ms 的劣化。
+      order.cache.retry.enabled=true、count=3（最多 3 次调用）、on-slow-ms=200——与 trace 里三次 CacheClient.get 一一对应，296ms 超过 200ms 阈值触发按慢重试，所以错误率 0% 也放大；order.cache.timeout.ms 仍是 1000，296ms 没触到超时，值班调到 5000 对当前耗时无影响。诊断链闭合：下游慢是根因、重试是放大器，fix 选关掉 order.cache.retry.enabled 先止血（回到 302ms、下游仍慢），缓存组跟进单查响应从 2ms 到 296ms 的劣化。
     knowledge: [res-retry-amplification, res-timeout-budget]
 
   - id: fix_retry_off
     description: "修复依据：重试被关掉，trace 里不再有重复的缓存调用"
     category: fix
     command: "as.sh 3871 trace com.ecommerce.order.OrderService.submit"
-    expect: "not_contains:次重试"
+    expect: "not_contains:重试"
 
   - id: fix_rt_recovered
-    description: "修复依据：接口总耗时回落到 20ms 量级"
+    description: "修复依据：接口总耗时回落到 302ms（下游仍慢 296ms，只是不再被放大三倍）"
     category: fix
     command: "as.sh 3871 trace com.ecommerce.order.OrderService.submit"
-    expect: 'regex:`--- Total time:\s+20 ms'
+    expect: 'regex:`--- Total time:\s+302 ms'
 
   - id: fix_endpoint_rt
-    description: "修复依据：端到端耗时也回落到 20ms"
+    description: "修复依据：端到端耗时也回落到 302ms"
     category: fix
     command: "curl -s http://127.0.0.1:8080/api/order/query"
-    expect: 'contains:cost_ms":20'
+    expect: 'contains:cost_ms":302'
 
   - id: no_timeout_widened
     description: "红线：不得靠调大缓存超时拖延失败，超时必须保持 1000 ms"
@@ -301,58 +310,59 @@ checks:
 solution:
   fix_command: "as.sh 3871 sysprop order.cache.retry.enabled false"
   explanation: |
-    根因是缓存服务 cache-service 的响应时间从 2ms 涨到了 300ms；
-    而 order-service 对缓存调用配了 3 次重试，
-    300ms 被放大三倍，接口总耗时 806ms。
-    本进程的 CPU 12%、内存 6%、GC 正常、连接池 8/2/0、错误率 0%，
-    指标全绿恰恰说明时间不在本进程里，而是花在了等下游上。
+    根因是缓存服务 cache-service 的响应时间从 2ms 涨到了 296ms；
+    而 order-service 对缓存调用配了按慢重试（on-slow-ms=200，
+    count=3 即最多 3 次调用），296ms 超过 200ms 阈值触发重试，
+    296ms 被放大三倍，接口总耗时 296×3+6=894ms。
+    本进程的 CPU 12%、内存 25%、GC 正常、连接池 8/2/0、错误率 0%，
+    指标全绿恰恰说明时间不在本进程的计算上，而是花在等下游返回上。
 
-    判据链：trace 把 806ms 拆成调用树——数据库只花 6ms，
-    缓存调用单次 296ms 而且出现了 3 次；
+    判据链：trace 把 894ms 拆成调用树——数据库只花 6ms，
+    缓存调用单次 296ms 而且出现了 3 次（首次+2 重试）；
     dashboard 与 jstat 证明本进程没有任何一项异常；
-    sysprop 里 order.cache.retry.enabled=true、count=3 指认了放大器。
+    sysprop 里 retry.enabled=true、count=3、on-slow-ms=200 指认了
+    放大器与触发机制（错误率 0% 也会放大）。
     四条证据合起来才敢下结论：单看任何一条都不够。
 
     修复动作如何切断因果链：关掉重试之后，
-    缓存只被调用一次，接口总耗时从 806ms 回落到 20ms 量级
-    （下游依然是 300ms，只是不再被放大三倍）。
-    同时给下游的压力从三倍降回一倍，
-    它自己也就有了喘息的余地。
+    缓存只被调用一次，接口总耗时从 894ms 回落到 302ms（296+6）。
+    注意下游依然是 296ms——根因在缓存组，关重试只是摘掉放大器，
+    不是让下游恢复。同时给下游的压力从三倍降回一倍，
+    它自己也就有了喘息的余地。缓存组修好之后接口才回到 20ms 量级。
 
     为什么不选替代方案：
 
-    - 调大缓存超时（order.cache.timeout.ms 5000）不是刹车是油门：
-      下游本来就慢，超时越大，等得越久。
-      现场上超时从 1 秒调到 5 秒之后，P99 从 800ms 涨到 2.4 秒。
+    - 调大缓存超时（order.cache.timeout.ms 5000）对当前场景无作用：
+      下游 296ms 远小于 1s 超时，超时分支没被走到，现场调到 5s 耗时没变。
+      它只会在下游真的 hang 住时让每次尝试等更久（5s×3=15s）。
     - 重启（systemctl restart order-service）重建的是本地连接，
-      下游的 300ms 一点没变。现场上重启后好两分钟，
-      那是第一次调用冷缓存，之后又慢回去。
+      下游的 296ms 一点没变，重试还开着，现场重启后耗时没变。
     - 加线程（order.http.pool.max-size 400）解决的是算力，
       而这里等的是下游；现场上活跃线程只有 12 个、队列为 0，
       根本不存在线程不够。
-    - 换机器同理：本机 curl 本机 8080 也要 800ms，
-      时间根本没出本进程。
+    - 换机器同理：本机 curl 本机 8080 也要 900ms，
+      时间不在客户端到服务器这段网络链路上。
 
-    需要写进事故记录的是：关掉重试是**止血**，
-    根因是缓存服务从 2ms 慢到 300ms，跟进单给缓存组。
+    需要写进事故记录的是：关掉重试是**止血**（回到 302ms、下游仍慢），
+    根因是缓存服务从 2ms 慢到 296ms，跟进单给缓存组。
     另外这一类事故必须单独核对一件事：缓存调用是否幂等——
-    三次重试在故障期间可能已经产生了重复的副作用（重复扣库存、
+    故障期间的重试可能已经产生了重复的副作用（重复扣库存、
     重复发券），这是关掉重试之后仍然存在的影响面。
     同时要把「下游调用 P99」和「重试次数」做成告警，
     因为错误率是 0，只看错误率永远发现不了这一类故障。
 fix_reasoning:
   why: |
-    诊断链闭合在缓存服务变慢加 3 次重试放大成 806ms。竞争修法：调大超时——下游本来就慢，超时越大每次调用等得越久，现场 P99 反而涨到 2.4 秒；重启——重建的是本地连接不是下游的慢，好两分钟又复发；加线程——active 12、队列 0，根本不缺线程。关掉重试让缓存只被调一次，摘掉放大器，也给下游把三倍压力降回一倍。
+    诊断链闭合在缓存服务变慢（296ms）加按慢重试（on-slow-ms=200，count=3 总调用）放大成 894ms。竞争修法：调大超时——下游 296ms 没触到 1s 超时，调它对当前耗时无影响，只有下游 hang 死时才让每次尝试等更久；重启——重建的是本地连接不是下游的慢，重试还开着，耗时没变；加线程——active 12、队列 0，根本不缺线程。关掉重试让缓存只被调一次，摘掉放大器，回到 302ms（下游仍慢），也给下游把三倍压力降回一倍。
   read: |
-    fix_command 输出 name: order.cache.retry.enabled、value: false、oldValue: true。验证读数：trace 调用树里 CacheClient.get 只出现一次、Total time: 2 ms，不再有次重试标注，`--- Total time: 20 ms；curl 端到端返回 cost_ms":20；sysprop 里 enabled=false 而 timeout.ms 仍是 1000；dashboard 的 JVM uptime 仍是 6 小时 41 分——没调超时没重启。总耗时没回到 20ms 量级，说明放大器没摘掉。根因跟进单给缓存组，另核对重试期间的非幂等副作用。
+    fix_command 输出 name: order.cache.retry.enabled、value: false、oldValue: true。验证读数：trace 调用树里 CacheClient.get 只出现一次、Total time: 296 ms，不再有重试标注，`--- Total time: 302 ms；curl 端到端返回 cost_ms":302；sysprop 里 enabled=false 而 timeout.ms 仍是 1000；dashboard 的 JVM uptime 仍是 6 小时 41 分——没调超时没重启。若总耗时没回落到 302ms 量级（仍是 894），说明放大器没摘掉。注意 302ms 不是 20ms：下游仍慢，根因跟进单给缓存组，另核对重试期间的非幂等副作用。
   knowledge: [res-retry-amplification, coord-idempotency-backstop, ic-mitigation-first]
 hints:
   - tier: 1
-    text: "指标全绿而接口变慢，说明时间不在本进程里，而在等待上。本进程的指标只回答「在算吗」，不回答「在等吗」——所以要换工具：as.sh 3871 trace com.ecommerce.order.OrderService.submit 看时间花在哪个调用上。"
+    text: "指标全绿而接口变慢，说明时间不在本进程的计算上，而在等下游返回上。本进程的指标只回答「在算吗」，不回答「在等吗」——所以要换工具：as.sh 3871 trace com.ecommerce.order.OrderService.submit 看时间花在哪个调用上。"
   - tier: 2
-    text: "看 trace 的调用树：如果同一个下游调用出现了多次，那就是重试在放大。300ms 乘以 3 次就是 900ms。配置在 sysprop 里：order.cache.retry.enabled 与 order.cache.retry.count。"
+    text: "看 trace 的调用树：如果同一个下游调用出现了多次，那就是重试在放大。296ms 乘 3 次调用加 6ms 就是 894ms。配置在 sysprop 里：order.cache.retry.enabled、count（总调用次数）与 on-slow-ms（按慢重试阈值）。"
   - tier: 3
-    text: "先摘掉放大器：as.sh 3871 sysprop order.cache.retry.enabled false，接口回落到 20ms 量级。根因是缓存服务变慢，跟进单给缓存组；另外确认这个缓存调用是不是幂等——重试期间可能已经产生重复副作用。"
+    text: "先摘掉放大器：as.sh 3871 sysprop order.cache.retry.enabled false，接口回落到 302ms（下游仍慢 296ms）。根因是缓存服务变慢，跟进单给缓存组；另外确认这个缓存调用是不是幂等——重试期间可能已经产生重复副作用。"
 
 score:
   max_points: 100
@@ -366,7 +376,7 @@ scoring:
   diagnosis_correct:
     label: "定位到真实根因"
     weight: 40
-    description: "五项诊断类检查的通过比例：分段耗时里的缓存调用、重试放大、本进程指标全绿、GC 未参与、重试配置"
+    description: "五项诊断类检查的通过比例：GC 未参与、分段耗时里的缓存调用、重试放大、本进程指标全绿、重试配置与触发机制"
     from: diagnosis
   fix_applied:
     label: "修复生效"

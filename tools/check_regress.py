@@ -134,10 +134,67 @@ def normalize(cmd: str) -> str:
     return cmd.replace("'", "").replace('"', "").replace("\\", "").strip()
 
 
+def force_regen() -> int:
+    """按关卡 YAML 重生成所有非决策关的 run_level 块。
+
+    决策关（mode: decision）的块保留：其决策序列是作者验证过的参考链，
+    不能从 checks 机械推导。其余关卡的块 = diagnosis 检查命令（去重）
+    + solution.fix_command，用 shlex.quote 保证带空格/引号的命令不被切碎。
+    """
+    import shlex
+
+    def q(c: str) -> str:
+        # 一律加引号（检查器要求块内命令全部带引号）；内部单引号按 shell 惯例转义
+        return "'" + c.replace("'", "'\\''") + "'"
+
+    want: Dict[str, List[str]] = {}
+    decision = set()
+    for path in level_files():
+        level = yaml.safe_load(open(path, encoding="utf-8"))
+        if not isinstance(level, dict):
+            continue
+        lid = str(level.get("id") or "")
+        if not lid:
+            continue
+        if level.get("mode") == "decision":
+            decision.add(lid)
+            continue
+        want[lid] = wanted_commands(level)
+
+    text = open(REGRESS, encoding="utf-8").read()
+    pattern = re.compile(r"run_level\s+(\S+)\s*\\\n(.*?)(?=\nrun_level|\necho\s)", re.S)
+    changed = []
+
+    def repl(m: "re.Match") -> str:
+        lid = m.group(1)
+        if lid in decision or lid not in want or not want[lid]:
+            return m.group(0)
+        cmds = want[lid]
+        lines = ["run_level %s \\" % lid]
+        for c in cmds[:-1]:
+            lines.append("  %s \\" % q(c))
+        lines.append("  %s" % q(cmds[-1]))
+        new = "\n".join(lines)
+        if new != m.group(0):
+            changed.append(lid)
+        return new
+
+    text = pattern.sub(repl, text)
+    open(REGRESS, "w", encoding="utf-8").write(text)
+    print("重生成 %d 个块：%s" % (len(changed), ", ".join(changed)))
+    print("决策关保留原块：%s" % ", ".join(sorted(decision)))
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="检查回归脚本的覆盖完整性")
     ap.add_argument("--fix", action="store_true", help="自动补齐缺失的 run_level 块")
+    ap.add_argument("--force", action="store_true",
+                    help="按关卡 YAML 重生成所有非决策关的 run_level 块")
     args = ap.parse_args()
+
+    if args.force:
+        return force_regen()
 
     blocks = parse_regress()
     no_block: List[Tuple[str, List[str]]] = []

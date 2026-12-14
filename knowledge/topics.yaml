@@ -1,6 +1,6 @@
 meta:
   version: 1
-  updated: '2026-12-10'
+  updated: '2026-12-14'
   group_order:
   - 零基础入门
   - 核心思维
@@ -28,6 +28,7 @@ meta:
   - 架构韧性
   - 故障指挥
   - 可靠性预防
+  - SRE 核心能力
 topics:
 - id: obj-pod-container
   group: 对象模型
@@ -156,7 +157,7 @@ topics:
   - kubectl describe pod：看 status.lastState.terminated.exitCode 与 reason，这是最精确的判据
   - exit code 判读：0 正常退出；1 应用自身失败；137 被 SIGKILL（常见 OOMKilled 或强杀）；143 被 SIGTERM（探针失败或优雅驱逐）
   - kubectl logs --previous：拿上一次实例的日志，当前实例日志可能只有残缺信息
-  - 反向排除：ImagePullBackOff 会带 ErrImagePull 事件且 reason 是 ContainerCreating，拉不到镜像根本走不到 CrashLoopBackOff
+  - 反向排除：拉镜像失败停在 Pending 阶段，容器 waiting.reason 从 ErrImagePull 变为 ImagePullBackOff（不是 ContainerCreating），事件带 ErrImagePull 记录，根本走不到 CrashLoopBackOff
   interview:
   - question: CrashLoopBackOff 的根因在哪一步？怎么快速定位？
     answer: '根因在"容器为什么立刻退出"，不在退避行为本身。
@@ -201,15 +202,17 @@ topics:
   - kubectl get pod -o jsonpath='{.spec.containers[*].resources}':核对 requests 与 limits 的比值是否过低
   interview:
   - question: OOMKilled 和节点内存不足是一回事吗？
-    answer: '不是。OOMKilled 指容器内进程触到了自身 cgroup 的 limits.memory 被内核杀死，
+    answer: '通常是两件事。OOMKilled 最常见的形态是容器内进程触到了自身 cgroup 的 limits.memory 被内核杀死，
 
       exit code 137 是 SIGKILL；节点内存不足是调度与驱逐层面的问题，
 
       表现为 Pending 加 FailedScheduling，或节点 memory pressure 触发驱逐。
 
-      排查时以 describe pod 的 reason 为准：OOMKilled 明确写出来且 exit code 是 137，
+      但不要绝对排除节点因素：容器未设 limits 或节点真正耗尽内存时，全局 OOM killer 也可能杀容器进程，
 
-      此时去查容器 limit 设置，而不是去查节点水位。
+      同样被标记 OOMKilled，用 dmesg 区分 memcg OOM 与全局 OOM。
+
+      排查时以 describe pod 的 reason 加 dmesg 的 OOM 记录为准：确认是 memcg 触顶时去查容器 limit 设置，而不是去查节点水位。
 
       '
 - id: net-service-endpoints
@@ -266,19 +269,19 @@ topics:
     '
   why: '这套设计让 Pod 内可以用短名（如 order-service）访问同命名空间服务，
 
-    代价是解析不是"唯一答案"而是"按顺序尝试"。
+    代价是解析不是"唯一答案"而是"按顺序尝试"：先拼 <本命名空间>.svc.cluster.local，再依次尝试后续 search 域。
 
-    当服务名里含横杠且 search 域中恰好存在同名条目时，
+    当本命名空间恰好存在同名 Service 时，短名会确定性地命中那个对象——每次解析结果都一样，
 
-    短名会被拼成另一个合法域名并成功解析，导致请求打到了错误的实例。
+    这是解析顺序的固定行为，不是间歇性故障；"时好时坏"要另找后端健康之类的原因。
 
-    理解解析顺序，才能解释"重启后好一次"这类间歇性故障。
+    理解解析顺序，才能解释短名为什么会命中错误对象，以及为什么 FQDN 是无歧义的写法。
 
     '
   failure_signs:
-  - 同一应用在不同 Pod 里解析行为不一致，重启后好一次又坏
+  - 短名解析到本命名空间里非预期目标的同名 Service，且每次命中的都是同一个对象
   - 报错 no such host，但完整 FQDN 可以正常解析
-  - 跨命名空间访问偶发命中同名服务
+  - 跨命名空间访问写短名导致解析失败或命中错误对象（应写 svc.ns.svc.cluster.local）
   diagnostics:
   - kubectl exec <pod> -- cat /etc/resolv.conf：看 ndots 与 search 列表
   - kubectl exec <pod> -- nslookup <name>：分别试短名与 FQDN，对比结果
@@ -421,9 +424,13 @@ topics:
   - L09
   what: 'Pod 长时间 Pending 表示调度器没有找到可放置的节点。原因分几类：
 
-    节点资源不足（Insufficient cpu/memory）、命名空间配额耗尽（quota）、节点污点未被容忍、
+    节点 requests 账本不足（Insufficient cpu/memory，按 requests 而非实时用量计算）、节点污点未被容忍、
 
     亲和性/反亲和性约束无解、存储卷绑定不上（PVC Pending）。
+
+    注意区分另一层：命名空间 ResourceQuota 耗尽是准入失败，Pod 对象根本不被创建，
+
+    ReplicaSet 报 FailedCreate/exceeded quota，不属于 Pending。
 
     '
   why: 'Pending 和 CrashLoopBackOff 是完全不同阶段的故障，混淆会导致完全错误的排查方向。
@@ -435,22 +442,29 @@ topics:
     '
   failure_signs:
   - Pod Pending 且 Events 为空或只有 Insufficient cpu
-  - 节点资源明明充足但 Pod 仍排不上
-  - 扩节点无效，因为瓶颈是命名空间配额而非节点容量
+  - 节点实时使用率很低但 Pod 仍排不上（requests 账本已满）
+  - 扩节点无效，因为单副本 requests 超过单节点 Allocatable，或新节点的账本也被占满
   diagnostics:
   - kubectl describe pod <pod>：先看 Events，FailedScheduling 会写明具体原因
-  - kubectl describe quota -n <ns>：看配额上限与当前用量（配额问题常常不在 Pod 事件里体现）
+  - kubectl describe node <node>：对比 Allocatable 与 Allocated resources 段的 requests 合计
+  - kubectl describe quota -n <ns>：看配额上限与当前用量（配额超限表现为 FailedCreate/exceeded quota、Pod 不被创建，与 Pending 区分）
   - kubectl get node -o custom-columns='NAME:.metadata.name,TAINTS:.spec.taints'
   - kubectl describe pvc：存储类绑定失败会卡在 Pending
   interview:
   - question: Pod 一直 Pending，你的排查顺序是什么？
     answer: '第一步看 Pod Events，FailedScheduling 会直接写明是资源不足、亲和性约束还是污点问题；
 
-      第二步看节点是否有污点而 Pod 没有对应 toleration；
+      Insufficient cpu 按 requests 账本判定，用 describe node 对比 Allocatable 与已分配 requests 之和，
 
-      第三步看命名空间 ResourceQuota，因为配额是命名空间级对象，
+      实时使用率低不等于能调度。
 
-      它的用量统计有时不会出现在 Pod 事件里，需要单独 describe quota 确认；
+      第二步看节点是否有污点而 Pod 没有对应 toleration。
+
+      第三步区分准入层：ResourceQuota 超限发生在准入阶段，Pod 对象根本不被创建，
+
+      ReplicaSet 报 FailedCreate/exceeded quota，需要 describe quota 确认；
+
+      它不会表现为已存在的 Pending Pod 报 Insufficient cpu。
 
       第四步看 PVC 是否绑定成功、storageClass 是否可用。
 
@@ -466,20 +480,24 @@ topics:
   - L18
   what: 'HPA 根据指标调整副本数；PDB（PodDisruptionBudget）声明自愿中断时必须保留的最小可用副本数。
 
-    PDB 只约束自愿中断（voluntary disruption），例如 cluster-autoscaler 缩容节点、
+    PDB 只约束自愿中断（voluntary disruption），且只对 Eviction API 生效，例如 cluster-autoscaler 缩容驱逐、
 
-    kubectl drain、节点升级。节点硬件故障导致的驱逐属于非自愿中断，PDB 不参与。
+    kubectl drain、节点升级。Deployment 滚动更新直接 DELETE Pod，不走 Eviction，PDB 不参与；
+
+    节点硬件故障导致的驱逐属于非自愿中断，PDB 同样不参与。
 
     '
   why: '把 PDB 当成"节点故障保护"是常见误解，它保护的是变更过程而不是硬件故障。
 
-    另一个后果是：对紧急缩容场景设了较高的 minAvailable，
+    另一个后果是：minAvailable 设得过高时，
 
-    autoscaler 会因为凑不出可驱逐的 Pod 而卡住，扩容也一并停摆。
+    autoscaler 缩容会因凑不出可驱逐的 Pod 而 drain 反复失败，节点无法被移除。
+
+    注意 PDB 只拦缩容（驱逐），不拦扩容：扩容由 Pending Pod 触发，与 PDB 无关。
 
     '
   failure_signs:
-  - autoscaler 触发缩容后节点一直 Terminating，集群扩容同时停止
+  - autoscaler 缩容反复失败：节点腾不空，PDB 的 allowed disruptions 为 0
   - 节点被驱逐时业务副本数短暂低于期望
   - HPA 不生效，events 里出现 FailedGetResourceMetric
   diagnostics:
@@ -492,7 +510,9 @@ topics:
 
       设 minAvailable 的副作用是：缩容时 autoscaler 必须找到足够多可驱逐的 Pod 才能腾出节点，
 
-      凑不齐就会卡在缩容状态，同时因为扩容流程被阻塞，集群整体失去弹性。
+      凑不齐就会 drain 反复失败，节点无法被移除。但 PDB 不拦扩容，扩容由 Pending Pod 触发；
+
+      且 PDB 只对 Eviction API 生效，Deployment 滚动更新直接删 Pod，不受 PDB 约束。
 
       因此 minAvailable 应该按"变更期间的最低可服务能力"来定，而不是按"节点坏了也不掉"来定。
 
@@ -890,10 +910,10 @@ topics:
   failure_signs:
   - 设了 DoNotSchedule 但域数量少于副本数，多出的副本一直 Pending
   - '期望跨可用区打散却设成 topologyKey: kubernetes.io/hostname，实际只在节点间打散'
-  - maxSkew 设为 0 导致永远无法满足
+  - maxSkew 必须是正整数，设 0 会被 API 校验直接拒绝
   diagnostics:
-  - kubectl get pods -o custom-columns=NAME:.metadata.name,ZONE:.metadata.labels.topology\.kubernetes\.io/zone
-  - 按域统计副本数，最大值与最小值之差就是当前实际 maxSkew
+  - kubectl get nodes -o custom-columns=NAME:.metadata.name,ZONE:.metadata.labels.topology\.kubernetes\.io/zone：先看节点的 zone 分布（zone 标签在节点上，Pod 通常没有）
+  - 按 Pod 所在节点的 zone 统计副本数，最大值与最小值之差就是当前实际 maxSkew
   - kubectl describe deployment <dep>：确认 whenUnsatisfiable 取值
   interview:
   - question: Topology Spread Constraints 和 podAntiAffinity 有什么区别？
@@ -948,18 +968,24 @@ topics:
   levels:
   - L02
   - L07
-  what: 'Capacity 是节点物理拥有的资源，Allocatable 是扣除系统组件占用后可分配给 Pod 的资源。
+  what: 'Capacity 是节点物理拥有的资源，Allocatable 是扣除系统预留后可分配给 Pod 的资源：
 
-    系统组件包括 kubelet、kube-proxy、容器运行时，以及为每个 Pod 预留的 Pod CIDR 段。
+    Allocatable = Capacity − kube-reserved − system-reserved − eviction-threshold，
 
-    pods 字段是节点能承载的最大 Pod 数，受 kubelet 配置与 Pod CIDR 大小限制。
+    预留对象是 kubelet、kube-proxy、容器运行时等系统组件与驱逐阈值。
+
+    pods 字段是节点能承载的最大 Pod 数，受 kubelet 配置与节点 Pod CIDR 大小限制——
+
+    Pod CIDR 影响的是 pods 数量上限，不参与 CPU/内存的扣减。
 
     '
   why: '调度器必须用 Allocatable 而不是 Capacity，否则会把系统自身需要的资源分配出去，
 
     导致节点上真正留给业务的资源不足，表现为 Pod 在最后时刻放不下。
 
-    预留 Pod CIDR 是为了让每个 Pod 都有稳定的 IP 段，这部分空间无法让给业务。
+    每个 Pod 需要一个 IP，节点 Pod CIDR 的地址数决定了 pods 上限，
+
+    这是独立于 CPU/内存的另一条硬限制。
 
     '
   failure_signs:
@@ -972,13 +998,15 @@ topics:
   - 注意单位不一致：CPU 是核数，内存是 Ki
   interview:
   - question: Capacity 和 Allocatable 有什么区别？为什么调度器用后者？
-    answer: 'Capacity 是节点物理资源，Allocatable 是扣除 kubelet、kube-proxy、容器运行时与
+    answer: 'Capacity 是节点物理资源，Allocatable 是扣除 kube-reserved、system-reserved
 
-      Pod CIDR 预留后可分配给 Pod 的部分，调度器只能用 Allocatable，
+      与驱逐阈值后可分配给 Pod 的部分，调度器只能用 Allocatable，
 
       否则会把系统自身要用的资源分给业务，表现为 Pod 在最后时刻放不下。
 
-      另外 pods 字段是节点可承载的最大 Pod 数，是独立于 CPU 内存的硬限制。
+      Pod CIDR 不参与 CPU/内存扣减，它决定的是 pods 字段——节点可承载的最大 Pod 数，
+
+      是独立于 CPU 内存的硬限制。
 
       '
 - id: sec-pod-security-admission
@@ -1123,7 +1151,7 @@ topics:
 
     '
   failure_signs:
-  - DaemonSet 在部分节点缺失，因为控制面节点有 NoSchedule 污点而 DaemonSet 默认不调度过去
+  - DaemonSet 在部分节点缺失，因为那些节点带自定义污点而 DaemonSet 没有对应容忍（DS 控制器会自动注入 control-plane 污点的容忍，控制面节点默认被覆盖）
   - Job 一直不完成，因为完成判定条件写错或任务在等待外部输入
   - CronJob 调度表达式写错导致不触发
   - Job 并发策略不当导致同一批数据被多个 Job 同时处理
@@ -1131,14 +1159,16 @@ topics:
   - kubectl get daemonset -n <ns>：DESIRED 与 CURRENT 之差就是缺失的节点数
   - kubectl get jobs -n <ns>：COMPLETIONS 与 DESIRED 对比看是否卡住
   - kubectl get cronjob -n <ns>：SCHEDULE 与 LAST SCHEDULE 判断表达式与触发情况
-  - '覆盖全节点需同时加 tolerations [{operator: Exists}] 与 hostNetwork true'
+  - '覆盖带自定义污点的节点需显式加 tolerations（operator: Exists 容忍一切污点）；hostNetwork 只改网络命名空间，与调度覆盖无关'
   interview:
   - question: DaemonSet 和 Deployment 有什么区别？Job 一直不完成怎么查？
     answer: 'Deployment 管总副本数并支持伸缩，DaemonSet 保证每个符合条件的节点上有一个 Pod，
 
-      用于必须全节点覆盖的 agent 部署，且默认不会调度到带控制面污点的节点，
+      用于必须全节点覆盖的 agent 部署。DS 控制器会自动注入对 control-plane 等控制面污点的容忍，
 
-      需要加 tolerations 与 hostNetwork。
+      控制面节点默认被覆盖；节点带其它自定义污点时才需要显式加 tolerations，
+
+      hostNetwork 与调度覆盖无关。
 
       Job 卡住时先看 COMPLETIONS 与 DESIRED 的差值，再看 Pod 的状态与日志，
 
@@ -1558,11 +1588,11 @@ topics:
     '
   failure_signs:
   - 多个实例同时打印 acquired leadership 并消费同一批订单
-  - Lease 的 renewTime 停滞在过去，Lease State 显示 expired
+  - Lease 的 renewTime 停滞在过去，距当前时间已超过 leaseDurationSeconds（靠 renewTime 与当前时间比对判断，kubectl 没有 expired 字段）
   - 集群层完全健康：Pod 全 Running、READY 1/1、事件流干净、端点正常
   diagnostics:
-  - kubectl get leases -n <ns>：看 HOLDER 与 AGE，AGE 列带 expired 就是租约已失效
-  - kubectl describe lease <name> -n <ns>：看 Holder Identity、Lease Duration、Renew Time 与 Lease State 四项
+  - kubectl get leases -n <ns>：列是 NAME/HOLDER/AGE，AGE 是对象存在时长，没有 expired 标记；租约是否失效要比较 renewTime 与当前时间
+  - kubectl describe lease <name> -n <ns>：看 Holder Identity、Lease Duration Seconds、Renew Time、Lease Transitions 等字段（没有 Lease State 字段），计算 renewTime 距当前是否超过 leaseDurationSeconds
   - kubectl logs <pod> -n <ns>：数一下有几个实例打印了 acquired leadership，设计上只该有一个
   interview:
   - question: leader election 的三个时间参数分别是什么？必须满足什么关系？为什么？
@@ -1706,14 +1736,16 @@ topics:
   levels:
   - L21
   - L60
-  what: '%iowait 是 CPU 处于不可中断睡眠（D 状态）的时间占比。进程在等磁盘这类**不可中断**的 IO 时，调度器不能把它换下去。
+  what: '%iowait 是 CPU 空闲、且系统里还有未完成 IO（有任务在等磁盘这类不可中断 IO）的时间占比。
+
+    它是空闲的一种特殊形态：CPU 没事可干，但有任务卡在 D 状态等 IO 回不来。
 
 
     所以 wa 高意味着有任务在等 IO，而且等的是不能被打断的 IO。'
-  why: '不可中断睡眠是内核给出的一个承诺：「这个任务在等硬件，你换我下去也没用」。它保证了数据不会在等待中被读坏，代价是它会占着 CPU 槽位不干活。
+  why: '不可中断睡眠是内核给出的一个承诺：「这个任务在等硬件，你换我下去也没用」。它保证了数据不会在等待中被读坏。D 状态的任务不消耗 CPU，但计入 load。
 
 
-    这解释了为什么磁盘打满时 load 会升高而 CPU 使用率会下降：任务都卡在 D 状态，调度器手里的可运行队列变短了，但不可中断的任务仍然计入 load。'
+    这解释了为什么磁盘打满时 load 会升高而 CPU 使用率（us/sy）会下降：任务都卡在 D 状态，可运行队列变短，CPU 反而空闲——这部分空闲若伴随未完成的 IO，就计为 iowait。'
   failure_signs:
   - vmstat 的 wa 列持续在 20% 以上，而 us 与 sy 都很低
   - iostat 的 %util 接近 100，await 达到几百毫秒
@@ -1741,7 +1773,7 @@ topics:
   what: '文件描述符有两个上限：
 
 
-    - **进程级** `ulimit -n`，shell 启动进程时写进进程结构的硬上限；
+    - **进程级** `ulimit -n`，shell 启动进程时写进进程结构的软上限（硬上限是它的天花板，ulimit -Hn 查看）；
 
     - **系统级** `fs.file-max`，整台机器所有进程加起来允许存在的 fd 总数。
 
@@ -1756,7 +1788,7 @@ topics:
   - ulimit -n 显示一个偏小的值（如 4096），与系统默认值不同
   - 同一个应用在不同机器上表现不同——启动脚本不一样
   diagnostics:
-  - cat /proc/sys/fs/file-nr：三个数分别是已分配、空闲、系统上限，看第一个离第三个有多远
+  - cat /proc/sys/fs/file-nr：三个数分别是已分配文件句柄、已分配未使用（现代内核恒为 0）、系统上限，看第一个离第三个有多远
   - ulimit -n：看**当前进程**的进程级上限
   - sysctl fs.file-max：看系统级上限
   - ls /proc/<pid>/fd | wc -l：数某个进程实际持有多少
@@ -1768,7 +1800,7 @@ topics:
       所以排查第一步是 cat /proc/sys/fs/file-nr：如果第一个数离第三个还很远，那就不是系统级耗尽，而是进程自己那个 ulimit 到了上限。
 
 
-      这时调大 fs.file-max 完全没有作用——那是系统总闸门，改它要重登录才生效，而且解决不了进程级的问题。'
+      这时调大 fs.file-max 对这个现场没有作用——那是系统总闸门，sysctl 修改立即生效、不需要重登录，但它抬不高进程自己的 ulimit；需要重登录/重启进程才生效的是 ulimit/limits.conf 那一级。'
 - id: linux-fd-leak
   group: 主机与系统
   title: 句柄泄漏的形态与定位
@@ -1788,7 +1820,7 @@ topics:
     定位的关键是找到「哪个进程、哪一类 fd」——`ls /proc/<pid>/fd | wc -l` 数个数，`lsof -p <pid>` 看打开的是什么。'
   failure_signs:
   - '应用报 java.io.IOException: Too many open files'
-  - /proc/sys/fs/file-nr 的第一个数贴近第三个数
+  - 进程 fd 数逼近自身 ulimit -n，而 /proc/sys/fs/file-nr 的第一个数离第三个数还很远（系统级有余量）
   - 单个进程的 fd 数远高于同机其它进程，且持续增长
   - 重启进程后立刻恢复，但过一段时间又复发
   diagnostics:
@@ -1831,7 +1863,7 @@ topics:
   - ps aux --sort=-%mem | head：看内存占用排名前列的进程是不是在涨
   interview:
     question: 机器内存 32G，应用 RSS 涨到 30G 被 OOM 杀了，加内存到 64G 就行了吗？
-    answer: '不一定。内存从 30G 涨到 30G 这个过程本身是**泄漏**，加内存只是把崩溃时间从「两小时」推后到「四小时」。
+    answer: '不一定。如果 RSS 是从正常水位单调涨到 30G 的，这个上涨过程本身是**泄漏**，加内存只是把崩溃时间从「两小时」推后到「四小时」。
 
 
       正确做法是先看被杀的是谁：如果是那个 RSS 一直涨的业务进程，那就是泄漏，要修代码；如果被杀的是一个本来就该占 30G 的大进程，那才该加内存。
@@ -1853,7 +1885,7 @@ topics:
 
 
     两者都会让创建新文件失败，但表现完全不同。'
-  why: '文件系统用两层结构管理空间：block 存数据，inode 存「这个文件叫什么、在哪几个 block 上」等元数据。小文件多的时候，inode 会先耗尽而 block 还很空。
+  why: '文件系统用两层结构管理空间：block 存数据，inode 存「权限、属主、大小、数据在哪几个 block 上」等元数据；文件名存在目录项里，不在 inode 里。每个文件占一个 inode，小文件多的时候，inode 会先耗尽而 block 还很空。
 
 
     典型场景是日志目录里堆了几十万个小文件，或者某个进程创建了大量临时文件之后没有清理。
@@ -1871,7 +1903,7 @@ topics:
   - find <目录> -type f | wc -l：数文件个数
   interview:
     question: 磁盘明明还有空间，写文件却报 No space left on device，为什么？
-    answer: '因为 inode 用完了。文件系统用 inode 记录文件名和位置，inode 用尽时无法创建**新文件**，哪怕 block 还有大量空闲。
+    answer: '因为 inode 用完了。文件系统用 inode 记录权限、大小、数据块位置等元数据（文件名在目录项里），每个文件占一个 inode，inode 用尽时无法创建**新文件**，哪怕 block 还有大量空闲。
 
 
       常见于小文件堆积的目录：日志目录、临时目录、或者某个进程泄漏了临时文件。
@@ -1902,7 +1934,7 @@ topics:
   - 系统整体负载不高，只有某一个服务受影响
   diagnostics:
   - cat /sys/fs/cgroup/pids.max 与 cat /sys/fs/cgroup/pids.current：看限制与当前值
-  - ps -eLf <pid> | wc -l：数这个进程有多少线程与子进程
+  - ps -Lf <pid> | wc -l：数这个进程有多少线程（Java 每个线程在内核里都是一个 task）
   - cat /proc/<pid>/status：看 Threads 一行
   - ps aux --sort=-%mem：排除是内存导致的 fork 失败
   interview:
@@ -1934,7 +1966,7 @@ topics:
     这种「多个症状指向不同方向」的现象，是判断时钟问题的重要线索——因为其它单一根因很难同时造成证书错误和时间戳乱序。'
   failure_signs:
   - date 与外部时间源相差数秒甚至数分钟
-  - TLS 握手报证书过期或证书尚未生效，而证书本身没问题
+  - TLS 握手报证书过期或证书尚未生效，而证书本身没问题（前提是漂移跨过了有效期边界；几秒级漂移更常击穿 TOTP/租约等短窗口）
   - 日志时间戳乱序，跨机器的日志对不上因果顺序
   - 分布式锁超时、令牌被判为过期
   diagnostics:
@@ -1944,13 +1976,13 @@ topics:
   - openssl s_client -connect <host>:443：看证书的 notBefore/notAfter 与本机时间的差
   interview:
     question: TLS 报证书过期，但证书明明还有一个月才到期，为什么？
-    answer: '很可能是本机时钟漂移了。TLS 校验用的是**本机时间**去比证书的有效期，机器时间快了，证书就「已经过期」了。
+    answer: '先别急着下结论——证书还有一个月到期时，几秒的时钟漂移**不可能**让它过期：TLS 校验用本机时间比有效期，只有漂移恰好跨过 notAfter 边界（或证书本就处在边界附近）才会报过期。要确认就看 openssl s_client 的 notAfter 与 date 的本机时间是否真的越界。
 
 
-      判断方法很直接：openssl s_client 看 notAfter，同时 date 看本机时间，两者一比就知道差多少。
+      几秒级漂移更常见的受害者是 TOTP（30 秒窗口）、Kerberos（5 分钟容差）、分布式租约与令牌有效期这类短窗口逻辑。
 
 
-      这类故障的迷惑之处在于症状分散——证书报错、日志乱序、分布式锁超时同时出现，看起来像多个独立问题，其实根因只有一个：时钟。'
+      这类故障的迷惑之处在于症状分散——令牌失效、日志乱序、分布式锁超时同时出现，看起来像多个独立问题，其实根因只有一个：时钟。'
 - id: net-502-vs-504
   group: 网络与接入
   title: 502 与 504 的分层定位
@@ -1960,10 +1992,10 @@ topics:
   what: '两个都是网关返回的 5xx，但根因相反：
 
 
-    - **502 Bad Gateway**：上游**回了**一个错——连接被拒、协议不匹配、后端进程崩了。
+    - **502 Bad Gateway**：网关**连接上游失败或收到无效响应**——连接被拒、连接被重置、协议不匹配、后端进程崩了。
 
-    - **504 Gateway Timeout**：上游**没回**——处理超时、队列打满、后端假死。'
-  why: '网关能返回 502，说明它**成功连接到了上游**，是上游的应答有问题。返回 504 说明连接建立或在等待应答的过程中超时了。
+    - **504 Gateway Timeout**：连接已建立但**限时内没等到完整应答**——处理超时、队列打满、后端假死。'
+  why: '502 说明网关与上游的连接失败或应答无效（refused 时连接根本没建立），请求没有进入正常的应用处理；504 说明连接已建立但等待完整应答超时。
 
 
     这个区分决定了排查方向：502 往上游的**进程与协议**查（有没有人在监听、端口对不对、是不是崩了）；504 往上游的**耗时与队列**查（慢在哪、排队多久）。
@@ -1981,10 +2013,10 @@ topics:
   - 网关错误日志：upstream 后面的具体错误原文是最直接的证据
   interview:
     question: 网关返回 502 和 504，排查方向有什么不同？
-    answer: '502 是上游回了错，504 是上游没回。
+    answer: '502 是连接失败或无效响应，504 是连上了但限时内没拿到完整应答。
 
 
-      502 说明网关成功连上了上游但上游的应答有问题，重点查上游进程是否在监听、端口配置对不对、有没有崩溃重启。典型错误原文是 Connection refused。
+      502 重点查上游进程是否在监听、端口配置对不对、有没有崩溃重启，典型错误原文是 Connection refused（此时连接根本没建立）。
 
 
       504 说明网关等不到上游的完整应答，重点查上游处理耗时、线程池与队列是否打满。典型错误原文是 timed out。
@@ -2009,7 +2041,7 @@ topics:
     所以 refused 是**应用层的问题**（服务没起、端口写错、监听在别的地址），timeout 是**网络层的问题**（安全组、中间设备、网络故障）。
 
 
-    现场排查时，客户端看到的现象要和两端的观察对上：客户端 timeout 而服务端看到 refused，说明 SYN 在中途被设备拦了，服务端的 RST 是被中间设备伪造或客户端其实没到。'
+    现场排查时，先对齐两端观察是不是同一条连接：中间设备若回 RST，客户端必见 refused 而不是 timeout。客户端 timeout 而服务端本机探测 refused，正解是两次观察不是同一条连接/路径——客户端的 SYN 被防火墙/安全组 DROP（无任何回应→timeout），服务端本机探测自己无人监听的端口拿到内核 RST（→refused）。'
   failure_signs:
   - curl 报 Connection refused（退出码 7）
   - curl 报 Operation timed out（退出码 28）
@@ -2018,16 +2050,16 @@ topics:
   - curl -v <url>：看错误原文与退出码（7 是 refused、28 是 timeout）
   - nc -zv <host> <port>：直接测端口，分清是拒绝还是超时
   - ss -ltnp：在服务端看有没有进程在监听那个端口
-  - traceroute / mtr：超时方向看是哪一跳开始丢包
+  - traceroute / mtr：超时方向看末跳（终点）是否丢包，中间跳丢包多为探测包限速
   interview:
     question: 同一个下游，客户端说超时、服务端说拒绝，怎么解释？
-    answer: '说明 SYN 根本没到服务端，但中间某台设备（负载均衡、防火墙、安全组）替服务端回了 RST。
+    answer: '先确认两次观察是不是同一条连接。refused 是收到了 RST，timeout 是没有任何回应；中间设备若替服务端回 RST，客户端必然看到 refused，「设备回 RST 但客户端记成 timeout」不成立。
 
 
-      常见于云上安全组配了「拒绝」规则：客户端在安全组之前收到 RST，看到的是 timeout；服务端本身确实没监听那个端口，于是日志里是 refused。
+      矛盾的正解通常是路径不同：客户端的 SYN 被安全组或防火墙 DROP，无任何回应，记为 timeout；服务端侧是本机探测（curl/nc 自己的端口）打到无人监听的端口，内核回 RST，记为 refused。两个观察各自为真，但不是同一次握手。
 
 
-      两端现象矛盾时，说明有中间设备参与，要往网络设备查而不是在应用里找矛盾。'
+      排查要沿客户端路径查安全组与防火墙的 DROP 规则，并在服务端确认监听，而不是在应用里找矛盾。'
 - id: net-dns-resolution-chain
   group: 网络与接入
   title: DNS 解析链路与它的耗时
@@ -2072,21 +2104,21 @@ topics:
   levels:
   - L29
   - L61
-  what: 'DNS 解析失败有两种表现：SERVFAIL（解析器自己查到了失败）和 NXDOMAIN（权威服务器明确说不存在）。
+  what: 'DNS 解析失败有两种表现：SERVFAIL（解析器自己查出了失败，如上游不可达、DNSSEC 校验失败）和 NXDOMAIN（权威服务器明确说不存在）。
 
 
-    两者都会被**负缓存**：解析器会把「这个名字解析不出来」这个结果缓存一段时间（SOA 里的 TTL，通常是几分钟）。'
-  why: '负缓存是必要的——否则每次请求都要去打权威服务器，权威服务器会被打垮。
+    RFC 2308 负缓存的对象是 NXDOMAIN 与 NODATA（名字存在但没有所查类型的记录）这类否定应答，负缓存 TTL 取 SOA MINIMUM 与 SOA TTL 的较小值，通常几分钟；SERVFAIL 不适用负缓存，解析器通常不缓存它。'
+  why: '负缓存是必要的——否则每次请求一个不存在的名字都要去打权威服务器，权威服务器会被打垮。
 
 
-    但它带来一个反直觉的现象：**把 zone 修好之后，解析不一定立刻恢复**，要等负缓存过期。这解释了很多「明明已经修好了，为什么还是不行」的困惑。
+    但它带来一个反直觉的现象：**把 zone 修好（记录加回来）之后，NXDOMAIN/NODATA 的负缓存还要等过期**，解析才恢复。这解释了很多「明明已经修好了，为什么还是不行」的困惑。
 
 
-    排查时如果看到 SERVFAIL，先去查权威服务器的 zone 配置与委派链，而不是反复在本机重启应用。'
+    排查时如果看到 SERVFAIL，去查解析器的上游转发、DNSSEC 与委派链，那不是负缓存问题；看到 NXDOMAIN 而记录确认已加回，才是负缓存。'
   failure_signs:
   - 'dig 返回 status: SERVFAIL'
   - 'dig 返回 status: NXDOMAIN'
-  - 解析失败发生在变更之后，且不重启就不会好
+  - 解析失败发生在变更之后，重启应用无效，要等缓存过期才恢复
   diagnostics:
   - dig <域名>：看 status 是 SERVFAIL 还是 NXDOMAIN——前者是解析器侧问题，后者是域名真的不存在
   - dig @<权威服务器> <域名>：直接问权威，绕开递归器的缓存
@@ -2094,13 +2126,13 @@ topics:
   - 看权威服务器上的 zone 文件有没有被误删或过期
   interview:
     question: 把 DNS 记录加回去了，服务还是解析不了，为什么？
-    answer: '大概率是**负缓存**。解析失败的结果会被解析器缓存一段时间（SOA 里定义的 TTL，通常几分钟），在它过期之前所有查询都直接返回缓存里的失败结果。
+    answer: '大概率是**负缓存**。被缓存的是 NXDOMAIN/NODATA 这类否定应答（TTL 取 SOA MINIMUM 与 SOA TTL 的较小值，通常几分钟），在它过期之前所有查询都直接返回缓存里的「不存在」；SERVFAIL 不适用这个机制。
 
 
       验证方法是 dig @<权威服务器> <域名>：直接问权威，如果它能返回正确记录，就说明记录本身没问题，是缓存。
 
 
-      处置上可以本地 dig 强制刷新（对客户端无效），但真正的修复要么等缓存过期，要么把 SOA 里的负缓存 TTL 调小。'
+      dig 本身只是查询，不会刷新解析器缓存，本机反复 dig 只是反复读同一份缓存。真正的修复要么等缓存过期，要么把 SOA 里的负缓存 TTL 调小（只影响之后的新否定应答）。'
 - id: net-tls-cert-lifecycle
   group: 网络与接入
   title: TLS 证书的生命周期与失效形态
@@ -2118,7 +2150,7 @@ topics:
     所以要直接问服务端：用 openssl s_client 握手一次，看它给出的 notBefore / notAfter / 链上每一级证书。这样才知道是过期、是不匹配、还是链不全。
 
 
-    另一个常见误解是「加 --insecure 就不报错了」——那只是跳过了校验，流量仍然是明文或者被中间人劫持。'
+    另一个常见误解是「加 --insecure 流量就变明文了」——TLS 加密仍在，跳过的是证书校验：客户端不再验证对方是谁，可能连上中间人而不自知，但链路本身依然是加密的。'
   failure_signs:
   - 'curl 报 SSL certificate problem: certificate has expired'
   - 浏览器报 NET::ERR_CERT_DATE_INVALID
@@ -2157,7 +2189,7 @@ topics:
     于是现象会变成「应用慢但服务端 CPU 空闲」，很容易被误判成应用层的问题。
 
 
-    判断丢包位置靠 traceroute/mtr：逐跳看丢包率，**哪一跳开始丢**才是关键信息。中间一跳的丢包往往是那一跳的限速策略，不是终点的问题。'
+    判断丢包位置靠 traceroute/mtr：逐跳看丢包率，**末跳（终点）丢不丢**才是关键信息。中间一跳的丢包往往是那一跳对探测包的限速策略，不代表业务流量被丢。'
   failure_signs:
   - ss -ti 的 retrans 计数持续增长
   - ping 有丢包
@@ -2165,17 +2197,17 @@ topics:
   diagnostics:
   - ss -ti：看 retrans 与 rtt 的分布
   - ping -c 20 <host>：看丢包率与时延抖动
-  - traceroute / mtr：定位到哪一跳开始丢
+  - traceroute / mtr：看末跳（终点）丢不丢，中间跳丢包多为对探测包的限速
   - 对比业务网卡与其它流量：确认是不是链路本身的问题
   interview:
     question: traceroute 显示中间某跳丢包 100%，但终点不丢，是哪里出问题？
-    answer: '中间那跳。终点不丢说明链路到终点是通的。
+    answer: '多半哪里都没问题。末跳（终点）不丢说明端到端转发是通的，业务流量没有被丢。
 
 
-      中间跳通常是限速或防火墙对 traceroute 的探测包做了特殊处理（限速或直接丢弃），而不是真的转发链路有问题。
+      中间跳对 traceroute 探测包（ICMP/TTL 超时报文）做限速或直接丢弃是常见策略，那一跳显示的丢包不代表它转发业务流量也丢。
 
 
-      所以判据是：**丢包在多跳上连续出现、且终点正常**，才说明丢在链路上；只在某一跳出现，多半是那跳对探测包的策略。'
+      所以判据是：**末跳（终点）也丢包**才说明链路真丢；只在中间某跳出现而终点正常，多半是那跳对探测包的限速策略。'
 - id: net-lb-imbalance
   group: 网络与接入
   title: 负载不均的定位
@@ -2184,6 +2216,9 @@ topics:
   - L61
   what: 同一个服务后面有多个实例，但流量落到各实例的比例严重偏离。表现是有的实例 CPU 打满、有的几乎空闲，整体资源却还有富余。
   why: '负载均衡通常按某种哈希做分发（源 IP、URL、cookie）。如果哈希键的分布本身不均匀（比如某个 header 取值集中），就会造成实例间的倾斜。
+
+
+    另一种常见形态与哈希无关：nginx 默认轮转（RR）或 least_conn 下，某个实例自身卡住（连接池泄漏、线程阻塞），请求按策略照样分给它或持续挂在它上面——分布不均的根源在实例自身而不是分发策略。开源 nginx 没有主动健康探针，被动检查靠 max_fails/fail_timeout，把 max_fails 设 0 等于关掉被动摘除；只探 /health 这类浅探针也发现不了业务层卡死。
 
 
     这类问题的隐蔽之处在于：整体资源水位看起来很健康，只有个别实例被打满，容易被误判成「这个实例有问题」，结果去查那个实例的代码。
@@ -2199,6 +2234,8 @@ topics:
   - 确认负载均衡的分发策略与哈希键
   - 看分发的哈希键在请求里是否分布均匀（例如 userId 是否集中在少数值上）
   - 对比实例健康状态：有没有实例被判定为不健康而摘掉了
+  - 查被动健康检查配置（max_fails/fail_timeout 是否被关掉）与探针深度（只探 /health 发现不了业务卡死）
+  - 对比各实例的连接数/线程状态：卡住实例往往握着大量不释放的连接
   interview:
     question: 10 个实例里 3 个 CPU 打满、7 个几乎不动，怎么查？
     answer: '先看分布而不是平均。集群平均 CPU 30% 会掩盖掉「3 个实例已经 95%」这个事实。
@@ -2207,7 +2244,10 @@ topics:
       然后确认分发策略和哈希键：如果 LB 按 userId 哈希，而某个租户占了 40% 的流量，那 3 个实例打满是**数学上正确**的——流量确实集中。
 
 
-      这时扩容有用，但更根本的问题是哈希键选择不当。另一个方向是检查有没有实例被摘除，导致流量转移到剩下的实例上。'
+      这时扩容有用，但更根本的问题是哈希键选择不当。另一个方向是检查有没有实例被摘除，导致流量转移到剩下的实例上。
+
+
+      如果分发是轮转/least_conn 而非哈希，倾斜多半来自实例自身：卡住的实例握着连接不释放，请求持续挂上去。查它的连接池/线程栈，并确认被动健康检查没被关掉（max_fails=0）、探针不是只探 /health 的浅探针。'
 - id: mysql-innodb-row-lock
   group: 数据库与缓存
   title: 行锁属于事务，不属于语句
@@ -2225,17 +2265,17 @@ topics:
     代价是：长事务会把锁的持有时间拉长到不可控。于是问题从「有个慢查询」变成「有一大片请求在等锁」，影响面比慢查询本身大得多。
 
 
-    而等待锁的时间**不计入语句执行时间**，所以慢查询日志里看不到它们——这是这一类故障最难被发现的原因。'
+    InnoDB 行锁等待**计入语句的 Query_time**：等锁几百秒的语句在 long_query_time=1 时必进慢日志。这一类故障的隐蔽之处不是「慢日志看不到」，而是持锁的长事务自己可能没有慢语句——执行完 DML 就空闲不提交（processlist 里是 Sleep），受害者的慢日志记录则看起来像普通慢查询，要靠执行计划与锁证据区分。'
   failure_signs:
   - SHOW FULL PROCESSLIST 里有一条 Time 极大（几百到几千秒）的连接
   - SHOW ENGINE INNODB STATUS 显示有事务持着 lock_mode X，另一批在 LOCK WAIT
   - 数据库 CPU 很低但接口超时
-  - 慢查询日志是空的
+  - 慢查询日志里有 Query_time 巨大但执行计划不慢的记录（时间花在等锁上）
   diagnostics:
   - SHOW FULL PROCESSLIST：看 Time 列与 State 列，找出长事务
   - SHOW ENGINE INNODB STATUS：看 TRANSACTION 段谁持锁、LOCKS 段谁等锁
   - SHOW GLOBAL STATUS：看 Innodb_row_lock_waits 与 Innodb_row_lock_time 是否在涨
-  - SHOW VARIABLES：确认 autocommit 是不是 ON，判断长事务是不是显式开启的
+  - 持锁事务常是 processlist 里的 Sleep 长连接（idle in transaction）；autocommit=ON 只是默认值，不能作为事务边界的判据
   interview:
     question: KILL 和 KILL QUERY 有什么区别？哪个能释放锁？
     answer: 'KILL <id> 断开整个连接，未提交的事务随之回滚，**锁被释放**。
@@ -2256,33 +2296,33 @@ topics:
   what: '慢查询是「语句自己跑得久」；锁等待是「语句在等别人」。
 
 
-    两者在监控上都表现为接口变慢，但慢查询日志只能看到前者——等待锁的时间不算执行时间。'
+    两者在监控上都表现为接口变慢，且都可能进慢查询日志：InnoDB 行锁等待计入 Query_time，等锁超过 long_query_time 的语句照样被记录。'
   why: '把两者混为一谈会导致完全错误的处置：慢查询要优化 SQL 与索引，锁等待要处理那个长事务。
 
 
-    更麻烦的是，锁等待往往**伪装**成慢查询——排队的那批语句，单看每一条执行时间都不长，但它们全部 waited。而慢查询日志里那条真正的大事务可能因为没有超时不长_query_time 而根本没被记录。
+    更麻烦的是，锁等待往往**伪装**成慢查询——慢日志里 Query_time 巨大，但执行计划本身不慢，时间花在等锁上。而持锁的长事务可能根本没有慢语句：执行完 DML 就空闲不提交（processlist 里是 Sleep），不会出现在慢日志里。
 
 
-    区分的判据是「CPU 空闲 + 慢查询日志为空」这个组合：它几乎只能由锁等待解释。'
+    区分锁等待与纯慢查询的判据是锁证据：INNODB STATUS 的 LOCK WAIT 关系与 Innodb_row_lock_waits 增量。「CPU 空闲 + 慢日志为空」不是锁等待的招牌判据——它更常指向应用侧等待、网络问题，或慢日志未开启、阈值过高。'
   failure_signs:
   - 接口 RT 高但数据库 CPU 使用率只有个位数
-  - 慢查询日志在这个时间段是空的
+  - 慢查询日志里有 Query_time 巨大但 EXPLAIN 计划不慢的语句
   - SHOW PROCESSLIST 里大量连接是 Sleep，只有少数是 Query
   - Innodb_row_lock_waits 在涨
   diagnostics:
-  - SHOW FULL PROCESSLIST：注意 State 列，Sending data 且 Time 极大的是嫌疑
+  - SHOW FULL PROCESSLIST：持锁事务常是 Time 极大的 Sleep 连接（开了事务、执行过 DML、空闲不提交），不要只盯 Query 状态
   - SHOW ENGINE INNODB STATUS：直接看锁等待关系，这是最直接的证据
   - SHOW GLOBAL STATUS：Innodb_row_lock_waits 是累计值，要看两次采样的差值
-  - 对照 CPU 使用率：CPU 空闲是锁等待的强信号
+  - 对照 CPU 使用率：CPU 空闲排除算力瓶颈，但不能单独定位锁等待，要配锁等待计数证据
   interview:
     question: 慢查询日志为空，能说明没有慢查询吗？
-    answer: '不能。慢查询日志记录的是**执行时间**超过 long_query_time 的语句。
+    answer: '不一定。先确认 slow_query_log 是否开启、long_query_time 阈值是否过高——这是慢日志为空的常见原因。
 
 
-      一个语句如果大部分时间在等锁，它的执行时间可能并没有超过阈值，就不会进慢查询日志。
+      注意 InnoDB 行锁等待计入 Query_time：真在等锁且超过阈值的语句必进慢日志，所以「慢日志为空」不能当锁等待的招牌判据，
 
 
-      所以「慢查询日志为空」不能作为「数据库没问题」的证据。要看的是 Innodb_row_lock_waits 这类锁等待计数，以及 CPU 是否空闲——这两个指标能暴露慢查询日志看不到的等待。'
+      「CPU 空闲 + 慢日志为空」更常指向应用侧连接池等待、网络问题或慢日志配置问题。确认锁等待要看 Innodb_row_lock_waits 增量与 SHOW ENGINE INNODB STATUS 的 LOCK WAIT 关系。'
 - id: mysql-explain-type
   group: 数据库与缓存
   title: EXPLAIN 里最该看的一列是 type
@@ -2319,8 +2359,7 @@ topics:
       真正要看的是 type=ref 或 range（按索引定位或范围扫描），以及 rows 降到了什么量级。
 
 
-      另外 possible_keys 为 NULL 时说明优化器认为这个索引不能用，常见于索引的**最左前缀**没匹配上——比如查询条件是 status 而索引是 (status, created_at)，但查询里对
-      created_at 用了函数导致索引失效。'
+      另外 possible_keys 为 NULL 时说明优化器认为没有索引可用，常见于索引的**最左前缀**没匹配上——比如索引是 (status, created_at) 而查询只按 created_at 过滤、缺了前导列 status；对 created_at 用函数只影响该列能否用上索引，只要前导列 status 在条件里，索引仍会出现在 possible_keys。'
 - id: mysql-connection-exhaustion
   group: 数据库与缓存
   title: 连接数打满：先分清是数据库还是应用
@@ -2338,19 +2377,19 @@ topics:
     判断方法在 SHOW GLOBAL STATUS 里：Threads_connected 是当前连接数，Threads_running 是其中在跑的。
 
 
-    **如果 Threads_connected 很高但 Threads_running 很低，说明大量连接是空闲的**——这是连接泄漏的信号，不是负载高。
+    **如果 Threads_connected 很高但 Threads_running 很低，说明大量连接是空闲的**——这是连接池复用的正常形态：池子养着一批空闲连接备用，大部分时间是 Sleep。是否泄漏要看连接数是否单调上涨不回落、是否逼近 max_connections，而不是这个组合本身。
 
 
-    误判的后果是加机器或者调大 max_connections，但真正的问题（连接被占住不归还）没有解决。'
+    误判的后果是把正常池形态当泄漏去调大 max_connections，或把真正的泄漏当正常形态放着不管。'
   failure_signs:
   - 应用侧报连接池获取连接超时
   - Threads_connected 接近 max_connections
   - Aborted_connections 在涨
-  - Threads_connected 高但 Threads_running 很低
+  - Threads_connected 单调上涨不回落，空闲连接占比持续升高
   diagnostics:
   - SHOW GLOBAL STATUS：对比 Threads_connected 与 Threads_running
   - SHOW VARIABLES：确认 max_connections 的值
-  - SHOW FULL PROCESSLIST：看这些连接分别在干什么（大量 Sleep 就是泄漏）
+  - SHOW FULL PROCESSLIST：看这些连接分别在干什么（大量 Sleep 是池复用的正常形态；连接数持续上涨不回落才怀疑泄漏）
   - 看应用侧的连接池配置：池大小与数据库上限的关系
   interview:
     question: 数据库连接数打满了，直接调大 max_connections 行不行？
@@ -2360,7 +2399,7 @@ topics:
       每个连接都要消耗内存和线程，max_connections 调到几千之后，光连接本身就可能把机器拖垮，而且一旦某个连接开始跑长查询，占用的资源成倍放大。
 
 
-      更根本的是要先问：这些连接是谁占着的？Threads_running 低而 Threads_connected 高说明是连接泄漏——空闲连接没有归还，调大上限只是让泄漏跑得更久。
+      更根本的是要先问：这些连接是谁占着的？先分清正常形态与泄漏：池复用本来就养着大量空闲连接（Sleep），Threads_connected 高而 Threads_running 低本身不是泄漏判据；泄漏的形态是连接数单调上涨不回落、借出的连接无人归还。确认占用来源后再决定改池子还是改上限。
 
 
       正确的顺序是：先定位占用来源（连接池配置 / 泄漏 / 长查询），再决定是改池子还是改上限。'
@@ -2375,7 +2414,7 @@ topics:
 
 
     主库单条写入快，不代表从库也快——从库要**回放** binlog。'
-  why: '从库通常比主库弱（CPU、IO 更差），而且回放是串行的：一条大事务会占住回放线程很久，后面所有的变更都排在它后面。
+  why: '从库通常比主库弱（CPU、IO 更差），而且回放并行度有限：5.7 起支持基于 logical clock 的并行回放，8.0 有 WRITESET，但默认配置下并行度常常不足，同库同表的冲突事务仍要串行。一条大事务会占住一个回放 worker 很久，与它冲突的变更都排在它后面。
 
 
     所以主从延迟最常见的根因是**主库上的一次大事务**（批量 DELETE、批量 UPDATE），而不是从库本身有问题。
@@ -2388,13 +2427,13 @@ topics:
   - 从库上 IO 利用率明显高于主库
   - 业务侧反馈「提交成功了但查不到」
   diagnostics:
-  - SHOW REPLICA STATUS：看 Seconds_Behind_Source 与 Exec_Master_Log_Pos 差多少
+  - SHOW REPLICA STATUS：看 Seconds_Behind_Source；位点进度用主库 binlog 位点与从库 Exec_Master_Log_Pos 的差判断（秒与位点是两种单位，不能相减）
   - 主库上查最近有没有大事务：binlog 里大事务的 Rows 数量
   - 对比主从库的 IO 与 CPU：从库弱是延迟的放大器
   - 看从库的 SQL 线程状态：Running 还是在排队等 relay log
   interview:
     question: 主从延迟突然从 1 秒涨到 5 分钟，怎么查？
-    answer: '先查主库最近有没有大事务。回放是串行的，一条删了几百万行的事务会让从库的 SQL 线程忙几十分钟，后面所有变更都堵在后面。
+    answer: '先查主库最近有没有大事务。回放并行度有限（5.7+ 支持并行回放，冲突事务仍串行），一条删了几百万行的事务会让从库的回放 worker 忙几十分钟，与它冲突的变更都堵在后面。
 
 
       如果主库没有大事务，就看从库本身：Seconds_Behind_Source 大而 IO 利用率高，说明从库的磁盘扛不住回放。
@@ -2469,7 +2508,7 @@ topics:
   failure_signs:
   - INFO 里 instantaneous_ops_per_sec 掉到接近 0
   - SLOWLOG 里有耗时几百毫秒的 DEL / SMEMBERS / HGETALL
-  - --bigkeys 输出里某个 key 的 bytes 很大
+  - --bigkeys 输出里某个 key 的元素数/长度异常大（真实工具按类型报元素数，字节数要用 MEMORY USAGE 查）
   - 实例延迟毛刺与这个 key 的访问时间吻合
   diagnostics:
   - redis-cli SLOWLOG GET 10：看慢命令与它操作的 key
@@ -2533,7 +2572,7 @@ topics:
     answer: '不行，那是从「缓存失效」变成「缓存报错」。
 
 
-      noeviction 下内存满时写命令直接返回 OOM error，请求照样穿透到数据库，而且还会多一层错误处理。
+      noeviction 下内存满时写命令直接返回 OOM error，新数据写不进缓存；读请求仍能命中存量 key，但读不到新 key 的请求照样穿透到数据库，而且还会多一层错误处理。
 
 
       真正要回答的问题是两个：容量规划够不够（该扩容就扩容），以及淘汰策略会不会踢掉热点 key。
@@ -2596,35 +2635,35 @@ topics:
   why: 'rebalance 期间消费者必须停止拉取（否则可能重复处理），所以它的代价直接体现在吞吐上。
 
 
-    触发风暴的最常见原因是**处理单条消息的时间超过了 session.timeout.ms**。协调者等不到心跳就认为消费者死了，于是踢掉它并重新分配——被踢掉的消费者回来后又触发下一次 rebalance，形成循环。
+    触发风暴的最常见原因是**单条消息处理时间超过了 max.poll.interval.ms**（默认 300000ms，即 5 分钟）。KIP-62 之后心跳由后台线程发送，慢处理不会触发 session.timeout（3.0 起默认 45s）；踢出消费者的是 poll 间隔上限——消费者发现自己太久没调用 poll()，主动发送 LeaveGroup 离组，协调者重新分配；它回来重新加入又触发下一次 rebalance，形成循环。
 
 
-    典型场景是某条消息触发了很慢的下游调用（比如同步等一个 30 秒的接口），超过默认的 10 秒心跳超时。'
+    典型场景是某条消息触发了很慢的下游调用（比如同步等一个几分钟的接口），处理时长超过 max.poll.interval.ms。'
   failure_signs:
   - LAG 长期不收敛，但消费者进程是活的
   - 消费者日志里反复出现「Rebalance in progress」「Successfully joined group」
-  - CURRENT-OFFSET 反复回退到很小的值
+  - CURRENT-OFFSET 停滞或推进缓慢：已提交位点不会回退，rebalance 丢的是未提交的在途进度，表现为重复消费
   - 消费组每次分配到的消费者数量在变
   diagnostics:
-  - 连续采集几次 --describe：看 CURRENT-OFFSET 是否在回退
-  - 看消费者日志：rebalance 的频率与原因（是心跳超时还是成员变化）
-  - 对比单条消息的处理耗时与 session.timeout.ms
+  - 连续采集几次 --describe：看 CURRENT-OFFSET 增量（停滞或推进缓慢说明在反复 rebalance 或处理卡住）
+  - 看消费者日志：rebalance 的频率与原因（是 poll 间隔超限还是成员变化）
+  - 对比单条消息的处理耗时与 max.poll.interval.ms
   - 看消费者实例的存活与健康状态：有没有频繁重启的
   interview:
     question: 消费者处理一条消息要 30 秒，怎么避免 rebalance 风暴？
-    answer: '三个方向，优先前两个。
+    answer: '先分清机制：KIP-62 之后心跳在后台线程，30 秒的慢处理不会触发 session.timeout；真正踢人的是 max.poll.interval.ms（默认 300000ms），单批处理超过它消费者才主动 LeaveGroup。三个方向：
 
 
-      一、让心跳与业务解耦：把 session.timeout.ms 调到大于单条消息处理耗时（但不超过 broker 的 max.session.timeout.ms）。
+      一、消费线程只做「取消息 + 快速入队」，慢处理交给工作线程池，控制再次 poll 的节奏；也可以用 pause/resume 暂停慢分区的拉取——pause 不触发 rebalance，是官方推荐的规避手段。
 
 
-      二、把慢处理异步化：消费线程只做「取消息 + 快速入队」，真正的慢处理交给工作线程池，这样心跳不受影响。
+      二、业务确实要同步慢处理时，评估调大 max.poll.interval.ms 并调小 max.poll.records，让单批处理时长落在上限内。
 
 
-      三、消费端暂停（pause）与恢复要小心：它同样会导致 rebalance。
+      三、session.timeout.ms（默认 45s）管的是心跳存活，与处理耗时无关，不要把它当慢处理的修复项；这两个都是消费者客户端配置，kafka-configs 的组级动态配置不支持修改它们。
 
 
-      最根本的是不要在消费线程里做同步的慢下游调用——那既拖慢了吞吐，也让心跳变得不可靠。'
+      最根本的是不要在消费线程里做同步的慢下游调用——那既拖慢了吞吐，也让 poll 间隔变得不可控。'
 - id: kafka-partition-skew
   group: 消息与中间件
   title: 分区倾斜
@@ -2638,10 +2677,13 @@ topics:
   why: 'Kafka 按 key 哈希决定消息进哪个分区，保证同 key 的消息有序。如果哈希键本身分布不均（比如按 userId 分区，而某个大客户占了 30% 的订单），那某些分区天然更热。
 
 
-    消费端的并发度是分区数决定的——一个分区同一时刻只能被一个消费者消费。所以倾斜的分区会成为瓶颈：消费者加到 10 个也没用，因为那 9 个都在抢同一个分区。
+    消费端的并发度是分区数决定的——一个分区同一时刻只能被一个消费者消费。所以倾斜的分区会成为瓶颈：消费者加到 10 个也没用，热分区只有一个实例在追，其余实例领的是空分区。
 
 
-    判断是「倾斜」还是「消费者慢」的关键：看**每个分区各自的 LAG**。全部相等且都大 → 消费者慢；某一个特别大 → 倾斜。'
+    判断是「倾斜」还是「消费者慢」的关键：看**每个分区各自的 LAG**。全部相等且都大 → 消费者慢；某一个特别大 → 倾斜。
+
+
+    补充：key 为 null 的消息不参与哈希，在默认的 sticky partitioner（2.4 起）下按批粘住一个分区、批满才切换，所以「空 key」流量也会砸出一个热分区。'
   failure_signs:
   - 各分区的 LAG 差异明显，某一个分区远高于其它
   - 加消费者实例后 LAG 不降
@@ -2673,7 +2715,7 @@ topics:
 
 
     典型时序：消费消息 → 处理业务（写数据库）→ 提交 offset。如果在「写数据库」和「提交 offset」之间崩溃，重启后这条消息会被**重新消费**，业务数据就重复了。'
-  why: '要实现「恰好一次」需要分布式事务——要么把 offset 和业务数据放进同一个事务（Kafka 事务能覆盖同库场景，但跨库不行），要么业务侧做幂等。
+  why: '要实现「恰好一次」需要原子性保证——Kafka 事务只覆盖 Kafka 内部的「消费-转换-生产」，不覆盖外部数据库写入；要把 offset 和业务数据放进同一个事务，得把 offset 存进业务库随业务一起提交，否则就业务侧做幂等。
 
 
     所以工程上的通行做法是：**接受至少一次，把幂等做在业务侧**。
@@ -2686,7 +2728,7 @@ topics:
   failure_signs:
   - 下游出现重复的业务数据（同一个订单号出现两次）
   - 重复只在消费者重启后出现
-  - offset 有回退的记录
+  - 重启或 rebalance 后从上次已提交位点重新消费，未提交的在途消息被重复处理（已提交位点本身永不回退）
   - 业务代码里有「先查再写」这种非原子的逻辑
   diagnostics:
   - 对比消费组 offset 与业务数据的条数：业务比 offset 多，说明有重复
@@ -2704,7 +2746,7 @@ topics:
       Kafka 的语义就是至少一次，这个窗口不可能完全消除。所以正确做法是在业务侧做幂等：数据库加唯一索引是最可靠的一层，其次是状态机只允许状态向前转移。
 
 
-      另外要注意自动提交：如果在处理消息的过程中就自动提交了 offset，同样会有重复窗口。'
+      另外要注意自动提交：它的风险是丢失而不是重复——offset 可能在处理完成前就被提交，崩溃后这批消息被跳过；手动「处理完再提交」的风险才是重复，两个方向要分清。'
 - id: kafka-backpressure
   group: 消息与中间件
   title: 积压如何反压到数据库
@@ -2763,16 +2805,16 @@ topics:
     这是「副本数=3 但还是会丢消息」的根源：副本是冗余，不是保证。保证来自 acks 与 min.insync.replicas 的组合。
 
 
-    代价是可用性：min.insync.replicas 设成 2 时，broker 挂掉一个就拒绝写入。所以这是一致性与可用性的权衡，配置要跟业务能接受的数据丢失率挂钩。'
+    代价是可用性：RF=3、min.insync.replicas=2 时，挂一个 broker 后 ISR=2 仍达标，写入继续；挂两个 broker 后 ISR=1 低于下限，才拒绝写入（NOT_ENOUGH_REPLICAS）。minISR 只在 acks=all 时生效。所以这是一致性与可用性的权衡，配置要跟业务能接受的数据丢失率挂钩。'
   failure_signs:
-  - broker 挂掉一个之后写入开始报错：NOT_ENOUGH_REPLICAS
+  - RF=3、min.insync.replicas=2 时挂掉两个 broker 后写入报错：NOT_ENOUGH_REPLICAS
   - 某段时间的消息在消费端找不到
   - 配置里副本数是 3，但 min.insync.replicas 是 1
   - acks 配置为 1（只等 leader）
   diagnostics:
   - kafka-configs.sh --describe：看 min.insync.replicas 与 retention.ms
   - kafka-topics.sh --describe：看每个分区的副本数与 Isr 列表
-  - 确认生产端的 acks 配置：不是 1 或 -1
+  - 确认生产端的 acks 配置：acks=1 只等 leader，acks=all（即 -1）时 minISR 才生效
   - 看 Isr 数量：少于副本数说明有副本掉队
   interview:
     question: topic 配了 3 个副本，为什么还是丢消息？
@@ -2785,7 +2827,7 @@ topics:
       要真正不丢，需要 acks=all（等所有 ISR 副本）配合 min.insync.replicas 大于 1。
 
 
-      代价是可用性下降：min.insync.replicas=2 时挂掉一个 broker 就拒绝写入。这个权衡要跟业务能接受的数据丢失率一起定。'
+      代价是可用性下降：RF=3、min.insync.replicas=2 时挂一个 broker ISR=2 仍达标、写入继续，挂两个 ISR=1 低于下限才拒绝写入；且 minISR 只在 acks=all 时生效，acks=1 时这个约束根本不存在。这个权衡要跟业务能接受的数据丢失率一起定。'
 - id: jvm-gc-frequency
   group: 运行时与性能
   title: GC 频率必须看两次采样的差值
@@ -2833,14 +2875,14 @@ topics:
   what: 'JVM 的内存分两部分：**堆内**（-Xmx 控制，GC 管理）和**堆外**（Metaspace、DirectByteBuffer、线程栈、CodeCache、GC 自身结构）。
 
 
-    堆外不受 -Xmx 限制，也不由 Full GC 回收——DirectByteBuffer 要等它自己被引用释放。'
+    堆外不受 -Xmx 限制，回收路径也与堆内对象不同：Metaspace 可以靠类卸载释放，DirectByteBuffer 靠 Cleaner 在其 Java 引用被回收后释放 native 内存，线程栈要等线程退出。'
   why: '所以会出现一个看起来自相矛盾的现场：jstat 显示老年代只用了 30%（堆很空），但容器 RSS 一直在涨，最后被 OOMKilled。
 
 
     加 -Xmx 一点用都没有——问题不在堆上。
 
 
-    常见来源：Netty 的 DirectByteBuffer（堆外内存池）、大量线程的线程栈（默认 1M 一个，几百个线程就是几百 M）、动态生成的类撑大 Metaspace（每次重启不重启应用都会涨）。
+    常见来源：Netty 的 DirectByteBuffer（堆外内存池）、大量线程的线程栈（默认 1M 一个，几百个线程就是几百 M）、动态生成的类撑大 Metaspace（类不再被引用时可卸载，但类加载器泄漏时会一直涨）。
 
 
     判断方法：把堆用量与 RSS 分开对比，差值就是堆外。'
@@ -2854,7 +2896,7 @@ topics:
   - jcmd <pid> GC.heap_info：看堆的总量与用量
   - jcmd <pid> VM.flags：确认 -Xmx 与堆外相关参数
   - ps -o nlwp <pid>：数线程数，乘以线程栈大小估算
-  - jstat -gcutil <pid>：看 Metaspace 那一列（MCCS）
+  - jstat -gcutil <pid>：看 M（Metaspace 使用率）与 CCS（压缩类空间使用率）两列
   interview:
     question: 容器被 OOMKilled，但 JVM 堆里只用了 30%，内存去哪了？
     answer: '在堆外。堆外的几块都不受 -Xmx 管：Metaspace（类元数据）、DirectByteBuffer（堆外内存池）、每个线程的栈（默认 1M）、还有 GC 自身的结构与 CodeCache。
@@ -2873,24 +2915,24 @@ topics:
   levels:
   - L50
   - L65
-  what: '线程池打满时，新任务进不了队列也拿不到线程，表现为请求排队等待、RT 飙升，但 CPU 反而下降。
+  what: '线程池打满时，线程被慢操作占住，新任务在队列里堆积或被拒绝，表现为请求排队等待、RT 飙升，但 CPU 反而下降。
 
 
-    jstack 里能看到大量线程处于 WAITING，栈顶是同一个队列的 `put` 或 `take`。'
+    jstack 里工作线程的栈顶指向同一个下游调用：阻塞式 socket 读写显示为 RUNNABLE（经典陷阱），等异步结果显示为 WAITING/TIMED_WAITING 在 Future.get 或 CountDownLatch.await 上。队列 take 上的 WAITING 是空闲线程等活的正常形态，不是打满的证据。'
   why: '线程池是**有界**的：核心线程数、最大线程数、队列容量都是有限的。当到达上限，新任务只能等。
 
 
     打满的根因通常不是「线程不够」，而是「线程被某个慢操作占住了」——比如每个线程都在等一个 30 秒的下游调用。这时加线程只会让更多线程一起等同一个慢依赖，把下游也压垮。
 
 
-    所以排查的第一件事是看那些 WAITING 的线程**在等什么**，而不是先想扩容。'
+    所以排查的第一件事是看那些被占住的线程**在等什么**，而不是先想扩容。'
   failure_signs:
   - RT 飙升但 CPU 使用率下降
-  - jstack 里大量线程 WAITING 在同一个队列上
+  - jstack 里大量工作线程的栈顶停在同一个下游调用上
   - 线程数稳定在最大值附近，不再增长
   - 队列长度持续等于队列容量
   diagnostics:
-  - jstack <pid>：数一下有多少线程 WAITING 在同一个队列
+  - jstack <pid>：数一下有多少工作线程的栈顶停在同一个下游调用
   - 看这些线程的栈顶：确认它们在等什么
   - 对比线程池配置与实际并发：配置的最大线程数是多少
   - 看下游依赖的耗时：是不是慢操作占住了线程
@@ -2902,7 +2944,7 @@ topics:
       线程池打满通常不是「线程不够」，而是「线程被慢操作占住了」——每个线程都在等一个慢的下游调用。这时候加线程，只是让更多线程一起等同一个慢依赖，把下游压得更狠。
 
 
-      正确顺序是：先 jstack 看那些 WAITING 的线程在等什么，定位到占住线程的那个操作（是数据库慢、还是外部接口慢、还是锁），再决定是加线程、加超时、还是做隔离。
+      正确顺序是：先 jstack 看那些被占住的线程在等什么，定位到占住线程的那个操作（是数据库慢、还是外部接口慢、还是锁），再决定是加线程、加超时、还是做隔离。
 
 
       只有当确认是「任务本身很快、纯粹是并发量大」时，加线程才是对症的。'
@@ -2930,7 +2972,7 @@ topics:
   - 只有特定的两条业务路径互相触发时必现
   diagnostics:
   - jstack <pid>：直接看有没有 deadlock 段落
-  - 对比两次 jstack：如果线程状态一模一样，说明是真死锁而不是慢
+  - 对比两次 jstack：线程状态一样只说明没有进展，所有线程等同一个慢下游也会这样；死锁的权威判据是输出里的 Found one Java-level deadlock 段落
   - 看环上的线程在等哪个 monitor、谁持有它
   - 看这段代码的锁获取顺序：是不是两条路径的加锁顺序相反
   interview:
@@ -2951,16 +2993,16 @@ topics:
   what: '应用通过连接池访问数据库。池满了，新请求拿不到连接，只能等待，表现为 RT 飙升。
 
 
-    但这时去看数据库的连接数，可能发现**连接数很少**——因为连接都还没被创建出来。'
-  why: '这是连接池耗尽与数据库连接数打满的**方向相反**的两种故障，症状却很像（都是 RT 飙升）。
+    这时数据库侧的连接数约等于池的活跃连接数——池里的连接都已建立、全被慢操作占住，只是远低于 max_connections，不是「连接没被创建」。'
+  why: '这是连接池耗尽与数据库连接数打满的两种故障，症状却很像（都是 RT 飙升）。
 
 
-    - 数据库连接数打满：连接**已经建立**了但被占住不放，数据库侧连接数高。
+    - 数据库连接数打满：Threads_connected 逼近 max_connections，新连接被数据库拒绝。
 
-    - 应用池耗尽：连接**没建立**，池里的连接被慢查询占住了，数据库侧连接数反而低。
+    - 应用池耗尽：活跃连接等于池上限且等待队列增长，池里的连接全被慢操作占住；数据库侧连接数约等于池活跃数，远低于 max_connections，数据库本身可能很闲。
 
 
-    判断依据是「哪一侧的数字高」。看错方向会导致完全相反的处置：数据库侧高要处理长查询，应用侧低要处理池配置与连接泄漏。'
+    判断依据是「哪一侧撞到了自己的上限」。看错方向会导致完全相反的处置：数据库侧撞上限要处理长查询与占用来源，应用侧撞上限要处理占住连接的慢操作与池配置。'
   failure_signs:
   - 应用 RT 飙升但数据库连接数不高
   - 应用日志报获取连接超时
@@ -2972,14 +3014,14 @@ topics:
   - jstack：看请求线程是在等池还是在等数据库
   - 确认池配置的 maxLifetime 与数据库的 wait_timeout 是否匹配
   interview:
-    question: 应用连接池打满了，去看数据库发现连接数很少，为什么？
-    answer: '因为连接还没被创建出来。池里的连接都被慢操作占住了，新请求在池的等待队列里排队，根本没走到数据库这一步。
+    question: 应用连接池打满了，去看数据库发现连接数不高，为什么？
+    answer: '池里的连接都已建立、全被慢操作占住了，数据库侧连接数约等于池的活跃连接数，只是远低于 max_connections，并不是「连接没被创建」。新请求在应用侧的等待队列里排队等连接，根本没走到执行 SQL 这一步。
 
 
-      这和「数据库连接数打满」是方向相反的两种情况：那种是连接已经建立但被占住不放，数据库侧数字很高。
+      这和「数据库连接数打满」是两种情况：那种是 Threads_connected 逼近 max_connections，新连接被数据库拒绝。
 
 
-      判断依据就是看哪一侧的数字高：数据库侧高，去查长查询与锁；应用侧低，去查池配置、连接泄漏和下游耗时。
+      判断依据是哪一侧撞到了自己的上限：数据库侧撞上限，去查长查询与锁；应用侧撞上限，去查占住连接的慢操作、池配置和连接泄漏。
 
 
       另外注意池的 maxLifetime 要小于数据库的 wait_timeout，否则池认为连接还活着，实际数据库已经单方面断开了。'
@@ -3343,7 +3385,7 @@ topics:
     所以排查时有一个固定动作：**从聚合值下钻到分布值**——看分位数（P99 而不是平均）、看分实例（而不是集群平均）、看分项（而不是总数）。
 
 
-    另一个方向是「指标正常但故障确实存在」：连接池耗尽时数据库连接数很低（连接还没建），GC 正常但接口慢（慢在下游），堆很空但进程内存涨（漏在堆外）。
+    另一个方向是「指标正常但故障确实存在」：连接池耗尽时数据库连接数远低于 max_connections（连接全被慢操作占住，新请求在应用侧排队），GC 正常但接口慢（慢在下游），堆很空但进程内存涨（漏在堆外）。
 
 
     这类故障只能用**因果推理**而不是**指标匹配**来定位——先想清楚「如果真是这个原因，会看到什么」，再去验证那个现象。'
@@ -3365,7 +3407,7 @@ topics:
       集群平均 CPU 30% 完全可能掩盖三个实例已经 95%；平均 RT 50ms 也可能掩盖 1% 的请求是 5 秒。把平均换成 P99、把集群换成单实例，通常现象就浮出来了。
 
 
-      如果分布也正常，那就是「指标测不到的地方」——比如连接池耗尽时数据库连接数反而很低，堆很空但进程内存涨。这类只能靠因果推理定位：先想清楚如果真是某个原因，应该看到什么现象，再去验证那个现象。'
+      如果分布也正常，那就是「指标测不到的地方」——比如连接池耗尽时数据库侧连接数远低于上限，堆很空但进程内存涨。这类只能靠因果推理定位：先想清楚如果真是某个原因，应该看到什么现象，再去验证那个现象。'
 - id: zero-why-kubernetes
   group: 零基础入门
   title: Kubernetes 解决什么问题：从一台机器到一群机器
@@ -3589,13 +3631,14 @@ topics:
   - Z01
   - Z04
   what: 镜像只读且与环境无关，配置必须外置。ConfigMap 存非敏感配置，Secret 存敏感配置（base64 编码，不是加密）。两者都以键值或文件形式存在集群里，Pod 通过 env 注入或
-    volume 挂载消费。两种缺失要分开：对象不存在时 Pod 卡在 ContainerCreating（卷挂不上或 env 来源找不到），容器从未启动；对象存在但 key 不存在时容器启动后读不到配置而崩溃，表现为
-    CrashLoopBackOff。前者查对象，后者查 key 与应用读取逻辑。
+    volume 挂载消费。缺失要分三种：volume 引用的对象不存在时 Pod 卡在 ContainerCreating（FailedMount），容器从未启动；env 引用的对象或 key 不存在且未标 optional 时，容器创建失败，状态是
+    CreateContainerConfigError（只有 optional:true 才跳过）；对象与 key 都在但值不对时容器启动后崩溃，表现为 CrashLoopBackOff。前两者查对象与引用，后者查值与应用读取逻辑。
   why: 配置外置让同一镜像跑多环境：改配置不改镜像，发布与配置变更解耦。代价是多了一类故障面：引用关系写错名字或 key，故障表现是启动失败而不是配置错误提示，所以 describe pod 的 Events
     与 Environment 段是这类故障的第一现场。
   failure_signs:
-  - Pod ContainerCreating，事件里 configmap not found（对象缺失）
-  - Pod CrashLoopBackOff，日志里配置项为空（key 缺失或名字拼错）
+  - Pod ContainerCreating，事件里 FailedMount/configmap not found（volume 引用的对象缺失）
+  - Pod CreateContainerConfigError，事件里 configmap not found 或 key not found（env 引用的对象/key 缺失且非 optional）
+  - Pod CrashLoopBackOff，日志里配置项为空或值不对（key 存在但内容错）
   - 改 ConfigMap 后 env 注入的 Pod 没变化（env 只在启动时注入，要重建 Pod）
   diagnostics:
   - kubectl get configmap -n <ns>：确认对象存在与名字拼写
@@ -3640,9 +3683,9 @@ topics:
     Code 137），CPU 超 limits 只被节流不会杀。节点「看起来有空闲」不等于能调度：scheduler 看的是已分配 requests 之和与 allocatable 的差，不是实时使用率。所以「集群
     CPU 30% 却 Pod Pending」完全可能：requests 账本已经记满了。
   why: 两本账分开是因为调度要可预测（按声明预留），运行要可限制（按上限 enforcing）。内存与 CPU 的执行差异也来自介质：内存是不可压缩资源，超了只能杀；CPU 是可压缩资源，超了排队即可。理解这两条，OOMKilled
-    与 Pending 这两类最常见故障的判据就清楚了：前者查 limits 与实际用量，后者查 requests 账本与配额。
+    与 Pending 这两类最常见故障的判据就清楚了：前者查 limits 与实际用量，后者查 requests 账本与节点 Allocatable。
   failure_signs:
-  - Pod Pending 而节点空闲，requests 账本或 Quota 触顶
+  - Pod Pending 而节点空闲，requests 账本已满（Quota 触顶是另一形态：Pod 不被创建，RS 报 FailedCreate）
   - 容器反复 137 重启，limits.memory 低于实际峰值
   - 接口变慢但不报错，CPU 被 limits 节流
   diagnostics:
@@ -3652,7 +3695,7 @@ topics:
   interview:
   - question: requests 和 limits 的区别是什么？
     answer: requests 是调度依据与资源底线，scheduler 按节点 allocatable 减去已分配 requests 之和决定能否放置；limits 是运行时上限，内存超限触发
-      OOM kill（137），CPU 超限被节流。requests 不影响运行时用量上限，limits 不影响调度预留。因此 Pending 查 requests 与配额，OOMKilled 查
+      OOM kill（137），CPU 超限被节流。requests 不影响运行时用量上限，limits 不影响调度预留。因此 Pending 查 requests 账本与节点 Allocatable（Quota 超限是 Pod 不被创建的准入失败，另一形态），OOMKilled 查
       limits 与实际峰值，两者不能混查。
 - id: zero-yaml-reading
   group: 零基础入门
@@ -3844,8 +3887,8 @@ topics:
   - kubectl get pod <pod> -n <ns> -o yaml：spec 的 resources/tolerations/affinity 看 Pod 侧声明
   interview:
   - question: Pod Pending 但节点资源空闲，可能是什么原因？
-    answer: scheduler 按 requests 账本而非实时用量过滤：已分配 requests 之和接近 allocatable 时即使实际使用率低也放不下；此外污点未被容忍、节点亲和不匹配、卷拓扑限制、命名空间
-      ResourceQuota 触顶都会导致 Pending。判据是 FailedScheduling 事件 message 里的淘汰分类计数，对照 Pod 与节点两侧声明定位是哪一类。
+    answer: scheduler 按 requests 账本而非实时用量过滤：已分配 requests 之和接近 allocatable 时即使实际使用率低也放不下；此外污点未被容忍、节点亲和不匹配、卷拓扑限制都会导致
+      Pending。ResourceQuota 触顶是准入失败（Pod 不被创建、FailedCreate/exceeded quota），不属于 Pending，两层要分清。判据是 FailedScheduling 事件 message 里的淘汰分类计数，对照 Pod 与节点两侧声明定位是哪一类。
 - id: cloud-arch-vpc
   group: 云平台 · 阿里云
   title: VPC 与 vSwitch：云上私有网络的故障域边界
@@ -3971,13 +4014,13 @@ topics:
   - C02
   - C13
   - C15
-  what: ESSD 云盘按性能等级 PL 分档，IOPS 上限公式为 min{1800 + 50 × 容量GB, PL上限}， PL0 封顶 10000、PL1 封顶 50000。SLB 公网计费分按固定带宽与按流量两种：
+  what: ESSD 云盘按性能等级 PL 分档，IOPS 上限公式按档不同：PL0 为 min{1800 + 12 × 容量GB, 10000}，PL1 为 min{1800 + 50 × 容量GB, 50000}（50/GB 的系数适用于 PL1 及以上）。SLB 公网计费分按固定带宽与按流量两种：
     固定带宽买硬上限，超出丢弃；按流量计费带宽弹性到峰值，成本随用量走。
-  why: 这两个决策的便宜都来自性能让渡，单价排序会掩盖代价。PL0 的低价对应 IOPS 封顶， 数据库随机 IO 触顶后慢查询堆积而 CPU 空闲；当容量公式值已超过 PL 封顶时， 扩容量对 IOPS
-    没有任何提升，要换的是 PL。固定带宽的低价对应硬上限， 电商突发流量超出部分直接丢包，账单可控换来业务不可用。
+  why: 这两个决策的便宜都来自性能让渡，单价排序会掩盖代价。PL0 的低价对应 IOPS 封顶， 数据库随机 IO 触顶后慢查询堆积而 CPU 空闲；当容量公式值已超过 PL 封顶时（PL0 约 684GB 起触顶）， 扩容量对 IOPS
+    没有任何提升，要换的是 PL；触顶之前扩容仍能提升 IOPS。固定带宽的低价对应硬上限， 电商突发流量超出部分直接丢包，账单可控换来业务不可用。
   failure_signs:
   - 数据库慢而 CPU 空闲，磁盘 IOPS 贴着 PL 封顶值水平线
-  - 磁盘扩容后 IOPS 上限不变，因为公式值早已被 PL 封顶
+  - 磁盘扩容后 IOPS 上限不变：仅当公式值已超过 PL 封顶（PL0 需容量超过约 684GB）
   - 促销峰值 SLB 带宽打满，超出固定上限的流量全部丢弃
   diagnostics:
   - aliyun ecs DescribeDisks：看 Category、PerformanceLevel、Size、IOPS
@@ -3985,8 +4028,8 @@ topics:
   - aliyun slb DescribeLoadBalancers：看 InternetChargeType 与 Bandwidth
   interview:
   - question: 500GB 的 ESSD PL0 和 PL1 差多少？为什么扩容量救不了 PL0 的数据库？
-    answer: 按官方公式 min{1800 + 50 × 容量GB, PL上限}，500GB 的公式值是 26800。 PL0 封顶 10000，取 10000；PL1 封顶 50000，取 26800，差
-      2.68 倍。 扩容量救不了是因为公式值 26800 早已超过 PL0 的封顶 10000， 扩到 1TB 公式值 51800 仍被 10000 封顶，IOPS 上限一点不变。 数据库是随机
+    answer: 按官方公式，PL0 为 min{1800 + 12 × 容量GB, 10000}，PL1 为 min{1800 + 50 × 容量GB, 50000}。500GB 时 PL0 是 1800+12×500=7800，PL1 是 1800+50×500=26800，差约
+      3.44 倍。 500GB 扩到 1TB，PL0 从 7800 升到 10000（1800+12×1000=13800 超过封顶，取 10000），触顶前扩容有效； 容量超过约 684GB、公式值触顶 10000 之后，再扩容 IOPS 上限才一点不变，那时要换的是 PL。 数据库是随机
       IO 密集负载，触顶后 IO 在存储队列排队，表现为慢查询堆积而 CPU 空闲， 处置是升级 PL 而不是扩容量或升配 CPU。同理 SLB 固定带宽是硬上限， 突发流量超出即丢包，电商场景应选按流量计费让带宽弹到峰值。
 - id: cloud-proc-cost-traps
   group: 云平台 · 阿里云
@@ -4193,12 +4236,12 @@ topics:
   - C15
   what: ESS 伸缩组管数量、伸缩配置管形态，新实例按配置创建，配置镜像旧则每次扩容都产出失败实例； ESSD 的 IOPS 上限由 PL 与容量共同决定，PL0 触顶后 IO 排队，数据库慢而
     CPU 空闲。 两类缺陷都被存量健康掩盖，只在特定时刻暴露。
-  why: 数量与形态分离让两者独立演进，代价是必须同步维护：应用镜像升级不联动伸缩配置， 弹性机制就批量生产旧版本实例，故障只在扩容时刻暴露。磁盘 PL 是性能形态决策， 公式值超过 PL 封顶时扩容量无效。排查都靠指纹：新实例失败而存量全绿查创建配置，
+  why: 数量与形态分离让两者独立演进，代价是必须同步维护：应用镜像升级不联动伸缩配置， 弹性机制就批量生产旧版本实例，故障只在扩容时刻暴露。磁盘 PL 是性能形态决策， 公式值超过 PL 封顶后扩容量无效（PL0 约 684GB 起触顶）。排查都靠指纹：新实例失败而存量全绿查创建配置，
     IOPS 贴水平线而 CPU 空闲查 PerformanceLevel。修复都换形态： ModifyScalingConfiguration 换镜像，磁盘升级 PL 或换 PL1 主机。
   failure_signs:
   - 自动扩容的新实例启动即失败，存量实例全部 Running
   - 数据库慢查询堆积而 CPU 空闲，IOPS 贴 PL 封顶水平线
-  - 磁盘扩容后性能无提升，因为公式值早已被 PL 封顶
+  - 磁盘扩容后性能无提升：仅当公式值已超过 PL 封顶
   diagnostics:
   - aliyun ess DescribeScalingConfigurations --ScalingGroupId asg-bp1web：看 ImageId 是否当前版本
   - aliyun ecs DescribeDisks：看 PerformanceLevel 与 IOPS
@@ -4207,8 +4250,8 @@ topics:
   - question: 存量实例全绿为什么弹性扩容还是失败？数据库慢而 CPU 空闲怎么定位到磁盘？
     answer: ESS 的数量与形态分两个对象：伸缩组管 Min/Max/Desired，伸缩配置管镜像与规格， 新实例按配置创建。应用升级后配置镜像没同步，扩出来的就是旧版本实例，启动即失败，
       而存量是之前用正确镜像创建的所以全绿，缺陷只在扩容时刻暴露。 改数量参数无效，ModifyScalingConfiguration 换镜像才是根因修复， 镜像升级变更清单必须带伸缩配置同步项，弹性能力要定期真实扩容演练。
-      数据库慢先分层：CPU 空闲排除算力，IO 等待高锁定存储，IOPS 贴水平线是 PL 封顶指纹， 对照公式 min{1800+50×容量, PL上限} 与 DescribeDisks 的 PerformanceLevel。
-      注意与锁等待区分：IO 排队慢查询日志满，锁等待慢查询日志空。换 PL 是根因修复， 升配 CPU、扩容量、重启都无效。
+      数据库慢先分层：CPU 空闲排除算力，IO 等待高锁定存储，IOPS 贴水平线是 PL 封顶指纹， 对照公式（PL0 为 min{1800+12×容量GB, 10000}，PL1 为 min{1800+50×容量GB, 50000}）与 DescribeDisks 的 PerformanceLevel。
+      注意与锁等待区分：两者都可能进慢日志（InnoDB 行锁等待计入 Query_time），区别在 IO 排队的等待在磁盘（iostat 的 %util/await 高），锁等待的等待在行锁（Innodb_row_lock_waits 增量、INNODB STATUS 的 LOCK WAIT）。换 PL 是根因修复， 升配 CPU、重启无效；扩容量仅在公式值已触顶时无效。
 - id: cloud-vs-idc
   group: 云平台 · 阿里云
   title: 云上运维与 IDC 的思维差异：买形态、查配置、按故障域冗余
@@ -4702,7 +4745,7 @@ topics:
 
     大促混合叠加优惠券校验与库存预扣，每请求多两次下游调用，饱和点掉到 500，目录标称对大促混合是虚假输入。
 
-    平均值不能当容量：通过档 500 与失败档 600 的平均 650 落在失败区间，对应一个已过载的运行点。
+    平均值不能当容量：通过档 500 与失败档 600 的平均 550 是未经验证的运行点，可能已越过饱和点，不能拿它当容量。
 
     饱和点后到达速率超过处理速率，队列累积、延迟放大、超时重试加压，线性外推完全失效。
 
@@ -4725,7 +4768,7 @@ topics:
 
       例如 500 QPS 档错误率 0.0009、P99 780ms 双通过，600 档错误率 0.012、P99 超 1.4s 双失败，容量取 500。
 
-      不能取平均 650，因为它落在失败区间，对应已过载的运行点；不能用目录标称 800，
+      不能取平均 550，因为它是两档之间未经验证的运行点，可能已过载；不能用目录标称 800，
 
       因为那是日常轻混合口径，大促叠加优惠券校验与库存预扣后请求成本上升，标称是虚假输入。
 
@@ -4748,7 +4791,7 @@ topics:
     压测类 SLI 还要声明流量混合构成。promql 作者表里的每个值都绑定一个表达式口径，换口径即换数字。
 
     '
-  why: '绝对数脱离流量没有意义：每分钟 100 个错误在 1000 QPS 下是 10% 的灾难，在 12000 QPS 下是 0.8% 的异常，
+  why: '绝对数脱离流量没有意义：每秒 100 个错误在 1000 QPS 下是 10% 的灾难，在 12000 QPS 下是 0.8% 的异常，
 
     比例口径才能让不同流量规模下的服务质量可比。时间窗口决定灵敏度与稳定性的取舍，
 
@@ -4772,7 +4815,7 @@ topics:
   - question: SLI 为什么用比例而不是绝对数？测量口径包含哪些要素？
     answer: 'SLI 的核心形态是比例：错误请求速率除以总请求速率。绝对数脱离流量规模没有意义，
 
-      每分钟 100 个错误在 1000 QPS 下是 10% 的灾难，在 12000 QPS 下是 0.8% 的异常，
+      每秒 100 个错误在 1000 QPS 下是 10% 的灾难，在 12000 QPS 下是 0.8% 的异常，
 
       比例才能让不同流量下的服务质量可比，也才能与 SLO 目标（如 0.999）直接对齐算出烧录率。
 
@@ -5240,7 +5283,7 @@ topics:
   - 接口很慢但下游错误率不高，大部分失败是上游等不及主动放弃
   diagnostics:
   - res show --service payment：看 TimeoutMs 是否超出下游契约上限
-  - res cascade --trace：看 AmplifiedTimeoutMs 沿链加权求和的最坏等待
+  - res cascade --trace：AmplifiedTimeoutMs 是契约口径合成指标（沿链加权求和），用户物理等待上限看 UserWorstWaitMs（入口尝试次数×入口超时）
   - res set --service payment --timeout-ms 900：把超时收到覆盖下游最坏耗时且落在契约内
   interview:
   - question: 为什么上游超时要大于下游总耗时，而最下游超时又要小于对端契约上限？这两个方向不矛盾吗？
@@ -5876,7 +5919,7 @@ topics:
   - 用 get svc 看后端（应 endpoints）
   - 用 get configmap 表格找 key（应 -o yaml）
   diagnostics:
-  - kubectl get pods -n <ns>：实例三列
+  - kubectl get pods -n <ns>：实例五列（NAME/READY/STATUS/RESTARTS/AGE）
   - kubectl describe pod <pod> -n <ns>：详情四段
   - kubectl get endpoints <svc> -n <ns>：选中后端
   interview:
@@ -5928,23 +5971,22 @@ topics:
       cached 降级保核心+收敛超时与重试预算；通报口径按爆炸半径（checkout 及上游）给。
 - id: dep-timeout-strategy
   group: SRE 核心能力
-  title: 超时配置策略：逐层递减且小于下游
+  title: 超时配置策略：单次超时覆盖下游最坏情况，总预算逐层递减
   levels:
   - D02
-  what: 超时预算逐层递减：上游超时 < 下游超时 + 余量，整条链总超时受入口 SLA 约束。超时倒挂（上游>下游）会让上游线程在下游已失败后仍被占住，叠加重试放大占用。
-  why: 超时不是越大越可靠：大超时=线程长时间被占=池满级联。策略是「快速失败+降级」而非「等到成功」。
+  what: 超时预算有两条约束：调用方单次超时 >= 被调方最坏总耗时（被调方单次超时×其尝试次数）+ 网络余量，且 <= 自己上游给的预算；沿依赖链总预算从入口逐层递减，单次超时上层覆盖下层最坏情况。失败响应到达即释放调用线程，不存在「干等到超时」。
+  why: 超时小于下游最坏耗时，上游会在下游仍在处理时提前放弃并重试，重试叠加在在途请求上造成放大；超时远超上游给的预算，上游放弃后本层的等待就没有意义，纯粹占线程。所以策略不是「越小越快」，而是「每层覆盖下游最坏情况、又被上游预算覆盖」，配合重试预算与熔断降级。
   failure_signs:
-  - 超时倒挂放大级联
-  - 全链统一大超时
-  - 超时设得比下游还大
+  - 单次超时小于下游最坏总耗时，上游提前放弃并重试放大
+  - 单次超时超出上游给的预算，上游放弃后仍在干等占线程
+  - 全链统一大超时，线程池被无意义等待占满
   diagnostics:
   - dep show --service checkout
   - dep show --service payment
   - dep simulate --kill payment
   interview:
   - question: 超时怎么设？
-    answer: 上游超时 < 下游超时 + 余量，逐层递减，总和不超入口 SLA；配合重试预算与熔断。例如下游 2000ms 则上游设 1000-1500ms 快速失败走降级，而不是 5000ms
-      干等。
+    answer: 调用方单次超时 >= 被调方最坏总耗时（被调方单次超时×尝试次数）+ 网络余量，且 <= 自己上游给的预算，总预算从入口逐层递减。例如入口给 checkout 的预算内，checkout 单次 2000ms 覆盖 payment 最坏 2×900=1800ms 加余量；payment 单次 900ms 覆盖 gateway 最坏 800ms；gateway 单次 800ms 落在通道契约 1000ms 之内。失败响应到达即释放线程，不需要等到超时；配合重试预算与熔断降级，而不是靠小超时「快速失败」掩盖倒挂。
 - id: dep-retry-budget
   group: SRE 核心能力
   title: 重试预算：重试是放大器不是保险

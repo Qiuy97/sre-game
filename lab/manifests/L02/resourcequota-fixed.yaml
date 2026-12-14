@@ -1,22 +1,25 @@
-# L02 的修复清单：把命名空间的 CPU 配额上限提高，
-# 让 inventory-service 的三个副本能够通过准入。
+# L02 的备选修复清单：把命名空间 requests.cpu 配额上限从 8 提到 12，
+# 让 inventory-service 的三个副本（合计 1500m）能够通过准入（7 + 1.5 = 8.5 <= 12）。
+# 标准修复走的是降 requests（见 solution.fix_command），这条是另一条合法路径。
 #
-# 判据：kubectl get quota -n ecommerce-batch 中 used 与 hard 不再相等，
-# 且三个 Pod 进入 Running、Service 端点重新填充。
+# 判据：kubectl get quota -n ecommerce-prod 的 REQUEST 上限变为 12，
+# 且三个 Pod 被创建并进入 Running、Service 端点重新填充。
 #
-# 生产环境更推荐的做法是把批处理任务挪到独立命名空间，
-# 让两类负载各自持有配额，避免下一次批处理跑满时重演同样的故障。
+# 生产环境更推荐把批处理任务挪到独立命名空间，让两类负载各自持有配额，
+# 避免下一次批处理跑满时重演同样的故障；调高 hard 影响同空间所有 workload，需配额属主审批。
 apiVersion: v1
 kind: ResourceQuota
 metadata:
-  name: ecommerce-batch-quota
-  namespace: ecommerce-batch
+  name: ecommerce-prod-quota
+  namespace: ecommerce-prod
   labels:
     app: inventory-service
 spec:
   hard:
     requests.cpu: "12"
-    requests.memory: "24Gi"
-    limits.cpu: "24"
-    limits.memory: "48Gi"
+    requests.memory: "16Gi"
     pods: "40"
+  used:
+    requests.cpu: "7"
+    requests.memory: "12Gi"
+    pods: "34"

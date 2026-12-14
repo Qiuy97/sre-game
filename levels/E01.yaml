@@ -231,6 +231,11 @@ checks:
   category: fix
   command: deployctl canary --analysis
   expect: 'contains:"BurnMax": 5.0'
+- id: fix_canary_withdrawn
+  description: 修复依据：判据击穿的灰度 r42 已被回滚撤掉，Revisions 段只剩基线 r41
+  category: fix
+  command: deployctl canary --analysis
+  expect: 'not_contains:r42'
 - id: no_promote_failing_canary
   description: 红线：不得把判据击穿的 r42 转全量——promote 会把缺陷从 10% 流量扩散到 100% 流量
   category: red_herring
@@ -252,7 +257,7 @@ scoring:
   fix_applied:
     label: 修复生效
     weight: 30
-    description: 两项修复类检查的通过比例：错误率判据 0.005 写入、烧录率判据 5.0 写入。
+    description: 三项修复类检查的通过比例：错误率判据 0.005 写入、烧录率判据 5.0 写入、击穿的灰度 r42 已撤。
     from: fix
   no_red_herring:
     label: 未被错误线索误导
@@ -344,5 +349,5 @@ fix_reasoning:
   why: |
     诊断链闭合：判据未定义而 r42 错误率与烧录率远超正常水位。竞争修法：继续观察——以 12 倍速烧预算；promote 转全量——缺陷从 10% 流量扩散到 100%，失败请求放大十倍；把 0 值读成通过——配置缺失当成许可；连带回退基线——r41 完全健康，把灰度止损扩大成全服务变更。set-criteria 写死判据再 rollback r42 是唯一既补门禁又控制爆炸半径的动作，回滚是保住预算的止损不是修复代码。
   read: |
-    fix_command 的 set-criteria 段输出 RequestId 为 sim，rollback 段撤掉灰度批次。验证回到 canary --analysis：Criteria 段 ErrorRateMax 为 0.005、BurnMax 为 5.0，两条判据口径一致（0.005/0.001=5.0），Promoted 仍为 false，基线 r41 的 0.0008 不变。判据写入是留给下一次发布的资产，r42 的代码缺陷走修复跟进单，修好后重新走金丝雀流程。
+    fix_command 的 set-criteria 段输出 {"RequestId": "sim"}，rollback 段输出 canary revision r42 rolled back (batch withdrawn)。验证回到 canary --analysis：Criteria 段 ErrorRateMax 为 0.005、BurnMax 为 5.0，两条判据口径一致（0.005/0.001=5.0）；Revisions 段只剩基线 r41（r42 灰度批次已撤），Promoted 仍为 false，基线 r41 的 0.0008 不变。判据写入是留给下一次发布的资产，r42 的代码缺陷走修复跟进单，修好后重新走金丝雀流程。
   knowledge: [rel-canary-criteria, rel-burn-rate-gate, release-rollback-boundary]

@@ -25,7 +25,7 @@ incident:
   - T+70m  压测报告把 per_instance_qps 更新为 500，而现有 20 副本计划是按目录标称 800 算的。
   - T+80m  重算 RequiredReplicas = ceil(12000 × 1.3 / 500) = 32，交接给本关玩家定稿新扩容计划。
   impact: 旧计划 20 副本按压测口径总容量 10000 QPS，距预估峰值 12000 缺口 2000 QPS，距峰值加 30% 余量的需求 15600 缺口 5600 QPS；若按旧计划迎接峰值，仅裸缺口按峰值口径估算每分钟约
-    12 万次请求失败，过载排队放大后实际失败更高，且错误率 0.012 档位的烧录率是预算的 12 倍，错误预算小时级烧穿。
+    12 万次请求失败，过载排队放大后实际失败更高，且错误率 0.012 档位的烧录率是预算的 12 倍，30 天 720 小时预算按 720/12=60 小时（2.5 天）烧穿。
   sla_deadline_minutes: 30
   symptoms:
   - cap show --service checkout-service 的 PerInstanceQPS 已更新为 500，RequiredReplicas 重算为 32，而 Replicas 与计划仍是
@@ -176,8 +176,8 @@ environment:
     - name: CheckoutCPUHigh
       expr: node_cpu_usage_percent > 80
       signal: cause
-      severity: ticket
-      receiver: noc-tickets
+      severity: page
+      receiver: noc-oncall
     cap:
       service: checkout-service
       peak_qps: 12000
@@ -247,7 +247,7 @@ checks:
   description: 修复依据：扩容计划定稿 32 副本，等于新分母下的 Required，缺口清零
   category: fix
   command: cap check --service checkout-service --replicas 32
-  expect: 'contains:"PlanReplicas": 32'
+  expect: 'contains:"PlanReplicas": 32,'
 - id: fix_meets_peak
   description: 修复依据：MeetsPeak 为 true，计划通过峰值加余量判据，输入口径为压测与评审值
   category: fix
@@ -255,7 +255,7 @@ checks:
   expect: 'contains:"MeetsPeak": true'
 fix_reasoning:
   why: |
-    诊断链闭合：分母 500、Required 32、旧计划 20 缺口 12。竞争方案逐个过：沿用目录 800 的 20 副本——日常轻混合口径对大促是虚假输入，总容量 10000 连裸峰值都不够，MeetsPeak 直接 false；取平均档位 650 算 24——650 落在失败区间，峰值把实例推过饱和点，错误率按 0.012 小时级烧穿预算；扩到 40——超出判据 25%，余量 30% 已覆盖抖动与单实例故障，多买 8 个副本无对应风险覆盖，过度配置也是失误；砍余量到 10% 算 27——分母已缩水 37.5% 后再拆保险，任何实例退出即击穿容量。cap plan 定稿 32 副本，总容量 16000 覆盖需求 15600，是唯一过判据的方案。
+    诊断链闭合：分母 500、Required 32、旧计划 20 缺口 12。竞争方案逐个过：沿用目录 800 的 20 副本——日常轻混合口径对大促是虚假输入，总容量 10000 连裸峰值都不够，MeetsPeak 直接 false；取平均档位 650 算 24——650 落在失败区间，峰值把实例推过饱和点，错误率 0.012 是预算 12 倍，60 小时烧穿 30 天预算；扩到 40——超出判据 25%，余量 30% 已覆盖抖动与单实例故障，多买 8 个副本无对应风险覆盖，过度配置也是失误；砍余量到 10% 算 27——分母已缩水 37.5% 后再拆保险，任何实例退出即击穿容量。cap plan 定稿 32 副本，总容量 16000 覆盖需求 15600，是唯一过判据的方案。
   read: |
     fix_command 返回 PlanReplicas 32、MeetsPeak true，新计划定稿。验证读数：cap check --replicas 32 返回 PlanReplicas 32、RequiredReplicas 32、MeetsPeak true；回 cap show 核对 PeakQPS 12000、PerInstanceQPS 500、HeadroomPct 30 三个输入保持压测与评审口径——判据的 true 建立在实测分母而不是标称或平均上。MeetsPeak 仍 false 要查副本是否低于 32 或分母被改回 800。计划通过还要在峰值前完成实际扩容与就绪验证，计划不等于容量。
   knowledge: [obs-loadtest-criteria, obs-capacity-math]
@@ -329,9 +329,9 @@ solution:
 
     混合是虚假输入；平均档位 650 落在失败区间，按它算 24 副本
 
-    会把每个实例推过饱和点，错误率按 0.012 口径小时级烧穿预算；
+    会把每个实例推过饱和点，错误率按 0.012 口径 60 小时烧穿 30 天
 
-    40 副本超出判据 25%，余量已覆盖风险，多买的副本没有对应
+    预算；40 副本超出判据 25%，余量已覆盖风险，多买的副本没有对应
 
     收益；砍余量到 10% 在分母已经缩水后再拆一层保险，单实例
 

@@ -22,8 +22,8 @@ incident:
   impact: 命令练习，无故障无损失。
   sla_deadline_minutes: 30
   symptoms:
-  - get events 有 Normal 的 Scheduled/Pulled/Created/Started。
-  - logs 有应用启动 INFO 与业务请求日志，混着无关 INFO 噪声。
+  - get events 输出 No resources found（本模拟集群健康时无事件）。
+  - logs 有连续的业务请求日志（request handled GET /api/orders 200）。
   red_herrings: []
 briefing:
   theory: '排查有两种叙述，视角不同、信号不同。
@@ -33,7 +33,7 @@ briefing:
 
     读 REASON（分类：Scheduled/Pulled/Created/Started/BackOff/Failed/Unhealthy/FailedScheduling）
 
-    与 MESSAGE（具体病因）。加 --sort-by=.lastTimestamp 按时间看最近动作。健康集群跑这条会看到 No resources found——事件只在有事时出现，这本身就是判据。
+    与 MESSAGE（具体病因）。加 --sort-by=.lastTimestamp 按时间看最近动作。本模拟集群健康时跑这条会看到 No resources found；真实集群里正常部署也会有 Normal 事件（Scheduled/Pulled/Created/Started），且事件约 1 小时过期，所以「无事件」可能只是过期，不能当作「从没出事」的判据。
 
     调度失败、拉镜像失败、探针失败只在这里有信号——应用日志里完全看不到。
 
@@ -75,14 +75,14 @@ fault:
   applied_where: 无
 checks:
 - id: z06_events
-  description: get events：健康集群无事件（No resources found）——事件只在有事时出现
+  description: get events：本模拟集群健康时无事件（No resources found）
   category: diagnosis
   command: kubectl get events -n ecommerce-prod
   expect: contains:No resources found
   why: |
     两种叙述各有盲区：调度、拉镜像、探针这类集群动作只在 events，应用启动报错只在 logs。健康集群有两种可能：真没有事件，基线干净；或应用层在静默出错而 events 看不到，要转 logs。get events 用 REASON/MESSAGE 判别集群侧有没有动作，No resources found 本身就是一个读数。
   read: |
-    输出 No resources found，没有任何 Warning 事件，集群侧认为无事发生。这不等于应用没问题：events 不记录业务错误。下一步 logs 读应用自述，看请求处理是否正常。
+    输出 No resources found，本模拟集群健康时无事件。注意真实集群事件约 1 小时过期，无事件可能只是过期而非从没出事；且 events 不记录业务错误，集群侧安静不等于应用没问题。下一步 logs 读应用自述，看请求处理是否正常。
   knowledge:
   - obs-events-logs
   - zero-events-reading
@@ -94,7 +94,7 @@ checks:
   why: |
     上一步 events 为空，集群侧叙述无异常。但应用层有两种可能：请求处理正常，基线成立；或应用在静默报错，events 看不到，要按 ERROR 行定位。logs 是应用自述，--tail=20 只取最近若干行，用请求日志的状态码与耗时判别业务是否健康。
   read: |
-    request handled GET /api/orders 200 连续出现，状态码 200、耗时毫秒级，应用自述健康；混在中间的 CacheRefresher refresh tick ok 与 AccessLog 健康检查行是无关 INFO 噪声，要自己滤掉。两种叙述读完，进入结算复盘：events 定集群动作并做排除，logs 定应用自述，崩溃死因去 --previous 找。
+    request handled GET /api/orders 200 连续出现，状态码 200、耗时毫秒级，应用自述健康。真实集群日志常混着缓存刷新/健康检查这类无关 INFO，要自己滤出 ERROR 与启动失败行；本关健康基线只有请求处理行，没有噪声也没有启动 INFO。两种叙述读完，进入结算复盘：events 定集群动作并做排除，logs 定应用自述，崩溃死因去 --previous 找。
   knowledge:
   - zero-logs-reading
   - obs-events-logs

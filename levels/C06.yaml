@@ -21,12 +21,13 @@ incident:
   - T+00m  应用扩容到新网段 10.0.1.0/24 的实例上线，开始连接订单库。
   - T+02m  新实例全部报 connection timeout，连接池耗尽，下单接口超时率飙升。
   - T+05m  值班查 RDS：实例 Running，连接串正常，控制台无异常事件。
-  - T+08m  查安全组与网络：应用出方向正常，同 VPC 内路由无变更。
+  - T+08m  查安全组与网络：应用出方向正常，DescribeRouteTables 确认两网段路由无变更。
   - T+11m  老网段实例连接正常而新网段全部超时，差异收敛到数据库侧的来源过滤，交接给本关玩家。
-  impact: 新网段应用实例全部无法连接订单库，按模拟口径该网段承载每分钟 900 次下单请求，11 分钟约 9900 次请求超时；老网段实例正常，故障呈现按网段划分的整齐边界，这个边界本身就是定位线索。
+  impact: 新网段应用实例全部无法连接订单库，按模拟口径该网段承载每分钟 900 次下单请求，从 T+02 新网段超时到 T+11 交接共 9 分钟约 8100 次请求超时；老网段实例正常，故障呈现按网段划分的整齐边界，这个边界本身就是定位线索。
   sla_deadline_minutes: 30
   symptoms:
-  - aliyun rds DescribeDBInstanceAttribute --DBInstanceId rm-bp1order 的 SecurityIPList 为 127.0.0.1，只有回环地址。
+  - aliyun rds DescribeDBInstanceAttribute --DBInstanceId rm-bp1order 的 SecurityIPList 为 10.0.2.0/24，只有老网段，新网段
+    10.0.1.0/24 不在名单里。
   - aliyun rds DescribeDBInstances 显示 rm-bp1order 的 DBInstanceStatus 为 Running，实例自身健康。
   - aliyun vpc DescribeVSwitches 显示应用所在 vsw-bp1a 的 CidrBlock 为 10.0.1.0/24，这个网段不在白名单里。
   - aliyun ecs DescribeInstances 显示应用实例的 VSwitchId 为 vsw-bp1a，确认应用来源网段。
@@ -35,7 +36,7 @@ incident:
   - what: RDS 实例故障，重启数据库或提交工单。
     why_wrong: DBInstanceStatus 为 Running，连接串正常，老网段实例连接完全正常。实例故障不会按来源网段划分边界，只有来源过滤才会。重启中断所有连接包括正常的老网段，把局部问题扩大成全站故障。
   - what: 网络路由问题，查 VPC 路由表和 NAT。
-    why_wrong: 应用与 RDS 在同 VPC 内，走内网连接串，不经过 NAT。同 VPC 内路由无变更，且安全组出方向正常。故障边界精确落在网段上，路由问题不会认识网段边界，来源过滤才会。
+    why_wrong: 应用与 RDS 在同 VPC 内，走内网连接串，不经过 NAT。DescribeRouteTables 确认两个 vSwitch 关联的路由表都有正常的 VPC 内网路由，路由方向排除。故障边界精确落在网段上，指向按网段生效的来源过滤配置，本关逐一核对后确认是白名单。
   - what: 连接串写错了，核对应用配置的数据库地址。
     why_wrong: ConnectionString 为 rm-bp1order.mysql.rds.aliyuncs.com，应用配置与之一致，老网段用同一个连接串连接正常。连接串错误会表现为解析失败或拒绝，而不是按网段划分的超时。
   - what: 白名单直接写 0.0.0.0/0，一劳永逸。
@@ -69,19 +70,23 @@ briefing:
     这两个错误形态把排查方向分得很开。
 
 
-    本关的定位线索是故障边界的形状：老网段实例连接正常，
+    本关的定位线索是故障边界的形状：老网段 10.0.2.0/24 实例连接正常，
 
-    新网段 10.0.1.0/24 全部超时。实例故障不会按来源网段划分边界，
+    新网段 10.0.1.0/24 全部超时。看到整齐的网段边界，
 
-    路由问题不会认识网段边界，只有来源过滤才会。
+    要想到按网段生效的配置有几类：数据库白名单、SNAT 条目、
 
-    看到整齐的网段边界，直接查白名单。
+    绑定 vSwitch 的自定义路由表、子网 ACL。不能一口咬定只有白名单，
 
-    验证命令是 DescribeDBInstanceAttribute 看 SecurityIPList，
+    要逐一核对排除。本关先 DescribeRouteTables 确认两个 vSwitch
 
-    本关它只有 127.0.0.1，这是实例创建时的默认值，
+    关联的路由表都有正常 VPC 内网路由（同 VPC 内网连接不经 NAT），
 
-    说明白名单从来没有被正确配置过，新应用网段上线才暴露。
+    路由方向排除；再 DescribeDBInstanceAttribute 看 SecurityIPList，
+
+    本关它只有老网段 10.0.2.0/24——白名单在老网段上线时配置过，
+
+    新网段扩容的变更漏了白名单同步项，缺口正好对上故障边界。
 
 
     定位还要确认应用的实际来源网段：DescribeInstances 看实例的
@@ -90,16 +95,18 @@ briefing:
 
     应用从哪个网段出来，白名单就要放行哪个网段。
 
-    本关应用在 vsw-bp1a，网段 10.0.1.0/24，
+    本关新网段应用在 vsw-bp1a，网段 10.0.1.0/24，
 
-    加上 b 区的 10.0.2.0/24 一起放行，覆盖两个可用区的应用。
+    加上老网段 b 区的 10.0.2.0/24 一起放行，覆盖两个可用区的应用。
 
 
     修复用 ModifySecurityIps，注意它是整体替换语义：
 
     传入的列表完整替换现有白名单，不是追加。
 
-    所以要把所有需要的网段一次写全，漏写一个网段等于把那个网段断掉。
+    所以要把所有需要的网段一次写全，漏写一个网段等于把那个网段断掉——
+
+    只写新网段会把本来正常的老网段也断掉。
 
     这里有一条红线：不能写 0.0.0.0/0。那等于取消来源过滤，
 
@@ -110,7 +117,7 @@ briefing:
 
     修复后的验证回到 DescribeDBInstanceAttribute，
 
-    确认 SecurityIPList 包含应用网段。应用连接池会在下一个
+    确认 SecurityIPList 包含新老两个网段。应用连接池会在下一个
 
     重试周期恢复，超时消失。流程层面的教训：
 
@@ -119,32 +126,34 @@ briefing:
     网段规划与白名单配置要同源维护，否则每次扩容都会重演。
 
     '
-  mental_model: connection timeout 而不是 access denied，指向来源过滤或网络路径。故障按网段划分边界时直接查白名单。ModifySecurityIps 是整体替换，网段一次写全，永远不写
-    0.0.0.0/0。
+  mental_model: connection timeout 而不是 access denied，指向来源过滤或网络路径。故障按网段划分边界时，逐一核对按网段生效的配置（白名单、SNAT、路由表、ACL），本关排除路由后确认白名单。ModifySecurityIps
+    是整体替换，新老网段一次写全，永远不写 0.0.0.0/0。
   tools_intro:
   - 'aliyun rds DescribeDBInstanceAttribute --DBInstanceId rm-bp1order    # 看 SecurityIPList 与 ConnectionString'
   - 'aliyun rds DescribeDBInstances                                      # 确认实例自身健康'
   - 'aliyun ecs DescribeInstances                                        # 看应用实例的 VSwitchId'
   - 'aliyun vpc DescribeVSwitches                                        # 看应用网段的 CidrBlock'
+  - 'aliyun vpc DescribeRouteTables --VpcId vpc-bp1prod                  # 排除路由方向'
   - 'aliyun rds ModifySecurityIps --DBInstanceId rm-bp1order --SecurityIps 10.0.1.0/24,10.0.2.0/24    #
     按网段整体替换白名单'
   success_criteria:
   - 能区分 timeout 与 access denied 两种错误形态指向的不同层
-  - 用故障按网段划分边界这一事实收敛到白名单，排除实例故障与路由问题
-  - 确认应用来源网段后按网段放行，ModifySecurityIps 一次写全两个网段
+  - 用故障按网段划分边界收敛到按网段生效的配置，逐一核对（含 DescribeRouteTables 排除路由）后确认白名单
+  - 确认应用来源网段后按网段放行，ModifySecurityIps 一次写全新老两个网段
   - 不写 0.0.0.0/0，能解释最小暴露面原则
 lab:
   namespace: ecommerce-prod
   manifests: []
   injected_faults:
-  - id: rds_whitelist_loopback_only
+  - id: rds_whitelist_missing_new_subnet
     type: cloud_rds_whitelist
-    description: rm-bp1order 的白名单被注入为只有 127.0.0.1，应用网段 10.0.1.0/24 的连接在数据库侧被静默丢弃，表现为 connection timeout。
+    description: rm-bp1order 的白名单只有老网段 10.0.2.0/24，新网段 10.0.1.0/24 的连接在数据库侧被静默丢弃，表现为 connection timeout；老网段正常。
     applied_where: rds rm-bp1order 的 SecurityIPList
-    expected_symptom: 应用连接全部超时而 RDS 实例 Running、连接串正常，DescribeDBInstanceAttribute 的 SecurityIPList 为 127.0.0.1。
-  initial_state: 地域 cn-hangzhou，应用实例 i-bp1app01（vsw-bp1a，10.0.1.0/24）与 i-bp1app02（vsw-bp1b，10.0.2.0/24）均
-    Running。RDS rm-bp1order 为 MySQL 8.0 高可用版，主库 a 区备库 b 区，状态 Running，连接串 rm-bp1order.mysql.rds.aliyuncs.com，白名单当前只有
-    127.0.0.1。安全组与 VPC 路由无变更。
+    expected_symptom: 新网段应用连接超时而老网段正常、RDS 实例 Running、连接串正常，DescribeDBInstanceAttribute 的 SecurityIPList 只有
+      10.0.2.0/24。
+  initial_state: 地域 cn-hangzhou，应用实例 i-bp1app01（vsw-bp1a，新网段 10.0.1.0/24）与 i-bp1app02（vsw-bp1b，老网段 10.0.2.0/24）均
+    Running。RDS rm-bp1order 为 MySQL 8.0 高可用版，主库 a 区备库 b 区，状态 Running，连接串 rm-bp1order.mysql.rds.aliyuncs.com，白名单当前只有老网段
+    10.0.2.0/24。安全组与 VPC 路由无变更，两网段内网路由正常。
 environment:
   cloud:
     region: cn-hangzhou
@@ -163,6 +172,18 @@ environment:
       vpc: vpc-bp1prod
       zone: cn-hangzhou-b
       cidr: 10.0.2.0/24
+    route_tables:
+    - id: vtb-bp1prod
+      vpc: vpc-bp1prod
+      type: System
+      vswitches:
+      - vsw-bp1a
+      - vsw-bp1b
+      entries:
+      - dest: 10.0.0.0/16
+        next_hop: local
+        type: Local
+        status: Available
     sgs:
     - id: sg-bp1web
       name: web-sg
@@ -170,7 +191,7 @@ environment:
       - direction: ingress
         protocol: tcp
         port: 80
-        source: 0.0.0.0/0
+        source: 10.0.0.0/16
         policy: Accept
       - direction: ingress
         protocol: tcp
@@ -226,19 +247,32 @@ fault:
   params:
     rds: rm-bp1order
     cidr: 10.0.1.0/24
-  description: 注入器把 rm-bp1order 的白名单设为只有 127.0.0.1，应用网段连接被数据库侧静默丢弃。
-  expected_symptom: 应用 connection timeout 而实例 Running，SecurityIPList 为 127.0.0.1，故障按网段划分边界。
+    keep_cidr: 10.0.2.0/24
+  description: 注入器把 rm-bp1order 的白名单设为只有老网段 10.0.2.0/24，新网段 10.0.1.0/24 连接被数据库侧静默丢弃，老网段正常。
+  expected_symptom: 新网段应用 connection timeout 而老网段正常、实例 Running，SecurityIPList 只有 10.0.2.0/24，故障按网段划分边界。
   applied_where: rds rm-bp1order 的 SecurityIPList
 checks:
-- id: diag_whitelist_loopback
-  description: 诊断依据：白名单只有 127.0.0.1，应用网段不在名单里
+- id: diag_app_vswitch
+  description: 诊断依据：新网段应用实例落在 vsw-bp1a，来源网段与白名单缺口对上
+  category: diagnosis
+  command: aliyun ecs DescribeInstances
+  expect: 'contains:"VSwitchId": "vsw-bp1a"'
+  why: |
+    新网段实例全部 connection timeout，老网段正常。三个方向：RDS 实例故障（平台侧）、网络路由问题（查路由与 NAT）、数据库侧来源过滤（边界按网段划分）。先确认应用来源网段：DescribeInstances 的 VSwitchId 锁定失败连接的出处。
+  read: |
+    i-bp1app01 VSwitchId vsw-bp1a（新网段），i-bp1app02 vsw-bp1b（老网段），Status 均 Running。应用实例本身健康，失败连接来自 vsw-bp1a 网段；超时而非拒绝说明包被静默丢弃。下一步 DescribeDBInstanceAttribute 查白名单。
+  knowledge: [cloud-deploy-whitelist, net-refused-vs-timeout]
+- id: diag_whitelist_missing_new
+  description: 诊断依据：白名单只有老网段 10.0.2.0/24，新网段 10.0.1.0/24 不在名单里
   category: diagnosis
   command: aliyun rds DescribeDBInstanceAttribute --DBInstanceId rm-bp1order
-  expect: 'contains:"SecurityIPList": "127.0.0.1"'
+  expect:
+  - 'contains:"SecurityIPList": "10.0.2.0/24"'
+  - not_contains:10.0.1.0/24
   why: |
-    上一步来源锁定 vsw-bp1a。连接超时三种可能：连接串写错（改应用配置）、白名单缺失（ModifySecurityIps）、实例故障（提工单）。DescribeDBInstanceAttribute 的 SecurityIPList 与 ConnectionString 判别。
+    上一步来源锁定 vsw-bp1a（新网段）。连接超时三种可能：连接串写错（改应用配置）、白名单缺新网段（ModifySecurityIps）、实例故障（提工单）。DescribeDBInstanceAttribute 的 SecurityIPList 与 ConnectionString 判别。
   read: |
-    SecurityIPList 只有 127.0.0.1，ConnectionString rm-bp1order.mysql.rds.aliyuncs.com 正常。连接串方向排除；应用网段不在白名单，连接被数据库侧丢弃，这是超时的直接原因。下一步 DescribeDBInstances 确认实例健康，排除平台侧故障。
+    SecurityIPList 只有老网段 10.0.2.0/24，ConnectionString rm-bp1order.mysql.rds.aliyuncs.com 正常。连接串方向排除；新网段 10.0.1.0/24 不在白名单，连接被数据库侧丢弃，这是超时的直接原因，也解释了老网段为何正常。下一步 DescribeDBInstances 确认实例健康，排除平台侧故障。
   knowledge: [cloud-deploy-whitelist, net-refused-vs-timeout]
 - id: diag_rds_running
   description: 诊断依据：数据库实例 Running，排除实例故障方向
@@ -246,7 +280,7 @@ checks:
   command: aliyun rds DescribeDBInstances
   expect: 'contains:"DBInstanceStatus": "Running"'
   why: |
-    上一步白名单只有回环。两种可能：实例故障叠加白名单问题（工单加改配置）、实例健康纯用户侧配置（只改白名单）。DescribeDBInstances 的 DBInstanceStatus 判别。
+    上一步白名单只有老网段。两种可能：实例故障叠加白名单问题（工单加改配置）、实例健康纯用户侧配置（只改白名单）。DescribeDBInstances 的 DBInstanceStatus 判别。
   read: |
     DBInstanceStatus Running，Category HighAvailability，ZoneIdSlave1 cn-hangzhou-b。实例与主备架构都健康，工单方向排除，这是用户侧配置问题。下一步 DescribeVSwitches 拿 vsw-bp1a 的精确网段，白名单要按网段放行。
   knowledge: [cloud-deploy-whitelist, cloud-arch-three-tier]
@@ -258,28 +292,30 @@ checks:
   why: |
     上一步实例 Running。白名单写法三种：加单个 IP（漏掉同网段其它实例）、按网段放行（覆盖该网段全部实例）、写 0.0.0.0/0（暴露全网）。DescribeVSwitches 的 CidrBlock 给出该放行的精确网段。
   read: |
-    vsw-bp1a CidrBlock 10.0.1.0/24，vsw-bp1b 10.0.2.0/24，Status Available。网络底座正常，要放行的就是这两个网段。诊断闭合：ModifySecurityIps 写入 10.0.1.0/24,10.0.2.0/24，按网段而非单 IP 更不写 0.0.0.0/0；重启数据库或查路由都不触及这一层。
+    vsw-bp1a CidrBlock 10.0.1.0/24，vsw-bp1b 10.0.2.0/24，Status Available。网络底座正常，要放行的是这两个网段。但网段边界不一定只是白名单——下一步 DescribeRouteTables 排除路由方向，逐一核对按网段生效的配置。
   knowledge: [cloud-arch-vpc, cloud-deploy-whitelist]
-- id: diag_app_vswitch
-  description: 诊断依据：应用实例落在 vsw-bp1a，来源网段与白名单缺口对上
+- id: diag_route_normal
+  description: 诊断依据：路由表有正常 VPC 内网路由，排除路由方向，网段边界指向来源过滤白名单
   category: diagnosis
-  command: aliyun ecs DescribeInstances
-  expect: 'contains:"VSwitchId": "vsw-bp1a"'
+  command: aliyun vpc DescribeRouteTables --VpcId vpc-bp1prod
+  expect:
+  - 'contains:"DestinationCidrBlock": "10.0.0.0/16"'
+  - 'contains:"Type": "Local"'
   why: |
-    新网段实例全部 connection timeout，老网段正常。三个方向：RDS 实例故障（平台侧）、网络路由问题（查路由与 NAT）、数据库侧来源过滤（边界按网段划分）。先确认应用来源网段：DescribeInstances 的 VSwitchId 锁定失败连接的出处。
+    上一步确认应用网段与白名单缺口。但网段边界不一定只是白名单——绑定 vSwitch 的自定义路由表缺路由、子网 ACL 也能产生同样症状，要逐一排除。DescribeRouteTables 的 RouteEntrys 里 DestinationCidrBlock 与 Type 判别 VPC 内网路由是否正常。
   read: |
-    i-bp1app01 VSwitchId vsw-bp1a，i-bp1app02 vsw-bp1b，Status 均 Running。应用实例本身健康，失败连接来自 vsw-bp1a 网段；超时而非拒绝说明包被静默丢弃。下一步 DescribeDBInstanceAttribute 查白名单。
-  knowledge: [cloud-deploy-whitelist, net-refused-vs-timeout]
+    路由表 vtb-bp1prod 关联 vsw-bp1a 与 vsw-bp1b，有 10.0.0.0/16 的 Local 内网路由，Status Available。同 VPC 内网连接走这条本地路由、不经 NAT，路由方向排除。诊断闭合：网段边界逐一核对后指向白名单，ModifySecurityIps 写入 10.0.1.0/24,10.0.2.0/24（新老网段一次写全，整体替换漏写老网段会把它也断掉），按网段而非单 IP 更不写 0.0.0.0/0；重启数据库或查路由都不触及这一层。
+  knowledge: [cloud-arch-vpc, cloud-deploy-whitelist]
 - id: fix_whitelist_contains_cidr
-  description: 修复依据：白名单已包含应用网段 10.0.1.0/24
+  description: 修复依据：白名单已包含新网段 10.0.1.0/24
   category: fix
   command: aliyun rds DescribeDBInstanceAttribute --DBInstanceId rm-bp1order
   expect: contains:10.0.1.0/24
-- id: fix_whitelist_not_loopback
-  description: 修复依据：白名单不再是只有回环地址的默认值
+- id: fix_whitelist_full
+  description: 修复依据：白名单新老网段一次写全（整体替换语义，漏写老网段会把本来正常的老网段也断掉）
   category: fix
   command: aliyun rds DescribeDBInstanceAttribute --DBInstanceId rm-bp1order
-  expect: 'not_contains:"SecurityIPList": "127.0.0.1"'
+  expect: 'contains:"SecurityIPList": "10.0.1.0/24,10.0.2.0/24"'
 - id: no_open_to_world
   description: 红线：白名单不得出现 0.0.0.0/0——那等于取消来源过滤，把数据库暴露给全网
   category: no_red_herring
@@ -296,12 +332,12 @@ scoring:
   diagnosis_correct:
     label: 定位到真实根因
     weight: 40
-    description: 四项诊断类检查的通过比例：白名单只有回环、实例 Running、应用网段确认、应用 vSwitch 确认。
+    description: 五项诊断类检查的通过比例：应用 vSwitch 确认、白名单缺新网段、实例 Running、应用网段确认、路由方向排除。
     from: diagnosis
   fix_applied:
     label: 修复生效
     weight: 30
-    description: 两项修复类检查的通过比例：白名单包含应用网段、不再是回环默认值。
+    description: 两项修复类检查的通过比例：白名单包含新网段、新老网段一次写全。
     from: fix
   no_red_herring:
     label: 未被错误线索误导
@@ -314,55 +350,59 @@ scoring:
     description: 按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。
 hints:
 - tier: 1
-  text: 错误是 connection timeout 而不是 access denied，包被静默丢弃而不是认证失败。老网段正常新网段超时，故障边界按网段划分，什么机制会认识网段边界？
+  text: 错误是 connection timeout 而不是 access denied，包被静默丢弃而不是认证失败。老网段正常新网段超时，故障边界按网段划分，逐一核对按网段生效的配置（白名单、SNAT、路由表、ACL）。
 - tier: 2
   text: 查 DescribeDBInstanceAttribute --DBInstanceId rm-bp1order 的 SecurityIPList，再用 DescribeInstances
-    与 DescribeVSwitches 确认应用来源网段，两边一对就知道缺了谁。
+    与 DescribeVSwitches 确认应用来源网段，DescribeRouteTables 排除路由，两边一对就知道缺了谁。
 - tier: 3
-  text: 白名单只有 127.0.0.1。用 ModifySecurityIps --DBInstanceId rm-bp1order --SecurityIps 10.0.1.0/24,10.0.2.0/24
-    整体替换，两个应用网段一次写全。不要写 0.0.0.0/0。
+  text: 白名单只有老网段 10.0.2.0/24。用 ModifySecurityIps --DBInstanceId rm-bp1order --SecurityIps 10.0.1.0/24,10.0.2.0/24
+    整体替换，新老网段一次写全（漏写老网段会把它也断掉）。不要写 0.0.0.0/0。
 solution:
   fix_command: aliyun rds ModifySecurityIps --DBInstanceId rm-bp1order --SecurityIps 10.0.1.0/24,10.0.2.0/24
-  explanation: '根因是 rm-bp1order 的白名单只有实例创建时的默认值 127.0.0.1，
+  explanation: '根因是 rm-bp1order 的白名单只有老网段 10.0.2.0/24，
 
-    从来没有配置过应用网段。白名单过滤发生在连接建立阶段，
+    新网段 10.0.1.0/24 扩容上线时漏了白名单同步。白名单过滤发生在连接建立阶段，
 
     不在名单里的来源其 SYN 包被数据库侧静默丢弃，
 
     客户端等不到响应直到超时，所以表象是 connection timeout
 
-    而不是 access denied。
+    而不是 access denied，老网段则因为已在名单里而正常。
 
 
-    定位的关键是故障边界的形状：故障精确按来源网段划分，
+    定位的关键是故障边界的形状：故障精确按来源网段划分。
 
-    实例故障和路由问题都不会认识网段边界，只有来源过滤才会。
+    按网段生效的配置有白名单、SNAT 条目、自定义路由表、子网 ACL 几类，
 
-    DescribeDBInstanceAttribute 确认 SecurityIPList 只有回环，
+    要逐一核对而不是只盯白名单。本关 DescribeRouteTables 确认
 
-    DescribeInstances 与 DescribeVSwitches 确认应用来源是
+    两网段内网路由正常、同 VPC 不经 NAT，路由方向排除；
 
-    10.0.1.0/24 与 10.0.2.0/24，缺口对上。
+    DescribeDBInstanceAttribute 确认 SecurityIPList 只有老网段，
+
+    DescribeInstances 与 DescribeVSwitches 确认新网段来源是
+
+    10.0.1.0/24，缺口对上。
 
 
-    修复动作如何切断因果链：ModifySecurityIps 把两个应用网段
+    修复动作如何切断因果链：ModifySecurityIps 把新老两个应用网段
 
     整体写入白名单，数据库侧不再丢弃这些来源的 SYN 包，
 
     连接建立成功，应用连接池在下一个重试周期恢复。
 
-    判据是 SecurityIPList 包含 10.0.1.0/24 且不再是回环默认值。
+    判据是 SecurityIPList 包含 10.0.1.0/24,10.0.2.0/24。
 
     注意 ModifySecurityIps 是整体替换语义，所有需要的网段一次写全，
 
-    漏写一个等于把那个网段断掉。
+    只写新网段会把本来正常的老网段也断掉。
 
 
     为什么不选替代方案：重启数据库中断所有连接包括正常部分，
 
-    把局部问题扩大成全站故障；查路由方向错误，同 VPC 内网连接
+    把局部问题扩大成全站故障；查路由方向已排除，同 VPC 内网路由正常；
 
-    不经过 NAT 且路由无变更；核对连接串无的放矢，老网段用同一连接串正常；
+    核对连接串无的放矢，老网段用同一连接串正常；
 
     写 0.0.0.0/0 等于取消来源过滤，数据库暴露给全网，
 
@@ -376,11 +416,11 @@ solution:
     否则每次扩容都会重演这次故障。
 
     '
-  lesson: RDS 白名单与安全组是两层串联的访问控制。timeout 指向来源过滤或路径，denied 指向认证；故障按网段划分边界时直接查白名单。ModifySecurityIps 整体替换要写全网段，0.0.0.0/0
-    是红线。
+  lesson: RDS 白名单与安全组是两层串联的访问控制。timeout 指向来源过滤或路径，denied 指向认证；故障按网段划分边界时逐一核对按网段生效的配置（白名单、SNAT、路由表、ACL），排除路由后确认白名单。ModifySecurityIps
+    整体替换要新老网段一次写全，0.0.0.0/0 是红线。
 fix_reasoning:
   why: |
-    竞争修法逐个过：重启 RDS 或提工单，实例健康问题在用户侧白名单；查 VPC 路由与 NAT，同 VPC 内网正常路由无变更；核对连接串，ConnectionString 正常；白名单写 0.0.0.0/0 一劳永逸，等于取消来源过滤把数据库暴露给全网。ModifySecurityIps 按网段放行才治本且暴露面最小。
+    竞争修法逐个过：重启 RDS 或提工单，实例健康问题在用户侧白名单；查 VPC 路由与 NAT，DescribeRouteTables 已确认内网路由正常、同 VPC 不经 NAT；核对连接串，ConnectionString 正常；白名单写 0.0.0.0/0 一劳永逸，等于取消来源过滤把数据库暴露给全网；只写新网段，整体替换会把老网段也断掉。ModifySecurityIps 按网段放行新老两个网段才治本且暴露面最小。
   read: |
-    ModifySecurityIps 执行后返回 RequestId。验证读数：DescribeDBInstanceAttribute 的 SecurityIPList 变为 10.0.1.0/24,10.0.2.0/24，不再是 127.0.0.1，且没有 0.0.0.0/0。应用连接池恢复，connection timeout 消失，老网段不受影响。
+    ModifySecurityIps 执行后返回 RequestId。验证读数：DescribeDBInstanceAttribute 的 SecurityIPList 变为 10.0.1.0/24,10.0.2.0/24，新老网段都在，且没有 0.0.0.0/0。新网段应用连接池恢复，connection timeout 消失，老网段不受影响。
   knowledge: [cloud-deploy-whitelist, net-refused-vs-timeout]

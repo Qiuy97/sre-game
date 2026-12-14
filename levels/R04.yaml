@@ -42,8 +42,8 @@ incident:
     why_wrong: drill 测的是恢复耗时（RTO），它从现有快照恢复，不会生成新备份。备份仍然停在 48 小时前，RPO 仍然超标。演练验证的是能不能恢复、恢复多快，不解决恢复点太旧的问题，工具用错了。
   - what: 把 RPO 从 60 分钟放宽到 3 天，让 48 小时的备份达标。
     why_wrong: 这是改目标不是修问题。业务承诺的最大数据丢失是 1 小时，放宽到 3 天意味着接受灾难时多丢 72 倍的订单。RPO 是业务定的，不能为了让过期备份合规而倒推放宽，正确动作是立即刷新备份并修复任务。
-  - what: 等今晚的定时备份自动跑，到时候就新鲜了。
-    why_wrong: cron 任务的 credential 已经过期，每次执行都失败，等今晚再跑一次还是失败。等待不修复 credential，而且等待窗口内任何库损坏都会丢失最多 60 小时的订单。必须立即手动
+  - what: 等下一轮每小时定时备份自动跑，到时候就新鲜了。
+    why_wrong: cron 任务的 credential 已经过期，每次执行都失败，等下一个整点再跑一次还是失败。等待不修复 credential，而且等待窗口内任何库损坏都会丢失最多 49 小时的订单（已过去的 48 小时加最多再等 1 小时到下一轮）。必须立即手动
       dr backup --run 刷新恢复点，再修复任务根因。
 briefing:
   theory: 'RPO 与 RTO 是灾难恢复的两个独立指标，这一关只谈 RPO。
@@ -182,7 +182,7 @@ environment:
       drill_last: '2026-09-15'
       restored: true
       downtime_min: 22
-      restore_downtime: 75
+      restore_downtime: 22
       drill_downtime: 22
 fault:
   type: dr_backup_stale
@@ -207,7 +207,7 @@ checks:
   description: 诊断依据：RPO 承诺 60 分钟，备份时效超出承诺 48 倍
   category: diagnosis
   command: dr show
-  expect: 'contains:"RpoMin": 60'
+  expect: 'contains:"RpoMin": 60,'
   read: |
     RpoMin 为 60，业务承诺最多丢 1 小时数据，2880/60=48 超出承诺 48 倍。此刻若库损坏将丢失约 86.4 万笔订单，风险是潜在的但赌注极大。
   knowledge: [res-backup-rpo]
@@ -239,12 +239,12 @@ checks:
   description: 修复依据：新备份已生成，BackupAgeMin 归零，恢复点回到当前
   category: fix
   command: dr show
-  expect: 'contains:"BackupAgeMin": 0'
+  expect: 'contains:"BackupAgeMin": 0,'
 - id: fix_rpo_unchanged
-  description: 修复依据：RPO 目标仍为 60 分钟，没有为了让过期备份合规而放宽承诺
+  description: 修复依据：RPO 目标仍为 60 分钟且恢复点已刷新，没有为了让过期备份合规而放宽承诺
   category: fix
   command: dr show
-  expect: 'contains:"RpoMin": 60'
+  expect: 'regex:"RpoMin": 60,.*"BackupAgeMin": 0,'
 score:
   max_points: 100
   breakdown:
@@ -321,7 +321,7 @@ solution:
 
     放宽 RPO 到 3 天是改目标不是修问题，接受多丢 72 倍订单；
 
-    等今晚 cron 再跑还是失败，credential 没修等待不解决问题。
+    等下一轮每小时 cron 再跑还是失败，credential 没修等待不解决问题。
 
 
     需要写进事故记录的是：手动 backup 只是止血，根因跟进单要指向
@@ -335,7 +335,7 @@ solution:
     restore，更不能放宽目标让过期备份合规。
 fix_reasoning:
   why: |
-    诊断链闭合：credential 过期让备份静默失败 48 小时，RPO 超标 48 倍而恢复能力已验证。竞争修法：dr restore 刷新——拿 48 小时前快照覆盖活库会抹掉订单制造真实资损，方向完全反了；dr drill 证明备份能用——它测恢复耗时不生成新备份，RPO 仍超标；放宽 RPO 到 3 天——改目标不是修问题，接受多丢 72 倍订单；等今晚 cron——credential 没修再跑还是失败。dr backup --run 是唯一刷新恢复点的动作。
+    诊断链闭合：credential 过期让备份静默失败 48 小时，RPO 超标 48 倍而恢复能力已验证。竞争修法：dr restore 刷新——拿 48 小时前快照覆盖活库会抹掉订单制造真实资损，方向完全反了；dr drill 证明备份能用——它测恢复耗时不生成新备份，RPO 仍超标；放宽 RPO 到 3 天——改目标不是修问题，接受多丢 72 倍订单；等下一轮每小时 cron——credential 没修再跑还是失败，等待窗口内最多丢 49 小时订单。dr backup --run 是唯一刷新恢复点的动作。
   read: |
     fix_command 输出 BackupAgeMin 为 0。验证回到 dr show：BackupAgeMin 归零、RpoMin 仍为 60 未被放宽，DrillLast 仍是 2026-09-15、Restored 仍为 true，恢复能力与生产状态都没有被无谓改动。手动 backup 只是止血，根因跟进单要指向 credential 轮换与按 backup_age 告警，否则下一次迁移还会静默失败。
   knowledge: [res-backup-rpo]

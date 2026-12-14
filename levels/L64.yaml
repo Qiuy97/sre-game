@@ -27,9 +27,9 @@ incident:
 briefing:
   theory: SRE 负责全链路：ECS/容器/k8s/底层服务都要能读。本关把本栈的核心判据命令一次跑全，每条命令读哪个字段见候选动作释义。健康时读基线，故障时这些读数就是判据。
   tools_intro:
-  - kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --group order-events：describe 读消费积压
-  - kafka-topics.sh --bootstrap-server kafka:9092 --describe --topic order-events：describe 读分区与 ISR
-  - kafka-consumer-groups.sh --bootstrap-server kafka:9092 --list：list 读消费组
+  - kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor：describe 读消费积压
+  - kafka-topics.sh --bootstrap-server kafka-1:9092 --describe --topic order-events：describe 读分区与 ISR
+  - kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --list：list 读消费组名清单
   success_criteria:
   - 本栈核心判据各观察到一次
   mental_model: 全链路每层都有自己的读数与判据。
@@ -38,8 +38,8 @@ lab:
   manifests: []
   injected_faults: []
   initial_state: 订单事件集群 kafka-cluster-01 部署在 kafka-node-01（16 核 64G），order-events 有 6 个分区、副本数 3、min.insync.replicas
-    为 1。消费组 order-processor 从 6 个实例缩容到 1 个之后，6 个分区全部由 order-processor-1-abc123 串行处理，生产速率每秒 1500 条、该实例吞吐每秒
-    300 条，每个分区的 LAG 都停在 380000 并且还在扩大。消费进程在 app-node-03 上活着，CPU 42%、内存正常，broker 日志里的提交记录仍然每 4 秒出现一次。
+    为 1。消费组 order-processor 有 6 个实例，每个实例各领一个分区，生产速率每秒 1500 条、消费吞吐每秒 1800 条，每个分区的 CURRENT-OFFSET
+    都追平 LOG-END-OFFSET（1400000），LAG 为 0。消费进程在 app-node-03 上活着，CPU 42%、内存正常，broker 日志里的提交记录持续前进。
 environment:
   hosts:
   - name: app-node-03
@@ -64,16 +64,65 @@ environment:
       user: app
       cmd: java -jar order-processor-consumer.jar --group order-processor
       virt_mb: 8192
-      rss_mb: 4096
+      rss_mb: 2048
       shr_mb: 512
-      cpu_pct: 42.0
-      mem_pct: 25.0
+      cpu_pct: 7.0
+      mem_pct: 12.5
+      time: 04:12:38
+      fds: 96
+    - pid: 5502
+      user: app
+      cmd: java -jar order-processor-consumer.jar --group order-processor
+      virt_mb: 8192
+      rss_mb: 2048
+      shr_mb: 512
+      cpu_pct: 7.0
+      mem_pct: 12.5
+      time: 04:12:38
+      fds: 96
+    - pid: 5503
+      user: app
+      cmd: java -jar order-processor-consumer.jar --group order-processor
+      virt_mb: 8192
+      rss_mb: 2048
+      shr_mb: 512
+      cpu_pct: 7.0
+      mem_pct: 12.5
+      time: 04:12:38
+      fds: 96
+    - pid: 5504
+      user: app
+      cmd: java -jar order-processor-consumer.jar --group order-processor
+      virt_mb: 8192
+      rss_mb: 2048
+      shr_mb: 512
+      cpu_pct: 7.0
+      mem_pct: 12.5
+      time: 04:12:38
+      fds: 96
+    - pid: 5505
+      user: app
+      cmd: java -jar order-processor-consumer.jar --group order-processor
+      virt_mb: 8192
+      rss_mb: 2048
+      shr_mb: 512
+      cpu_pct: 7.0
+      mem_pct: 12.5
+      time: 04:12:38
+      fds: 96
+    - pid: 5506
+      user: app
+      cmd: java -jar order-processor-consumer.jar --group order-processor
+      virt_mb: 8192
+      rss_mb: 2048
+      shr_mb: 512
+      cpu_pct: 7.0
+      mem_pct: 12.5
       time: 04:12:38
       fds: 96
     logs:
-    - 'Dec 10 03:12:41 app-node-03 order-processor-consumer[5501]: INFO  [Consumer] Commit succeeded {order-events-0=1020000}'
-    - 'Dec 10 03:12:45 app-node-03 order-processor-consumer[5501]: INFO  [Consumer] poll timeout, assigned
-      6 partitions, batch size 500'
+    - 'Dec 10 03:12:41 app-node-03 order-processor-consumer[5501]: INFO  [Consumer] Commit succeeded {order-events-0=1400000}'
+    - 'Dec 10 03:12:45 app-node-03 order-processor-consumer[5501]: INFO  [Consumer] poll returned 300 records, assigned 1 partition, lag 0'
   - name: kafka-node-01
     role: message
     os: CentOS 7.9
@@ -109,7 +158,7 @@ environment:
     port: 9092
     role: 订单事件消息集群
     healthy: true
-    state: degraded
+    state: running
     baseline:
       metrics:
         topic: order-events
@@ -117,29 +166,101 @@ environment:
         partitions: '6'
         replication_factor: '3'
         produce_rate: '1500'
-        consumer_rate: '300'
+        consumer_rate: '1800'
     detail:
       consumer_groups:
-      - group: order-events
+      - group: order-processor
         topic: order-events
+        instances: 6
         state: Stable
+        rebalance_count: 0
+        session_timeout_ms: 45000
+        max_poll_interval_ms: 300000
+        max_poll_records: 500
+        processing_ms: 120
         partitions:
         - partition: 0
-          current: 1000
-          end: 1000
+          current: 1400000
+          end: 1400000
           lag: 0
-          consumer: c-1
-          host: 10.0.1.5
-          client: order-processor
+          consumer: order-processor-1-abc123
+          host: /10.20.3.11
+          client: order-processor-1
+        - partition: 1
+          current: 1400000
+          end: 1400000
+          lag: 0
+          consumer: order-processor-2-def456
+          host: /10.20.3.12
+          client: order-processor-2
+        - partition: 2
+          current: 1400000
+          end: 1400000
+          lag: 0
+          consumer: order-processor-3-ghi789
+          host: /10.20.3.13
+          client: order-processor-3
+        - partition: 3
+          current: 1400000
+          end: 1400000
+          lag: 0
+          consumer: order-processor-4-jkl012
+          host: /10.20.3.14
+          client: order-processor-4
+        - partition: 4
+          current: 1400000
+          end: 1400000
+          lag: 0
+          consumer: order-processor-5-mno345
+          host: /10.20.3.15
+          client: order-processor-5
+        - partition: 5
+          current: 1400000
+          end: 1400000
+          lag: 0
+          consumer: order-processor-6-pqr678
+          host: /10.20.3.16
+          client: order-processor-6
       topics:
       - name: order-events
+        partitions: 6
+        replicas: 3
+        partition_detail:
+        - partition: 0
+          leader: '1'
+          replicas: 1,2,3
+          isr: 1,2,3
+        - partition: 1
+          leader: '1'
+          replicas: 1,2,3
+          isr: 1,2,3
+        - partition: 2
+          leader: '1'
+          replicas: 1,2,3
+          isr: 1,2,3
+        - partition: 3
+          leader: '1'
+          replicas: 1,2,3
+          isr: 1,2,3
+        - partition: 4
+          leader: '1'
+          replicas: 1,2,3
+          isr: 1,2,3
+        - partition: 5
+          leader: '1'
+          replicas: 1,2,3
+          isr: 1,2,3
+        config:
+          cleanup.policy: delete
+          min.insync.replicas: '1'
+          retention.ms: '604800000'
   - name: order-processor
     kind: service
     host: app-node-03
     port: 8081
     role: 订单事件消费端
-    healthy: false
-    state: degraded
+    healthy: true
+    state: running
   links:
   - - order-processor
     - kafka-cluster-01
@@ -153,27 +274,27 @@ checks:
 - id: l64_c0
   description: describe 读消费积压 LAG
   category: diagnosis
-  command: kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --group order-events
+  command: kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group order-processor
   expect: contains:LAG
   why: |
     消息层巡检第一步读消费进度：LAG 大不等于故障，两种局面要分清——生产速率突增（消费吞吐正常，峰值过后追平）只需观察，消费能力下降（实例缩容或卡住，LAG 持续扩大）要查消费端。describe 的 CURRENT-OFFSET 对 LOG-END-OFFSET 的差值与 CONSUMER-ID 分配是判别读数。
   read: |
-    order-events 分区 0 的 CURRENT-OFFSET 1000 等于 LOG-END-OFFSET 1000，LAG 0——消费完全追平生产，健康基线；CONSUMER-ID c-1、CLIENT-ID order-processor，分区有归属不是无人认领。若 LAG 持续涨且 CONSUMER-ID 为空，是分区无消费者，查消费进程与重平衡。下一步 --list 读消费组清单。
+    order-processor 组 6 个分区的 CURRENT-OFFSET 都等于 LOG-END-OFFSET（1400000），LAG 全 0——消费完全追平生产，健康基线；CONSUMER-ID 从 order-processor-1-abc123 到 order-processor-6-pqr678 各领一个分区，分区有归属不是无人认领。若 LAG 持续涨且 CONSUMER-ID 为空，是分区无消费者，查消费进程与重平衡。下一步 --list 读消费组清单。
   knowledge: [kafka-lag, kafka-consumer-rebalance]
 - id: l64_c1
   description: list 读消费组
   category: diagnosis
-  command: kafka-consumer-groups.sh --bootstrap-server kafka:9092 --list
-  expect: contains:order-events
+  command: kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --list
+  expect: contains:order-processor
   why: |
-    消费组存在性与状态要单独确认：消费停摆有两种局面——组还在但成员空（消费者全下线）要查进程，组本身没了（配置改了组名）则旧组积压无人认领。--list 列出全部消费组，与 describe 的分配交叉印证，确认组在且有人消费。
+    消费组存在性与状态要单独确认：消费停摆有两种局面——组还在但成员空（消费者全下线）要查进程，组本身没了（配置改了组名）则旧组积压无人认领。--list 列出全部消费组名，与 describe 的分配交叉印证，确认组在且有人消费。
   read: |
-    list 输出里 order-events 组在列，LAG 0——与 describe 交叉印证一致：组存在、进度追平、无积压。若组不在 list 里但 topic 仍有写入，是消费组名被改或消费者全下线，积压会在旧组名下累积。下一步 topics --list 读主题清单，收齐消息层巡检。
+    list 输出里 order-processor 组在列——真实 --list 只列组名、没有 LAG 列，LAG 要与 describe 交叉印证：组存在、6 个分区进度追平、无积压。若组不在 list 里但 topic 仍有写入，是消费组名被改或消费者全下线，积压会在旧组名下累积。下一步 topics --list 读主题清单，收齐消息层巡检。
   knowledge: [kafka-lag, kafka-consumer-rebalance]
 - id: l64_c2
   description: topics list 读主题
   category: diagnosis
-  command: kafka-topics.sh --bootstrap-server kafka:9092 --list
+  command: kafka-topics.sh --bootstrap-server kafka-1:9092 --list
   expect: contains:order-events
   why: |
     最后一步读主题存在性：topic 层有两种局面——主题被删或改名（生产端写失败或写到新主题，旧消费组读空）要查生产配置，主题在但分区副本配置变了要查 describe 的 ISR。topics --list 给出当前存在的主题，是生产与消费配置交叉印证的基线。

@@ -29,12 +29,12 @@ incident:
     - "T+11m  有人认为是对账系统的问题，也有人提出把消费组 offset 重置重放一遍"
     - "T+17m  查 broker，发现 03:12 左右 broker 1 挂过一次，当时触发了 leader 选举"
     - "T+24m  查生产端配置，acks=1，min.insync.replicas=1，topic 副本数 3"
-    - "T+30m  升级，需要在 SLA 剩余时间内说清这 1240 条去了哪里，以及怎么防止再丢"
+    - "T+28m  升级，需要在 SLA 剩余时间内说清这 1240 条去了哪里，以及怎么防止再丢"
   impact: "1240 条订单事件永久丢失，对应 1240 笔订单在履约侧没有状态，按客单价 199 元估算涉及金额 24.7 万元；事件与订单的缺口在当天对账中无法自动补齐，需要人工回捞上游数据"
   sla_deadline_minutes: 30
   symptoms:
-    - "生产端日志里 Batch sent to order-events-0, last offset 1021240, acked by broker 1"
-    - "GetOffsetShell 显示 order-events 的 0 号分区 log end offset 只有 1020000，比生产端拿到的 ack 小 1240"
+    - "生产端日志里 Batch sent to order-events-0, last offset 1021239, acked by broker 1"
+    - "GetOffsetShell 显示 order-events 的 0 号分区 log end offset 只有 1020000——LEO 是下一条待写的位置，日志实际只到 1019999；丢失段 1020000..1021239 共 1240 条"
     - "kafka-topics.sh --describe 里 0 号分区的 Isr 只有 2,3，broker 1 不在同步副本里"
     - "kafka-configs.sh --describe --entity-type topics 显示 min.insync.replicas=1"
     - "生产端配置里 acks: 1"
@@ -42,13 +42,13 @@ incident:
     - "消费组 order-processor 的 LAG 是 0，状态 Stable，三个实例都在"
   red_herrings:
     - what: "把消费组的 offset 重置到最早重放一遍，把丢的消息补回来"
-      why_wrong: "重置 offset 只能重放**还存在于日志里**的消息。丢掉的 1240 条是跟着挂掉的 broker 一起消失的，broker 2 上的日志从 1020000 开始，1020001 到 1021240 这段根本不存在。重置到最早只会让消费者从 0 开始把全部历史重新消费一遍，下游立刻变成重复消费，而丢的数据一条也回不来。"
+      why_wrong: "重置 offset 只能重放**还存在于日志里**的消息。丢掉的 1240 条是跟着挂掉的 broker 一起消失的，broker 2 上的日志末端停在 1020000（日志实际只到 1019999），1020000..1021239 这段根本不存在。重置到最早只会让消费者从 0 开始把全部历史重新消费一遍，下游立刻变成重复消费，而丢的数据一条也回不来。"
     - what: "把 topic 的副本数从 3 提到 4，多一份拷贝就丢不了了"
       why_wrong: "副本数解决的是「数据有几份」，不解决「什么时候算写成功」。当前 acks=1，生产端在 leader 落盘后就收到成功应答，副本有没有跟上它根本不看；副本数再多，也可能同时挂掉不止一台。这一关的成因是 acks 与 min.insync.replicas 没有配套。"
     - what: "LAG 是 0，说明消息都被消费掉了，没有丢失"
       why_wrong: "LAG=0 的含义是「已提交位置等于日志末尾」，它说的是消费进度，不是数据完整性。丢的是还没被消费的那一段消息，日志末尾反而被截短了，所以 LAG 反而是 0。这一关最反直觉的地方就在这里：LAG 小不等于没丢数据。"
     - what: "把 broker 1 重新拉起来，数据应该就回来了"
-      why_wrong: "broker 1 挂掉时是磁盘写入失败，它的本地日志已经不可用。就算把机器恢复起来，那台机器上的数据也已经被覆盖或损坏；而新 leader 选出来之后，副本已经不可能回到包含那 1240 条的状态。Kafka 的副本是异步同步，丢掉的窗口无法回补。"
+      why_wrong: "就算把 broker 1 拉起来，它也只能以 follower 身份重新入列：follower 会按新 leader 的 log end offset 与 leader epoch 把自己的日志**截断**对齐——新 leader 的末端停在 1020000，broker 1 上多出来的那 1240 条会被截掉，而不是被补回给集群。何况它是磁盘写入失败退出的，本地日志未必还可读。Kafka 的副本是异步同步，丢掉的窗口无法回补。"
 
 briefing:
   theory: |
@@ -87,18 +87,21 @@ briefing:
         03:12:02  broker 1（0 号分区的 leader）磁盘写入失败，进程退出
         03:12:02  它本地日志里还没同步给 follower 的那 1240 条，随之消失
         03:12:03  触发 leader 选举，broker 2 当选
-        03:12:05  broker 2 上的 0 号分区日志末尾是 1020000
-        生产端日志：last offset 1021240, acked by broker 1
-        → 生产端以为写到了 1021240，broker 上却只有 1020000
-        → 中间这 1240 条，永远消失了
+        03:12:05  broker 2 上的 0 号分区日志末端停在 1020000
+        生产端日志：last offset 1021239, acked by broker 1
+        → 生产端以为写到了 1021239，broker 上日志却只到 1019999
+        → 中间 1020000..1021239 这 1240 条，永远消失了
 
-    怎么把它认出来？关键是把两个数放在一起比：
+    怎么把它认出来？关键是把两个数放在一起比，并且先钉死语义：
+    **log end offset（LEO）是「下一条待写」的位置**，日志里实际
+    存在的最后一条是 LEO−1。
 
-        生产端拿到 ack 的最后 offset ：1021240
-        broker 上现在的 log end offset：1020000
+        生产端拿到 ack 的最后 offset ：1021239
+        broker 上现在的 log end offset：1020000（日志实际只到 1019999）
 
-    差了 1240，这就是丢失的条数。**log end offset 比生产端
-    拿到的 ack 还小**，这个差值就是丢的数据。
+    丢失条数 = acked − LEO + 1 = 1021239 − 1020000 + 1 = 1240。
+    **log end offset 比生产端拿到的 ack 还小**，这个窗口就是丢的数据。
+    直接拿两数相减会差一，多数或漏数一条，口径必须落在「下一条待写」上。
 
     还要记住一个反直觉的点：**LAG=0 不代表没丢数据**。
     LAG 说的是消费进度，丢的是还没被消费的消息，日志末尾反而被
@@ -121,7 +124,7 @@ briefing:
            min.insync.replicas，副本掉到一个时 broker 仍然会
            接受写入；只改 min.insync.replicas 不改 acks，
            生产端依然不等副本。
-  mental_model: "消息丢失不会体现在 LAG 上——LAG=0 只说明消费进度追上了日志末尾。判据是把生产端拿到的 ack offset 和 broker 的 log end offset 对比，两者差多少就丢了多少条；成因是 acks=1 配 min.insync.replicas=1，两道防线同时失效。丢失的数据找不回来，能改的是把 acks 改成 all 并把 min.insync.replicas 提到副本数的一半以上。"
+  mental_model: "消息丢失不会体现在 LAG 上——LAG=0 只说明消费进度追上了日志末尾。判据是把生产端拿到的 ack offset 和 broker 的 log end offset 对比：LEO 是下一条待写的位置，丢失条数 = acked − LEO + 1；成因是 acks=1 配 min.insync.replicas=1，两道防线同时失效。丢失的数据找不回来（拉起旧 broker 也只会被新 leader 的 log end/epoch 截断），能改的是把 acks 改成 all 并把 min.insync.replicas 提到副本数的一半以上。"
   tools_intro:
     - "cat /var/log/kafka/producer-<客户端>.log              # 生产端拿到的 ack 与生效配置"
     - "cat /var/log/kafka/kafka-server.log                  # broker 故障与 leader 选举"
@@ -144,10 +147,10 @@ lab:
   injected_faults:
     - id: acks_one_with_single_isr
       type: kafka_message_loss
-      description: "topic order-events 副本数 3，但 min.insync.replicas=1，生产端 acks=1。03:12:02 作为 0 号分区 leader 的 broker 1 磁盘写入失败退出，它本地还没同步给 follower 的 1240 条消息随之消失，broker 2 当选后该分区的 log end offset 只有 1020000，而生产端已经拿到 1021240 的成功应答。"
+      description: "topic order-events 副本数 3，但 min.insync.replicas=1，生产端 acks=1。03:12:02 作为 0 号分区 leader 的 broker 1 磁盘写入失败退出，它本地还没同步给 follower 的 1240 条消息（offset 1020000..1021239）随之消失，broker 2 当选后该分区的 log end offset 只有 1020000，而生产端已经拿到 1021239 的成功应答。"
       applied_where: "service kafka-cluster-01 / topic order-events broker 1"
-      expected_symptom: "生产端日志里 ack 停在 1021240，broker 上 0 号分区 log end offset 只有 1020000；Isr 只剩 2,3；min.insync.replicas=1 且生产端 acks=1；消费组 LAG 为 0、状态 Stable，看不出异常。"
-  initial_state: "订单事件集群 kafka-cluster-01 有 4 个 broker（1、2、3、4），03:12:02 broker 1 磁盘写入失败退出，当时它是 order-events 0 号分区的 leader。broker 2 当选 0 号分区的 leader，该分区在它上面的 log end offset 只有 1020000，而生产端 order-producer 在 broker 1 挂掉之前已经拿到 1021240 的成功应答——中间 1240 条订单事件永远消失了。topic 副本数 3、min.insync.replicas=1，生产端 acks=1，两道防线同时失效。消费组 order-processor 的 LAG 是 0、状态 Stable，三个实例都活着，监控上没有任何异常。"
+      expected_symptom: "生产端日志里 ack 停在 1021239，broker 上 0 号分区 log end offset 只有 1020000；Isr 只剩 2,3；min.insync.replicas=1 且生产端 acks=1；消费组 LAG 为 0、状态 Stable，看不出异常。"
+  initial_state: "订单事件集群 kafka-cluster-01 有 4 个 broker（1、2、3、4），03:12:02 broker 1 磁盘写入失败退出，当时它是 order-events 0 号分区的 leader。broker 2 当选 0 号分区的 leader，该分区在它上面的 log end offset 只有 1020000（LEO 是下一条待写的位置，日志实际只到 1019999），而生产端 order-producer 在 broker 1 挂掉之前已经拿到 1021239 的成功应答——中间 1020000..1021239 共 1240 条订单事件永远消失了。topic 副本数 3、min.insync.replicas=1，生产端 acks=1，两道防线同时失效。消费组 order-processor 的 LAG 是 0、状态 Stable，三个实例都活着，监控上没有任何异常。"
 
 environment:
   hosts:
@@ -176,7 +179,7 @@ environment:
           time: "07:22:15"
           fds: 64
       logs:
-        - "Dec 10 03:12:01 app-node-03 order-producer[7710]: INFO  [Producer] Batch sent to order-events-0, last offset 1021240, acked by broker 1"
+        - "Dec 10 03:12:01 app-node-03 order-producer[7710]: INFO  [Producer] Batch sent to order-events-0, last offset 1021239, acked by broker 1"
     - name: kafka-node-01
       role: message
       os: "CentOS 7.9"
@@ -236,11 +239,11 @@ fault:
     group: order-processor
     topic: order-events
     partitions: 3
-    instances: 2
+    instances: 3
     log_end_offset: 1020000
     other_log_end_offset: 1400000
     committed_offset: 1020000
-    acked_offset: 1021240
+    acked_offset: 1021239
     min_insync_replicas: 1
     acks: "1"
     replicas: 3
@@ -251,25 +254,25 @@ fault:
 
 checks:
   - id: diag_acked_offset_beyond_log
-    description: "诊断依据：生产端拿到的成功应答停在 1021240，而 broker 上的日志已经没有这一段"
+    description: "诊断依据：生产端拿到的成功应答停在 1021239，而 broker 上的日志已经没有这一段"
     category: diagnosis
     command: "cat /var/log/kafka/producer-order-producer.log"
-    expect: "contains:last offset 1021240, acked by broker 1"
+    expect: "contains:last offset 1021239, acked by broker 1"
     why: |
-      上一步 0 号分区 log end 只有 1020000。缺失段有两种解释：生产端根本没发成功（日志应无 ack 记录，是业务误判）、生产端拿到过成功应答但数据已不在（ack offset 应超前 log end，丢失坐实）。生产端日志的 Batch sent 与 acked 措辞判别这一段消息是否曾被确认写入。
+      上一步读出 0 号分区 log end 只有 1020000、日志实际只到 1019999。缺失段有两种解释：生产端根本没发成功（日志应无 ack 记录，是业务误判）、生产端拿到过成功应答但数据已不在（ack offset 应超前 log end，丢失坐实）。生产端日志的 Batch sent 与 acked 措辞判别这一段消息是否曾被确认写入。
     read: |
-      Batch sent to order-events-0, last offset 1021240, acked by broker 1——生产端拿到过到 1021240 的成功应答，比当前日志末端多 1240 条，正是对账缺失的数量；应答者是 broker 1。下一步 broker 日志看它发生了什么。
+      Batch sent to order-events-0, last offset 1021239, acked by broker 1——生产端拿到过到 1021239 的成功应答。LEO 1020000 是下一条待写的位置，日志实际只到 1019999，丢失段 1020000..1021239 共 1021239−1020000+1=1240 条，正是对账缺失的数量；应答者是 broker 1。下一步 broker 日志看它发生了什么。
     knowledge: [kafka-replication-min-isr, kafka-at-least-once]
 
   - id: diag_log_end_offset_short
-    description: "诊断依据：0 号分区的 log end offset 只有 1020000，与 ack 差 1240 就是丢失的条数"
+    description: "诊断依据：0 号分区的 log end offset 只有 1020000，日志实际只到 1019999"
     category: diagnosis
     command: "kafka-run-class.sh kafka.tools.GetOffsetShell --broker-list kafka-1:9092 --topic order-events --time -1"
     expect: "contains:order-events:0:1020000"
     why: |
       上一步确认单副本也能应答写入。消息缺失有两种解释：消息在日志里、消费端没处理（log end 应超前于已提交 offset，LAG 不该是 0）、消息随故障 broker 丢失（log end 应落后于生产端拿到的 ack）。GetOffsetShell --time -1 读各分区日志末端，判别数据到底在不在日志里。
     read: |
-      order-events:0:1020000，1/2 号分区都是 1400000——0 号分区日志末端停在 1020000，与消费组已提交位点一致，所以 LAG 为 0，消费端确实无辜。下一步生产端日志看当时拿到的最大应答 offset，两者之差就是丢失条数。
+      order-events:0:1020000，1/2 号分区都是 1400000——0 号分区日志末端停在 1020000（LEO 是下一条待写的位置，日志实际只到 1019999），与消费组已提交位点一致，所以 LAG 为 0，消费端确实无辜。下一步生产端日志看当时拿到的最大应答 offset，丢失条数 = acked − LEO + 1。
     knowledge: [kafka-replication-min-isr, kafka-lag]
 
   - id: diag_broker_down
@@ -278,7 +281,7 @@ checks:
     command: "cat /var/log/kafka/kafka-server.log"
     expect: "contains:[Broker id=1] Fatal error"
     why: |
-      上一步确认 ack 1021240 超前 log end 1240 条，应答者是 broker 1。数据消失有两种解释：broker 1 还活着但日志被 retention 清理（应查 retention 与删除记录）、broker 1 崩溃、新 leader 没有这一段（应有 Fatal error 与 leader 选举记录）。broker 日志的 ERROR/WARN 措辞判别是清理还是崩溃。
+      上一步确认 ack 1021239 超前 log end、丢失窗口 1240 条，应答者是 broker 1。数据消失有两种解释：broker 1 还活着但日志被 retention 清理（应查 retention 与删除记录）、broker 1 崩溃、新 leader 没有这一段（应有 Fatal error 与 leader 选举记录）。broker 日志的 ERROR/WARN 措辞判别是清理还是崩溃。
     read: |
       [Broker id=1] Fatal error, shutting down: java.io.IOException: Failed to write to log directory，随后 Broker 1 is no longer available, triggering leader election——broker 1 因写盘失败崩溃，leader 漂到未追平的副本，只有 broker 1 确认过的 1240 条随之丢失。下一步生产端配置看为什么单副本应答就算成功。
     knowledge: [kafka-replication-min-isr, troubleshooting-signal-order]
@@ -358,8 +361,9 @@ solution:
     它本地已经落盘、但还没同步给 follower 的那 1240 条消息
     随之消失。03:12:05 broker 2 当选，该分区在它上面的 log end
     offset 只有 1020000；而生产端日志里拿到的是
-    「last offset 1021240, acked by broker 1」。两个数一比，
-    差值 1240 就是丢掉的条数。
+    「last offset 1021239, acked by broker 1」。LEO 是下一条待写
+    的位置，日志实际只到 1019999，丢失段 1020000..1021239 共
+    1021239−1020000+1=1240 条。
 
     为什么监控上看不出来：LAG=0 的含义是「已提交位置等于日志末尾」，
     它说的是消费进度，不是数据完整性。丢的是还没被消费的消息，
@@ -377,14 +381,17 @@ solution:
 
     - 把 offset 重置到最早重放：重放只能重放还存在于日志里的消息。
       丢掉的 1240 条跟着挂掉的 broker 一起消失了，broker 2 上的
-      日志从 1020000 开始，1020001 到 1021240 这段根本不存在。
-      重置到最早只会让消费者从 0 开始把全部历史重放一遍，
-      下游立刻变成重复消费，而丢的数据一条也回不来。
+      日志末端停在 1020000（日志实际只到 1019999），1020000..1021239
+      这段根本不存在。重置到最早只会让消费者从 0 开始把全部历史
+      重放一遍，下游立刻变成重复消费，而丢的数据一条也回不来。
     - 把副本数从 3 提到 4：副本数解决的是「数据有几份」，不解决
       「什么时候算写成功」。acks=1 时生产端在 leader 落盘后就拿到
       应答，副本有没有跟上它不看；副本再多也可能同时挂掉不止一台。
-    - 把 broker 1 拉起来：它是磁盘写入失败退出，本地日志已经不可用；
-      而且副本是异步同步的，选主之后不可能回到包含那 1240 条的状态。
+    - 把 broker 1 拉起来：它只能以 follower 身份重新入列，按新
+      leader 的 log end offset 与 leader epoch 截断自己的日志对齐——
+      多出来的那 1240 条会被截掉而不是补回集群；何况它是磁盘写入
+      失败退出的，本地日志未必还可读。副本是异步同步的，选主之后
+      不可能回到包含那 1240 条的状态。
 
     需要写进事故记录的是：丢失的 1240 条无法从 Kafka 侧找回，
     缺口必须从上游业务数据回捞，这是一条独立的跟进项；
@@ -399,7 +406,7 @@ fix_reasoning:
 
 hints:
   - tier: 1
-    text: "先把两个 offset 放在一起比：生产端日志里拿到 ack 的最后 offset，和 kafka-run-class.sh kafka.tools.GetOffsetShell 拿到的 log end offset。ack 更大，差值就是丢的条数。"
+    text: "先把两个 offset 放在一起比：生产端日志里拿到 ack 的最后 offset，和 kafka-run-class.sh kafka.tools.GetOffsetShell 拿到的 log end offset。LEO 是下一条待写的位置，丢失条数 = acked − LEO + 1。"
   - tier: 2
     text: "看两处配置：cat /opt/app/order-producer/application.yml 里的 acks，和 kafka-configs.sh --describe --entity-type topics --entity-name order-events 里的 min.insync.replicas。再看 kafka-topics.sh --describe 的 Isr 有几个。"
   - tier: 3

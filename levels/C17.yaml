@@ -4,8 +4,8 @@ act: 11
 difficulty: 3
 concept: 云网络：SLB 监听与后端端口对齐
 concepts:
-- 读后端端口错配 1080
-- 后端端口已对齐 80
+- 读后端端口错配 1080（四层监听客户端连接被重置或超时）
+- 后端端口已对齐 80（虚拟服务器组两台一次写全）
 tags:
 - cloud
 - act11
@@ -21,7 +21,10 @@ incident:
   - 后端端口已对齐 80
   red_herrings: []
 briefing:
-  theory: SLB 三段端口：监听端口（对外）→后端端口（转发到实例的端口）→实例实际监听端口。三者任一错配=502/无流量。本关后端端口错配 1080 而实例听 80，对齐到 80。
+  theory: SLB 三段端口：监听端口（对外）→后端端口（转发到实例的端口）→实例实际监听端口。三者任一错配，四层 TCP 监听下客户端连接被重置或超时（不是七层
+    502）。本关后端端口错配 1080 而实例听 80。CLB 健康检查探测走 100.64.0.0/10 绕过安全组到达实例，1080 无进程监听被 OS 回 RST，后端被摘除。SetBackendServers
+    只设权重、参数无 Port，改不了后端端口；对齐到 80 走虚拟服务器组：CreateVServerGroup 把两台后端 Port 80 一次写全，再 SetLoadBalancerTCPListenerAttribute
+    把监听绑到该组。
   tools_intro:
   - aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web：读后端端口错配 1080
   - aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web：后端端口已对齐 80
@@ -34,11 +37,11 @@ lab:
   injected_faults:
   - id: slb_backend_port_mismatch
     type: cloud_slb_backend_port
-    description: 变更把 SLB lb-bp1web 监听 80 的后端端口错配成 1080，而实例实际监听 80，健康检查失败后端被摘除。
+    description: 变更把 SLB lb-bp1web 监听 80 的后端端口错配成 1080，而实例实际监听 80，TCP 健康检查探测被 OS 回 RST，后端被摘除。
     applied_where: SLB lb-bp1web 监听 80 的 BackendServerPort
-    expected_symptom: DescribeLoadBalancerAttribute 的 BackendServerPort 为 1080 与实例监听 80 错配，对外 502 而 ECS Running、应用本机 curl 200。
+    expected_symptom: DescribeLoadBalancerAttribute 的 BackendServerPort 为 1080 与实例监听 80 错配，四层监听下客户端连接被重置或超时，而 ECS Running、应用本机 curl 200。
   initial_state: 地域 cn-hangzhou，vpc-bp1prod 下两个可用区 vSwitch，两台应用实例 i-bp1app01 与 i-bp1app02 均 Running，应用监听
-    80。安全组 sg-bp1web 有 80、443、22 三条入方向规则。SLB lb-bp1web 状态 active，监听 80 但后端端口错配 1080，两台后端权重 100。RDS
+    80。安全组 sg-bp1web 有 80、443、22 三条入方向规则。SLB lb-bp1web 状态 active，四层 TCP 监听 80 但后端端口错配 1080，两台后端权重 100。RDS
     rm-bp1order 高可用跨区，白名单含应用网段。
 environment:
   cloud:
@@ -65,7 +68,7 @@ environment:
       - direction: ingress
         protocol: tcp
         port: 80
-        source: 0.0.0.0/0
+        source: 10.0.0.0/16
         policy: Accept
       - direction: ingress
         protocol: tcp
@@ -157,18 +160,21 @@ checks:
   why: |
     SLB 对外异常而 ECS Running、应用监听 80。端口链三段：监听端口、后端端口、实例监听端口，任一段错配即无流量。竞争假设各指不同修法：监听端口配错修监听，后端端口错配（目标端口无进程、健康检查摘后端）修后端端口，应用没监听修 guest。DescribeLoadBalancerAttribute 的 ListenerPort、BackendServerPort、BackendServer Port 对照 80 定位断点。
   read: |
-    ListenerPort 80 与对外服务端口一致，监听自身 Status running、LoadBalancerStatus active——监听段正常；但 BackendServerPort 是 1080，两台后端的 Port 也是 1080，而应用实际监听 80。转发目标端口无进程监听，健康检查探测被拒绝、后端被摘除，这就是无流量的根因。修复是 SetBackendServers 把后端端口改回 80，让三段对齐，监听与 guest 应用都不需要动。
+    ListenerPort 80 与对外服务端口一致，监听自身 Status running、LoadBalancerStatus active——监听段正常；但 BackendServerPort 是 1080，两台后端的 Port 也是 1080，而应用实际监听 80。CLB 探测走 100.64.0.0/10 绕过安全组到达实例，1080 无进程监听被 OS 回 RST，健康检查失败、后端被摘除，四层监听下客户端连接被重置或超时，这就是无流量的根因。SetBackendServers 只设权重改不了端口，修复走 CreateVServerGroup 把两台后端 Port 80 写全，再 SetLoadBalancerTCPListenerAttribute 绑组，让三段对齐，监听与 guest 应用都不需要动。
   knowledge: [cloud-fault-sg-slb, cloud-vpc-lb-dns]
 - id: c17_c1
-  description: 后端端口已对齐 80
+  description: 后端端口已对齐 80（两台后端一次写全）
   category: fix
   command: aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web
-  expect: contains:80
+  expect:
+  - 'contains:"BackendServerPort": 80,'
+  - 'regex:"ServerId": "i-bp1app01",\s*"Port": "80"'
+  - 'regex:"ServerId": "i-bp1app02",\s*"Port": "80"'
 fix_reasoning:
   why: |
-    断点定位在后端端口：BackendServerPort 1080，应用监听 80。竞争修法：把监听端口改成 1080——对外服务端口跟着变，客户端按 80 访问全部失败，且应用仍听 80，错配只是换了一段；把应用改成监听 1080——动 guest 业务进程，让正确的一方迁就错误配置，发布与回滚成本都更高；SetBackendServers 把后端端口重写为 80——只改错配的那一段，监听与应用都不动，三段端口对齐流量恢复。
+    断点定位在后端端口：BackendServerPort 1080，应用监听 80。竞争修法：把监听端口改成 1080——对外服务端口跟着变，客户端按 80 访问全部失败，且应用仍听 80，错配只是换了一段；把应用改成监听 1080——动 guest 业务进程，让正确的一方迁就错误配置，发布与回滚成本都更高；SetBackendServers 带 Port——真实 API 只设权重、参数无 Port，改不了后端端口；CreateVServerGroup 把两台后端 Port 80 一次写全再 SetLoadBalancerTCPListenerAttribute 绑组——只改错配的那一段，监听与应用都不动，三段端口对齐流量恢复，且不漏掉 b 区后端。
   read: |
-    fix_command 返回 BackendServer 列表，Port 已是 80、Weight 100。验证读数：DescribeLoadBalancerAttribute 的 BackendServerPort 从 1080 回到 80，与 ListenerPort 80 相等，BackendServer 的 Port 字段也是 80——三段端口对齐，健康检查探测能到达应用监听端口。BackendServerPort 仍是 1080 说明改动没落到后端配置层。对齐后后端通过健康检查重新挂载，对外流量恢复。
+    fix_command 两段输出：CreateVServerGroup 返回 VServerGroupId rsp-sim01 与两台 BackendServer Port 80 Weight 100，SetLoadBalancerTCPListenerAttribute 返回 RequestId。验证读数：DescribeLoadBalancerAttribute 的 BackendServerPort 从 1080 回到 80，与 ListenerPort 80 相等，两台 BackendServer 的 Port 字段都是 80——三段端口对齐，健康检查探测能到达应用监听端口。BackendServerPort 仍是 1080 说明绑组没生效；只有一台 Port 80 说明组里漏写了另一台（整体语义漏写=摘除）。对齐后后端通过健康检查重新挂载，对外流量恢复。
   knowledge: [cloud-fault-sg-slb, cloud-vpc-lb-dns]
 scoring:
   diagnosis_correct:
@@ -185,6 +191,11 @@ hints:
 - tier: 1
   text: 按候选操作一遍，观察控制器/云侧的反应。
 solution:
-  fix_command: aliyun slb SetBackendServers --LoadBalancerId lb-bp1web --BackendServers '[{"ServerId":"i-bp1app01","Port":"80","Weight":"100"}]'
-  explanation: SLB 三段端口：监听端口（对外）→后端端口（转发到实例的端口）→实例实际监听端口。三者任一错配=502/无流量。本关后端端口错配 1080 而实例听 80，对齐到 80。
-  lesson: SLB 监听端口→后端端口→实例监听端口三者对齐才有流量。
+  fix_command: aliyun slb CreateVServerGroup --LoadBalancerId lb-bp1web --VServerGroupName app-port80 --BackendServers
+    '[{"ServerId":"i-bp1app01","Port":"80","Weight":"100"},{"ServerId":"i-bp1app02","Port":"80","Weight":"100"}]'
+    && aliyun slb SetLoadBalancerTCPListenerAttribute --LoadBalancerId lb-bp1web --ListenerPort 80 --VServerGroupId
+    rsp-sim01
+  explanation: SLB 三段端口：监听端口（对外）→后端端口（转发到实例的端口）→实例实际监听端口。三者任一错配，四层监听下客户端连接被重置或超时。本关后端端口错配
+    1080 而实例听 80。SetBackendServers 只设权重改不了端口，用 CreateVServerGroup 把两台后端 Port 80 一次写全，再 SetLoadBalancerTCPListenerAttribute
+    绑组对齐到 80。
+  lesson: SLB 监听端口→后端端口→实例监听端口三者对齐才有流量；SetBackendServers 只设权重，改后端端口走虚拟服务器组并把全部后端一次写全。

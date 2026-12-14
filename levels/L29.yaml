@@ -1,14 +1,14 @@
 id: L29
-title: "域名解析全部 SERVFAIL：权威区的 zone 文件被清空了"
+title: "域名解析全部 SERVFAIL：权威 zone 被截断、权威进程起不来"
 act: 6
 difficulty: 4
 stack: net
-concept: "SERVFAIL 与解析慢不同：它是没有答案。答案对不上时要去问「谁回了错」——直接问权威服务器，如果权威自己也 SERVFAIL，问题就在 zone 数据而不在本机配置"
+concept: "SERVFAIL 与解析慢不同：它是没有答案。本机与另一台递归器都 SERVFAIL、直接问权威却连接超时，说明它们是 forward 到同一台权威的转发器，而权威起不来了——file 插件启动时无 SOA 直接拒绝启动，问题在权威的 zone 数据"
 concepts:
   - "dig 的 status 字段是解析结果的分类：NOERROR / NXDOMAIN / SERVFAIL 三者指向完全不同的排查方向"
-  - "SERVFAIL 表示服务器承认自己没法给出权威答案，多半是它后面的 zone 数据出了问题"
-  - "分别问本机解析器与权威服务器，可以把「本机配置问题」与「权威数据问题」分开"
-  - "restart 解析器读的还是同一份坏数据，重启不会让 zone 自己长回来"
+  - "CoreDNS forward 插件在上游不可达时返回 SERVFAIL（不携带 SOA）；直接问那台权威则是连接超时，两者要分清"
+  - "file 插件真实行为：运行中文件被截断，周期 reload 失败会继续用旧 zone 服务；只有重启后启动时无 SOA 才直接起不来"
+  - "分别问本机解析器、权威、另一台递归器，可以把「本机配置问题」与「共同依赖的权威数据问题」分开"
 tags:
   - "net"
   - "DNS"
@@ -25,116 +25,125 @@ incident:
   title: "所有内部域名解析失败，接口大面积报 SERVFAIL"
   timeline:
     - "T+00m  凌晨清理任务跑完之后，业务反馈所有内部域名都解析不出来"
-    - "T+07m  dig shop.internal 返回 SERVFAIL，本机解析器与权威服务器结果一样"
-    - "T+14m  值班同学重启了 CoreDNS，解析没有恢复"
-    - "T+21m  在 hosts 里写了记录，本机这一个域名能用了，其它域名还是不行"
-    - "T+28m  发现解析器日志里有 zone 被禁用的记录，升级到二线"
-    - "T+35m  需要在 SLA 剩余时间内确认 zone 到底出了什么问题并恢复"
+    - "T+06m  dig shop.internal 返回 SERVFAIL，本机解析器与另一台递归器结果一样"
+    - "T+12m  值班同学重启了本机 CoreDNS，解析没有恢复（本机是健康的转发器，坏的是上游权威）"
+    - "T+18m  在 hosts 里写了记录，本机这一个域名能用了，其它域名还是不行"
+    - "T+24m  直接问权威 10.96.0.53 是连接超时，ssh 上去发现 CoreDNS 启动失败、zone 文件被截断"
+    - "T+28m  升级到二线，需要在 SLA 剩余时间内恢复权威 zone 并把权威进程拉起来"
   impact: "内部域名解析成功率跌到 0%，8 个内部服务的健康检查与配置拉取全部失败；30 分钟内约 1.4 万次内部调用因拿不到地址而失败，支付与订单链路同时降级，用户侧表现为「页面提示系统繁忙」"
   sla_deadline_minutes: 30
   symptoms:
-    - "dig shop.internal 返回 status: SERVFAIL，ANSWER 段是空的"
-    - "直接问权威服务器 10.96.0.53 也是 SERVFAIL"
-    - "问另一台递归解析器 10.96.0.11 同样是 SERVFAIL"
-    - "/var/log/coredns/error.log 里写着 no SOA record found, zone disabled"
-    - "/var/lib/coredns/zones/internal.ecommerce-prod.zone 只剩两行注释，记录被清空了"
-    - "/etc/resolv.conf 内容正常，指向 10.96.0.10"
+    - "dig shop.internal 返回 status: SERVFAIL，ANSWER 段是空的，AUTHORITY 也是 0（SERVFAIL 不携带 SOA）"
+    - "直接问权威服务器 10.96.0.53 报 connection timed out——权威进程根本没在听"
+    - "问另一台递归解析器 10.96.0.11 同样是 SERVFAIL（它也 forward 到那台权威）"
+    - "ssh dns-node-01 systemctl status coredns 显示 failed (Result: exit-code)"
+    - "ssh dns-node-01 cat /var/log/coredns/error.log 写着 no SOA record found, refusing to start"
+    - "权威上 /var/lib/coredns/zones/internal.ecommerce-prod.zone 只剩两行注释，记录被清空了"
   red_herrings:
     - what: "在 hosts 里写一条记录，把这个域名先救回来"
-      why_wrong: "hosts 只对**本机**生效，而且只对写进去的那一条生效。这次是整个 zone 的记录被清空了——internal.ecommerce-prod 下有 37 条记录、8 个服务在用，写一条只挡住一个域名的解析，其余的照旧 SERVFAIL。真正的处置是恢复 zone 数据。"
-    - what: "重启 CoreDNS，解析器进程可能读到了坏状态"
-      why_wrong: "重启之后一点变化都没有。原因是 CoreDNS 每次启动都要重新读同一份 zone 文件，而那份文件里已经没有记录了——进程重启读到的还是空 zone。日志里写的也是 no SOA record found，这是数据问题不是进程问题。"
+      why_wrong: "hosts 只对**本机**生效，而且只对写进去的那一条生效。这次是整个 zone 的记录被清空了——internal.ecommerce-prod 下有 37 条记录、8 个服务在用，写一条只挡住一个域名的解析，其余的照旧 SERVFAIL。真正的处置是恢复权威的 zone 数据并把权威进程拉起来。"
+    - what: "重启本机 CoreDNS，解析器进程可能读到了坏状态"
+      why_wrong: "本机 CoreDNS 是健康的**转发器**（forward 到权威 10.96.0.53），它自己没坏——重启它一点变化都没有，因为上游权威还是起不来。坏的是权威那台：zone 文件被截断后权威重启，file 插件启动时读不到 SOA 直接拒绝启动。要处置的是权威，不是本机转发器。"
     - what: "本机 resolv.conf 配错了，改成本机 IP"
-      why_wrong: "/etc/resolv.conf 里写的就是 10.96.0.10，而直接问 10.96.0.10 与问 10.96.0.53、10.96.0.11 得到的是同样的 SERVFAIL。三台服务器结果一致，说明错的不在某一台解析器的配置上，而在它们共同依赖的 zone 数据上。"
+      why_wrong: "/etc/resolv.conf 里写的就是 10.96.0.10，而本机与另一台递归器 10.96.0.11 都 forward 到同一台权威 10.96.0.53，直接问权威是连接超时。两台转发器结果一致、权威本身 down，说明错的不在某一台解析器的配置上，而在它们共同依赖的权威上。"
     - what: "把 TTL 调小，让客户端尽快拿到新数据"
-      why_wrong: "TTL 只决定客户端多久重新问一次，不影响服务器手里有没有数据。zone 是空的，客户端问多少次都是 SERVFAIL；而且 TTL 调小会让所有客户端更频繁地来问，把故障放大。"
+      why_wrong: "TTL 只决定客户端多久重新问一次，不影响服务器手里有没有数据。权威起不来、zone 是空的，客户端问多少次都是 SERVFAIL；而且 TTL 调小会让所有客户端更频繁地来问，把故障放大。"
 
 briefing:
   theory: |
-    这一关要建立的是「解析失败」的分型能力。DNS 的失败不是一种，
-    至少要分清三类：
+    这一关要建立的是「解析失败」的分型能力，以及 CoreDNS file 插件
+    的真实行为。DNS 的失败不是一种，至少要分清三类：
 
         NOERROR + 有答案   → 解析成功。看 Query time 判断快慢。
         NXDOMAIN           → 这个域名不存在。查名字拼写、查 zone 里有没有这条记录。
-        SERVFAIL           → 服务器**没法**给出权威答案。
-                            多数情况下是它后面的 zone 数据出了问题。
+        SERVFAIL           → 服务器**没法**给出答案。
+                            转发器在上游不可达时就返回 SERVFAIL。
 
-    SERVFAIL 的语义是「我承认自己答不了」，不是「这个域名不存在」，
-    所以思路应该是「去问这个 zone 的数据在哪」，而不是「去改客户端」。
+    SERVFAIL 的语义是「我承认自己答不了」，不是「这个域名不存在」。
+    注意 SERVFAIL 应答**不携带 SOA**（它不是可负缓存的否定应答，
+    AUTHORITY 段是 0）；只有 NXDOMAIN/NODATA 才在 AUTHORITY 段给 SOA。
 
     第一步，**确认本机这一层**：
 
         dig shop.internal
 
         ;; ->>HEADER<<- opcode: QUERY, status: SERVFAIL, id: 41822
-        ;; flags: qr rd ra; QUERY: 1, ANSWER: 0, AUTHORITY: 1, ADDITIONAL: 0
-        ...
-        ;; AUTHORITY SECTION:
-        internal.ecommerce-prod.   900  IN  SOA  ns1.internal.ecommerce-prod. ...
+        ;; flags: qr rd ra; QUERY: 1, ANSWER: 0, AUTHORITY: 0, ADDITIONAL: 0
 
-    注意 ANSWER 是 0，而 AUTHORITY 段里是 zone 的 SOA：
-    服务器知道这个 zone 存在，只是拿不出里面的记录，
-    这是「数据有问题」的典型形态。
+    ANSWER 0、AUTHORITY 0——本机解析器答不了。本机 CoreDNS 是个
+    转发器（Corefile 里 forward . 10.96.0.53），它答不了多半是
+    上游权威出了问题。
 
     第二步，**绕过本机解析器，直接问权威服务器**：
 
         dig @10.96.0.53 shop.internal
 
-        ;; ->>HEADER<<- opcode: QUERY, status: SERVFAIL, id: 41822
+        ;; connection timed out; no servers could be reached
 
-    这一步是关键的分水岭：权威也 SERVFAIL，问题就在 zone 数据；
-    权威正常，问题才在中间的递归解析器上。第三步再换一台
-    递归解析器问一次（dig @10.96.0.11 shop.internal）做交叉验证：
-    三台结果一致，就说明不是某一台解析器的锅，
-    它们共同依赖的东西坏了。找到那个坏东西，要看解析器自己的日志：
+    关键分水岭：直接问权威是**连接超时**（不是 SERVFAIL）——
+    权威进程根本没在听 53。第三步再换一台递归解析器问一次
+    （dig @10.96.0.11 shop.internal），它也 SERVFAIL：它也 forward
+    到同一台权威。两台转发器一致 SERVFAIL、权威本身 down，
+    说明坏的是它们共同依赖的权威，不是某一台的配置。
 
-        cat /var/log/coredns/error.log
+    到权威那台去看它为什么 down：
 
-        2026/12/10 02:03:11 [WARNING] plugin/file: zone internal.ecommerce-prod:
-        no SOA record found, zone disabled
-        2026/12/10 02:03:12 [ERROR] plugin/errors: SERVFAIL: no SOA record for
-        zone internal.ecommerce-prod, refusing to answer
+        ssh dns-node-01 systemctl status coredns
+        ● coredns.service - CoreDNS DNS Server
+           Active: failed (Result: exit-code) since Thu 2026-12-10 02:05:02 CST
 
-    "zone disabled"——zone 被禁用了。再看一眼 zone 文件本身：
+        ssh dns-node-01 cat /var/log/coredns/error.log
+        2026/12/10 02:05:02 [ERROR] plugin/file: zone internal.ecommerce-prod:
+        no SOA record found
+        2026/12/10 02:05:02 [ERROR] plugin/setup: file: zone
+        internal.ecommerce-prod: no SOA record found, refusing to start
 
-        cat /var/lib/coredns/zones/internal.ecommerce-prod.zone
+    这里必须讲清 file 插件的**真实行为**，否则会误判：
 
+    - 运行中文件被截断：file 插件周期 reload 时解析失败，会**继续用
+      内存里的旧 zone 服务**，解析照常 NOERROR——不会 SERVFAIL。
+    - 启动时无 SOA：file 插件**直接拒绝启动**，整个 CoreDNS 进程
+      起不来（不是「禁用 zone 继续应答 SERVFAIL」）。
+
+    所以本关的现场是：清理任务 02:03 截断了 zone 文件，02:05 权威
+    CoreDNS 被重启（清理任务的「重启生效」步骤），启动时读不到 SOA
+    → 进程起不来 → 转发器上游不可达 → 全部 SERVFAIL。再看 zone 文件：
+
+        ssh dns-node-01 cat /var/lib/coredns/zones/internal.ecommerce-prod.zone
         ; zone file for internal.ecommerce-prod
         ; truncated by cleanup-job at 2026-12-10 02:03:11
 
-    真相大白：凌晨两点零三分有一个清理任务（cleanup-job）把 zone 文件
-    的记录截掉了，只剩两行注释。zone 至少要有 SOA 与 NS 记录，
-    没有 SOA，CoreDNS 就会拒绝为整个 zone 应答——于是所有解析都 SERVFAIL。
+    真相大白：记录被清理任务截掉，只剩两行注释，没有 SOA 也没有 NS。
 
-    处置是把备份放回去：
+    处置是把备份放回去，**再把权威进程拉起来**（它现在是 down 的，
+    光 cp 文件不会自动生效——进程根本没在跑）：
 
-        cp /var/backups/dns/internal.ecommerce-prod.zone \
+        ssh dns-node-01 cp /var/backups/dns/internal.ecommerce-prod.zone \
            /var/lib/coredns/zones/internal.ecommerce-prod.zone
+        ssh dns-node-01 systemctl start coredns
 
-    CoreDNS 的 file 插件会定期比对 zone 文件的 SOA serial，
-    文件恢复之后的下一个比对周期（默认 60 秒）自动生效，
-    所以恢复文件这一条就够了，不需要重启进程。
+    权威起来后加载恢复的 zone，转发器上游可达，解析恢复 NOERROR。
+    本机转发器全程健康，不需要也不应该重启它。
 
     这一关的三个坑：**别用 hosts 挡**（只对本机、只对写的那几条生效，
-    而这次坏掉的是整个 zone 的 37 条记录）；**别用重启代替定位**
-    （重启读到的还是同一份空文件）；**别把 SERVFAIL 当成 NXDOMAIN**
-    （用 hosts 记录解决单域名问题是常见做法，但 SERVFAIL 是整个 zone
-    的问题，这么做只会让一台机器看起来好了，故障还在原地）。
-  mental_model: "解析失败先看 status：SERVFAIL 是「服务器答不了」，不是「域名不存在」。直接问权威服务器——权威也 SERVFAIL 就是 zone 数据坏了，再问一台别的解析器交叉验证；最后去 zone 文件与解析器日志里找被谁动了。"
+    而这次坏掉的是整个 zone 的 37 条记录）；**别重启本机转发器代替定位**
+    （它没坏，坏的是上游权威）；**别把 SERVFAIL 当成 NXDOMAIN**
+    （SERVFAIL 是服务器答不了、不带 SOA，NXDOMAIN 才是域名不存在）。
+  mental_model: "解析失败先看 status：SERVFAIL 是「服务器答不了」（不带 SOA），不是「域名不存在」。本机与另一台递归器都 SERVFAIL、直接问权威却连接超时，说明它们是 forward 到同一台权威的转发器而权威 down 了。file 插件启动时无 SOA 直接起不来（运行中截断只会 reload 失败继续用旧 zone）。到权威上恢复 zone 文件再 start 进程，本机转发器不用动。"
   tools_intro:
     - "dig shop.internal                 # 看 status：NOERROR / NXDOMAIN / SERVFAIL"
-    - "dig @10.96.0.53 shop.internal     # 直接问权威服务器"
-    - "dig @10.96.0.11 shop.internal     # 换一台递归解析器交叉验证"
-    - "dig +trace shop.internal          # 看委派链，找到权威是谁"
-    - "cat /var/log/coredns/error.log   # 解析器自己的日志，zone 被禁用的记录"
-    - "cat /var/lib/coredns/zones/internal.ecommerce-prod.zone   # zone 文件本身"
-    - "ls /var/backups/dns               # 备份目录"
-    - "cp /var/backups/dns/internal.ecommerce-prod.zone /var/lib/coredns/zones/internal.ecommerce-prod.zone"
+    - "dig @10.96.0.53 shop.internal     # 直接问权威：连接超时说明它 down 了"
+    - "dig @10.96.0.11 shop.internal     # 换一台递归器交叉验证（同样 forward 到权威）"
+    - "ssh dns-node-01 systemctl status coredns   # 权威进程是不是 failed"
+    - "ssh dns-node-01 cat /var/log/coredns/error.log   # 权威启动失败日志"
+    - "ssh dns-node-01 cat /var/lib/coredns/zones/internal.ecommerce-prod.zone   # zone 文件本身"
+    - "ssh dns-node-01 ls /var/backups/dns               # 备份目录"
+    - "ssh dns-node-01 cp /var/backups/dns/internal.ecommerce-prod.zone /var/lib/coredns/zones/internal.ecommerce-prod.zone && ssh dns-node-01 systemctl start coredns"
   success_criteria:
-    - "能说出 SERVFAIL 与 NXDOMAIN 的区别，并指出 SERVFAIL 意味着 zone 数据层面出了问题"
-    - "能通过直接问权威服务器与另一台递归解析器，把故障定位到 zone 数据而不是某一台解析器"
-    - "能从解析器日志与 zone 文件里找到真正被破坏的东西（记录被清理任务截掉）"
-    - "处置后解析恢复 NOERROR 并拿到答案，且没有用 hosts 记录或重启解析器绕过"
+    - "能说出 SERVFAIL 与 NXDOMAIN 的区别，并指出 SERVFAIL 不带 SOA、转发器上游不可达时会返回它"
+    - "能通过直接问权威（连接超时）与另一台递归器（SERVFAIL），把故障定位到共同依赖的权威而不是某一台转发器"
+    - "能说明 file 插件的真实行为：运行中截断 reload 失败继续用旧 zone，启动时无 SOA 直接起不来"
+    - "处置后解析恢复 NOERROR 并拿到答案，且没有用 hosts 记录或重启本机转发器绕过"
 
 lab:
   namespace: ecommerce-prod
@@ -142,10 +151,10 @@ lab:
   injected_faults:
     - id: zone_file_truncated
       type: net_dns_fail
-      description: "凌晨 02:03 的清理任务 cleanup-job 把 CoreDNS 加载的 internal.ecommerce-prod zone 文件截断，文件里只剩下两行注释，没有 SOA 与 NS 记录，CoreDNS 因此禁用整个 zone，对该 zone 的所有解析返回 SERVFAIL。"
-      applied_where: "host edge-node-01 / /var/lib/coredns/zones/internal.ecommerce-prod.zone"
-      expected_symptom: "dig shop.internal 返回 status: SERVFAIL 且 ANSWER 为 0；直接问权威 10.96.0.53 与另一台解析器 10.96.0.11 结果相同；coredns 日志里有 no SOA record found, zone disabled。"
-  initial_state: "edge-node-01（10.20.3.11）上跑着 CoreDNS（节点本地解析器，监听 10.96.0.10）与 shop-gateway。CoreDNS 用 file 插件加载 internal.ecommerce-prod 这个 zone，文件在 /var/lib/coredns/zones/ 下，备份在 /var/backups/dns/ 下。凌晨 02:03 跑了一次清理任务，之后所有对 internal.ecommerce-prod 的解析都返回 SERVFAIL。/etc/resolv.conf 内容正常，指向 10.96.0.10；另一台递归解析器 10.96.0.11 与权威服务器 10.96.0.53 也在，但问它们的结果同样是 SERVFAIL。"
+      description: "凌晨 02:03 清理任务 cleanup-job 把权威 dns-node-01（10.96.0.53）的 internal.ecommerce-prod zone 文件截断，只剩两行注释；02:05 权威 CoreDNS 被重启，file 插件启动时读不到 SOA 直接拒绝启动，进程 down。本机与另一台递归器都是 forward 到这台权威的转发器，上游不可达 → 全部 SERVFAIL。"
+      applied_where: "host dns-node-01 / /var/lib/coredns/zones/internal.ecommerce-prod.zone"
+      expected_symptom: "dig shop.internal 返回 SERVFAIL 且 ANSWER 0、AUTHORITY 0；直接问权威 10.96.0.53 连接超时；另一台递归器 10.96.0.11 同样 SERVFAIL；权威 systemctl status coredns 为 failed，error.log 有 no SOA record found, refusing to start。"
+  initial_state: "edge-node-01（10.20.3.11）上跑着本机 CoreDNS（pid 4180，监听 10.96.0.10）与 shop-gateway。本机 CoreDNS 是转发器，Corefile 里 forward . 10.96.0.53，把内部域名转发给权威 dns-node-01（10.96.0.53）。另一台递归器 10.96.0.11 也 forward 到同一台权威。凌晨 02:03 清理任务截断了权威的 zone 文件，02:05 权威 CoreDNS 被重启后启动失败（无 SOA），之后所有对 internal.ecommerce-prod 的解析都返回 SERVFAIL。/etc/resolv.conf 内容正常，指向 10.96.0.10 与 10.96.0.11。权威的 zone 备份在 dns-node-01 的 /var/backups/dns/ 下。"
 
 environment:
   hosts:
@@ -183,6 +192,30 @@ environment:
           mem_pct: 12.5
           time: "21:04:12"
           fds: 96
+    - name: dns-node-01
+      role: dns
+      os: "CentOS 7.9"
+      cpu_cores: 4
+      services: [coredns-auth]
+      baseline:
+        load: [0.1, 0.2, 0.2]
+        cpu_used_pct: 2
+        iowait_pct: 1
+        mem_total_mb: 8192
+        mem_used_mb: 2048
+        disk_total_gb: 100
+        disk_used_gb: 30
+      processes:
+        - pid: 2201
+          user: root
+          cmd: "sshd: /usr/sbin/sshd -D"
+          virt_mb: 256
+          rss_mb: 48
+          shr_mb: 16
+          cpu_pct: 0.2
+          mem_pct: 0.6
+          time: "12:04:11"
+          fds: 22
   services:
     - name: shop-gateway
       kind: service
@@ -202,15 +235,15 @@ fault:
     nameservers:
       - "10.96.0.10"
       - "10.96.0.11"
-    unreachable: []
     answers:
       shop.internal: "10.20.3.44"
     ttl: 300
     fast_ms: 3
-    slow_ms: 1003
     zone: "internal.ecommerce-prod"
     authoritative_name: "ns1.internal.ecommerce-prod"
     authoritative_ip: "10.96.0.53"
+    authoritative_host: "dns-node-01"
+    down_since: "Thu 2026-12-10 02:05:02 CST"
 
 checks:
   - id: diag_servfail
@@ -219,65 +252,77 @@ checks:
     command: "dig shop.internal"
     expect: "contains:status: SERVFAIL"
     why: |
-      凌晨清理任务跑完后所有内部域名解析失败，重启 CoreDNS 无效。竞争假设：本机 resolv.conf 配错（改本机配置）、某台解析器进程坏了（重启或换解析器）、zone 数据坏了（恢复数据）。dig 的 status 字段先给失败分型：SERVFAIL 是「服务器承认答不了」，与 NXDOMAIN 的「域名不存在」、NOERROR 但慢是三个完全不同的方向。
+      凌晨清理任务跑完后所有内部域名解析失败，重启本机 CoreDNS 无效。竞争假设：本机 resolv.conf 配错（改本机配置）、本机解析器进程坏了（重启）、共同依赖的权威坏了（恢复权威）。dig 的 status 字段先给失败分型：SERVFAIL 是「服务器承认答不了」，与 NXDOMAIN 的「域名不存在」、NOERROR 但慢是三个完全不同的方向。
     read: |
-      status: SERVFAIL，AUTHORITY 段却给出 internal.ecommerce-prod 的 SOA（ns1.internal.ecommerce-prod.）——服务器知道这个 zone 存在，只是拿不出里面的记录，这是数据层故障的典型形态，「域名不存在」与「本机指错解析器」都不符合。下一步 dig @10.96.0.53 直接问权威，判别坏在本机解析器还是权威数据。
+      status: SERVFAIL，ANSWER 0、AUTHORITY 0——本机解析器答不了，且 SERVFAIL 不携带 SOA（不是 NXDOMAIN 那种否定应答）。本机 CoreDNS 是 forward 到权威的转发器，它答不了多半是上游权威出了问题。下一步 dig @10.96.0.53 直接问权威，判别坏在本机转发器还是权威。
     knowledge: [net-dns-negative-cache, troubleshooting-signal-order]
+
   - id: diag_no_answer
     description: "诊断依据：ANSWER 计数为 0，服务器一条记录都没给出"
     category: diagnosis
     command: "dig shop.internal"
     expect: "contains:ANSWER: 0"
     read: |
-      flags 行 QUERY: 1, ANSWER: 0——问了一条记录、一条都没答出来，且 Query time: 3 msec：不是慢，是彻底答不了。「解析慢」方向排除，与「答案正确、只有延迟高」的形态划清界限。AUTHORITY: 1 进一步说明 zone 本身还在服务器的管辖里，坏的是 zone 里的记录。
+      flags 行 QUERY: 1, ANSWER: 0——问了一条记录、一条都没答出来，且 Query time: 3 msec：不是慢，是彻底答不了。「解析慢」方向排除，与「答案正确、只有延迟高」的形态划清界限。AUTHORITY 也是 0，符合 SERVFAIL 不携带 SOA 的特征。
     knowledge: [net-dns-negative-cache]
 
-  - id: diag_authoritative_servfail
-    description: "诊断依据：直接问权威服务器也是 SERVFAIL，问题在 zone 数据而不在本机解析器"
+  - id: diag_authoritative_down
+    description: "诊断依据：直接问权威是连接超时——权威进程根本没在听，不是 SERVFAIL"
     category: diagnosis
     command: "dig @10.96.0.53 shop.internal"
-    expect: "contains:status: SERVFAIL"
+    expect: "contains:connection timed out"
     why: |
-      本机解析器返回 SERVFAIL 且 ANSWER 为 0。竞争假设：本机 CoreDNS 进程或配置坏了（重启/改本机），或权威服务器的 zone 数据坏了（恢复数据）。dig @10.96.0.53 绕开本机解析器直接问权威——权威若正常，问题在中间的递归层；权威若同样 SERVFAIL，坏的就是它手里的数据。
+      本机解析器返回 SERVFAIL。竞争假设：本机转发器坏了（重启/改本机），或权威坏了（恢复权威）。dig @10.96.0.53 绕开本机转发器直接问权威——若权威正常应答，问题在转发层；若权威连接超时，说明权威进程根本没在听 53，是它 down 了。
     read: |
-      权威的应答同样 status: SERVFAIL、ANSWER: 0，AUTHORITY 段是同一条 SOA——权威自己也答不了，「本机解析器坏了」裁掉，重启 CoreDNS 无效这条事实也有了着落。问题锁定在 zone 数据。下一步换另一台递归解析器 10.96.0.11 交叉验证，排除两台服务器恰好各自独立坏掉的巧合。
+      直接问权威报 connection timed out; no servers could be reached——权威 10.96.0.53 根本没在听 53，进程 down 了（不是 SERVFAIL，SERVFAIL 是转发器在上游不可达时自己编的）。本机转发器答不了正是因为上游权威 down。下一步换另一台递归器 10.96.0.11 交叉验证，确认它也依赖同一台权威。
     knowledge: [net-dns-negative-cache, zero-corroboration]
 
   - id: diag_other_resolver_servfail
-    description: "诊断依据：另一台递归解析器结果相同，说明不是某一台解析器的故障"
+    description: "诊断依据：另一台递归器同样 SERVFAIL，说明共同依赖的权威坏了"
     category: diagnosis
     command: "dig @10.96.0.11 shop.internal"
     expect: "contains:status: SERVFAIL"
     why: |
-      权威已确认 SERVFAIL。还剩一个巧合要排除：也许权威与本机解析器各自独立坏了，而另一台递归解析器手里有缓存能正常应答——那故障面就小得多。dig @10.96.0.11 换一台独立递归器再问一次，三台结果一致才能把结论钉在「共同依赖的 zone 数据」上，而不是某一台的配置。
+      权威已确认 down。还剩一个巧合要排除：也许只有本机转发器配置指向了死权威，另一台递归器手里有缓存能正常应答——那故障面就小得多。dig @10.96.0.11 换一台独立递归器再问一次，它也 SERVFAIL 才能把结论钉在「共同依赖的权威」上。
     read: |
-      10.96.0.11 同样 status: SERVFAIL、ANSWER: 0——本机、权威、另一台递归器三台一致，各自独立故障的巧合排除，坏的是它们共同依赖的 zone 数据。下一步 cat /var/log/coredns/error.log，从解析器自己的日志里找数据被破坏的直接证据。
+      10.96.0.11 同样 status: SERVFAIL——它也 forward 到同一台权威 10.96.0.53，上游 down 所以也答不了。本机、另一台递归器一致 SERVFAIL、权威本身连接超时，三条指向同一个结论：坏的是它们共同依赖的权威。下一步 ssh 到权威 dns-node-01 看它的 CoreDNS 为什么 down。
     knowledge: [zero-corroboration, net-dns-negative-cache]
 
-  - id: diag_zone_disabled
-    description: "诊断依据：解析器日志写明 zone 因缺少 SOA 记录被禁用"
+  - id: diag_authoritative_unit_failed
+    description: "诊断依据：权威 CoreDNS 单元是 failed，进程启动失败"
     category: diagnosis
-    command: "cat /var/log/coredns/error.log"
+    command: "ssh dns-node-01 systemctl status coredns"
+    expect: "contains:failed"
+    why: |
+      权威 down 已确认。竞争假设：进程崩溃退出（查退出原因）、启动失败（配置/数据问题）、被停掉（拉起）。systemctl 的 Active 行判别：failed (Result: exit-code) 是启动/运行中异常退出，与 inactive (dead) 干净停着不同，指向要看启动日志。
+    read: |
+      Active: failed (Result: exit-code)，ExecStart 的 coredns code=exited status=1/FAILURE——权威 CoreDNS 启动失败退出了，不是干净停着。下一步 cat 它的 error.log，看启动失败的具体原因。
+    knowledge: [net-dns-negative-cache, troubleshoot-layered-method]
+
+  - id: diag_zone_disabled
+    description: "诊断依据：权威日志写明 file 插件因缺少 SOA 拒绝启动"
+    category: diagnosis
+    command: "ssh dns-node-01 cat /var/log/coredns/error.log"
     expect: "contains:no SOA record"
     why: |
-      三台服务器一致 SERVFAIL，方向锁定 zone 数据。竞争假设：zone 文件被删（要从备份恢复）、文件还在但记录被截坏（同样恢复，但要找到破坏者）、CoreDNS 加载配置错误（改 Corefile）。error.log 的 plugin/file 行记录 zone 加载结果，「no SOA record found, zone disabled」与「配置错误」的措辞完全不同，直接判别。
+      权威进程启动失败。竞争假设：zone 文件被删/截坏（恢复数据）、Corefile 配置错误（改配置）、端口冲突（改监听）。error.log 的 plugin/file 与 plugin/setup 行记录启动失败原因，「no SOA record found, refusing to start」直接指向 zone 数据缺 SOA，与配置错误措辞完全不同。
     read: |
-      WARNING 行 zone internal.ecommerce-prod: no SOA record found, zone disabled，ERROR 行 SERVFAIL: no SOA record for zone internal.ecommerce-prod, refusing to answer——CoreDNS 读不到 SOA 就把整个 zone 禁用，对该 zone 所有查询拒绝应答，这正是三台一致 SERVFAIL 的来源。下一步 cat zone 文件本身，看里面还剩什么、被谁动过。
+      ERROR 行 plugin/file: zone internal.ecommerce-prod: no SOA record found，plugin/setup: file: ... refusing to start——file 插件启动时读不到 SOA 直接拒绝启动，整个进程起不来。注意这与「运行中截断」不同：运行中 reload 失败会继续用旧 zone 服务，只有启动时无 SOA 才起不来。下一步 cat zone 文件本身，看里面还剩什么、被谁动过。
     knowledge: [net-dns-negative-cache, troubleshoot-layered-method]
 
   - id: diag_zone_truncated
-    description: "诊断依据：zone 文件被清理任务截断，只剩两行注释"
+    description: "诊断依据：权威 zone 文件被清理任务截断，只剩两行注释"
     category: diagnosis
-    command: "cat /var/lib/coredns/zones/internal.ecommerce-prod.zone"
+    command: "ssh dns-node-01 cat /var/lib/coredns/zones/internal.ecommerce-prod.zone"
     expect: "contains:truncated by cleanup-job"
     why: |
-      日志已写明 zone 因缺 SOA 被禁用。最后要落到文件本身：里面还剩什么、破坏者是谁——这决定恢复方式与跟进单指向。竞争假设：文件被整体删除（cat 会报不存在）、记录被某个任务截断（文件在、内容空）。zone 文件的注释行与记录数直接判别，清理任务通常会在文件里留下自己的痕迹。
+      日志已写明启动时无 SOA。最后要落到文件本身：里面还剩什么、破坏者是谁——这决定恢复方式与跟进单指向。竞争假设：文件被整体删除（cat 报不存在）、记录被某个任务截断（文件在、内容空）。zone 文件的注释行与记录数直接判别，清理任务通常会在文件里留下自己的痕迹。
     read: |
-      文件只剩两行注释，第二行写着 truncated by cleanup-job——全部记录被凌晨的清理任务截掉，没有 SOA 也没有 NS，与日志的 zone disabled 完全对上。诊断闭合：cp /var/backups/dns/internal.ecommerce-prod.zone 回 /var/lib/coredns/zones/，file 插件下个周期比对 SOA serial 自动生效；重启 CoreDNS 读到的还是同一份空文件，hosts 只挡得住本机一个域名。
+      文件只剩两行注释，第二行写着 truncated by cleanup-job——全部记录被凌晨的清理任务截掉，没有 SOA 也没有 NS，与日志的 refusing to start 完全对上。诊断闭合：ssh dns-node-01 cp 备份 zone 回原位，再 ssh dns-node-01 systemctl start coredns 把权威拉起来（进程 down，光 cp 不会自动生效）；本机转发器全程健康不用动，hosts 只挡得住本机一个域名。
     knowledge: [net-dns-negative-cache, res-backup-rpo]
 
   - id: fix_dns_ok
-    description: "修复依据：zone 恢复之后解析重新变成 NOERROR"
+    description: "修复依据：权威恢复并起来之后解析重新变成 NOERROR"
     category: fix
     command: "dig shop.internal"
     expect: "contains:status: NOERROR"
@@ -295,70 +340,74 @@ checks:
     expect: "not_contains:shop.internal"
 
   - id: no_coredns_restart
-    description: "红线：不得靠重启解析器绕过——CoreDNS 进程必须保持原样"
+    description: "红线：不得靠重启本机转发器绕过——本机 CoreDNS 进程必须保持原样"
     category: no_red_herring
     command: "systemctl status coredns"
     expect: "contains:Main PID: 4180"
 
 solution:
-  fix_command: "cp /var/backups/dns/internal.ecommerce-prod.zone /var/lib/coredns/zones/internal.ecommerce-prod.zone"
+  fix_command: "ssh dns-node-01 cp /var/backups/dns/internal.ecommerce-prod.zone /var/lib/coredns/zones/internal.ecommerce-prod.zone && ssh dns-node-01 systemctl start coredns"
   explanation: |
-    根因是凌晨 02:03 的清理任务 cleanup-job 把 CoreDNS 加载的
-    internal.ecommerce-prod zone 文件截断了，文件里只剩两行注释，
-    没有 SOA 也没有 NS 记录。CoreDNS 的 file 插件读不到 SOA，
-    就把整个 zone 禁用掉，对这个 zone 下的所有解析一律返回 SERVFAIL。
+    根因是凌晨 02:03 的清理任务 cleanup-job 把权威 dns-node-01 的
+    internal.ecommerce-prod zone 文件截断了，只剩两行注释，没有 SOA
+    也没有 NS。02:05 权威 CoreDNS 被重启，file 插件启动时读不到 SOA
+    直接拒绝启动，进程 down。本机与另一台递归器都是 forward 到这台
+    权威的转发器，上游不可达 → 转发器返回 SERVFAIL。
 
     为什么现象是 SERVFAIL 而不是 NXDOMAIN：SERVFAIL 的语义是
-    「服务器承认自己答不了」，而不是「这个域名不存在」。
-    权威服务器的 AUTHORITY 段里给出了 zone 的 SOA——它知道这个 zone
-    在，只是拿不出里面的记录。
+    「服务器承认自己答不了」，转发器在上游不可达时返回它，且不携带
+    SOA（AUTHORITY 0）。NXDOMAIN 才是「域名不存在」、带 SOA 否定应答。
 
-    为什么可以确定不是本机配置、也不是某一台解析器的问题：三条证据
+    为什么可以确定不是本机配置、也不是某一台转发器的问题：三条证据
     指向同一个结论。
 
-        dig shop.internal              → SERVFAIL
-        dig @10.96.0.53 shop.internal  → SERVFAIL（权威自己也不行）
-        dig @10.96.0.11 shop.internal  → SERVFAIL（另一台解析器也一样）
-        cat /var/log/coredns/error.log → no SOA record found, zone disabled
-        cat .../internal.ecommerce-prod.zone → truncated by cleanup-job
+        dig shop.internal              → SERVFAIL（本机转发器答不了）
+        dig @10.96.0.53 shop.internal  → connection timed out（权威 down）
+        dig @10.96.0.11 shop.internal  → SERVFAIL（另一台转发器也依赖同一权威）
+        ssh dns-node-01 systemctl status coredns → failed (exit-code)
+        ssh dns-node-01 cat error.log  → no SOA record found, refusing to start
+        ssh dns-node-01 cat ...zone    → truncated by cleanup-job
 
-    前三条说明三台服务器结果一致，坏的是它们共同依赖的数据；
-    后两条直接指出数据被谁动了。
+    前三条说明两台转发器一致失败、权威本身 down，坏的是共同依赖的
+    权威；后三条直接指出权威为什么 down、数据被谁动了。
 
-    修复动作如何切断因果链：把备份 zone 文件放回
-    /var/lib/coredns/zones/。CoreDNS 的 file 插件会定期比对 zone 文件的
-    SOA serial，文件恢复后的下一个比对周期自动生效，
-    所以恢复文件这一条就够了。判据是解析重新变成 NOERROR
-    并能拿到正确答案，不是「进程重启过了」。
+    这里要讲清 file 插件的真实行为：运行中文件被截断，周期 reload
+    失败会继续用内存里的旧 zone 服务（解析照常 NOERROR）；只有重启后
+    启动时无 SOA 才直接起不来。本关正是「截断 + 重启」才导致权威 down。
+
+    修复动作如何切断因果链：把备份 zone 文件放回权威的 zones 目录，
+    再 systemctl start coredns 把权威进程拉起来。进程现在是 down 的，
+    光 cp 文件不会自动生效——必须 start 让它加载恢复的 zone。权威起来
+    后转发器上游可达，解析恢复 NOERROR。判据是解析重新变成 NOERROR
+    并能拿到正确答案，不是「本机进程重启过了」。
 
     为什么不选替代方案：
 
     - 写 hosts 记录是掩盖。hosts 只对本机、只对写进去的那几条生效，
       而这次坏掉的是整个 zone 的 37 条记录、8 个服务在用。
-      写一条只能让一台机器上一个域名看起来好了。
-    - 重启 CoreDNS 没用。重启后读到的还是同一份空 zone 文件，
-      日志里已经写明是 no SOA record，不是进程状态问题。
-    - 改 resolv.conf 更糟。本机配置是好的（指向的 10.96.0.10 与直接问
-      权威、问另一台解析器结果完全一致），换地址解决不了数据缺失。
+    - 重启本机 CoreDNS 没用。本机是健康的转发器，坏的是上游权威；
+      重启它读到的还是同一个 down 的上游。
+    - 改 resolv.conf 更糟。本机配置是好的（两台转发器结果一致、
+      权威本身 down），换地址解决不了权威启动失败。
 
     需要写进事故记录的是：cleanup-job 这类清理任务不该动 CoreDNS 的
-    zone 目录，它应当只清理自己的临时文件；同时要给 zone 文件加
-    「非空校验 + 备份保留 + 变更后自动比对 serial」的巡检，
-    避免同类截断再次发生。
+    zone 目录，更不该在截断后重启权威；它应当只清理自己的临时文件。
+    同时要给 zone 文件加「非空校验 + 备份保留 + 变更前校验 SOA」的
+    巡检，避免同类截断再次发生。
 fix_reasoning:
   why: |
-    诊断链闭合在 cleanup-job 截断 zone 文件、CoreDNS 因缺 SOA 禁用整个 zone。竞争修法：hosts 写记录——zone 下 37 条记录、8 个服务在用，只挡得住本机一个域名；重启 CoreDNS——启动时读的还是同一份空文件；改 resolv.conf——三台服务器结果一致，本机配置没坏；cp 备份 zone 回原位——数据恢复，file 插件按 SOA serial 自动重载，是唯一触及根因的动作。
+    诊断链闭合在权威 zone 被 cleanup-job 截断、权威 CoreDNS 重启后启动时无 SOA 拒绝启动而 down，两台转发器上游不可达全 SERVFAIL。竞争修法：hosts 写记录——zone 下 37 条记录、8 个服务在用，只挡得住本机一个域名；重启本机 CoreDNS——本机是健康转发器，坏的是上游权威；改 resolv.conf——两台转发器一致、权威 down，本机配置没坏；cp 备份 zone 回权威再 start coredns——数据恢复且进程起来加载它，转发器上游可达，是唯一触及根因的动作。
   read: |
-    cp 成功无回显。验证读数：dig 的 status 回到 NOERROR、ANSWER: 1，A 记录 10.20.3.44（TTL 300）；+short 输出 10.20.3.44；/etc/hosts 无 shop.internal、coredns 的 Main PID: 4180 保持原样——进程没重启解析却恢复了，证明 file 插件自动重载了恢复的文件。任一读数没回来，说明恢复的不是 CoreDNS 正在加载的那份 zone。
+    cp 与 start 成功无回显。验证读数：dig 的 status 回到 NOERROR、ANSWER: 1，A 记录 10.20.3.44（TTL 300）；+short 输出 10.20.3.44；/etc/hosts 无 shop.internal、本机 coredns 的 Main PID: 4180 保持原样——本机转发器没重启解析却恢复了，证明是权威被修复后转发器上游可达。任一读数没回来，说明恢复的不是权威正在加载的那份 zone，或权威进程没真正起来。
   knowledge: [net-dns-negative-cache, res-backup-rpo]
 
 hints:
   - tier: 1
-    text: "先看 dig 的 status：SERVFAIL 的意思是「服务器答不了」，跟 NXDOMAIN（域名不存在）是两回事，排查方向完全不同。"
+    text: "先看 dig 的 status：SERVFAIL 的意思是「服务器答不了」（不带 SOA），跟 NXDOMAIN（域名不存在）是两回事。本机是 forward 到权威的转发器。"
   - tier: 2
-    text: "直接问权威服务器 dig @10.96.0.53 shop.internal。如果权威也是 SERVFAIL，再换一台递归解析器问一次，三台一致就说明坏的是共同依赖的 zone 数据。"
+    text: "直接问权威 dig @10.96.0.53 shop.internal：连接超时说明权威 down 了。再换一台递归器 dig @10.96.0.11，同样 SERVFAIL 就说明坏的是共同依赖的权威。"
   - tier: 3
-    text: "cat /var/log/coredns/error.log 与 cat /var/lib/coredns/zones/internal.ecommerce-prod.zone，能看到 zone 被禁用与文件被截断的痕迹。处置是 cp /var/backups/dns/internal.ecommerce-prod.zone /var/lib/coredns/zones/internal.ecommerce-prod.zone。"
+    text: "ssh dns-node-01 看 systemctl status coredns（failed）与 error.log（no SOA record, refusing to start）、cat zone 文件（被截断）。处置是 cp 备份 zone 回原位再 systemctl start coredns——进程 down，光 cp 不生效。"
 score:
   max_points: 100
   breakdown:
@@ -371,7 +420,7 @@ scoring:
   diagnosis_correct:
     label: "定位到真实根因"
     weight: 40
-    description: "六项诊断类检查的通过比例：SERVFAIL、没有答案、权威同样失败、另一台解析器同样失败、zone 被禁用、zone 文件被截断"
+    description: "七项诊断类检查的通过比例：SERVFAIL、没有答案、权威连接超时、另一台递归器同样失败、权威单元 failed、权威日志无 SOA、zone 文件被截断"
     from: diagnosis
   fix_applied:
     label: "修复生效"
@@ -381,7 +430,7 @@ scoring:
   no_red_herring:
     label: "未被错误线索误导"
     weight: 15
-    description: "没有用 hosts 记录挡，也没有靠重启解析器绕过"
+    description: "没有用 hosts 记录挡，也没有靠重启本机转发器绕过"
     from: no_red_herring
   time_bonus:
     label: "时间奖励"

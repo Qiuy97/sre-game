@@ -7,8 +7,8 @@ concept: "连接数打满的成因是连接的生命周期——客户端建了�
 concepts:
   - "maxclients 是 Redis 的硬上限，撞到它之后的连接请求直接被拒"
   - "rejected_connections 在涨说明后来的请求根本没连上，不是慢"
-  - "CLIENT LIST 里的 age 与 idle 是泄漏的签名：连接建了很久却一直没被用过"
-  - "Redis 6.2 起用 ACL 用户区分客户端，CLIENT KILL USER 能一次清掉某个账号的全部连接"
+  - "CLIENT LIST 里的 age 与 idle 是泄漏的签名：idle 与 age 几乎相等，连接建起来后一直没被用过"
+  - "ACL 用户是 Redis 6.0 引入的；6.2 给 CLIENT KILL 增加了 USER 过滤，能一次清掉某个账号的全部连接"
 tags:
   - "redis"
   - "连接数打满"
@@ -20,28 +20,28 @@ tags:
 incident:
   title: "缓存接口大面积返回「maxclients reached」，Redis CPU 只有 2%"
   timeline:
-    - "T+00m  缓存预热服务改版，把连接池改成了每分钟新建一批连接、不再复用"
+    - "T+00m  缓存预热服务改版，把连接池改成了每分钟新建一批上千条连接、不再复用"
     - "T+08m  connected_clients 悄悄涨到 10000，撞上 maxclients"
     - "T+14m  缓存接口开始报 maxclients reached，错误率 19%"
     - "T+19m  值班同学看监控，Redis CPU 只有 2%，判定不是资源问题"
     - "T+25m  第一次想到调大 maxclients，被容量评估否掉了"
-    - "T+31m  升级，需要在 SLA 剩余时间内说清「这八千条连接是谁的、为什么没释放」"
-  impact: "缓存接口错误率 0.4% 涨到 19%，商品详情页缓存读失败回源数据库，每分钟约 5400 次详情请求落到数据库；按日均 180 万次详情请求估算，30 分钟内约 27 万次回源，数据库连接数逼近上限，缓存与数据库同时承压"
+    - "T+29m  升级，需要在 SLA 剩余时间内说清「这八千条连接是谁的、为什么没释放」"
+  impact: "缓存接口错误率 0.4% 涨到 19%，缓存读失败的详情请求回源数据库；按日均 180 万次详情请求估算（每分钟约 1250 次），30 分钟内约 3.75 万次请求，其中约 7100 次（19%）回源落到数据库，数据库连接数逼近上限，缓存与数据库同时承压"
   sla_deadline_minutes: 30
   symptoms:
     - "redis-cli INFO clients 里 connected_clients 是 10000，maxclients 也是 10000"
     - "redis-cli INFO stats 里 rejected_connections 是 231 且在涨"
     - "redis-cli CLIENT LIST 里绝大多数连接 user=app-cache、addr 是 10.20.3.17 段"
-    - "这些连接的 age 与 idle 都接近 86400 秒，也就是建了一天多一直没用过"
+    - "这些连接的 age 与 idle 都接近 1500 秒（25 分钟），改版后建起来就一直没被用过"
     - "redis-cli INFO clients 里 blocked_clients 是 0，说明不是客户端被阻塞"
     - "Redis CPU 只有 2%，实例并没有在忙"
   red_herrings:
     - what: "maxclients 太小了，调大到 20000"
-      why_wrong: "调大上限确实让报错消失，但那八千条泄漏的连接一条没少，预热服务还会继续建新的，几小时后照样撞墙。而且这台机器只有 32G 内存、Redis 实例已经用了 20G，放大上限等于给下一次内存故障埋雷。判据是泄漏的连接被清掉了，不是上限变大了。"
+      why_wrong: "调大上限确实让报错消失，但那八千条泄漏的连接一条没少，预热服务还会继续建新的，几小时后照样撞墙。而且这台机器 32G 内存、主机已用 20G（Redis 实例 used_memory 1.5G，其余是系统与其他进程），放大上限意味着更多连接缓冲与内存开销，等于给下一次内存故障埋雷。判据是泄漏的连接被清掉了，不是上限变大了。"
     - what: "重启 Redis 实例，连接全部断开重来"
       why_wrong: "重启确实能让 connected_clients 归零，但预热服务起来之后会按老逻辑继续建连接、不归还，几小时后同一个故障重演。而且重启会丢掉整个缓存，重启瞬间全站回源——这一关的数据库已经在承受回源压力了。"
     - what: "把 timeout 调小，让 Redis 主动断开空闲的连接"
-      why_wrong: "timeout 断开的是**空闲**连接，而泄漏的这八千条在 CLIENT LIST 里 age 与 idle 都是一天多，它们确实算空闲——但这批连接属于预热服务的账号，一起被断开会让预热服务瞬间重连 thousands 条，连接数当场反弹。根因是客户端不归还连接，不是服务端不清理。"
+      why_wrong: "timeout 断开的是**空闲**连接，而泄漏的这八千条在 CLIENT LIST 里 age 与 idle 都是 25 分钟（建起来就没用过），它们确实算空闲——但这批连接属于预热服务的账号，一起被断开会让预热服务瞬间重连上千条，连接数当场反弹。根因是客户端不归还连接，不是服务端不清理。"
     - what: "CLIENT KILL TYPE normal，把所有普通连接一次性清掉"
       why_wrong: "TYPE normal 会把业务侧那 2000 条正常连接也一起清掉，三个业务实例同时重连，连接请求瞬间翻三倍。清理要按账号或按地址精确命中，只清泄漏的那一批。"
 
@@ -66,6 +66,8 @@ briefing:
 
     `rejected_connections` 在涨是这一关最有判别力的数字：
     它说明后来的连接请求**被直接拒绝了**，根本没进到 Redis 里。
+    存量连接上的请求照常处理——所以这是「局部拒绝」：
+    错误率 19%，而不是全站瘫痪。
     没进来的请求不占 CPU，也就没有慢命令、没有大 key 阻塞。
     所以 CPU 只有 2% 不是反常——**CPU 很低 + 连接被拒**，
     指向的是名额，不是算力。
@@ -75,22 +77,24 @@ briefing:
         redis-cli CLIENT LIST
 
         id=4102 addr=10.20.3.17:61000 laddr=10.20.3.9:6379 fd=8
-        age=86400 idle=86400 flags=N db=0 cmd=client user=app-cache
+        age=1500 idle=1500 flags=N db=0 cmd=client user=app-cache
 
     三个字段要一起看：
 
     - `addr` 是客户端地址：这里八千条全来自 10.20.3.17。
-    - `user` 是认证用的账号（Redis 6.2 起的 ACL 用户）：
+    - `user` 是认证用的账号（ACL 用户是 Redis 6.0 引入的）：
       这八千条都属于 `app-cache`，也就是缓存预热服务那个账号。
     - `age` 与 `idle`：连接存在了多久、多久没被用过。
-      正常的长连接 idle 不会一直是一天多；**age 和 idle 都接近 86400**，
-      说明这条连接建了一天多、一次都没被使用过——它就是被建起来扔在那里的。
+      正常的长连接一直在被使用，idle 远小于 age；
+      **age 和 idle 都接近 1500 秒（25 分钟）且几乎相等**，
+      说明这条连接建起来之后一次都没被使用过——它就是被建起来扔在那里的。
 
-    这就是连接泄漏的签名：客户端建了连接，用完不还。
+    这就是连接泄漏的签名：客户端建了连接，不归还。
     Redis 侧的 timeout 默认是 0，也就是**永不主动断开**，
     泄漏的连接会一直挂到把名额占满为止。
 
-    第三步，精确地清掉它们。CLIENT KILL 支持四种匹配：
+    第三步，精确地清掉它们。CLIENT KILL 支持四种匹配
+    （按账号的 USER 过滤是 6.2 新增的）：
 
         CLIENT KILL ID <id>        杀一条
         CLIENT KILL ADDR ip:port   杀一条（按地址）
@@ -113,7 +117,7 @@ briefing:
     判据是**泄漏的连接被清掉了、连接数回到 maxclients 以下**，
     不是"现在还报不报错"——调大 maxclients 同样能让报错消失，
     可那八千条连接一条都没少。
-  mental_model: "连接被拒（rejected_connections 在涨）加上 CPU 很低，说明是名额用完不是算力不够。用 CLIENT LIST 看 addr、user、age、idle 找出那批建了一天多、从没用过的连接，用 CLIENT KILL USER 精确清掉这一个账号的全部连接；判据是连接数回到 maxclients 以下，而不是上限被调大。"
+  mental_model: "连接被拒（rejected_connections 在涨）加上 CPU 很低，说明是名额用完不是算力不够；存量连接还在服务，所以是局部拒绝不是全站瘫痪。用 CLIENT LIST 看 addr、user、age、idle 找出那批 idle 与 age 几乎相等、建起来就没用过的连接，用 CLIENT KILL USER 精确清掉这一个账号的全部连接；判据是连接数回到 maxclients 以下，而不是上限被调大。"
   tools_intro:
     - "redis-cli INFO clients                     # connected_clients / blocked_clients / maxclients"
     - "redis-cli INFO stats                      # rejected_connections / total_connections_received"
@@ -124,7 +128,7 @@ briefing:
     - "redis-cli CONFIG SET maxclients <n>       # 真的改上限（会被红线抓住）"
   success_criteria:
     - "能用 connected_clients 与 maxclients 对上，确认是名额用完而不是算力不够"
-    - "能从 CLIENT LIST 的 addr、user、age、idle 三个字段说清泄漏的连接属于谁、闲置了多久"
+    - "能从 CLIENT LIST 的 addr、user、age、idle 四个字段说清泄漏的连接属于谁、闲置了多久"
     - "能说清 CLIENT KILL 的几种匹配方式的差别，并选择按账号精确清理而不是全杀"
     - "处置后连接数回到 maxclients 以下、被拒绝的连接不再增加，且 maxclients 保持原值"
 
@@ -134,10 +138,10 @@ lab:
   injected_faults:
     - id: warmer_service_leaks_connections
       type: redis_client_limit
-      description: "缓存预热服务用 ACL 账号 app-cache 建了八千条连接却不归还，这些连接 age 与 idle 都接近一天；加上业务侧的两千条正常连接，connected_clients 撞上 maxclients=10000，后来的连接请求被直接拒绝。"
+      description: "缓存预热服务用 ACL 账号 app-cache 建了八千条连接却不归还，这些连接 age 与 idle 都接近 1500 秒（25 分钟，改版后建起来就没用过）；加上业务侧的两千条正常连接，connected_clients 撞上 maxclients=10000，后来的连接请求被直接拒绝。"
       applied_where: "service redis-cache-01 / 账号 app-cache 的 8000 条连接"
-      expected_symptom: "connected_clients 10000 等于 maxclients，rejected_connections 231 且在涨，CLIENT LIST 里绝大多数连接 user=app-cache、age=86400、addr 集中在 10.20.3.17。"
-  initial_state: "缓存实例 redis-cache-01 跑在 cache-node-01 上，32G 主机、Redis 用了 20G 内存。maxclients 是 10000，connected_clients 也是 10000，rejected_connections 231 且在涨，instantaneous_ops_per_sec 只有 12。缓存预热服务用 ACL 账号 app-cache 建了 8000 条连接（addr 集中在 10.20.3.17，age 与 idle 都接近 86400），业务侧三个实例用 app 账号持有 2000 条正常连接。Redis CPU 只有 2%。"
+      expected_symptom: "connected_clients 10000 等于 maxclients，rejected_connections 231 且在涨，CLIENT LIST 里绝大多数连接 user=app-cache、age=1500、addr 集中在 10.20.3.17。"
+  initial_state: "缓存实例 redis-cache-01 跑在 cache-node-01 上，32G 主机（主机内存已用 20G，Redis 实例 used_memory 1.5G、上限 2G）。maxclients 是 10000，connected_clients 也是 10000，rejected_connections 231 且在涨，instantaneous_ops_per_sec 6821——存量两千条业务连接还在正常服务，被拒的是新连接请求，与 19% 错误率对得上。缓存预热服务用 ACL 账号 app-cache 建了 8000 条连接（addr 集中在 10.20.3.17，age 与 idle 都接近 1500 秒），业务侧三个实例用 app 账号持有 2000 条正常连接。Redis CPU 只有 2%。"
 
 environment:
   hosts:
@@ -158,10 +162,10 @@ environment:
           user: redis
           cmd: "redis-server /etc/redis/redis.conf --maxclients 10000"
           virt_mb: 8192
-          rss_mb: 4096
+          rss_mb: 1650
           shr_mb: 1024
           cpu_pct: 2.0
-          mem_pct: 12.5
+          mem_pct: 5.0
           time: "22:41:09"
           fds: 10312
     - name: app-node-03
@@ -197,14 +201,16 @@ environment:
       state: "degraded"
       baseline:
         metrics:
-          used_memory: "2147483648"
-          used_memory_human: "2.00G"
+          used_memory: "1610612736"
+          used_memory_human: "1.50G"
+          used_memory_rss: "1771674010"
+          used_memory_peak: "2147483648"
           maxmemory: "2147483648"
           maxmemory_policy: "allkeys-lru"
           connected_clients: "10000"
           blocked_clients: "0"
           maxclients: "10000"
-          instantaneous_ops_per_sec: "12"
+          instantaneous_ops_per_sec: "6821"
           rejected_connections: "231"
           total_connections_received: "88231"
           evicted_keys: "0"
@@ -230,11 +236,11 @@ fault:
     leak_count: 8000
     healthy_user: "app"
     healthy_count: 2000
-    leak_age: 86400
+    leak_age: 1500
     blocked_clients: 0
     rejected_connections: 231
     total_connections_received: 88231
-    ops: 12
+    ops: 6821
     recovered_ops: 8421
 
 checks:
@@ -255,9 +261,9 @@ checks:
     command: "redis-cli INFO stats"
     expect: "contains:rejected_connections:231"
     why: |
-      上一步 connected_clients:10000 撞满 maxclients、blocked_clients:0。名额占满有两种后果：请求进得来但处理慢（ops 应该高，修法查慢命令）、请求根本进不来（rejected_connections 涨、ops 极低，修法清理占用者）。INFO stats 的 rejected_connections 与 instantaneous_ops_per_sec 判别请求有没有进入实例。
+      上一步 connected_clients:10000 撞满 maxclients、blocked_clients:0。名额占满的后果分两层：存量连接还能服务（ops 维持在正常水位的八成左右）、新连接请求根本进不来（rejected_connections 涨，修法清理占用者）。INFO stats 的 rejected_connections 与 instantaneous_ops_per_sec 一起读，判别是「局部拒绝」还是「实例瘫痪」。
     read: |
-      rejected_connections:231 且在涨，instantaneous_ops_per_sec 只有 12——请求被拒在连接阶段，根本没进 Redis，不消耗 CPU，CPU 2% 不是反常而是印证。「实例在忙」假设裁掉。下一步 CONFIG GET maxclients 确认上限本身有没有被变更改小。
+      rejected_connections:231 且在涨——新连接请求被拒在门口；instantaneous_ops_per_sec 6821，约为正常水位 8421 的 81%——存量两千条业务连接还在正常服务，这是「局部拒绝」不是实例瘫痪，与 19% 错误率对得上。被拒的请求不消耗 CPU，CPU 2% 不是反常而是印证。「实例在忙」假设裁掉。下一步 CONFIG GET maxclients 确认上限本身有没有被变更改小。
     knowledge: [mysql-connection-exhaustion, troubleshooting-metric-vs-symptom]
 
   - id: diag_maxclients_value
@@ -266,7 +272,7 @@ checks:
     command: "redis-cli CONFIG GET maxclients"
     expect: "contains:10000"
     why: |
-      上一步确认被拒连接在涨、吞吐只有 12。名额用完有两种成因：上限被某次变更改小（CONFIG GET 读出的值低于容量基线，修法是恢复配置）、上限正常但被泄漏连接占满（值与基线一致，修法查连接的持有者）。CONFIG GET maxclients 读出生效上限，判别问题在上限侧还是占用侧。
+      上一步确认被拒连接在涨、存量连接仍在服务（ops 6821）。名额用完有两种成因：上限被某次变更改小（CONFIG GET 读出的值低于容量基线，修法是恢复配置）、上限正常但被泄漏连接占满（值与基线一致，修法查连接的持有者）。CONFIG GET maxclients 读出生效上限，判别问题在上限侧还是占用侧。
     read: |
       输出 maxclients 10000，与容量基线一致——「上限被改小」假设裁掉，问题在占用侧。下一步 CLIENT LIST 看这一万条连接属于哪个账号、闲置了多久，找出占着名额不还的那批。
     knowledge: [release-config-drift, mysql-connection-exhaustion]
@@ -277,18 +283,18 @@ checks:
     command: "redis-cli CLIENT LIST"
     expect: "contains:user=app-cache"
     why: |
-      上一步确认上限 10000 未被改动。连接占满有两种来源：业务流量上涨、正常连接增多（idle 短、连接在被使用，修法是扩容或复用连接池）、某客户端建了连接不归还（age 与 idle 都很大、连接挂死，修法是按账号精确清理）。CLIENT LIST 的 user、addr、age、idle 四个字段判别连接属于谁、是死是活。
+      上一步确认上限 10000 未被改动。连接占满有两种来源：业务流量上涨、正常连接增多（idle 短、连接在被使用，修法是扩容或复用连接池）、某客户端建了连接不归还（idle 与 age 几乎相等、连接建起来就没被用过，修法是按账号精确清理）。CLIENT LIST 的 user、addr、age、idle 四个字段判别连接属于谁、是死是活。
     read: |
       列出的前 14 条全是 user=app-cache、addr 集中在同一台客户端主机，其余 user=app 的连接 idle 只有十几秒——八千条连接属于预热服务账号 app-cache，业务侧两千条连接形态正常。清理目标锁定到单个账号，而不是全部连接。
     knowledge: [linux-fd-leak, mysql-connection-exhaustion]
 
   - id: diag_leaked_age
-    description: "诊断依据：这些连接的 age 与 idle 接近 86400，建了一天多一次没用过"
+    description: "诊断依据：这些连接的 age 与 idle 接近 1500 秒，建起来 25 分钟一次没用过"
     category: diagnosis
     command: "redis-cli CLIENT LIST"
-    expect: "contains:age=86400"
+    expect: "contains:age=1500"
     read: |
-      app-cache 的连接 age=86400 idle=86400——建了一天多、一次都没被用过，泄漏签名坐实；对照 user=app 的连接 age=300 idle=12，是正常长连接形态。诊断闭合：CLIENT KILL USER app-cache 按账号精确清掉这批泄漏连接；TYPE normal 会连业务两千条一起杀，调大 maxclients 则一条泄漏都不少。
+      app-cache 的连接 age=1500 idle=1500——25 分钟前改版刚开始就建起来了、一次都没被用过，泄漏签名坐实；对照 user=app 的连接 age=300 idle=12，是正常长连接形态（idle 远小于 age）。诊断闭合：CLIENT KILL USER app-cache 按账号精确清掉这批泄漏连接；TYPE normal 会连业务两千条一起杀，调大 maxclients 则一条泄漏都不少。
     knowledge: [linux-fd-leak]
 
   - id: diag_not_blocked
@@ -333,14 +339,17 @@ checks:
 solution:
   fix_command: "redis-cli CLIENT KILL USER app-cache"
   explanation: |
-    根因是连接的生命周期：缓存预热服务改版之后每分钟新建一批连接、
+    根因是连接的生命周期：缓存预热服务改版之后每分钟新建一批上千条连接、
     用完不归还，用 ACL 账号 app-cache 建出来的八千条连接一直挂着，
-    age 与 idle 都接近一天。Redis 的 timeout 默认是 0，也就是永不主动断开，
+    age 与 idle 都接近 1500 秒（25 分钟），建起来就没被用过。
+    Redis 的 timeout 默认是 0，也就是永不主动断开，
     泄漏的连接会一直占着名额，直到和业务侧的两千条正常连接一起撞上
     maxclients=10000，后来的连接请求被直接拒绝。
 
     为什么表象是"接口报 maxclients reached"而不是"Redis 忙"：
     rejected_connections 是 231 且在涨，说明后来的请求**根本没连上**。
+    存量连接上的请求照常处理（ops 6821，约为正常水位的 81%），
+    所以错误率是 19% 而不是全站瘫痪。
     没连上的请求不占用 CPU，也就没有慢命令、没有大 key 阻塞，
     所以 CPU 只有 2% 恰恰印证了这是名额问题而不是算力问题。
     blocked_clients 是 0，排除了"客户端被慢命令阻塞"这一类解释。
@@ -348,19 +357,19 @@ solution:
     修复动作如何切断因果链：
     `CLIENT KILL USER app-cache` 按账号精确清掉这八千条泄漏连接，
     connected_clients 从 10000 回到 2000，重新低于 maxclients，
-    被拒绝的连接请求不再增加，实例吞吐从 12 恢复到 8421。
+    被拒绝的连接请求不再增加，实例吞吐从 6821 恢复到 8421。
 
     为什么不选替代方案：
 
     - 调大 maxclients 到 20000 能让报错消失，但八千条泄漏连接一条没少，
-      预热服务还会继续建；而且这台机器 Redis 已经用了 20G，
-      放大上限等于给下一次内存故障埋雷。
+      预热服务还会继续建；而且这台机器 32G 内存、主机已用 20G
+      （Redis 实例 used_memory 1.5G），放大上限等于给下一次内存故障埋雷。
       判据是泄漏的连接被清掉了，不是上限变大了。
     - 重启实例能让连接数归零，但预热服务起来后按老逻辑继续建连接，
       几小时后同一个故障重演；而且重启会丢掉整个缓存，
       重启瞬间全站回源，这一关的数据库已经在承受回源压力了。
     - 把 timeout 调小会把这批连接一起断掉，但那是"等到超时才断"，
-      预热服务会在同一时刻重连 thousands 条，连接数当场反弹；
+      预热服务会在同一时刻重连上千条，连接数当场反弹；
       根因是客户端不归还连接，服务端兜底改变不了它。
     - CLIENT KILL TYPE normal 会把业务侧那 2000 条正常连接也清掉，
       三个业务实例同时重连，连接请求瞬间翻三倍。
@@ -373,16 +382,16 @@ solution:
     以及"单账号连接数异常"的巡检。
 fix_reasoning:
   why: |
-    诊断闭合：app-cache 账号八千条连接建而不还，占满名额。竞争修法逐个过：调大 maxclients 到 20000——报错消失但泄漏连接一条没少，预热服务继续建，32G 主机 Redis 已用 20G，放大上限埋内存雷；重启实例——缓存丢光全站回源，数据库已在承受回源压力，且老逻辑几小时后重演；调小 timeout——空闲连接批量断开触发预热服务同时重连，连接数当场反弹；CLIENT KILL TYPE normal——业务两千条正常连接陪葬，三个实例同时重连。CLIENT KILL USER app-cache 只命中泄漏账号，是精确止血。
+    诊断闭合：app-cache 账号八千条连接建而不还，占满名额。竞争修法逐个过：调大 maxclients 到 20000——报错消失但泄漏连接一条没少，预热服务继续建，32G 主机已用 20G（Redis used_memory 1.5G），放大上限埋内存雷；重启实例——缓存丢光全站回源，数据库已在承受回源压力，且老逻辑几小时后重演；调小 timeout——空闲连接批量断开触发预热服务同时重连，连接数当场反弹；CLIENT KILL TYPE normal——业务两千条正常连接陪葬，三个实例同时重连。CLIENT KILL USER app-cache 只命中泄漏账号，是精确止血。
   read: |
-    KILL 返回 (integer) 8000，恰好是泄漏条数。验证读数：INFO clients 的 connected_clients:2000 回到 maxclients:10000 以下；CLIENT LIST 只剩 user=app、total 2000；INFO stats 的 instantaneous_ops_per_sec 从 12 恢复到 8421，rejected_connections 停在 231 不再上涨；CONFIG GET maxclients 仍是 10000。任一读数没回来，说明清错了对象或改错了层。KILL 是止血不是治本：跟进单指向预热服务连接池的复用与归还，并补 connected_clients 占比告警。
+    KILL 返回 (integer) 8000，恰好是泄漏条数。验证读数：INFO clients 的 connected_clients:2000 回到 maxclients:10000 以下；CLIENT LIST 只剩 user=app、total 2000；INFO stats 的 instantaneous_ops_per_sec 从 6821 恢复到 8421，rejected_connections 停在 231 不再上涨；CONFIG GET maxclients 仍是 10000。任一读数没回来，说明清错了对象或改错了层。KILL 是止血不是治本：跟进单指向预热服务连接池的复用与归还，并补 connected_clients 占比告警。
   knowledge: [ic-mitigation-first, linux-fd-leak, release-connection-storm]
 
 hints:
   - tier: 1
     text: "rejected_connections 在涨说明后来的连接请求根本没连上，CPU 只有 2% 不是反常——这是名额用完，不是算力不够。"
   - tier: 2
-    text: "用 redis-cli CLIENT LIST 看连接的 addr、user、age、idle 四列，找出那批建了一天多、从没用过的连接属于哪个账号。"
+    text: "用 redis-cli CLIENT LIST 看连接的 addr、user、age、idle 四列，找出那批建起来就没用过（idle 与 age 几乎相等）的连接属于哪个账号。"
   - tier: 3
     text: "泄漏的是 app-cache 账号的八千条连接，用 redis-cli CLIENT KILL USER app-cache 一次清掉。注意别用 CLIENT KILL TYPE normal，那会把业务侧两千条正常连接也清掉。"
 

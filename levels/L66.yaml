@@ -37,9 +37,9 @@ lab:
   namespace: ecommerce-prod
   manifests: []
   injected_faults: []
-  initial_state: order-service 有三个实例（order-service-7c9d4f6b8-0/1/2），跑的都是 revision 12 的同一份镜像。实例 0 与 1 的
-    config_hash 是 a1b2c3，实例 2 的 config_hash 是 d4e5f6。实例 2 挂载的配置里下游超时被改成了 30000 毫秒，另外两个还是 3000 毫秒。发布系统里记录的期望值仍然是
-    3000 毫秒——也就是说实例 2 绕过了发布系统。最近一次变更是运维手工在灰度实例上调超时。
+  initial_state: order-service 运行正常，三个实例（order-service-7c9d4f6b8-0/1/2）跑同一份 revision 12 镜像、配置一致（timeout-ms
+    3000，config_hash 全部 a1b2c3）。变更层是健康基线：没有近期发布历史、没有灰度在跑、没有注册运行时开关。本关把 history/canary/flag
+    三份读数读全，熟悉健康时它们各自的样子，故障时才知道哪个数不对。
 environment:
   hosts:
   - name: app-node-03
@@ -75,8 +75,8 @@ environment:
     host: app-node-03
     port: 8080
     role: 订单主链路入口
-    healthy: false
-    state: degraded
+    healthy: true
+    state: running
   links:
   - - order-service
     - app-node-03

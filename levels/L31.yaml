@@ -1,20 +1,20 @@
 id: L31
-title: "客户端说超时，服务端说被拒：同一个现象的两端"
+title: "客户端说连接被拒：到服务端确认谁没在听"
 act: 6
 difficulty: 4
 stack: net
-concept: "连接超时与连接被拒是两回事：被拒是包到了对端、内核回了 RST，超时是包根本没回来；同一个故障从两端看是两种现象，所以必须到服务端确认端口上有没有人听"
+concept: "Connection refused 表示包到了对端、内核回了 RST——端口上没有进程监听，路是通的、对面没人接；它已经把问题钉在对端主机，要做的不是调超时或查链路，而是到服务端确认是哪个单元、为什么没起"
 concepts:
-  - "Connection refused 表示包到了目标主机，内核回了 RST——端口上没有进程监听"
-  - "Operation timed out 表示包没有回来——被中间设备丢弃，或者对端防火墙静默丢包"
-  - "同一个「连不上」从两端看是不一样的，客户端的超时不能证明对端进程是活的"
-  - "定位方法：在服务端本机上看监听端口与进程状态，而不是在客户端反复调超时"
+  - "Connection refused 表示包到了目标主机，内核回了 RST——端口上没有进程监听，主机在、网络通"
+  - "Operation timed out 表示包没有回来——被中间设备丢弃，或者对端防火墙静默丢包；refused 与 timeout 的排查方向相反"
+  - "安全组是静态规则：8080 已放通，包能到内核，所以服务没起时客户端看到的是 refused 而不是 timeout"
+  - "服务端本机 curl 走 loopback，只能证明端口有没有人听，不能证明外部链路通不通——判别逻辑要分清"
 tags:
   - "net"
-  - "连接超时"
   - "连接被拒"
+  - "连接超时"
   - "安全组"
-  - "两端对照"
+  - "服务端视角"
   - "act6"
 
 red_herring_commands:
@@ -22,39 +22,36 @@ red_herring_commands:
   - "systemctl restart nginx"
 
 incident:
-  title: "支付回调从 edge-node-01 调 app-node-03 一直超时，服务端却说端口没人在听"
+  title: "支付回调从 edge-node-01 调 app-node-03 一直连接被拒，服务端确认端口没人在听"
   timeline:
-    - "T+00m  支付回调大批超时，客户端日志是 connect timed out"
-    - "T+07m  值班同学把客户端超时从 30 秒调到 60 秒，回调开始堆积，没有一个成功"
-    - "T+14m  怀疑是服务端网络不通，加了一台机器进集群，回调仍然全失败"
-    - "T+21m  登上 app-node-03 才发现：8080 上根本没有进程在听"
-    - "T+28m  在服务端本机访问 127.0.0.1:8080，秒回 Connection refused"
-    - "T+35m  升级到二线，需要在 SLA 剩余时间内把服务拉起来并说明两端现象不一致的原因"
-  impact: "支付回调 100% 超时，30 分钟内约 1.1 万笔支付回调全部失败并进入重试队列；客户端侧表现为「一直转圈」，服务端日志却几乎看不到请求，监控上看不到任何错误率上涨，只能靠网关侧的连接指标发现"
+    - "T+00m  支付回调大批失败，客户端日志是 Connection refused（立刻报错，不是转圈）"
+    - "T+06m  值班同学把客户端超时从 30 秒调到 60 秒，回调没有一条成功——refused 是秒回的，调超时根本不相干"
+    - "T+12m  怀疑是服务端网络不通，加了一台机器进集群，回调仍然全失败"
+    - "T+18m  登上 app-node-03 才发现：8080 上根本没有进程在听"
+    - "T+24m  在服务端本机访问 10.20.3.44:8080，秒回 Connection refused，systemctl 显示单元 inactive"
+    - "T+28m  升级到二线，需要在 SLA 剩余时间内把服务拉起来并说明 refused 的定位含义"
+  impact: "支付回调 100% 连接被拒，30 分钟内约 1.1 万笔支付回调全部失败并进入重试队列（约 367 笔/分钟）；客户端侧表现为「调用立刻失败」，服务端日志看不到任何请求，监控上看不到错误率上涨，只能靠网关侧的连接指标发现"
   sla_deadline_minutes: 30
   symptoms:
-    - "edge-node-01 上 curl http://10.20.3.44:8080/pay/api 报 Operation timed out"
-    - "在 app-node-03 本机 curl 同一个端口，报 Connection refused"
+    - "edge-node-01 上 curl http://10.20.3.44:8080/pay/api 报 curl: (7) Connection refused"
+    - "在 app-node-03 本机 curl 同一个端口，同样秒回 Connection refused"
     - "ssh app-node-03 ss -lntp 里只有 22 在监听，没有 8080"
     - "ssh app-node-03 systemctl status payment-service 显示 inactive (dead)"
-    - "客户端超时调到 60 秒之后，回调依旧是超时，只是等得更久了"
+    - "客户端超时调到 60 秒之后，回调依旧秒回 refused——超时参数对 refused 毫无影响"
     - "服务端访问日志里看不到任何请求，说明请求根本没到应用"
   red_herrings:
     - what: "客户端超时时间太短，调大到 60 秒"
-      why_wrong: "调大之后回调没有一条成功，只是从「等 30 秒」变成「等 60 秒」。超时是**结果**，不是原因：服务端 8080 上没有进程监听，包到了对端就被内核 RST 掉了。把超时调大只会让请求堆积得更慢，重试队列更长——从 11000 笔涨到 22000 笔。"
+      why_wrong: "refused 是内核收到 SYN 后立刻回 RST，客户端一毫秒都不等就报错——它跟超时阈值毫无关系。调到 60 秒之后回调没有一条成功，只是把「秒回失败」原样保留。超时是 timeout 那一类失败的参数，对 refused 完全不相干；根因是对端 8080 上没有进程监听。"
     - what: "服务端扛不住，扩容加一台机器"
       why_wrong: "这次不是容量问题。app-node-03 上的支付服务**根本没在跑**，systemctl status 显示 inactive (dead)，8080 上没有进程监听。再加一台机器，那台新机器上也要有人把服务拉起来；而且在服务端本机访问同一个端口秒回 Connection refused，这个现象和「机器不够」没有任何关系。"
     - what: "服务端网络不通，需要查链路"
-      why_wrong: "如果真是链路不通，两端的表现应该是同一个方向（都超时）。而在 app-node-03 本机访问自己的 8080 是秒回 refused——包在同机内部都到不了应用，跟链路没关系。链路是通的，是应用不在。"
+      why_wrong: "refused 恰恰证明**路是通的**：SYN 到了对端主机，内核才会回 RST。如果真是链路不通或安全组丢包，客户端看到的会是 timeout（没有回音），而不是秒回的 refused。安全组是静态规则、8080 已放通，包能到内核——问题不在链路，在端口上没人听。"
     - what: "重启一下网关，让它重新建连"
-      why_wrong: "重启网关只会重建一批新的连接，每一条新连接照样被对端 RST 掉。而且网关重启会打断所有正在处理的请求，把一个「连不上」升级成一次入口抖动。"
+      why_wrong: "重启网关只会重建一批新的连接，每一条新连接照样被对端内核 RST 掉（秒回 refused）。而且网关重启会打断所有正在处理的请求，把一个「连不上」升级成一次入口抖动。"
 
 briefing:
   theory: |
-    这一关考的是「从两端看同一个现象」。
-    同一个故障，客户端和服务端看到的画面可以完全不同，
-    而只有把两边的画面摆在一起，才能定位到真正的成因。
-
+    这一关考的是「读懂 refused 的定位含义，并到服务端确认」。
     先把两种失败的机制讲清楚：
 
         Connection refused（连接被拒）
@@ -71,15 +68,14 @@ briefing:
 
     这两者的处置方向完全不同：
 
-        refused  → 去服务端看进程与端口
+        refused  → 去服务端看进程与端口（谁没在听、为什么没起）
         timeout  → 去查中间设备的安全组/防火墙/路由
-                   **或者**去服务端确认服务是不是根本没起
 
-    注意最后半句。这一关的关键就在这里：
-    客户端看到 timeout 时，**不能**据此断定「网络有问题」。
-    因为在很多环境里，对外的流量本来就会被安全组按端口丢弃，
-    而服务没起来的时候那个端口是关着的——于是你看到的永远是超时，
-    永远看不到 refused，客户端这一侧根本给不出有效信息。
+    本关客户端看到的是 **refused**，不是 timeout。这已经把问题
+    钉在对端主机：安全组是静态规则，8080 早就放通了，SYN 能到
+    app-node-03 的内核，内核发现端口没人听就回 RST。所以**不是
+    网络问题，是服务没起**。调客户端超时对 refused 毫无意义
+    （它是秒回的），查链路也是方向错。
 
     所以排查的第一步是：**到服务端去看**。
 
@@ -88,62 +84,54 @@ briefing:
         Netid  State      Recv-Q   Send-Q     Local Address:Port      Peer Address:Port
         tcp    LISTEN     0        128        10.20.3.44:22            0.0.0.0:*
 
-        TcpExt: retrans 0.0%
-
-    只有 22 在监听，8080 根本没有进程。这是「连接被拒」那一条链路的
-    直接证据——内核没有东西可以 RST，除了回一个拒绝。
+    只有 22 在监听，8080 根本没有进程。这是「连接被拒」的直接证据。
 
     再在服务端本机访问一次：
 
         ssh app-node-03 curl -sS http://10.20.3.44:8080/pay/api
         curl: (7) Failed to connect to 10.20.3.44 port 8080: Connection refused
 
-        这两帧画面拼起来，结论就出来了：
-
-            客户端：timeout  → 包没有回来（被安全组丢掉了）
-            服务端：refused  → 包到了本机，但没有进程在听
-
-        也就是说：**外层的丢包掩盖了内层的进程没起来**。
-        服务没起来是根因，丢包只是让它以 timeout 的形式表现出来。
-        只看客户端，永远只能得出「网络有问题」的错误结论。
+    这里有一个判别逻辑必须分清：**服务端本机 curl 走的是 loopback，
+    不经过外部链路**。它只能证明「这个端口有没有人听」，不能证明
+    「外部链路通不通」。本机秒回 refused → 端口没人听；至于外部
+    链路，refused 本身（RST 能回到客户端）已经证明它是通的。
+    不要拿「本机也 refused」去推断链路状态——那是两件事。
 
     确认进程状态：
 
         ssh app-node-03 systemctl status payment-service
         ● payment-service.service - Payment Service
-           Active: inactive (dead) since Tue 2026-12-10 02:14:07 CST
+           Active: inactive (dead) since Thu 2026-12-10 02:14:07 CST
 
-    处置就是把它拉起来：
+    inactive (dead) 是干净地停着（不是崩溃残留的 failed），与凌晨
+    变更停掉后没拉起的经过吻合。处置就是把它拉起来：
 
         ssh app-node-03 systemctl start payment-service
 
-    这个集群的安全组是跟着服务声明的端口放通的：
-    服务没起来，那个端口在策略里就是关着的，外部访问被静默丢弃；
-    服务起来之后端口自动放通，客户端立刻就能连上。
-    所以这一条命令同时解决了两端的现象。
+    进程开始在 8080 上监听，内核不再回 RST，客户端立刻就能连上。
+    安全组规则是静态的、本来就放通 8080，不需要也不应该去动它。
 
     这一关的三个坑：
 
-    第一，**别在客户端调超时**。超时是结果不是原因，
-    调大只会让请求堆得更久。
+    第一，**别在客户端调超时**。refused 是秒回的，超时参数对它
+    毫无影响；调大只是把方向带偏。
 
     第二，**别扩容**。这次不是容量问题，是进程没在跑。
 
-    第三，**别在客户端下结论**。客户端只看到 timeout，
-    而 timeout 的信息量比 refused 少得多——
-    要判断「到底有没有人接」，必须到服务端去看。
-  mental_model: "refused 是「到了但没人接」，timeout 是「没有回音」。客户端只看到 timeout 时，别急着查链路——到服务端看 ss 有没有人在听、看 systemd 单元是不是 inactive：外层的丢包会掩盖内层的进程没起来。"
+    第三，**别把 refused 当网络问题**。refused 证明路是通的、
+    对面没人接；要判断「谁没在听、为什么没起」，必须到服务端去看。
+  mental_model: "refused 是「包到了、没人接」，已经把问题钉在对端主机（路是通的）；timeout 才是「没有回音」要查链路。客户端 refused 时别调超时别查网络——到服务端看 ss 有没有人在听、看 systemd 单元是不是 inactive；本机 curl 走 loopback 只证端口不证链路。"
   tools_intro:
-    - "curl -sS http://10.20.3.44:8080/pay/api            # 客户端侧：timeout"
-    - "ssh app-node-03 curl -sS http://10.20.3.44:8080/pay/api   # 服务端侧：refused"
+    - "curl -sS http://10.20.3.44:8080/pay/api            # 客户端侧：refused"
+    - "ssh app-node-03 curl -sS http://10.20.3.44:8080/pay/api   # 服务端本机：同样 refused（走 loopback）"
     - "ssh app-node-03 ss -lntp                            # 服务端上到底谁在听"
     - "ssh app-node-03 systemctl status payment-service    # 服务是不是根本没起来"
-    - "cat /etc/shop-gateway/client.conf                   # 客户端超时参数"
+    - "cat /etc/shop-gateway/client.conf                   # 客户端超时参数（对 refused 无影响）"
     - "ssh app-node-03 systemctl start payment-service     # 在对端处置"
   success_criteria:
-    - "能说清 refused 与 timeout 各自的机制差异，并解释为什么客户端侧的信息量更少"
-    - "能到服务端确认端口上没有进程在听，而不是在客户端反复调超时"
-    - "能解释外层丢包如何掩盖了内层进程未启动这一根因"
+    - "能说清 refused 与 timeout 各自的机制差异，并指出 refused 已证明主机可达、问题在端口没人听"
+    - "能到服务端确认端口上没有进程在听，而不是在客户端反复调超时或查链路"
+    - "能说明服务端本机 curl 走 loopback 只证端口不证链路，判别逻辑不混淆"
     - "处置后客户端请求恢复成功、服务端端口重新在监听，且没有靠调大超时或扩容绕过"
 
 lab:
@@ -152,10 +140,10 @@ lab:
   injected_faults:
     - id: payment_service_not_started
       type: net_conn_refused
-      description: "凌晨 02:14 app-node-03 上的 payment-service 单元被停掉且没有再拉起，8080 上没有进程监听；集群安全组按服务声明的端口放通，服务没起时该端口在策略里是关的，外部访问被静默丢弃。"
+      description: "凌晨 02:14 app-node-03 上的 payment-service 单元被停掉且没有再拉起，8080 上没有进程监听；安全组静态放通 8080，SYN 能到内核，内核回 RST，客户端与服务端本机都看到 Connection refused。"
       applied_where: "host app-node-03 / service payment-service，端口 8080"
-      expected_symptom: "客户端 curl 报 Operation timed out；在 app-node-03 本机访问同一个端口报 Connection refused；ss -lntp 里没有 8080；systemctl status payment-service 显示 inactive (dead)。"
-  initial_state: "入口网关 edge-node-01（10.20.3.11）上的支付回调服务要调用 app-node-03（10.20.3.44）上的 payment-service，端口 8080。凌晨 02:14 的一次变更把 payment-service 停掉之后没有再拉起，app-node-03 上现在只有 sshd 在 22 上监听。集群安全组按服务声明的端口放通，服务没起来时 8080 在策略里是关着的，外部访问会被静默丢弃，所以 edge-node-01 看到的只有超时。"
+      expected_symptom: "客户端 curl 报 (7) Connection refused；在 app-node-03 本机访问同一个端口同样秒回 refused；ss -lntp 里没有 8080；systemctl status payment-service 显示 inactive (dead)。"
+  initial_state: "入口网关 edge-node-01（10.20.3.11）上的支付回调服务要调用 app-node-03（10.20.3.44）上的 payment-service，端口 8080。凌晨 02:14 的一次变更把 payment-service 停掉之后没有再拉起，app-node-03 上现在只有 sshd 在 22 上监听。集群安全组是静态规则，8080 已放通，所以 edge-node-01 的 SYN 能到对端内核、被回 RST，客户端看到的是秒回的 Connection refused 而不是超时。"
 
 environment:
   hosts:
@@ -245,29 +233,29 @@ fault:
     server_host: "app-node-03"
     service: "payment-service"
     service_port: 8080
-    down_since: "Tue 2026-12-10 02:14:07 CST"
+    down_since: "Thu 2026-12-10 02:14:07 CST"
 
 checks:
-  - id: diag_client_timeout
-    description: "诊断依据：客户端侧只看到超时——包没有回来，信息量比被拒少"
+  - id: diag_client_refused
+    description: "诊断依据：客户端侧是 Connection refused——包到了对端、没人接，不是超时"
     category: diagnosis
     command: "curl -sS http://10.20.3.44:8080/pay/api"
-    expect: "contains:Operation timed out"
+    expect: "contains:Connection refused"
     why: |
-      支付回调 100% 失败，值班把客户端超时从 30 秒调到 60 秒后没有一条成功，只是堆积更久。竞争假设：链路丢包（查安全组/路由）、服务端进程没起（去服务端确认）、客户端超时太短（已被调参无效证伪）。curl 的错误码先给失败分型：(28) 超时是没有回音，(7) 被拒是包到了没人接——两者的排查方向相反。
+      支付回调 100% 失败，值班把客户端超时从 30 秒调到 60 秒后没有一条成功。竞争假设：链路丢包（查安全组/路由）、服务端进程没起（去服务端确认）、客户端超时太短（调参无效已证伪）。curl 的错误码先给失败分型：(7) refused 是包到了没人接、(28) timeout 是没有回音——refused 已经证明主机可达，方向是服务端进程而不是网络。
     read: |
-      curl: (28) Operation timed out after 30001 milliseconds with 0 bytes received——客户端等满 30 秒没有任何回音。超时的信息量比被拒少：分不清「路上被丢」还是「对端不应答」，不能据此断定网络有问题。下一步 ssh 到服务端 app-node-03 本机 curl 同一个端口，换一端看同一件事。
+      curl: (7) Failed to connect to 10.20.3.44 port 8080: Connection refused——秒回被拒，包到了对端内核但 8080 上没人听。refused 证明路是通的（RST 能回来），不是链路问题，调超时也无关（它是秒回的）。下一步 ssh 到服务端 app-node-03 本机 curl 同一个端口，确认端口监听状态。
     knowledge: [net-refused-vs-timeout, res-timeout-budget]
 
   - id: diag_server_refused
-    description: "诊断依据：服务端本机访问同一个端口是秒回被拒，说明包到了但没有进程在听"
+    description: "诊断依据：服务端本机访问同一个端口也是秒回被拒，确认端口没人听"
     category: diagnosis
     command: "ssh app-node-03 curl -sS http://10.20.3.44:8080/pay/api"
     expect: "contains:Connection refused"
     why: |
-      客户端只看到超时。竞争假设：安全组静默丢包（改放行策略）、服务没在监听（拉起服务）。判别方法是两端对照：若真是链路不通，服务端本机访问自己也应该超时；若端口没人听，本机会秒回 refused——本机回环不经过安全组，两个假设的输出形态完全不同。
+      客户端看到 refused。要到服务端确认端口监听状态。判别逻辑要分清：服务端本机 curl 走 loopback，不经过外部链路，它只能证明「端口有没有人听」，不能证明「外部链路通不通」。本机秒回 refused → 8080 没人听；外部链路则由客户端 refused（RST 能回来）证明是通的。
     read: |
-      curl: (7) Failed to connect to 10.20.3.44 port 8080: Connection refused——服务端本机秒回被拒，包到了内核但 8080 上没有进程在听。「链路不通」裁掉：外层安全组丢包掩盖了内层进程没起来，客户端的超时只是它的投影。下一步 ss -lntp 看服务端到底谁在监听。
+      curl: (7) Failed to connect to 10.20.3.44 port 8080: Connection refused——服务端本机秒回被拒，8080 上没有进程在听。注意这是 loopback 路径，只证端口不证链路；不要拿「本机也 refused」推断链路状态。下一步 ss -lntp 看服务端到底谁在监听。
     knowledge: [net-refused-vs-timeout, zero-corroboration]
 
   - id: diag_no_listener
@@ -278,7 +266,7 @@ checks:
     why: |
       本机 refused 指向无人监听，但还要分清两种形态：进程活着却监听在别的端口或地址（改配置），进程根本没跑（拉起服务）。ss -lntp 的 Local Address:Port 列列出全部监听端口——8080 在不在、在哪个地址上，直接判别「听错地方」与「根本没听」。
     read: |
-      LISTEN 行只有 10.20.3.44:22，没有 8080；TcpExt: retrans 0.0% 也说明本机没有丢包重传。「监听错端口」排除，8080 上没有任何进程。下一步 systemctl status payment-service 确认服务单元的状态——是崩了还是被停了，决定处置与跟进方向。
+      LISTEN 行只有 10.20.3.44:22，没有 8080——「监听错端口」排除，8080 上没有任何进程。下一步 systemctl status payment-service 确认服务单元的状态——是崩了还是被停了，决定处置与跟进方向。
     knowledge: [net-refused-vs-timeout, troubleshoot-layered-method]
 
   - id: diag_service_inactive
@@ -289,7 +277,7 @@ checks:
     why: |
       8080 已确认无人监听。竞争假设：进程崩溃退出（要先查退出原因再拉起，否则拉起再崩）、服务被变更停掉后没拉起（直接 start 并补变更兜底）。systemctl 的 Active 行与 Main PID 判别：inactive (dead) 是干净地停着，崩溃会留下 failed 记录与退出码，两者的跟进单指向完全不同。
     read: |
-      Active: inactive (dead)，Main PID: -- (0)、Tasks: 0——单元是停着的，不是崩溃残留，与凌晨变更停掉后没拉起的经过吻合。诊断闭合：ssh app-node-03 systemctl start payment-service，进程监听 8080 后安全组按服务声明自动放通，客户端超时与服务端被拒两端现象同时消失；调大客户端超时或扩容都不触及这一层。
+      Active: inactive (dead)，Main PID: -- (0)、Tasks: 0——单元是停着的，不是崩溃残留，与凌晨变更停掉后没拉起的经过吻合。诊断闭合：ssh app-node-03 systemctl start payment-service，进程监听 8080 后内核不再回 RST，客户端立刻恢复；安全组静态放通 8080 不需要动，调大客户端超时或扩容都不触及这一层。
     knowledge: [net-refused-vs-timeout, cloud-deploy-sg]
 
   - id: fix_port_listening
@@ -321,51 +309,53 @@ solution:
   explanation: |
     根因是 app-node-03 上的 payment-service 在凌晨 02:14 的变更之后
     没有被拉起，8080 上没有进程监听。内核收到发往 8080 的连接时
-    只能回一个 RST，这就是服务端本机看到的 Connection refused。
+    只能回一个 RST，这就是客户端与服务端本机都看到的 Connection refused。
 
-    为什么客户端看到的却是超时而不是被拒：集群安全组按服务声明的
-    端口放通，服务没起来的时候那个端口在策略里是关着的，
-    edge-node-01 发过去的包在到达 app-node-03 之前就被静默丢弃了，
-    所以客户端只能等到超时。**外层的丢包掩盖了内层的进程没起来**——
-    只看客户端这一侧，永远只会得出「网络有问题」的错误结论。
+    为什么客户端看到的是 refused 而不是 timeout：集群安全组是
+    **静态规则**，8080 早就放通了，edge-node-01 的 SYN 能到达
+    app-node-03 的内核，内核发现端口没人听就回 RST，客户端秒回
+    refused。refused 本身已经证明主机可达、路是通的——问题不在
+    网络，在端口上没人接。如果是安全组丢包或链路不通，客户端
+    看到的会是 timeout（没有回音），那才该去查链路。
 
-    两端的画面拼在一起，因果链才闭合：
+    证据链是这样闭合的：
 
-        edge-node-01：curl        → Operation timed out
-        app-node-03 ：curl        → Connection refused（秒回）
+        edge-node-01：curl        → Connection refused（秒回）
+        app-node-03 ：curl        → Connection refused（loopback，只证端口）
         app-node-03 ：ss -lntp   → 只有 22 在听，没有 8080
         app-node-03 ：systemctl status payment-service → inactive (dead)
 
-    修复动作如何切断因果链：ssh 到 app-node-03 把 payment-service 拉起来，
-    进程开始在 8080 上监听；服务声明的端口随之在安全组里放通，
-    edge-node-01 的包不再被丢弃，调用立刻恢复。判据是服务端端口
-    重新在监听、客户端请求成功，不是「客户端不再超时了」。
+    修复动作如何切断因果链：ssh 到 app-node-03 把 payment-service
+    拉起来，进程开始在 8080 上监听，内核不再回 RST，调用立刻恢复。
+    安全组规则是静态的、本来就放通 8080，不需要动。判据是服务端
+    端口重新在监听、客户端请求成功，不是「客户端不再报错了」。
 
     为什么不选替代方案：
 
-    - 调大客户端超时没用。超时是结果不是原因：包被丢在安全组里，
-      等 30 秒还是等 60 秒，区别只是请求堆积的速度。
+    - 调大客户端超时没用。refused 是秒回的，跟超时阈值毫无关系；
+      等 30 秒还是 60 秒都是立刻失败，调参只是把方向带偏。
     - 扩容没用。这次不是容量问题，是进程没在跑；再开一台机器，
       新机器上同样要有人把服务拉起来。
-    - 重启网关有害。它重建的每一批新连接照样被对端 RST 掉，
+    - 重启网关有害。它重建的每一批新连接照样被对端内核 RST 掉，
       还会打断所有正在处理的请求。
+    - 查链路/改安全组是方向错。refused 证明路是通的，安全组静态
+      放通 8080 也没问题，动它们既无效又引入新风险。
 
-    需要写进事故记录的是：变更停掉服务之后要有自动拉起与健康检查兜底，
-    以及客户端侧的连接失败要按「被拒/超时」分别统计——
-    这一类故障在客户端侧的监控上完全看不出根因，
-    没有服务端视角就只能靠猜。
+    需要写进事故记录的是：变更停掉服务之后要有自动拉起与健康检查
+    兜底，以及客户端侧的连接失败要按「被拒/超时」分别统计——
+    refused 与 timeout 指向完全不同的排查方向，混在一起就会查错层。
 fix_reasoning:
   why: |
-    诊断链闭合在 payment-service 被停掉未拉起、8080 无人监听，安全组按服务声明放通使外部只看到超时。竞争修法：调大 connect-timeout——超时是结果不是原因，等 60 秒只是堆积更慢；扩容——进程没在跑，新机器上也要有人拉起；重启网关——新连接照样被丢/被拒，还打断在途请求；在服务端 start payment-service——端口监听恢复、安全组随之放通，两端现象一次消除。
+    诊断链闭合在 payment-service 被停掉未拉起、8080 无人监听，安全组静态放通使客户端看到 refused（主机可达）。竞争修法：调大 connect-timeout——refused 秒回，超时参数对它无影响；扩容——进程没在跑，新机器上也要有人拉起；重启网关——新连接照样被对端 RST，还打断在途请求；查链路/改安全组——refused 已证明路通、安全组静态放通无问题；在服务端 start payment-service——端口监听恢复、内核不再回 RST，是唯一触及根因的动作。
   read: |
-    systemctl start 成功无回显。验证读数：服务端 ss -lntp 出现 10.20.3.44:8080 的 LISTEN 行；客户端 curl 返回 {"status":"ok"}，不再等满 30 秒；client.conf 的 connect-timeout = 30 未改、nginx Main PID: 3312 不变——两条红线证明没有靠调超时或重启网关绕过。端口与客户端两个读数都回来才算修好。
+    systemctl start 成功无回显。验证读数：服务端 ss -lntp 出现 10.20.3.44:8080 的 LISTEN 行；客户端 curl 返回 {"status":"ok"}，不再秒回 refused；client.conf 的 connect-timeout = 30 未改、nginx Main PID: 3312 不变——两条红线证明没有靠调超时或重启网关绕过。端口与客户端两个读数都回来才算修好。
   knowledge: [net-refused-vs-timeout, cloud-deploy-sg]
 
 hints:
   - tier: 1
-    text: "先分清两种失败：Connection refused 是包到了但没人接（服务端没进程在听），Operation timed out 是包根本没回来。客户端只看到超时，说明信息量不够，得去服务端看。"
+    text: "先分清两种失败：Connection refused 是包到了但没人接（主机可达、端口没人听），Operation timed out 是包根本没回来。本关是 refused，方向是服务端进程，不是网络。"
   - tier: 2
-    text: "ssh app-node-03 ss -lntp 看 8080 有没有人在听，再 ssh app-node-03 systemctl status payment-service 看单元是不是 inactive。两端现象对不上时，以服务端那一侧为准。"
+    text: "ssh app-node-03 ss -lntp 看 8080 有没有人在听，再 ssh app-node-03 systemctl status payment-service 看单元是不是 inactive。本机 curl 走 loopback 只证端口不证链路。"
   - tier: 3
     text: "服务在 app-node-03 上，单元是 payment-service，端口 8080。处置是 ssh app-node-03 systemctl start payment-service。"
 score:
@@ -380,7 +370,7 @@ scoring:
   diagnosis_correct:
     label: "定位到真实根因"
     weight: 40
-    description: "四项诊断类检查的通过比例：客户端超时、服务端被拒、8080 无人监听、服务单元 inactive"
+    description: "四项诊断类检查的通过比例：客户端 refused、服务端本机 refused、8080 无人监听、服务单元 inactive"
     from: diagnosis
   fix_applied:
     label: "修复生效"

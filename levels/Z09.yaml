@@ -4,7 +4,7 @@ act: 0
 difficulty: 2
 concept: 同一目标有多条看似合理的命令，只有一条拿到需要的信息；选错不判错但输出自己暴露不对
 concepts:
-- 看上一个已死实例 → logs --previous（普通 logs 只看当前）
+- 看节点可分配账本 → describe node（get nodes 表格只给 Ready）
 - 只看某标签 → get pods -l（普通 get pods 是全量）
 - 看配置 key → get configmap -o yaml（表格不显示 key）
 - 看 Service 选中了谁 → get endpoints（get svc 只给入口不给后端）
@@ -21,7 +21,7 @@ incident:
   impact: 命令练习，无故障无损失。选错不判错，但输出会自己暴露拿不到需要的信息。
   sla_deadline_minutes: 30
   symptoms:
-  - 目标一：看上一个已死实例的日志（健康 Pod 无 previous，应看到明确报错而非当前日志）。
+  - 目标一：看节点可分配账本（describe node 的 Allocatable，get nodes 表格只给 Ready）。
   - 目标二：只看 checkout-service 的 Pod（不应混入 cart-service）。
   - 目标三：确认配置源里 database-url key 在不在。
   - 目标四：确认 Service 实际选中了哪些后端地址。
@@ -153,4 +153,4 @@ hints:
 solution:
   fix_command: ''
   explanation: 命令选择练习关，无修复动作。
-  lesson: 选命令先问「这条命令拿到的是我需要的信息吗」：--previous 看上一个、-l 筛选、-o yaml 展开、endpoints 看选中。
+  lesson: 选命令先问「这条命令拿到的是我需要的信息吗」：describe node 看可分配账本、-l 筛选、-o yaml 展开、endpoints 看选中。

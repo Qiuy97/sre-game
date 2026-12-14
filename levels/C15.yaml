@@ -41,8 +41,8 @@ lab:
   manifests: []
   injected_faults: []
   initial_state: 地域 cn-hangzhou，vpc-bp1prod 下两个可用区 vSwitch，两台应用实例 i-bp1app01 与 i-bp1app02 均 Running，应用监听
-    80。安全组 sg-bp1web 原有 80、443、22 三条入方向规则，变更后 80 丢失。SLB lb-bp1web 状态 active，监听 80 后端端口 80，两台后端权重 100。RDS
-    rm-bp1order 高可用跨区，白名单含应用网段。
+    80。安全组 sg-bp1web 有 80、443、22 三条入方向规则，配置完整。SLB lb-bp1web 状态 active，监听 80 后端端口 80，两台后端权重 100。RDS
+    rm-bp1order 高可用跨区，白名单含应用网段。本关为全链路巡检，无故障注入。
 environment:
   cloud:
     region: cn-hangzhou

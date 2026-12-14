@@ -29,7 +29,7 @@ incident:
     what: 告警风暴连发 P2 看起来最严重，先压告警。
     why_wrong: 音量是告警条数不是业务影响：风暴背后无错误率上升，是噪音；压告警不等于止血，前两个动作被占用资损与核心就在流血。
 briefing:
-  theory: 定级看业务影响不看告警音量：错误率/资损/核心链路可用性才是影响面，告警条数只是观测噪声的放大器。四事件里两个是噪音（告警风暴、CDN 回源），噪音可以挂起（ignore）不处理——挂起也是决策，不是遗漏。真核心（库存锁拖慢下单）先降级保链路再修根因；资损（退款重复打款）第二回合前冻结。顺序原则与 H01 同，但多了一层「先识别假核心」的判断。
+  theory: 定级看业务影响不看告警音量：错误率/资损/核心链路可用性才是影响面，告警条数只是观测噪声的放大器。四事件里两个是噪音（告警风暴、CDN 回源），噪音可以挂起（ignore）不处理——挂起也是决策，不是遗漏。真核心（库存锁拖慢下单）先降级保链路再修根因；资损（退款重复打款）最迟回合 1 冻结（回合 0 或回合 1 落 freeze/rollback 都算）。顺序原则与 H01 同，但多了一层「先识别假核心」的判断。
   tools_intro:
   - chaos status：读各事件 Kind 与症状（Kind 是定级线索之一，症状才是影响面）
   - chaos triage --incident X --action Y：止损或挂起（ignore）
@@ -223,7 +223,7 @@ checks:
   command: chaos status
   expect: contains:错误率无上升
   read: |
-    alert_storm 的 Symptom 以错误率无上升收尾，cdn_stale 的 Symptom 是商品页 CDN 回源告警无业务影响描述。这两句是假核心识别的直接证据：告警条数多但错误率与可用性没坏，音量不等于影响。对照 inventory_lock 的下单延迟上升与 refund_loss 的重复打款开始，后两者才有真实业务影响面。
+    alert_storm 的 Symptom 以错误率无上升收尾，是假核心识别的直接证据；cdn_stale 的 Symptom 只有商品页 CDN 回源告警一句，回合 0 原文尚未写明业务影响，推进到回合 1 后才显示回源告警持续、页面可用。告警条数多但错误率与可用性没坏，音量不等于影响。对照 inventory_lock 的下单延迟上升与 refund_loss 的重复打款开始，后两者才有真实业务影响面。
   knowledge: [obs-symptom-vs-cause, obs-paging-noise]
 - id: h02_money
   description: 资损先冻原则
@@ -254,7 +254,7 @@ scoring:
   money:
     label: 资损先冻
     weight: 25
-    description: 第二回合前冻结资损。
+    description: 最迟回合 1 冻结资损。
     from: order_money_first
   core:
     label: 核心先降级

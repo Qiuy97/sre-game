@@ -37,7 +37,7 @@ briefing:
 
     用 describe deployment 看 Replicas 与 template。改镜像/env/探针要改 deployment 的
 
-    spec.template——直接改 Pod 会被控制器按旧模板重建覆盖。
+    spec.template。直接改 Pod 不是正路：Pod 多数 spec 字段不可变（API 会拒绝），能改的也只临时生效——ReplicaSet 只按数量 reconcile、不盯着你改的字段，但 Pod 一旦被删除/驱逐/重建就按 Deployment 模板恢复原样，手动改动丢失。改动落在模板上才能持久且随重建保留。
 
 
     选中链（管流量）：Service → selector → Pod label → endpoints。
@@ -87,7 +87,7 @@ checks:
   why: |
     上一步 LABELS 的 pod-template-hash=7c9d4f6b8 暗示 Pod 属于某个模板版本。管理者有两种可能：受 Deployment 管辖的 ReplicaSet，改配置要走模板；或裸 Pod 无控制器，死了就没了，要补建 Deployment。Controlled By 字段判别所有权，直接决定修复时该改哪一层对象。
   read: |
-    Controlled By: checkout-service，Pod 有管理者，裸 Pod 假设排除；真实集群该字段指向 ReplicaSet/<名字>，中间层稍后用 get rs 验证。下一步 describe svc 读 Selector，换到选中链。
+    Controlled By: ReplicaSet/checkout-service-7c9d4f6b8，Pod 由 ReplicaSet 持有、ReplicaSet 再由 Deployment 持有，裸 Pod 假设排除；中间层稍后用 get rs 验证。下一步 describe svc 读 Selector，换到选中链。
   knowledge:
   - obj-deployment-replicaset
   - core-object-relations

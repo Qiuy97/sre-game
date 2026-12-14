@@ -18,6 +18,7 @@ tags:
 
 incident:
   title: "checkout-service 在促销流量下反复重启，订单提交大面积失败"
+  severity: p0
   timeline:
     - "T+00m  19:50 促销开始，流量是平峰的 6 倍。"
     - "T+04m  checkout-service 的 Pod 开始重启，RESTARTS 持续增长。"
@@ -61,10 +62,12 @@ incident:
         内存限额是每个容器各自的问题，不是集群总量的问题。
     - what: "把 JAVA_OPTS 里的 -Xmx 调小，让 JVM 主动少用内存，避免被 cgroup 杀掉。"
       why_wrong: >
-        这条路方向反了：OOMKilled 的根因是限额相对于真实需求太小。
-        调小 -Xmx 只会让可用堆更小，JVM 更早触发 Full GC，
-        表现为延迟飙升与吞吐下降，容器仍然会触到 cgroup 限额被内核杀掉。
-        正确方向是把容器限额抬到覆盖真实需求，并给堆外内存留出余量。
+        调小 -Xmx 到限额的 50-75% 本身是一种标准缓解手段（给堆外留余量），
+        不能一概说"方向反了"。但本关堆的真实需求就是 1Gi（促销流量下），
+        把 -Xmx 调到低于需求只会让 JVM 更早触发 Full GC、甚至堆内 OutOfMemoryError，
+        表现为延迟飙升与吞吐下降，问题从"cgroup 杀进程"换成"堆内 OOM/Full GC 风暴"，
+        并没有消除内存压力。本关的正解是把容器限额抬到覆盖堆+堆外的真实需求（2Gi），
+        而不是压缩堆去迁就一个过小的限额。
 
 briefing:
   theory: |
@@ -109,9 +112,10 @@ briefing:
     只有退出码 137 和内核日志里的一句 "Memory cgroup out of memory: Killed process"。
 
     正确的做法是**给堆外留余量**：
-    limits.memory 设成 -Xmx 的 1.5 到 2 倍，
-    并确保 limits.memory 大于 requests.memory（否则容器质量等级会掉到 BestEffort，
-    在节点紧张时最先被驱逐）。
+    limits.memory 设成 -Xmx 的 1.5 到 2 倍。
+    注意 limits.memory 必须大于等于 requests.memory——limits 小于 requests 是非法配置，
+    会被 API Server 直接拒绝；而把 limits 抬到大于 requests 会让 QoS 落在 Burstable，
+    这本身没问题，Burstable 不是"掉档到 BestEffort"。
 
     修复之后要注意两件事。
     一是改 limits 会触发 Pod 重建（Pod 模板变更），
@@ -122,12 +126,12 @@ briefing:
     是不是批量操作把整个结果集读进了内存。
     限额调大只是把"被杀"换成"可能占满节点"，根因还在。
 
-    最后提一个容易混淆的对照：Pod 的 QoS 等级是由 requests 与 limits 共同决定的。
-    三档分别是 Guaranteed（所有容器的 requests 与 limits 在 cpu 和 memory 上都相等且都已设置）、
-    Burstable（至少设了 request 但不满足 Guaranteed）、BestEffort（什么都没设）。
-    节点资源紧张时的驱逐顺序是 Guaranteed 最后被驱逐、BestEffort 最先。
-    所以 limits 设得太小不只影响这一个容器，它还会把 QoS 降级，
-    让这个 Pod 在节点紧张时更早被驱逐。
+    最后提一个容易混淆的对照：Pod 的 QoS 等级是由 requests 与 limits 的**设置情况**决定的，
+    与 limits 的数值大小无关。三档分别是 Guaranteed（所有容器的 requests 与 limits 在 cpu 和
+    memory 上都相等且都已设置）、Burstable（至少设了一项 request 或 limit 但不满足 Guaranteed）、
+    BestEffort（所有容器什么都没设）。节点资源紧张时的驱逐顺序是 Guaranteed 最后、BestEffort 最先。
+    所以"limits 设得小会掉到 BestEffort"是错的——只要设置了 requests/limits 就不会是 BestEffort；
+    本关把 limits 从 1Gi 抬到 2Gi、requests 保持 1Gi，QoS 是 Burstable，驱逐优先级不变。
 
   mental_model: "退出码 137 + reason OOMKilled = 被容器的 cgroup 限额杀的，去看 limits.memory；节点水位低、没有 memory pressure 事件，是排除节点因素，不是排除内存因素。"
   tools_intro:
@@ -216,7 +220,7 @@ checks:
     why: |
       上一步确认两副本 CrashLoopBackOff、RESTARTS 6。竞争假设：节点内存耗尽（应有 MemoryPressure 或驱逐事件，修节点容量）、容器 cgroup 超限（OOMKilling 事件，修 limits）、应用崩溃（只有 Failed/BackOff，修代码）。get events 的 REASON 与 MESSAGE 判别杀进程发生在哪一层。
     read: |
-      OOMKilling 事件的 MESSAGE 是 Memory cgroup out of memory: Killed process checkout-service (app)——杀进程发生在容器自己的 cgroup 里，是内核 OOM killer 动的手；Failed 事件消息是 Error: exit code 137，与 SIGKILL 对应。
+      OOMKilling 事件的 MESSAGE 是 Memory cgroup out of memory: Killed process 4213 (java)——杀进程发生在容器自己的 cgroup 里，是内核 OOM killer 动的手；Failed 事件消息是 Error: exit code 137，与 SIGKILL 对应。
     knowledge: [lifecycle-oomkilled, linux-oom-killer]
   - id: "diag_memory_limit_too_small"
     description: "诊断依据：容器 limits.memory 是 1Gi"
@@ -226,7 +230,7 @@ checks:
     why: |
       上一步确认 OOMKilled 加 137，limits.memory 1Gi 与 -Xmx1024m 相等。竞争假设：限额相对真实需求太小（抬 limits）、实际用量异常上涨（查泄漏、缓存与连接池边界）、requests 太小导致驱逐（但 reason 应是 Evicted 而不是 OOMKilled）。describe deployment 的 Limits 段确认模板值，决定修哪一层。
     read: |
-      模板 Limits 是 memory 1Gi、cpu 2，Replicas 行是 2 desired | 2 updated | 2 total | 0 ready | 0 available——模板限额就是 1Gi，而真实需求约 1.6Gi（堆 1Gi 加堆外），促销流量把用量推过限额。诊断链闭合：kubectl patch 把 limits.memory 抬到 2Gi（-Xmx 的 1.5 到 2 倍），requests.memory 保持 1Gi 避免 QoS 掉档；不要调小 -Xmx 去迁就限额，那是把被杀换成 Full GC。
+      模板 Limits 是 memory 1Gi、cpu 2，Replicas 行是 2 desired | 2 updated | 2 total | 0 ready | 0 available——模板限额就是 1Gi，而真实需求约 1.6Gi（堆 1Gi 加堆外），促销流量把用量推过限额。诊断链闭合：kubectl patch 把 limits.memory 抬到 2Gi（-Xmx 的 1.5 到 2 倍），requests.memory 保持 1Gi（QoS 为 Burstable，抬 limits 不会掉到 BestEffort）；本关堆需求就是 1Gi，调小 -Xmx 去迁就限额只会把 cgroup OOM 换成堆内 Full GC。
     knowledge: [sched-resource-requests, jvm-offheap-leak, lifecycle-oomkilled]
   - id: "diag_no_node_pressure"
     description: "诊断依据：事件里没有节点内存压力事件，说明不是节点整体资源耗尽"
@@ -279,11 +283,11 @@ solution:
     修复是把 limits.memory 提高到 2Gi，给堆外内存留出余量。
     改 Pod 模板会触发重建，所以要观察新 Pod 的 READY 变成 1/1 而不是期待原地 Pod 变化。
 
-    这里要点明一个容易搞反的方向：不能靠调小 -Xmx 来"避免被杀"。
-    OOMKilled 的根因是限额相对于真实需求太小，
-    调小堆只会让 JVM 更早 Full GC，延迟飙升而容器照样被 cgroup 杀掉。
-    正确的原则是 limits.memory 取 -Xmx 的 1.5 到 2 倍，
-    并且保证 limits.memory 大于 requests.memory，避免 QoS 掉到 BestEffort。
+    这里要点明一个容易绝对化的判断：调小 -Xmx 到限额的 50-75% 本身是标准缓解手段，
+    但本关堆的真实需求就是 1Gi，把堆压到低于需求只会把 cgroup OOM 换成堆内 OOM/Full GC 风暴，
+    并没有消除内存压力。正确的原则是 limits.memory 取 -Xmx 的 1.5 到 2 倍，
+    给堆外留余量；limits.memory 大于等于 requests.memory 即可（小于会被 API 拒绝），
+    抬 limits 不会让 QoS 掉到 BestEffort——BestEffort 只在什么都没设时才出现。
 
     最后要说明这个修复的性质：**调 limits 是止血，不是根治。**
     限额调大只是把"容器被杀"换成"可能占满节点"。
@@ -299,7 +303,7 @@ solution:
 
 fix_reasoning:
   why: |
-    诊断链闭合：limits.memory 1Gi 小于真实需求约 1.6Gi，促销流量下 cgroup 超限 SIGKILL。竞争修法：调小 -Xmx——堆更小会更早 Full GC，延迟飙升而容器照样触限被杀，方向反了；扩到 4 副本——每个新副本带同样的 1Gi 限额，同样流量下同样被杀，扩容已被证明无效；查应用泄漏——日志无 OutOfMemoryError，进程是被内核杀的而不是 JVM 抛异常，且限额确实小于需求。patch limits.memory 到 2Gi 给堆外留余量是治本止血；止完血还要追问促销期用量为什么涨到 1.6Gi。
+    诊断链闭合：limits.memory 1Gi 小于真实需求约 1.6Gi，促销流量下 cgroup 超限 SIGKILL。竞争修法：调小 -Xmx——降到限额 50-75% 本是标准缓解，但本关堆需求就是 1Gi，压到低于需求只会把 cgroup OOM 换成堆内 Full GC/OOM，没消除压力；扩到 4 副本——每个新副本带同样的 1Gi 限额，同样流量下同样被杀，扩容已被证明无效；查应用泄漏——日志无 OutOfMemoryError，进程是被内核杀的而不是 JVM 抛异常，且限额确实小于需求。patch limits.memory 到 2Gi 给堆外留余量是治本止血；止完血还要追问促销期用量为什么涨到 1.6Gi。
   read: |
     fix_command 输出 deployment.apps/checkout-service patched。验证读数：describe deployment 的 Limits memory 变为 2Gi，Replicas 变为 2 ready | 2 available；get pods 两行转为 1/1 Running、RESTARTS 为 0；get endpoints 能取到两个带 :8080 的后端地址；get events 输出 No resources found，OOMKilling 消失。若 RESTARTS 仍增长，说明限额仍覆盖不了真实用量，要回头查内存为什么涨。
   knowledge: [sched-resource-requests, lifecycle-oomkilled, jvm-offheap-leak]
@@ -310,7 +314,7 @@ hints:
   - tier: 2
     text: "接着去看限额本身：kubectl describe deployment checkout-service -n ecommerce-prod 里的 Limits 段。把容器的 limits.memory 和 JAVA_OPTS 里的 -Xmx 对照着看——容器内存不只有堆，还有元空间、线程栈和直接内存。算一算真实需求是多少，再看限额给了多少。"
   - tier: 3
-    text: "limits.memory 是 1Gi，而 -Xmx1024m 恰好也是 1Gi，容器实际需要约 1.6Gi。把 limits.memory 提高到 2Gi：用 kubectl patch deployment/checkout-service -n ecommerce-prod 提交修正后的 resources.limits.memory（同时保持 requests.memory 为 1Gi，别让 QoS 掉档）。注意不要改小 -Xmx 去迁就限额，那是把被杀换成 Full GC。"
+    text: "limits.memory 是 1Gi，而 -Xmx1024m 恰好也是 1Gi，容器实际需要约 1.6Gi。把 limits.memory 提高到 2Gi：用 kubectl patch deployment/checkout-service -n ecommerce-prod 提交修正后的 resources.limits.memory（同时保持 requests.memory 为 1Gi，QoS 为 Burstable，抬 limits 不会掉到 BestEffort）。本关堆需求就是 1Gi，调小 -Xmx 去迁就限额只会把 cgroup OOM 换成堆内 Full GC。"
 
 score:
   max_points: 100

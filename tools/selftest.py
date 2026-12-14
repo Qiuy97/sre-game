@@ -1709,6 +1709,66 @@ def test_same_command_quote_aware(t: TestRunner) -> None:
                 "实际=%s 期望=%s" % (game._same_command(a, b), expect))
 
 
+def test_fix_checks_fail_in_fault_state(t: TestRunner) -> None:
+    """故障态下 fix 检查组必须拿不到满分（审计 C1 守门）。
+
+    故障态就能全过的 fix 组是空判：玩家不修也拿满分。历史案例：
+    L10 故障镜像含 v1.3.0-rc1 子串、K01 行数把表头计入、C17 ListenerPort 80 恒在、
+    L55 timeout-ms: 30000 含子串 3000。
+    口径：组内至少一条 FAIL（不修就拿不到 fix 满分）。单条在故障态通过
+    不一定是缺陷——保持类不变量（如 E02「判据未被放宽」）设计上故障态也成立，
+    这类检查列在详情里供人工裁决，不一票否决。
+    决策关 rubric 检查（无 command）与观察关（无 fix 检查）不在守门范围。
+    """
+    T.section("fix 检查组故障态不得满分")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    real_levels = os.path.join(root, "levels")
+    saved_levels_dir = engine.LEVELS_DIR
+    engine.LEVELS_DIR = real_levels
+    engine.clear_yaml_cache()
+    try:
+        ids = sorted({fn.split("-")[0].split(".")[0]
+                      for fn in os.listdir(real_levels) if fn.endswith(".yaml")})
+        runner = game.ClusterRunner()
+        for lid in ids:
+            try:
+                level = engine.load_level(lid)
+            except Exception as exc:
+                t.check("%s 可加载" % lid, False, str(exc)[:80])
+                continue
+            fix_checks = [c for c in level.checks
+                          if c.category == "fix" and c.command]
+            if not fix_checks:
+                continue
+            # 决策关（含 chaos 回合关）的 fix 断言在终态回合评估，
+            # 初始回合「核心链路尚未受损」通过是设计使然，不适用本守门；
+            # 其判据由决策关结构守卫与 regress 的参考链验收覆盖。
+            if level.raw.get("mode") == "decision":
+                continue
+            try:
+                game.build_fake_cluster(level)
+            except Exception as exc:
+                t.check("%s 世界构建" % lid, False, str(exc)[:80])
+                continue
+            passed_ids = []
+            for c in fix_checks:
+                try:
+                    result = runner.check_command(c.command)
+                    observed = result.combined()
+                    if all(engine.match_expectation(e, observed).passed
+                           for e in c.expect):
+                        passed_ids.append(c.id)
+                except Exception:
+                    pass
+            t.check("%s fix 组故障态不得满分" % lid,
+                    len(passed_ids) < len(fix_checks),
+                    ("故障态仍通过（需裁决是否保持类不变量）: " + ", ".join(passed_ids))
+                    if len(passed_ids) == len(fix_checks) else "")
+    finally:
+        engine.LEVELS_DIR = saved_levels_dir
+        engine.clear_yaml_cache()
+
+
 def main() -> int:
     """运行全部自检。"""
     print("=" * 64)
@@ -1747,6 +1807,7 @@ def main() -> int:
             ("决策关结构守卫", test_decision_levels),
             ("推理链 schema 与覆盖守卫", test_reasoning_schema),
             ("命令等价判断", test_same_command_quote_aware),
+            ("fix 检查组故障态不得满分", test_fix_checks_fail_in_fault_state),
         ]
         for name, fn in stages:
             try:

@@ -31,14 +31,14 @@ incident:
     - "T+18m  监控上看到 load average 涨到 17.8，一度准备申请扩容 CPU"
     - "T+24m  上机器看了一眼 top，CPU 确实很闲，但 load 一直下不来"
     - "T+29m  SLA 剩余时间不多，需要在扩容之前先说清楚瓶颈到底在哪"
-  impact: "搜索接口超时率 12%，按每分钟 3400 次查询估算，30 分钟内约 12 万次查询失败；用户侧表现为「搜索结果一直转圈」，同时下单链路的商品检索依赖该接口，间接影响约 7.4% 的加购请求"
+  impact: "搜索接口超时率 12%，按每分钟 3400 次查询估算，30 分钟总查询量约 10.2 万次，其中约 1.22 万次查询失败（3400×30×12%≈12240）；用户侧表现为「搜索结果一直转圈」，同时下单链路的商品检索依赖该接口，间接影响约 7.4% 的加购请求"
   sla_deadline_minutes: 30
   symptoms:
-    - "uptime 显示 load average: 17.80, 16.40, 14.20，而 mpstat 里 %idle 高达 23%"
+    - "uptime 显示 load average: 17.80, 16.40, 14.20，而 mpstat 里 %idle 只有 23%"
     - "vmstat 里 us 只有 4、sy 只有 2，wa 却有 68，r 与 b 两列都不小"
-    - "iostat 里 sda 的 %util 是 99，await 高达 412.0 毫秒"
+    - "iostat 里 sda 的 %util 是 99，await 高达 412.0 毫秒，wkB/s 约 39834（≈38.9MB/s）"
     - "iotop 显示 python3 /opt/report/exporter.py 这个进程的 DISK WRITE 是 38.90 M/s，IO> 99.9%"
-    - "df -h 显示 /data 使用率 88%，还有 22G 空间，并不是磁盘写满"
+    - "df -h 显示 /data 使用率 88%，还有 24G 空间，并不是磁盘写满"
     - "应用日志里大量 upstream timed out，没有任何异常堆栈"
   red_herrings:
     - what: "CPU 不够，要扩容或者加 CPU"
@@ -46,7 +46,7 @@ incident:
     - what: "内存不够，先清缓存"
       why_wrong: "free -m 显示内存还有一万多兆可用，swap 完全没有使用。这一关的等待时间是 wa（等 IO），不是内存回收造成的。"
     - what: "磁盘快满了，把日志清一清"
-      why_wrong: "df -h 显示 /data 使用率 88%，还剩 22G，写文件并没有报 No space left on device。磁盘写满的现场是写失败，这里是写变慢——iostat 的 %util 99 与 await 412ms 指向的是磁盘被打满，不是磁盘被写满。"
+      why_wrong: "df -h 显示 /data 使用率 88%，还剩 24G，写文件并没有报 No space left on device。磁盘写满的现场是写失败，这里是写变慢——iostat 的 %util 99 与 await 412ms 指向的是磁盘被打满，不是磁盘被写满。"
     - what: "重启一下服务就好了"
       why_wrong: "重启业务进程不改变磁盘的写入压力，写盘的导数任务还在跑，重启完几十秒又会回到现在的样子。真正的止血是停掉那个写盘的进程。"
     - what: "调内核参数试试"
@@ -110,7 +110,7 @@ briefing:
     IO> 99.9%——它一个人把整块盘的 IO 队列占满了。
 
     最后要排除掉"磁盘写满"这个误判。df 显示使用率 88%，
-    还剩 22G，写文件并不会失败。磁盘写满的现场是 write 返回
+    还剩 24G，写文件并不会失败。磁盘写满的现场是 write 返回
     ENOSPC（No space left on device），磁盘饱和的现场是
     write 变慢但成功。两个症状完全不同，不要混。
 
@@ -147,7 +147,7 @@ lab:
       description: "每晚的报表导数任务 python3 /opt/report/exporter.py 把整批结果拆成小文件写到 /data/reports，写盘速度接近 39M/s，把 sda 的 IO 队列占满；导数任务本身几乎不耗 CPU。"
       applied_where: "host app-node-05 / process 4470"
       expected_symptom: "load average 17.8 但 mpstat 的 %idle 还有 23%、us 只有 7.2；vmstat 的 wa 68；iostat 的 %util 99、await 412ms；iotop 里 4470 号进程的 DISK WRITE 38.90 M/s。"
-  initial_state: "app-node-05 是 16 核 32G 的应用节点，跑着 search-service（Java，pid 2103，监听 8081）与 nginx worker、node_exporter。导数任务 python3 /opt/report/exporter.py --batch 2026-11（pid 4470）在往 /data/reports 写小文件，磁盘使用率 88%、还剩 22G。机器 CPU 只用了 9%，但 load average 已经到 17.8。"
+  initial_state: "app-node-05 是 16 核 32G 的应用节点，跑着 search-service（Java，pid 2103，监听 8081）与 nginx worker、node_exporter。导数任务 python3 /opt/report/exporter.py --batch 2026-11（pid 4470）在往 /data/reports 写小文件，磁盘使用率 88%、还剩 24G。机器 CPU 只用了 9%，但 load average 已经到 17.8。"
 
 environment:
   hosts:
@@ -277,7 +277,7 @@ checks:
     why: |
       vmstat 给出 wa 68，队列在等 IO。但 IO 等待还要分形态：磁盘饱和（修法是停掉写入源）与忙而不堵的顺序大写（处理方式不同），也要与网络存储慢区分。iostat 的 %util 与 await 两列判别：%util 贴近 100 且 await 几百毫秒才是饱和，%util 高而 await 小说明 IO 本身还快。
     read: |
-      sda 行 %util 99、await 412.0——设备几乎没有空闲，单次 IO 要排四百多毫秒才被处理，「忙而不堵」裁掉，磁盘饱和坐实；wkB/s 3200 说明压力来自写侧。饱和是设备层结论，还不指向进程，下一步 mpstat 用带列名的 CPU 分布交叉验证「空闲被 iowait 吃掉」。
+      sda 行 %util 99、await 412.0——设备几乎没有空闲，单次 IO 要排四百多毫秒才被处理，「忙而不堵」裁掉，磁盘饱和坐实；wkB/s 39834（38.9×1024≈39834 kB/s，即 38.9MB/s）说明压力来自写侧，与 iotop 的 38.90 M/s 互相印证。饱和是设备层结论，还不指向进程，下一步 mpstat 用带列名的 CPU 分布交叉验证「空闲被 iowait 吃掉」。
     knowledge: [linux-iowait]
 
   - id: diag_writer_process
@@ -292,7 +292,7 @@ checks:
     knowledge: [linux-iowait, troubleshooting-signal-order]
 
   - id: diag_disk_not_full
-    description: "诊断依据：磁盘还有 22G 空间、不是写满，问题是 IO 饱和"
+    description: "诊断依据：磁盘还有 24G 空间、不是写满，问题是 IO 饱和"
     category: diagnosis
     command: "df -h"
     expect: "contains:88%"
@@ -354,7 +354,7 @@ solution:
   explanation: |
     根因是每晚的报表导数任务 python3 /opt/report/exporter.py（pid 4470）。
     它把整批导数结果拆成海量小文件写到 /data/reports，写入速度接近 39M/s，
-    把 sda 的 IO 队列占满。磁盘本身还有 22G 空间——问题不是磁盘被写满，
+    把 sda 的 IO 队列占满。磁盘本身还有 24G 空间——问题不是磁盘被写满，
     是磁盘被写**忙**了。
 
     为什么表象是 load 高而 CPU 空闲：load average 统计的是排队任务数，

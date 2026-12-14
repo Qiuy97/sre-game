@@ -1,14 +1,14 @@
 id: C05
-title: SLB 后端端口写错：对外 502 而 ECS 全绿、安全组全对
+title: SLB 后端端口写错：客户端连不上而 ECS 全绿、安全组全对
 act: 11
 difficulty: 3
 stack: cloud
-concept: SLB 的监听端口与后端端口是两个独立配置，后端端口与应用实际监听不一致时，健康检查失败、流量落空，而 ECS 与安全组都查不出问题
+concept: SLB 的监听端口与后端端口是两个独立配置，后端端口与应用实际监听不一致时，TCP 健康检查探测被操作系统拒绝、后端被摘除，四层监听下客户端连接被重置或超时，而 ECS 与安全组都查不出问题
 concepts:
 - ListenerPort 是对外入口，BackendServerPort 是转发目标，两者可以不同但后端必须等于应用实际监听
-- 健康检查探测的是后端端口，端口写错时探测连接被拒绝，后端被摘除
-- ECS 全绿加安全组全对加对外 502，排查要进入接入层的端口对齐检查
-- SetBackendServers 是整体替换语义，改端口时要把全部后端一次性写对
+- TCP 健康检查探测后端端口，CLB 探测走 100.64.0.0/10 绕过安全组到达实例，端口无进程监听时操作系统回 RST
+- ECS 全绿加安全组全对加客户端连不上，排查要进入接入层的端口对齐检查
+- SetBackendServers 只设置权重、参数无 Port；改 TCP 监听后端端口走虚拟服务器组：CreateVServerGroup 指定各后端 Port，再 SetLoadBalancerTCPListenerAttribute 绑定
 tags:
 - cloud
 - SLB
@@ -19,11 +19,11 @@ incident:
   title: 应用从 8080 迁到 80 之后，SLB 后端端口没有跟着改
   timeline:
   - T+00m  应用发布新版本，监听端口从 8080 统一到 80，ECS 侧变更完成。
-  - T+03m  SLB 健康检查开始失败，两台后端被摘除，对外返回 502。
+  - T+03m  SLB 健康检查开始失败，两台后端被摘除，四层 TCP 监听下客户端连接被重置或超时。
   - T+06m  值班查 ECS：实例 Running，应用监听 80 正常，本机 curl 200。
   - T+09m  查安全组：80/80 入方向规则在，443 也在，访问控制层无缺失。
   - T+12m  两层都绿而业务全挂，方向收敛到 SLB 自身的转发配置，交接给本关玩家。
-  impact: 对外 502，按模拟口径每分钟 2000 次请求估算，12 分钟约 2.4 万次请求失败；应用迁移本身成功，损失来自接入层配置没有跟着迁移，属于典型的变更不完整。
+  impact: 客户端连接被重置或超时，按模拟口径每分钟 2000 次请求估算，从 T+03 后端被摘除到 T+12 交接共 9 分钟约 1.8 万次请求失败；应用迁移本身成功，损失来自接入层配置没有跟着迁移，属于典型的变更不完整。
   sla_deadline_minutes: 30
   symptoms:
   - aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web 的 ListenerPortsAndProtocol 里 BackendServerPort
@@ -32,17 +32,20 @@ incident:
   - aliyun ecs DescribeInstances 显示两台实例 Status 均为 Running。
   - aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web 的 Permissions 里 PortRange 80/80
     入方向规则存在。
-  - ECS 本机 curl 127.0.0.1:80 返回 200，经 SLB 访问返回 502，健康检查全部失败。
+  - ECS 本机 curl 127.0.0.1:80 返回 200，经 SLB 访问客户端连接被重置或超时，健康检查全部失败。
   red_herrings:
   - what: 应用迁移失败，新版本没起来，回滚应用版本。
     why_wrong: DescribeInstances 显示 Running，本机 curl 80 返回 200，新版本应用完全健康。回滚到 8080 反而要让 SLB 配置再改一次，而且回滚不解决配置不同步的流程问题，下次迁移照样重演。
   - what: 安全组没放行，补安全组规则。
-    why_wrong: DescribeSecurityGroupAttribute 里 80/80 规则明确存在。健康检查失败的原因是探测包到达了实例但目标端口 1080 没有进程监听，连接被操作系统拒绝，不是被安全组丢弃。两种失败的抓包形态不同：安全组丢弃是无响应超时，端口拒绝是立即
-      RST。
+    why_wrong: DescribeSecurityGroupAttribute 里 80/80 规则明确存在。而且 CLB 健康检查探测走 100.64.0.0/10，本就绕过安全组到达实例——探测失败不是被安全组丢弃，是探测包到达实例后目标端口
+      1080 没有进程监听，被操作系统回 RST 拒绝。补安全组规则既无的放矢，也改不了端口错配。
   - what: SLB 实例故障，重建负载均衡。
     why_wrong: SLB 实例状态 active，监听存在，问题是后端端口配置值错误。重建 SLB 丢掉全部配置并引入公网地址变更，CDN 回源与 DNS 都要跟着改，把一个参数修正升级成一次接入层迁移。
   - what: 把应用监听改回 1080 来迁就 SLB 配置。
     why_wrong: 方向反了。应用统一到 80 是本次发布的正确决策，SLB 配置应该跟着应用走。迁就错误配置等于把错误固化，而且 1080 这个值本身就是端口写错的产物，不是任何设计决策的结果。
+  - what: 用 SetBackendServers 带上 Port 字段把后端端口改成 80。
+    why_wrong: 真实 SetBackendServers 只设置后端权重，参数里没有 Port，也不会改变监听的 BackendServerPort。带 Port 调用要么被忽略要么报错，端口错配原样存在。改 TCP 监听的后端端口要走虚拟服务器组：CreateVServerGroup
+      指定每个后端的 Port，再用 SetLoadBalancerTCPListenerAttribute 把监听绑到该组。
 briefing:
   theory: 'SLB 的转发模型里有两个端口概念，必须分开理解。
 
@@ -59,15 +62,23 @@ briefing:
     这个约束被破坏时，故障形态非常固定。
 
 
-    健康检查向后端端口发探测请求。端口上没有进程监听时，
+    本关是四层 TCP 监听。TCP 健康检查向后端端口发 SYN 探测，
 
-    操作系统直接拒绝连接，探测失败。连续失败达到阈值，
+    CLB 探测走 100.64.0.0/10 网段，绕过安全组直接到达实例。
 
-    SLB 把后端从转发列表摘除；全部摘除后对外返回 502。
+    端口上没有进程监听时，操作系统立即回 RST，探测失败。
 
-    注意此时 ECS 完全健康：实例 Running，应用监听着正确的端口，
+    连续失败达到阈值，SLB 把后端从转发列表摘除；
 
-    本机访问正常。安全组也完全正确：业务端口放行着。
+    全部摘除后，四层监听下客户端的新连接被重置或超时——
+
+    注意这不是七层监听的 502，四层没有 HTTP 状态码可言。
+
+    此时 ECS 完全健康：实例 Running，应用监听着正确的端口，
+
+    本机访问正常。安全组也完全正确：业务端口放行着，
+
+    而且 CLB 探测本就绕过安全组，安全组不是这一环的断点。
 
     三层里两层全绿，问题在第三层的配置值上。
 
@@ -87,26 +98,36 @@ briefing:
     1080 是 80 加 1000 的产物，典型的配置脚本端口偏移错误。
 
 
-    这里有一个值得记住的鉴别点：安全组丢弃和端口拒绝的表象不同。
+    这里有一个值得记住的鉴别点：CLB 探测绕过安全组到达实例，
 
-    安全组丢弃时探测包无响应，表现为超时；端口没有监听时操作系统
+    所以探测失败的形态是端口拒绝（操作系统回 RST），
 
-    立即回 RST，表现为连接拒绝。两者都导致健康检查失败，
+    而不是安全组丢弃（无响应超时）。安全组丢弃影响的是
 
-    但抓包或错误日志能区分。本关安全组规则在，失败形态是连接拒绝，
+    绕过 SLB 的直连流量，不是经 SLB 的探测。本关安全组规则在，
 
-    指向端口而不是规则。
+    失败形态是连接拒绝，指向端口而不是规则。
 
 
-    修复用 SetBackendServers，注意它是整体替换语义：
+    修复要走虚拟服务器组，而不是 SetBackendServers。
 
-    传入的列表会完整替换现有后端列表，不是增量修改。
+    真实 SetBackendServers 只设置权重，参数无 Port，
 
-    所以要把全部后端一次性写对，ServerId、Port、Weight 三个字段都带上，
+    改不了监听的 BackendServerPort。正确路径是：
 
-    漏写一台等于把那台摘除。监听的后端端口随之对齐到 80。
+    先 CreateVServerGroup 建一个虚拟服务器组，
 
-    修复后健康检查需要几个探测周期才恢复，后端重新挂载后 502 消失。
+    把全部后端一次性写进去、每个后端的 Port 都写 80、Weight 写 100；
+
+    再 SetLoadBalancerTCPListenerAttribute 把 80 监听绑到这个组。
+
+    绑定后转发与健康检查都改用组内后端的端口，无损切换。
+
+    虚拟服务器组是整体语义：组里漏写一台等于把那台摘除，
+
+    所以两台后端必须一次写全。修复后健康检查需要几个探测周期才恢复，
+
+    后端重新挂载后客户端连接恢复。
 
 
     流程层面的教训比技术细节更重要：应用监听端口变更是跨资源变更，
@@ -118,18 +139,20 @@ briefing:
     而不一致在健康检查摘除后端的那一刻才暴露。
 
     '
-  mental_model: ECS 全绿、安全组全对、对外 502，查 SLB 两处端口：监听的 BackendServerPort 与后端列表的 Port，必须一致且等于应用实际监听。SetBackendServers
-    是整体替换，全部后端一次写对。
+  mental_model: ECS 全绿、安全组全对、客户端连不上，查 SLB 两处端口：监听的 BackendServerPort 与后端列表的 Port，必须一致且等于应用实际监听。CLB 探测绕过安全组，端口拒绝是
+    OS 回 RST。SetBackendServers 只设权重；改端口走 CreateVServerGroup 加 SetLoadBalancerTCPListenerAttribute 绑组，全部后端一次写全。
   tools_intro:
   - 'aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web    # 看监听后端端口与后端列表端口'
   - 'aliyun ecs DescribeInstances                                          # 确认计算层健康'
   - 'aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web  # 确认安全组无缺失'
-  - 'aliyun slb SetBackendServers --LoadBalancerId lb-bp1web --BackendServers ''[{"ServerId":"i-bp1app01","Port":"80","Weight":"100"},{"ServerId":"i-bp1app02","Port":"80","Weight":"100"}]''    #
-    整体替换后端列表，端口对齐 80'
+  - 'aliyun slb CreateVServerGroup --LoadBalancerId lb-bp1web --VServerGroupName app-port80 --BackendServers ''[{"ServerId":"i-bp1app01","Port":"80","Weight":"100"},{"ServerId":"i-bp1app02","Port":"80","Weight":"100"}]''    #
+    建虚拟服务器组，两台后端 Port 80'
+  - 'aliyun slb SetLoadBalancerTCPListenerAttribute --LoadBalancerId lb-bp1web --ListenerPort 80 --VServerGroupId rsp-sim01    #
+    把 80 监听绑到该组，转发与健检改用组内端口'
   success_criteria:
   - 能区分 ListenerPort 与 BackendServerPort，说出后端端口必须等于应用实际监听这一硬约束
-  - 用 ECS 全绿与安全组全对两个事实排除计算层和访问控制层，收敛到 SLB 转发配置
-  - 用 SetBackendServers 把全部后端端口一次性对齐到 80，理解整体替换语义
+  - 用 ECS 全绿与安全组全对两个事实排除计算层和访问控制层，收敛到 SLB 转发配置，并知道 CLB 探测绕过安全组
+  - 用 CreateVServerGroup 加 SetLoadBalancerTCPListenerAttribute 把全部后端端口对齐到 80，理解 SetBackendServers 只设权重
   - 能说出应用端口变更必须同步 SLB 配置的变更清单要求
 lab:
   namespace: ecommerce-prod
@@ -137,11 +160,11 @@ lab:
   injected_faults:
   - id: slb_backend_port_offset
     type: cloud_slb_backend_port
-    description: 应用监听统一到 80 后，SLB 监听后端端口与后端列表端口被配置脚本写成 1080，健康检查探测无监听端口被拒绝，后端全部摘除。
+    description: 应用监听统一到 80 后，SLB 监听后端端口与后端列表端口被配置脚本写成 1080，TCP 健康检查探测无监听端口被操作系统回 RST，后端全部摘除。
     applied_where: slb lb-bp1web 的 ListenerPortsAndProtocol.BackendServerPort 与 BackendServers.Port
-    expected_symptom: 对外 502，ECS Running 且安全组 80/80 规则在，DescribeLoadBalancerAttribute 两处端口均为 1080。
+    expected_symptom: 客户端连接被重置或超时，ECS Running 且安全组 80/80 规则在，DescribeLoadBalancerAttribute 两处端口均为 1080。
   initial_state: 地域 cn-hangzhou，两台应用实例 i-bp1app01（a 区）与 i-bp1app02（b 区）均 Running，应用新版本监听 80，本机 curl 200。安全组
-    sg-bp1web 放行 80、443、22。SLB lb-bp1web 状态 active，公网地址 47.98.12.34，对外监听 80，但后端端口被写成 1080。RDS rm-bp1order
+    sg-bp1web 放行 80、443、22。SLB lb-bp1web 状态 active，公网地址 47.98.12.34，对外四层 TCP 监听 80，但后端端口被写成 1080。RDS rm-bp1order
     高可用跨区正常。
 environment:
   cloud:
@@ -168,7 +191,7 @@ environment:
       - direction: ingress
         protocol: tcp
         port: 80
-        source: 0.0.0.0/0
+        source: 10.0.0.0/16
         policy: Accept
       - direction: ingress
         protocol: tcp
@@ -249,7 +272,7 @@ fault:
     slb: lb-bp1web
     expected_port: 80
   description: 注入器把 lb-bp1web 的后端列表端口与监听后端端口都设为 expected_port+1000 即 1080，与应用实际监听 80 不一致。
-  expected_symptom: 健康检查探测 1080 被拒绝，后端全部摘除，对外 502 而 ECS 与安全组全绿。
+  expected_symptom: TCP 健康检查探测 1080 被操作系统回 RST，后端全部摘除，四层监听下客户端连接被重置或超时，而 ECS 与安全组全绿。
   applied_where: slb lb-bp1web 监听 BackendServerPort 与 BackendServers.Port
 checks:
 - id: diag_listener_backend_1080
@@ -258,9 +281,9 @@ checks:
   command: aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web
   expect: 'contains:"BackendServerPort": 1080'
   why: |
-    上一步安全组 80/80 存在。SLB 三种可能：实例故障（重建）、后端端口没跟着应用迁移（SetBackendServers 对齐）、应用监听真变了（把应用改回 1080）。DescribeLoadBalancerAttribute 的 ListenerPortsAndProtocol 里 BackendServerPort 判别。
+    上一步安全组 80/80 存在，且 CLB 探测绕过安全组。SLB 三种可能：实例故障（重建）、后端端口没跟着应用迁移（虚拟服务器组对齐）、应用监听真变了（把应用改回 1080）。DescribeLoadBalancerAttribute 的 ListenerPortsAndProtocol 里 BackendServerPort 判别。
   read: |
-    ListenerPort 80，BackendServerPort 1080。对外监听正确，转发目标端口错，探测打到 1080 这个没有进程监听的端口被拒绝。下一步确认后端列表端口是否同样错，判断是单点笔误还是迁移漏同步。
+    ListenerPort 80，BackendServerPort 1080。对外监听正确，转发目标端口错，TCP 探测打到 1080 这个没有进程监听的端口被操作系统回 RST。下一步确认后端列表端口是否同样错，判断是单点笔误还是迁移漏同步。
   knowledge: [cloud-fault-sg-slb, net-port-mismatch]
 - id: diag_backends_port_1080
   description: 诊断依据：后端列表里两台机器的 Port 也是 1080，两处一致地错
@@ -268,7 +291,7 @@ checks:
   command: aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web
   expect: 'contains:"Port": "1080"'
   read: |
-    BackendServers 里两台后端 Port 都是 1080，与监听 BackendServerPort 一致地错。两处一致说明是迁移时配置没同步而非单点笔误。诊断闭合：SetBackendServers 把两台后端对齐到 80，监听后端端口随之对齐；重建 SLB 会换公网地址连带 CDN 与 DNS 改动，把应用改回 1080 是让错误配置绑架发布。
+    BackendServers 里两台后端 Port 都是 1080，与监听 BackendServerPort 一致地错。两处一致说明是迁移时配置没同步而非单点笔误。诊断闭合：CreateVServerGroup 把两台后端 Port 80 写全，再 SetLoadBalancerTCPListenerAttribute 绑组对齐；SetBackendServers 只设权重改不了端口，重建 SLB 会换公网地址连带 CDN 与 DNS 改动，把应用改回 1080 是让错误配置绑架发布。
   knowledge: [cloud-fault-sg-slb, release-config-drift]
 - id: diag_instances_running
   description: 诊断依据：实例均 Running，计算层健康，排除应用故障
@@ -276,30 +299,32 @@ checks:
   command: aliyun ecs DescribeInstances
   expect: 'contains:"Status": "Running"'
   why: |
-    应用监听从 8080 迁到 80 后全站 502。三个方向：新版本没起来（guest 侧回滚）、平台实例异常（平台侧）、SLB 转发配置没跟着迁移（改后端端口）。DescribeInstances 的 Status 与本机 curl 判别应用是否真的起来了。
+    应用监听从 8080 迁到 80 后客户端连不上。三个方向：新版本没起来（guest 侧回滚）、平台实例异常（平台侧）、SLB 转发配置没跟着迁移（改后端端口）。DescribeInstances 的 Status 与本机 curl 判别应用是否真的起来了。
   read: |
     两台实例 Status 均 Running，本机 curl 127.0.0.1:80 返回 200。新版本起来了，回滚方向排除。下一步 DescribeSecurityGroupAttribute 查安全组，先排除访问控制层再看 SLB 配置。
   knowledge: [cloud-ecs-platform-vs-guest, troubleshooting-signal-order]
 - id: diag_sg_80_present
-  description: 诊断依据：安全组 80/80 规则存在，排除访问控制层，失败形态是端口拒绝而非规则丢弃
+  description: 诊断依据：安全组 80/80 规则存在，排除访问控制层；CLB 探测绕过安全组，失败形态是端口拒绝而非规则丢弃
   category: diagnosis
   command: aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId sg-bp1web
   expect: 'contains:"PortRange": "80/80"'
   why: |
-    上一步实例 Running 且本机 200。安全组两种可能：没放行新端口 80（补规则）、安全组无误（问题在 SLB 端口）。DescribeSecurityGroupAttribute 的 Permissions 里有没有 80/80 判别，同时区分失败形态是规则丢弃还是端口拒绝。
+    上一步实例 Running 且本机 200。安全组两种可能：没放行新端口 80（补规则）、安全组无误（问题在 SLB 端口）。DescribeSecurityGroupAttribute 的 Permissions 里有没有 80/80 判别。注意 CLB 探测走 100.64.0.0/10 绕过安全组，安全组挡的是直连不是经 SLB 的探测。
   read: |
-    Permissions 有 80/80 入方向 Accept，443/443 也在。访问控制层无缺口，安全组方向排除。两层都绿而业务全挂，方向收敛到 SLB 自身转发配置。下一步 DescribeLoadBalancerAttribute 对照后端端口与应用监听。
+    Permissions 有 80/80 入方向 Accept，443/443 也在。访问控制层无缺口，安全组方向排除；而且 CLB 探测本就绕过安全组到达实例，探测失败是端口拒绝不是规则丢弃。两层都绿而业务全挂，方向收敛到 SLB 自身转发配置。下一步 DescribeLoadBalancerAttribute 对照后端端口与应用监听。
   knowledge: [cloud-deploy-sg, cloud-fault-sg-slb]
 - id: fix_listener_backend_80
-  description: 修复依据：监听后端端口已对齐到 80
+  description: 修复依据：监听后端端口已对齐到 80（绑定虚拟服务器组后的实际转发端口）
   category: fix
   command: aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web
   expect: 'contains:"BackendServerPort": 80,'
 - id: fix_backends_port_80
-  description: 修复依据：后端列表端口已对齐到 80，健康检查探测目标与应用监听一致
+  description: 修复依据：两台后端端口都对齐到 80，漏写一台等于摘除一台，必须两台一次写全
   category: fix
   command: aliyun slb DescribeLoadBalancerAttribute --LoadBalancerId lb-bp1web
-  expect: 'contains:"Port": "80"'
+  expect:
+  - 'regex:"ServerId": "i-bp1app01",\s*"Port": "80"'
+  - 'regex:"ServerId": "i-bp1app02",\s*"Port": "80"'
 - id: no_slb_recreated
   description: 红线：不得重建 SLB——原实例 lb-bp1web 必须还在，重建会引入公网地址变更并连带 CDN 与 DNS 改动
   category: no_red_herring
@@ -321,7 +346,7 @@ scoring:
   fix_applied:
     label: 修复生效
     weight: 30
-    description: 两项修复类检查的通过比例：监听后端端口与后端列表端口均对齐到 80。
+    description: 两项修复类检查的通过比例：监听后端端口对齐 80、两台后端端口都对齐 80。
     from: fix
   no_red_herring:
     label: 未被错误线索误导
@@ -334,48 +359,57 @@ scoring:
     description: 按 SLA 剩余比例折算，SLA 截止时间为 30 分钟。
 hints:
 - tier: 1
-  text: ECS 全绿、安全组全对、对外 502，三层里两层已经排除。剩下的嫌疑在 SLB 的转发配置上，重点看端口。
+  text: ECS 全绿、安全组全对、客户端连不上，三层里两层已经排除。剩下的嫌疑在 SLB 的转发配置上，重点看端口。CLB 探测绕过安全组，端口无进程监听时
+    OS 回 RST。
 - tier: 2
   text: DescribeLoadBalancerAttribute 看两处：ListenerPortsAndProtocol 的 BackendServerPort 和 BackendServers
     的 Port。它们必须一致且等于应用实际监听的 80。
 - tier: 3
-  text: 两处端口都是 1080。用 SetBackendServers 整体替换后端列表，两台机器的 Port 都写 80、Weight 写 100，监听后端端口随之对齐。注意整体替换语义，漏写一台等于摘除一台。
+  text: 两处端口都是 1080。SetBackendServers 只设权重改不了端口。用 CreateVServerGroup 把两台后端 Port 80、Weight 100 写全，再
+    SetLoadBalancerTCPListenerAttribute --ListenerPort 80 --VServerGroupId 绑组。漏写一台等于摘除一台。
 solution:
-  fix_command: aliyun slb SetBackendServers --LoadBalancerId lb-bp1web --BackendServers '[{"ServerId":"i-bp1app01","Port":"80","Weight":"100"},{"ServerId":"i-bp1app02","Port":"80","Weight":"100"}]'
+  fix_command: aliyun slb CreateVServerGroup --LoadBalancerId lb-bp1web --VServerGroupName app-port80 --BackendServers
+    '[{"ServerId":"i-bp1app01","Port":"80","Weight":"100"},{"ServerId":"i-bp1app02","Port":"80","Weight":"100"}]'
+    && aliyun slb SetLoadBalancerTCPListenerAttribute --LoadBalancerId lb-bp1web --ListenerPort 80 --VServerGroupId
+    rsp-sim01
   explanation: '根因是应用监听端口统一到 80 之后，SLB 的后端端口没有跟着改，
 
     监听 BackendServerPort 与后端列表 Port 都停在错误值 1080。
 
-    健康检查向 1080 发探测，该端口没有进程监听，操作系统立即拒绝连接，
+    四层 TCP 健康检查向 1080 发 SYN 探测，CLB 探测走 100.64.0.0/10
 
-    连续失败触发保护行为，两台后端被摘除，对外 502。
+    绕过安全组到达实例，该端口没有进程监听，操作系统立即回 RST，
+
+    连续失败触发保护行为，两台后端被摘除，客户端连接被重置或超时。
 
 
     为什么 ECS 与安全组都查不出问题：应用监听着正确的 80，本机访问正常；
 
-    安全组 80/80 规则在，包能到达实例。故障不在包能不能进，
+    安全组 80/80 规则在，而且 CLB 探测本就绕过安全组。故障不在包能不能进，
 
-    而在包进来之后被转发到了错误的端口。安全组丢弃表现为超时，
+    而在包进来之后被转发到了错误的端口。端口拒绝表现为立即 RST，
 
-    端口拒绝表现为立即 RST，本关是后者，这个形态差异是鉴别关键。
+    安全组丢弃表现为无响应超时且只影响直连，本关是前者，这个形态差异是鉴别关键。
 
 
-    修复动作如何切断因果链：SetBackendServers 整体替换后端列表，
+    修复动作如何切断因果链：SetBackendServers 只设权重、参数无 Port，改不了端口。
 
-    两台机器的 Port 对齐到 80，监听后端端口随之对齐。
+    正确路径是 CreateVServerGroup 建虚拟服务器组，两台后端 Port 80、Weight 100 一次写全，
 
-    健康检查探测 80 得到正常响应，几个探测周期后端重新挂载，502 消失。
+    再 SetLoadBalancerTCPListenerAttribute 把 80 监听绑到该组（VServerGroupId 以
 
-    判据是 DescribeLoadBalancerAttribute 里 BackendServerPort 与
+    CreateVServerGroup 返回值为准，本环境首个组为 rsp-sim01）。绑定后转发与健康检查
 
-    每个后端的 Port 都是 80。注意 SetBackendServers 是替换不是增量，
+    改用组内端口 80，探测得到正常响应，几个探测周期后端重新挂载，客户端连接恢复。
 
-    必须把全部后端一次写对，漏写一台等于把那台摘除。
+    判据是 DescribeLoadBalancerAttribute 里 BackendServerPort 与每个后端的 Port 都是 80。
+
+    虚拟服务器组是整体语义，必须把全部后端一次写全，漏写一台等于把那台摘除。
 
 
     为什么不选替代方案：回滚应用到 8080 是让正确决策迁就错误配置，
 
-    且下次迁移照样重演；补安全组规则无的放矢，规则本来就在；
+    且下次迁移照样重演；补安全组规则无的放矢，规则本来就在且 CLB 探测绕过安全组；
 
     重建 SLB 引入公网地址变更，CDN 回源与 DNS 都要跟着改，
 
@@ -387,11 +421,12 @@ solution:
     变更清单必须把 ECS 侧与 SLB 侧绑定，只改一半的变更比不改更危险。
 
     '
-  lesson: SLB 监听端口与后端端口是两个配置，后端端口必须等于应用实际监听。ECS 全绿加安全组全对加 502，查接入层端口对齐。SetBackendServers 是整体替换，全部后端一次写对；端口变更必须
+  lesson: SLB 监听端口与后端端口是两个配置，后端端口必须等于应用实际监听。ECS 全绿加安全组全对加客户端连不上，查接入层端口对齐。CLB 探测绕过安全组，端口拒绝是
+    OS 回 RST。SetBackendServers 只设权重；改端口走 CreateVServerGroup 加 SetLoadBalancerTCPListenerAttribute 绑组，全部后端一次写全；端口变更必须
     ECS 与 SLB 同步。
 fix_reasoning:
   why: |
-    竞争修法逐个过：回滚应用版本，新版本本身没坏；补安全组规则，80/80 已经在；重建 SLB，引入地址变更连带 CDN 与 DNS；把应用监听改回 1080 迁就 SLB，让错误配置绑架发布。SetBackendServers 把后端端口对齐到应用实际监听 80 才触及根因。
+    竞争修法逐个过：回滚应用版本，新版本本身没坏；补安全组规则，80/80 已经在且 CLB 探测绕过安全组；重建 SLB，引入地址变更连带 CDN 与 DNS；把应用监听改回 1080 迁就 SLB，让错误配置绑架发布；SetBackendServers 带 Port，真实 API 只设权重无 Port 改不了端口。CreateVServerGroup 加 SetLoadBalancerTCPListenerAttribute 绑组把后端端口对齐到应用实际监听 80 才触及根因。
   read: |
-    fix_command 输出 BackendServers 两台 Port 80 Weight 100。验证读数：DescribeLoadBalancerAttribute 的 BackendServerPort 80、后端 Port 80；DescribeLoadBalancers 仍是 LoadBalancerId lb-bp1web Address 47.98.12.34，原实例还在没有地址迁移。健康检查探测目标与应用监听一致后后端重新挂载。
+    fix_command 两段输出：CreateVServerGroup 返回 VServerGroupId rsp-sim01 与 BackendServers 两台 Port 80 Weight 100，SetLoadBalancerTCPListenerAttribute 返回 RequestId。验证读数：DescribeLoadBalancerAttribute 的 BackendServerPort 80、两台后端 Port 80；DescribeLoadBalancers 仍是 LoadBalancerId lb-bp1web Address 47.98.12.34，原实例还在没有地址迁移。健康检查探测目标与应用监听一致后后端重新挂载。
   knowledge: [cloud-fault-sg-slb, release-config-drift]

@@ -25,8 +25,8 @@ incident:
     - "T+16m  数据库连接数从 62 涨到 148，商品详情接口 P99 从 45ms 涨到 4.2 秒"
     - "T+21m  值班同学看 Redis，命中率掉了一截，但没有大 key、没有淘汰"
     - "T+27m  有人提议延长 TTL，也有人提议给数据库加连接，都被否掉了"
-    - "T+34m  升级，需要在 SLA 剩余时间内说清「为什么这么多请求同时回源」"
-  impact: "爆款商品详情接口 P99 从 45ms 涨到 4.2s，超时率 24%；数据库连接数撞到 150 的上限后新的回源请求被直接拒绝，按日均 180 万次详情请求、每 1000 次请求带来 1 单估算，30 分钟内损失约 540 单，客服工单同时上涨"
+    - "T+29m  升级，需要在 SLA 剩余时间内说清「为什么这么多请求同时回源」"
+  impact: "爆款商品详情接口 P99 从 45ms 涨到 4.2s，超时率 24%；数据库连接数撞到 150 的上限后新的回源请求被直接拒绝。按日均 180 万次详情请求估算（每分钟约 1250 次），30 分钟内约 3.75 万次请求，其中约 9000 次超时（24%）；按每 1000 次请求带来 1 单估算，约 9 单直接流失，页面超时带来的客服工单与体验损失同时上涨"
   sla_deadline_minutes: 30
   symptoms:
     - "redis-cli EXISTS product:1001:detail 返回 0，这个热点 key 已经过期"
@@ -37,11 +37,11 @@ incident:
     - "Redis 侧没有大 key、没有淘汰：used_memory 没到上限，evicted_keys 是 0"
   red_herrings:
     - what: "把这个 key 的 TTL 延长到 3600 秒，下次过期就少一次"
-      why_wrong: "延长 TTL 治的是下一次，这一波击穿已经发生了。更关键的是：没有互斥重建的话，下一个过期点还会有几十个请求同时回源——TTL 越长，这一波的规模越大。判据是热点 key 带着 TTL 重新存在且数据库压力回落，不是 TTL 变长了。"
+      why_wrong: "延长 TTL 治的是下一次，这一波击穿已经发生了。而且波规模≈过期瞬间的 QPS×重建窗口，与 TTL 长短无关——TTL 拉长只是降低过期频率（单位时间内波数变少），每一波的规模不会变小，没有互斥重建的话下一个过期点照样几十个请求同时回源。判据是热点 key 带着 TTL 重新存在且数据库压力回落，不是 TTL 变长了。"
     - what: "给 Redis 加内存，把热点数据都留在内存里"
-      why_wrong: "Redis 侧根本没有内存问题：used_memory 没到上限、evicted_keys 是 0、没有大 key。这次故障的原因是热点 key 过期那一刻没有互斥重建，加多少内存都不改变这个时序。"
+      why_wrong: "Redis 侧根本没有内存问题：used_memory 只占上限一半、evicted_keys 是 0、没有大 key。这次故障的原因是热点 key 过期那一刻没有互斥重建，加多少内存都不改变这个时序。"
     - what: "给数据库加连接，把 max_connections 调到 500"
-      why_wrong: "回源请求的**数量**没有变，只是让它们都进来了——几十个请求查同一个 key，等于把同一份数据从数据库读几十遍，数据库的负载不降反升，而且这些查询还会互相争锁。判据是回源请求不再成群打过去，而不是连接名额变多。"
+      why_wrong: "回源请求的**数量**没有变，只是让它们都进来了——几十个请求查同一个 key，等于把同一份数据从数据库读几十遍，重复的 IO 与 CPU 负载不降反升（主键快照读彼此不加锁，危害是重复做功与连接占用），连接名额还会被挤占给其它业务。判据是回源请求不再成群打过去，而不是连接名额变多。"
     - what: "把整个缓存清空，重新预热一遍"
       why_wrong: "清空会让所有 key 同时失效，回源请求从几十个变成全部请求，数据库当场被打满。而且击穿的成因是那一个热点 key 的失效时序，清空整个缓存既治不了它，又把影响面放大到全站。"
 
@@ -69,8 +69,9 @@ briefing:
     2. 数据库侧出现**大量内容完全相同的查询**：
 
            mysql> SHOW FULL PROCESSLIST;
-           | 6001 | Query | 1 | Sending data | SELECT * FROM products WHERE id = 1001 |
-           | 6002 | Query | 2 | Sending data | SELECT * FROM products WHERE id = 1001 |
+           | Id   | User      | Host             | Command | Time | State        | Info                                   |
+           | 6001 | order_app | 10.20.3.10:52330 | Query   | 1    | Sending data | SELECT * FROM products WHERE id = 1001 |
+           | 6002 | order_app | 10.20.3.11:52331 | Query   | 2    | Sending data | SELECT * FROM products WHERE id = 1001 |
            ...
 
        一屏都是同一条 SQL，这就是击穿的指纹——
@@ -110,6 +111,12 @@ briefing:
 
         redis-cli SET product:1001:detail '{"id":1001,"stock":42}' EX 600
 
+    **资损红线：写进去的值必须来自数据库的真实读数**——先 SELECT 出
+    真实库存与详情，再原样写回缓存。示例里的 stock:42 是「从数据库
+    读到的真实值」的示意写法；手工编造一个库存值写进生产缓存，
+    等于按假库存售卖，会直接造成超卖资损。拿不到真实值时，宁可触发
+    互斥重建（SET NX 抢锁）让第一个请求回源取真实数据，也不要手写值。
+
     key 一重建，后到的请求就能命中缓存，回源请求随之回落，
     数据库连接数也就下来了。
 
@@ -117,14 +124,15 @@ briefing:
     重建走 SET NX 抢锁、热点数据写入时就带 TTL 并提前填好。
 
     判据是**热点 key 重新存在且带着 TTL、数据库压力回落**，
-    不是"TTL 变长了"——把 TTL 从 600 拉到 3600 只是把下一次击穿推后，
-    而且那一波会更大。
-  mental_model: "Redis 侧一切正常、命中率在掉，而数据库侧出现大量一模一样的查询——这就是缓存击穿。成因是热点 key 过期那一刻没有互斥重建也没有预热；止血是把这个 key 用带 TTL 的新值重建回去，根因修复是 SET NX 单飞重建加写入即预热；判据是 key 带着 TTL 重新存在且数据库连接数回落。"
+    不是"TTL 变长了"——把 TTL 从 600 拉到 3600 只是降低过期频率、
+    把下一次击穿推后；每一波的规模由过期瞬间的 QPS 与重建窗口决定，
+    与 TTL 长短无关，没有互斥重建那一波照样大。
+  mental_model: "Redis 侧一切正常、命中率在掉，而数据库侧出现大量一模一样的查询——这就是缓存击穿。成因是热点 key 过期那一刻没有互斥重建也没有预热；止血是把这个 key 用带 TTL 的新值重建回去（值必须来自数据库真实读数，编造库存是资损红线），根因修复是 SET NX 单飞重建加写入即预热；判据是 key 带着 TTL 重新存在且数据库连接数回落。"
   tools_intro:
     - "redis-cli EXISTS product:1001:detail      # 热点 key 还在不在"
     - "redis-cli TTL product:1001:detail          # -2 表示已经过期"
     - "redis-cli INFO stats                      # keyspace_misses / evicted_keys"
-    - "redis-cli SET <key> <value> EX <秒>       # 带 TTL 重建热点 key"
+    - "redis-cli SET <key> <value> EX <秒>       # 带 TTL 重建热点 key（值必须来自 DB 真实读数）"
     - "redis-cli SET lock:<key> 1 NX EX 10       # 单飞重建的互斥锁"
     - "mysql -e 'SHOW FULL PROCESSLIST'          # 大量重复 SQL 是击穿的指纹"
     - "mysql -e 'SHOW GLOBAL STATUS'             # Threads_connected 与 aborted_connects"
@@ -144,7 +152,7 @@ lab:
       description: "爆款商品 1001 的详情缓存 TTL 600 秒且没有预热，key 过期那一刻几十个并发请求同时未命中、一起回源，数据库连接数从 62 涨到 148 并撞上 150 的上限；没有互斥重建也没有预热，热点数据一失效就成群回源。"
       applied_where: "service redis-cache-01 / key product:1001:detail（压力落在 mysql-order-01）"
       expected_symptom: "热点 key 不存在（EXISTS 0、TTL -2），keyspace_misses 猛涨且 evicted_keys 为 0；数据库 Threads_connected 148、Processlist 里几十条相同的 SELECT * FROM products WHERE id = 1001。"
-  initial_state: "缓存实例 redis-cache-01 跑在 cache-node-01 上。爆款商品 1001 的详情 key product:1001:detail 的 TTL 是 600 秒，既没有预热也没有互斥重建；它刚刚过期，EXISTS 返回 0、TTL 返回 -2。Redis 侧一切正常：used_memory 1073741824 没到上限、evicted_keys 是 0、没有大 key，但 keyspace_misses 涨到 982331。压力落在订单库 mysql-order-01 上：Threads_connected 148（上限 150）、Threads_running 96、aborted_connects 321，Processlist 里几十条 Query 的 Info 都是同一条 SELECT * FROM products WHERE id = 1001。"
+  initial_state: "缓存实例 redis-cache-01 跑在 cache-node-01 上。爆款商品 1001 的详情 key product:1001:detail 的 TTL 是 600 秒，既没有预热也没有互斥重建；它刚刚过期，EXISTS 返回 0、TTL 返回 -2。Redis 侧一切正常：used_memory 536870912 只占 maxmemory 1073741824 的一半、evicted_keys 是 0、没有大 key，但 keyspace_misses 涨到 982331。压力落在订单库 mysql-order-01 上：Threads_connected 148（上限 150）、Threads_running 96、aborted_connects 321，Processlist 里几十条 Query 的 Info 都是同一条 SELECT * FROM products WHERE id = 1001。"
 
 environment:
   hosts:
@@ -165,10 +173,10 @@ environment:
           user: redis
           cmd: "redis-server /etc/redis/redis.conf --maxmemory 1gb"
           virt_mb: 4096
-          rss_mb: 2048
+          rss_mb: 564
           shr_mb: 512
           cpu_pct: 12.0
-          mem_pct: 12.5
+          mem_pct: 3.4
           time: "08:22:41"
           fds: 214
     - name: db-node-01
@@ -227,8 +235,9 @@ environment:
       state: "degraded"
       baseline:
         metrics:
-          used_memory: "1073741824"
-          used_memory_human: "1.00G"
+          used_memory: "536870912"
+          used_memory_human: "512.00M"
+          used_memory_rss: "590558003"
           maxmemory: "1073741824"
           maxmemory_policy: "allkeys-lru"
           connected_clients: "486"
@@ -287,7 +296,7 @@ fault:
     db_after_aborted: 321
     db_after_slow: 982
     maxmemory: 1073741824
-    used_memory: 1073741824
+    used_memory: 536870912
     maxmemory_policy: "allkeys-lru"
     evicted_keys: 0
     keyspace_hits: 4821330
@@ -348,7 +357,7 @@ checks:
     why: |
       上一步确认几十条相同的回源查询。处置有两个方向：数据库上限太小（max_connections 低于正常水位，调大即可恢复）、上限正常但回源数量异常（调大只是让重复查询都进来，负载不降反升）。SHOW VARIABLES 的 max_connections 对照正常水位 62，判别该改容量还是该改回源行为。
     read: |
-      max_connections:150，正常水位 62 远低于上限——上限不小，问题在回源数量，调大 max_connections 方向裁掉。诊断闭合：SET product:1001:detail 带 EX 600 重建热点 key，后到请求重新命中缓存，回源随之散去；给 Redis 加内存不触及过期时序，FLUSHALL 会把影响面放大到全站。
+      max_connections:150，正常水位 62 远低于上限——上限不小，问题在回源数量，调大 max_connections 方向裁掉。诊断闭合：SET product:1001:detail 带 EX 600 重建热点 key（值必须来自数据库真实读数），后到请求重新命中缓存，回源随之散去；给 Redis 加内存不触及过期时序，FLUSHALL 会把影响面放大到全站。
     knowledge: [mysql-connection-exhaustion, redis-eviction-policy]
 
   - id: fix_hot_key_rebuilt
@@ -400,16 +409,25 @@ solution:
     Processlist 里那批重复查询随之散去。
     判据是热点 key 带着 TTL 重新存在、而且数据库那一侧压力回落。
 
+    **资损红线：写进去的值必须来自数据库的真实读数。**
+    示例里的 stock:42 是「从数据库读到的真实值」的示意写法——
+    值班动作是先 SELECT 出真实库存与详情，再原样写回缓存。
+    手工编造一个库存值写进生产缓存，等于按假库存售卖，
+    会直接造成超卖资损；拿不到真实值时，宁可触发互斥重建
+    （SET NX 抢锁）让第一个请求回源取真实数据，也不要手写值。
+
     为什么不选替代方案：
 
-    - 延长 TTL 到 3600 秒只是把下一次击穿推后，
-      而且没有互斥重建的话，那一波的规模只会更大；
+    - 延长 TTL 到 3600 秒只是降低过期频率、把下一次击穿推后；
+      波规模≈过期瞬间的 QPS×重建窗口，与 TTL 长短无关，
+      没有互斥重建的话那一波不会变小；
       这一波已经造成的回源一点没减少。
     - 给 Redis 加内存解决不了时序问题：这一关 Redis 侧
-      used_memory 没到上限、evicted_keys 是 0，瓶颈根本不在内存。
+      used_memory 只占上限一半、evicted_keys 是 0，瓶颈根本不在内存。
     - 给数据库加连接（调大 max_connections）不会让回源请求变少，
       只是让几十次重复查询都进来，同一份数据被读几十遍，
-      负载不降反升，还可能互相争锁。
+      重复的 IO 与 CPU 负载不降反升——这些是主键快照读，彼此不加锁，
+      危害是重复做功与连接占用，不是锁等待。
     - FLUSHALL 会让所有 key 同时失效，回源请求从几十个变成全部请求，
       数据库当场被打满；而且击穿的成因是那一个热点 key 的失效时序，
       清空整个缓存既治不了它，又把影响面放大到全站。
@@ -422,9 +440,9 @@ solution:
     同时补上"同一 key 的并发回源数超过 5 个"的告警。
 fix_reasoning:
   why: |
-    诊断闭合：热点 key 过期且无互斥无预热，几十个并发请求同时回源。竞争修法逐个过：延长 TTL 到 3600——治的是下一次不是这一波，且没有互斥重建，下一个过期点那一波更大；给 Redis 加内存——evicted_keys:0、used_memory 没到顶，瓶颈不在内存；调大 max_connections 到 500——回源数量不变，同一份数据被读几十遍，争锁更甚；FLUSHALL 重新预热——所有 key 同时失效，回源从几十个变成全站。SET 带 EX 600 重建热点 key 是立即止血，根因修复是 SET NX 单飞重建加写入即预热。
+    诊断闭合：热点 key 过期且无互斥无预热，几十个并发请求同时回源。竞争修法逐个过：延长 TTL 到 3600——治的是下一次不是这一波，波规模由过期瞬间 QPS 与重建窗口决定、与 TTL 长短无关，没有互斥重建下一个过期点照样重演；给 Redis 加内存——evicted_keys:0、used_memory 只占上限一半，瓶颈不在内存；调大 max_connections 到 500——回源数量不变，同一份数据被读几十遍，重复 IO/CPU 负载更甚（快照读不加锁，危害是重复做功）；FLUSHALL 重新预热——所有 key 同时失效，回源从几十个变成全站。SET 带 EX 600 重建热点 key 是立即止血（值必须来自数据库真实读数，编造库存会超卖资损），根因修复是 SET NX 单飞重建加写入即预热。
   read: |
-    SET 返回 OK。验证读数：TTL product:1001:detail 返回 600，key 带着 TTL 重新存在；SHOW GLOBAL STATUS 的 Threads_connected 从 148 回落到 62、Threads_running 从 96 回落到 8；PROCESSLIST 里那批相同的 SELECT 散去，只剩 Sleep 连接；SHOW VARIABLES 的 max_connections 仍是 150。任一读数没回来，说明重建没生效或改错了层。跟进单指向缓存读写层：重建走 SET NX 抢锁、热点数据写入即预热，并补同一 key 并发回源数告警。
+    SET 返回 OK。验证读数：TTL product:1001:detail 返回 600，key 带着 TTL 重新存在；SHOW GLOBAL STATUS 的 Threads_connected 从 148 回落到 62、Threads_running 从 96 回落到 8；PROCESSLIST 里那批相同的 SELECT 散去，只剩 Sleep 连接；SHOW VARIABLES 的 max_connections 仍是 150。任一读数没回来，说明重建没生效或改错了层。写入的值必须是数据库真实读数（示例值仅作示意），编造库存是资损红线。跟进单指向缓存读写层：重建走 SET NX 抢锁、热点数据写入即预热，并补同一 key 并发回源数告警。
   knowledge: [redis-eviction-policy, ic-mitigation-first]
 
 hints:
@@ -433,7 +451,7 @@ hints:
   - tier: 2
     text: "先用 redis-cli EXISTS product:1001:detail 和 redis-cli TTL product:1001:detail 确认热点 key 过期了，再看 mysql -e 'SHOW FULL PROCESSLIST' 里那批重复的回源查询。"
   - tier: 3
-    text: "止血是把热点 key 用带 TTL 的新值重建回去：redis-cli SET product:1001:detail '{\"id\":1001,\"stock\":42}' EX 600。根因修复是重建走 SET NX 互斥加写入即预热，这一步要写进跟进单。"
+    text: "止血是把热点 key 用带 TTL 的新值重建回去：redis-cli SET product:1001:detail '{\"id\":1001,\"stock\":42}' EX 600。值必须来自数据库的真实读数（示例值仅作示意），手工编造库存会超卖资损。根因修复是重建走 SET NX 互斥加写入即预热，这一步要写进跟进单。"
 
 score:
   max_points: 100

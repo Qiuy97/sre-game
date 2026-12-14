@@ -4,11 +4,11 @@ act: 4
 difficulty: 5
 concept: "NetworkPolicy 的入向拒绝语义，以及'超时'这一现象形态如何把排查方向指向网络策略层"
 concepts:
-  - "NetworkPolicy 是叠加式的：只要有任意一条策略选中某个 Pod，该方向就被隔离"
-  - "选中了 Pod 的策略如果没有匹配上的 ingress 规则，等价于全部拒绝入向流量"
+  - "NetworkPolicy 是叠加式的：任意一条策略选中某个 Pod，该方向就被隔离；但放行规则取并集，任一策略放行即通"
+  - "选中了 Pod 的策略如果没有匹配上的 ingress 规则，等价于默认拒绝入向流量，再由其它策略补上放行"
   - "被策略挡下的连接表现为超时而不是 connection refused，因为包被静默丢弃，没有回包"
   - "超时是最模糊的现象形态：网络策略、DNS、Service、负载均衡都可能表现为超时"
-  - "区分办法是排除法：Pod 全绿 + 端点正常 + 有明确的拒绝事件，才能收敛到策略层"
+  - "区分办法是排除法：Pod 全绿 + 端点正常 + 超时形态，再对照策略清单收敛到策略层；真实集群对 netpol 丢包不发 Event，生产判据靠 CNI 流日志、Hubble drop 或抓包"
   - "NetworkPolicy 自己不会让 Pod 变成 NotReady，它不参与就绪状态的计算"
 tags:
   - "networkpolicy"
@@ -19,34 +19,35 @@ tags:
 
 incident:
   title: "下单接口大量超时：checkout-service 调不通 pricing-service，但两边 Pod 看起来都健康"
+  severity: p1
   timeline:
     - "T+00m  安全团队为 ecommerce-prod 落地了一版默认拒绝的网络策略基线，目标是所有服务的入向流量默认全部拒绝，再按需放行。"
-    - "T+08m  基线策略 default-deny 上线，选中 app=pricing-service，policyTypes 只声明 Ingress，ingress 规则列表为空。"
-    - "T+11m  同时上线的 allow-ops 策略负责放行运维域访问 inventory-service:8080，这条策略写得完整，运维侧一切正常。"
-    - "T+14m  下单链路上线新版本，checkout-service 开始调用 pricing-service 计算实时促销价。第一笔调用没有立刻失败，而是挂在那里等。 checkout-service 的连接池被一个个占满。"
-    - "T+17m  下单接口开始出现大面积超时。监控显示 pricing-service 的 QPS 为 0，但它的三个副本 READY 都是 1/1。"
-    - "T+20m  第一次尝试：值班 SRE 查 pricing-service 的 Pod，三个副本全部 Running、READY 1/1、RESTARTS 0，判定服务本身健康。"
-    - "T+23m  第二次尝试：查 Endpoints，三个后端地址齐全、端口 8080，判定 Service 侧没问题。"
-    - "T+26m  第三次尝试：查 pricing-service 的应用日志，日志里是 upstream request timeout / context deadline exceeded 形态的超时错误——被 NetworkPolicy 拒绝的流量表现为超时而不是业务 200，判定方向应是网络准入而不是应用崩溃。"
-    - "T+31m  值班 SRE 注意到监控面板上 pricing-service 的 QPS 是 0，意识到这不是'服务挂了'而是'请求根本没到达'。"
-    - "T+35m  升级为 P1，履约团队反馈每分钟约 210 笔订单卡在价格确认环节无法提交。"
-    - "T+39m  交接给本关玩家，SLA 为 30 分钟。"
-  impact: "下单接口调用 pricing-service 全部超时，每分钟约 210 笔订单卡在价格确认环节无法提交，按客单价估算 30 分钟内直接损失约 13.7 万元。超时占用了 checkout-service 的全部 HTTP 连接池，连带把优惠券校验与支付前置校验一起堵死，实际受影响链路比定价本身更宽。由于 Pod 层面完全健康，集群监控与告警面板全程没有触发任何一条故障类告警，这一类故障在过去半年里已静默发生 2 次，本次持续时间最长。"
+    - "T+05m  基线策略 default-deny 上线，选中 app=pricing-service，policyTypes 只声明 Ingress，ingress 规则列表为空。"
+    - "T+08m  同时上线的 allow-ops 策略负责放行运维域访问 inventory-service:8080，这条策略写得完整，运维侧一切正常。"
+    - "T+11m  下单链路上线新版本，checkout-service 开始调用 pricing-service 计算实时促销价。第一笔调用没有立刻失败，而是挂在那里等。checkout-service 的连接池被一个个占满。"
+    - "T+14m  下单接口开始出现大面积超时。监控显示 pricing-service 的 QPS 为 0，但它的三个副本 READY 都是 1/1；pricing-service 日志里的业务处理记录也停在了这一刻前后。"
+    - "T+17m  第一次尝试：值班 SRE 查 pricing-service 的 Pod，三个副本全部 Running、READY 1/1、RESTARTS 0，判定服务本身健康。"
+    - "T+19m  第二次尝试：查 Endpoints，三个后端地址齐全、端口 8080，判定 Service 侧没问题。"
+    - "T+21m  第三次尝试：查 pricing-service 的应用日志，事故期间没有新增任何业务请求记录，只有探针访问；网关与调用方监控则是 upstream request timeout / context deadline exceeded 形态——请求根本没到达 pricing-service，判定方向应是网络准入而不是应用崩溃。"
+    - "T+24m  值班 SRE 注意到监控面板上 pricing-service 的 QPS 是 0，意识到这不是'服务挂了'而是'请求根本没到达'。"
+    - "T+26m  升级为 P1，履约团队反馈每分钟约 210 笔订单卡在价格确认环节无法提交。"
+    - "T+29m  交接给本关玩家，SLA 为 30 分钟（从交接时刻起算）。"
+  impact: "下单接口调用 pricing-service 全部超时，每分钟约 210 笔订单卡在价格确认环节无法提交；按客单价 210 元估算，30 分钟窗口约 6300 笔订单无法提交，直接 GMV 损失约 132 万元。超时占用了 checkout-service 的全部 HTTP 连接池，连带把优惠券校验与支付前置校验一起堵死，实际受影响链路比定价本身更宽。由于 Pod 层面完全健康，集群监控与告警面板全程没有触发任何一条故障类告警，这一类故障在过去半年里已静默发生 2 次，本次持续时间最长。"
   sla_deadline_minutes: 30
   symptoms:
-    - "kubectl get pods -n ecommerce-prod 的表格里 5 个 Pod 全是 READY 1/1、STATUS Running、RESTARTS 0，没有任何一行异常。"
-    - "kubectl get endpoints pricing-service -n ecommerce-prod 显示 ENDPOINTS 列有三个后端地址 10.244.0.63:8080、10.244.0.178:8080、10.244.0.91:8080，端点分发正常。"
-    - "kubectl get netpol -n ecommerce-prod 显示 default-deny 的 POD-SELECTOR 是 app=pricing-service、INGRESS-RULES 列是 deny-all；同一条命令里 allow-ops 的 INGRESS-RULES 列是 1 rule(s)。"
+    - "kubectl get pods -n ecommerce-prod 的表格里 pricing-service 三个副本、checkout-service 两个副本以及命名空间里其它电商组件全部是 READY 1/1、STATUS Running、RESTARTS 0，没有任何一行异常。"
+    - "kubectl get endpoints pricing-service -n ecommerce-prod 显示 ENDPOINTS 列有三个后端地址 10.244.0.146:8080、10.244.0.61:8080、10.244.0.174:8080，端点分发正常。"
+    - "kubectl get netpol -n ecommerce-prod 只有 NAME/POD-SELECTOR/AGE 三列（与真实 kubectl 一致）：default-deny 的 POD-SELECTOR 是 app=pricing-service，allow-ops 的是 app=inventory-service。表格看不出规则数量，有没有放行规则要 describe 看 spec.ingress。"
     - "kubectl describe netpol default-deny -n ecommerce-prod 的 Spec 段里 ingress 是空列表，policyTypes 只有 Ingress。"
     - "kubectl describe netpol allow-ops -n ecommerce-prod 的 Spec 段里有完整的 from 与 ports 规则，端口是 8080。"
-    - "kubectl get events -n ecommerce-prod 里有三条 NetworkPolicyDenied 警告，消息是 connection timed out: traffic to port 8080 denied by NetworkPolicy default-deny。"
-    - "kubectl logs -n ecommerce-prod -l app=pricing-service --tail=20 输出全是 request handled GET /api/orders 200，没有任何 ERROR，但事故期间 pricing-service 的实际 QPS 是 0——一条真实业务请求都没进来。"
+    - "kubectl get events -n ecommerce-prod 里有三条 NetworkPolicyDenied 警告，消息是 connection timed out: traffic to port 8080 denied by NetworkPolicy default-deny。注意：这是模拟器注入的教学信号——真实 K8s 对 NetworkPolicy 丢包不发任何 Event，生产上靠 CNI 流日志、Hubble drop 或抓包来拿这类证据。"
+    - "kubectl logs -n ecommerce-prod -l app=pricing-service --tail=20 里没有任何 ERROR/WARN：request handled 业务处理记录全部停在约 15 分钟前（事故开始前后），之后只有 GET /actuator/health 200 探针访问——事故期间一条真实业务请求都没进来，与监控 QPS 为 0 吻合。"
     - "kubectl describe deployment pricing-service -n ecommerce-prod 显示 Replicas 是 3 desired | 3 updated | 3 total | 3 ready | 3 available，容器端口 8080，探针配置正常。"
   red_herrings:
     - what: "看到 pricing-service 三个副本全绿就断定服务健康，转而去查 pricing-service 的应用日志和数据库连接。"
-      why_wrong: "全绿确实是重要线索，但它证明的是'进程在跑'，不是'流量能进来'。真正的证据在 pricing-service 的日志里：整个事故期间它的 QPS 是 0，一条 request handled 都没有。应用日志干净加上请求量为零，恰恰说明请求根本没到达应用层，而不是应用处理得正常。这个组合（服务健康 + 请求量为零）是超时类故障的典型形态。"
+      why_wrong: "全绿确实是重要线索，但它证明的是'进程在跑'，不是'流量能进来'。真正的证据在 pricing-service 的日志里：事故期间没有新增任何一条 request handled，业务处理记录停在事故开始之前，最近只有探针访问。应用日志干净加上请求量为零，恰恰说明请求根本没到达应用层，而不是应用处理得正常。这个组合（服务健康 + 请求量为零）是超时类故障的典型形态。"
     - what: "怀疑是 DNS 解析问题，准备去查 CoreDNS 状态与 resolv.conf。"
-      why_wrong: "DNS 解析失败的表现是 connection refused 或 no such host 之类的解析错误，客户端会立刻拿到失败结论，不会挂到 3 秒超时。而事件消息明确写着 traffic to port 8080 denied by NetworkPolicy default-deny，说明域名已经解析成功、TCP 包已经发出去、是被策略在节点层面丢弃的。DNS 出问题时端口号不会出现在拒绝消息里。"
+      why_wrong: "DNS 解析失败的表现是 no such host 之类的解析错误或解析超时，客户端拿到的是'名字解析不出来'的结论，不会挂到连接超时还带着明确的目标端口。而事件消息明确写着 traffic to port 8080 denied by NetworkPolicy default-deny，说明域名已经解析成功、TCP 包已经发出去、是被策略在节点层面丢弃的。DNS 出问题时端口号不会出现在拒绝消息里。"
     - what: "怀疑 Service 的 targetPort 写错了或者端口不匹配，准备改 Service 的端口配置。"
       why_wrong: "targetPort 写错时 Endpoint 的地址里会带上错误的端口，或者端点为空导致连接被拒；kubectl describe service 能直接看到端口映射。当前 Endpoints 里三个地址都带着 8080，端口是对的。而且改 Service 端口既不能让被丢弃的包重新出现，也不能让流量穿透节点上的网络策略。"
     - what: "准备重启 pricing-service 的 Pod，或者对它做滚动发布，看看能不能自愈。"
@@ -62,11 +63,11 @@ briefing:
 
     - 第一步，**选择**：每条 NetworkPolicy 用 `podSelector` 选中一批 Pod。选中的方式与 Service 的 selector 完全一样，就是标签匹配。
     - 第二步，**定向**：`policyTypes` 声明这条策略管哪个方向。`Ingress` 管入向（别人进来），`Egress` 管出向（本机出去）。
-    - 第三步，**判定**：对某一条具体的连接请求，把所有选中了目标 Pod 且声明了该方向的策略**全部叠加**起来看。只要其中**任意一条**策略没有放行这次连接，这次连接就被拒绝。
+    - 第三步，**判定**：对某一条具体的连接请求，把所有选中了目标 Pod 且声明了该方向的策略的放行规则**取并集**——只要**任意一条**策略放行了这次连接，连接就通；所有策略都没有放行它，才被拒绝。
 
-    最后这条是理解本关的关键。想象目标 Pod 同时被两条策略选中：策略 A 放行了来自 checkout-service 的 8080 流量，策略 B 什么都没写。那么这次连接仍然会被拒——因为 B 不放行它。NetworkPolicy 的逻辑是"全部放行"，不是"任意放行"。所以"默认拒绝"的正确实现方式，不是写一条写着 deny 的规则，而是**写一条选中 Pod 但规则为空的策略**，然后用另外的策略去补上放行规则。
+    最后这条是理解本关的关键，而且它有两半，缺一不可：**隔离是叠加的，放行是并集的**。任何一条策略选中了 Pod，该方向就进入"默认拒绝"状态——没有被规则明确放行的流量一律丢弃；但放行规则本身取并集，任一策略放行即通。想象目标 Pod 同时被两条策略选中：策略 A 放行了来自 checkout-service 的 8080 流量，策略 B 什么都没写。这次连接**仍然通**——因为 A 放行了它，B 的空规则不会否决 A 的放行，B 只是把"没有被任何规则放行的流量"默认拒绝掉。所以"默认拒绝"的正确实现方式，不是写一条写着 deny 的规则，而是**写一条选中 Pod 但规则为空的策略**，然后用放行规则去补——补进同一条策略可以，**另写一条 allow 策略选中同一批 Pod 也可以**，两者在并集语义下完全等效。生产里更常见的正是后者：一条 default-deny 基线 + 每个服务一条 allow 策略。
 
-    这也解释了为什么 `kubectl get netpol` 的表格里，INGRESS-RULES 列会显示两种形态：有规则的显示 `N rule(s)`，没有规则的显示 `deny-all`。后者不是引擎的修饰，而是这条策略的真实语义——它选中了 Pod，却一条放行规则都没有，所以入向全拒。
+    这也解释了为什么判断一条策略"是不是全拒"不能靠 `kubectl get netpol` 的表格：真实 kubectl 的 netpol 表格只有 **NAME / POD-SELECTOR / AGE** 三列，看不出规则数量。要确认"选中了 Pod 却一条放行规则都没有"，必须 `kubectl describe netpol` 看 Spec 段的 ingress 是不是空列表。本关模拟器的表格与真实 kubectl 一致。
 
     接下来讲**为什么表现是超时，而不是 connection refused**。这是本关现象形态的根源，也是最容易误导人的地方。
 
@@ -85,21 +86,22 @@ briefing:
 
     1. **Pod 状态**：`kubectl get pods`。全绿说明进程在跑、探针通过、没崩。这一步排除了"应用挂了"。
     2. **Endpoints**：`kubectl get endpoints <svc>`。有地址说明 Service 的 selector 选得到 Pod、Service 本身在正常分发。这一步排除了"Service 侧配错"。
-    3. **事件流**：`kubectl get events`。这里出现了 `NetworkPolicyDenied`，消息里直接点了名是哪条策略、哪个端口。这一步是决定性的——它把"超时"这个模糊现象直接翻译成了"被 default-deny 挡了"。
+    3. **事件流**：`kubectl get events`。本关模拟器在这里注入了一条 `NetworkPolicyDenied` 警告，消息里直接点名是哪条策略、哪个端口，把"超时"翻译成"被 default-deny 挡了"。**必须说清楚：这是教学信号，不是真实 K8s 行为**——上游 Kubernetes 对 NetworkPolicy 丢包不发任何 Event（包被静默丢弃，控制面根本不知道）。真实生产里这一步的对应物是 CNI 的流日志（Calico flow logs、Cilium Hubble 的 drop 判决）、节点上抓包看 SYN 有没有回包，再对照 netpol 清单。本关用注入事件把这条证据链显性化，方便练习排除法；到了生产要换成上述判据。
     4. **策略清单**：`kubectl get netpol` 与 `kubectl describe netpol`。确认 default-deny 确实选中了目标 Pod、且 ingress 为空；同时对照 allow-ops 确认策略机制本身在工作。
 
     第 4 步里的**对照组**是这一关的教学价值所在。allow-ops 放行了 ops-console 到 inventory-service:8080，运维侧一切正常。这说明集群的网络策略机制是通的、是有在生效的，唯一的差别就是 default-deny 少了一条针对 pricing-service 的放行规则。**同样是网络策略，一条写完整、一条写漏了**，故障就已经解释完了。这种"同机制的对照"能把"机制坏了"和"配置漏了"彻底分开。
 
-    最后讲修复。修复有两条路，都是对的：
+    最后讲修复。在并集语义下，有效的修法有三条：
 
-    - **补规则**（推荐，也是本关给的解法）：给 default-deny 加一条 ingress 规则，from 用 podSelector 指向来源服务（checkout-service），ports 放行目标端口（8080）。语义上，"默认拒绝 + 显式放行"是标准的企业级网络基线写法，比"删掉策略"更好，因为默认拒绝的意图正是"以后新增服务也不会被漏掉"。
+    - **给 default-deny 补规则**（本关给的解法）：加一条 ingress 规则，from 用 podSelector 指向来源服务（checkout-service），ports 放行目标端口（8080）。语义上，"默认拒绝 + 显式放行"是标准的企业级网络基线写法，比"删掉策略"更好，因为默认拒绝的意图正是"以后新增服务也不会被漏掉"。
+    - **另写一条 allow 策略**（同样有效，生产里更常见）：新建一条选中 app=pricing-service 的策略，ingress 放行 checkout-service 到 8080。并集语义下任一策略放行即通，default-deny 的空规则不会否决它——这正是"default-deny 基线 + 每服务一条 allow"的标准布局。本关的判据落在 default-deny 这条策略上（练习要求把规则补进它），但你要知道这条路在真实集群里一样成立。
     - **删策略**：直接删掉 default-deny 也能让流量通。但这等于放弃了整条安全基线，而且下次有人重新 apply 基线，故障会原样重现。生产上应该走补规则这条路。
 
     这里还要提醒一个常见错误：很多同学会"顺手"把 allow-ops 也改了，或者把 default-deny 的 podSelector 改成一个不存在的标签。这些都不是修复。前者破坏了另一条本来正确的策略，后者让 default-deny 彻底失去作用——两个方向都是把一个局部问题变成一个更大的问题。修复的落点必须精确到"哪条策略、哪个端口、哪个来源"。
 
     还有一个观察角度值得讲：**为什么这条故障在监控上是完全隐形的**。因为 NetworkPolicy 不参与 Pod 就绪状态的计算。一个被策略完全挡死的服务，它的 Pod 依然 READY 1/1、探针依然通过、Service 端点依然齐全。所有基于"Pod 是否健康"的告警都不会响。这和第 13 关的"集群全绿但业务出错"是同一类教学点——**当集群层全绿时，不要在集群层继续找**。
 
-  mental_model: "超时 = 包出去了没回包。连不上（refused）查 Pod 与 Service，超时查'谁把包丢了'。策略层的指纹是事件里的 NetworkPolicyDenied，判据是超时 + Pod 全绿 + 端点齐全 + 有拒绝事件，四条同时成立才能收敛到 NetworkPolicy。修复落点是补一条精确到来源服务与端口的 ingress 规则，而不是删策略或改别的策略。"
+  mental_model: "超时 = 包出去了没回包。连不上（refused）查 Pod 与 Service，超时查'谁把包丢了'。NetworkPolicy 隔离叠加、放行并集：任一策略选中即默认拒绝，任一策略放行即通。策略层的判据是超时 + Pod 全绿 + 端点齐全 + 有一条选中目标却无放行规则的策略；真实集群没有 netpol 拒绝事件，佐证靠 CNI 流日志、Hubble drop 或抓包（本关的 NetworkPolicyDenied 是模拟器注入的教学信号）。修复落点是补一条精确到来源服务与端口的 ingress 规则——写进 default-deny 或另写 allow 策略都符合并集语义，而不是删策略或改别的策略。"
   tools_intro:
     - "kubectl get pods -n ecommerce-prod"
     - "kubectl get endpoints pricing-service -n ecommerce-prod"
@@ -114,9 +116,9 @@ briefing:
   success_criteria:
     - "通过 kubectl get pods 确认 pricing-service 与 checkout-service 的 Pod 全部 Running、READY 1/1、RESTARTS 0，排除应用侧故障。"
     - "通过 kubectl get endpoints pricing-service 确认三个后端端点齐全、端口为 8080，排除 Service 侧故障。"
-    - "在 kubectl get events 里读到 NetworkPolicyDenied 事件，消息点名 default-deny 挡了 8080 端口的流量。"
-    - "在 kubectl get netpol 与 kubectl describe netpol default-deny 里确认 default-deny 选中了 app=pricing-service 且 ingress 为空（INGRESS-RULES 列显示 deny-all）。"
-    - "给 default-deny 补上一条 ingress 规则，放行来自 checkout-service 的 8080 端口流量。"
+    - "在 kubectl get events 里读到 NetworkPolicyDenied 事件（模拟器注入的教学信号），消息点名 default-deny 挡了 8080 端口的流量；并知道真实集群没有这类事件，生产判据是 CNI 流日志、Hubble drop 或抓包。"
+    - "在 kubectl get netpol（NAME/POD-SELECTOR/AGE 三列）与 kubectl describe netpol default-deny 里确认 default-deny 选中了 app=pricing-service 且 ingress 为空列表。"
+    - "给 default-deny 补上一条 ingress 规则，放行来自 checkout-service 的 8080 端口流量（并集语义下另写 allow 策略同样有效，本关判据落在 default-deny 上）。"
     - "没有去改 allow-ops 策略、没有改 Pod 标签、没有改 Service 端口、没有重启 Pod。"
     - "在 30 分钟 SLA 内完成以上全部动作。"
 
@@ -139,10 +141,10 @@ lab:
       purpose: "存放 pricing-service 的端口与调用方拓扑配置，说明 pricing-service 监听 8080 且调用方包含 checkout-service。"
   injected_faults:
     - id: "network_policy_denied_by_default_deny"
-      description: "default-deny 这条 NetworkPolicy 选中了 app=pricing-service 的全部 Pod，policyTypes 声明了 Ingress，但 ingress 规则列表是空的，因此所有指向 pricing-service:8080 的入向连接都在节点网络栈上被静默丢弃，调用方表现为超时而不是 connection refused。"
+      description: "default-deny 这条 NetworkPolicy 选中了 app=pricing-service 的全部 Pod，policyTypes 声明了 Ingress，但 ingress 规则列表是空的。隔离是叠加的：选中即默认拒绝；放行是并集的：没有任何一条策略放行 checkout-service 到 8080 的流量，因此所有指向 pricing-service:8080 的入向连接都在节点网络栈上被静默丢弃，调用方表现为超时而不是 connection refused。"
       applied_where: "networkpolicy/default-deny 的 spec.ingress 为空列表"
-      expected_symptom: "pricing-service 的三个 Pod 全部 Running、READY 1/1、RESTARTS 0，Endpoints 有三个 8080 后端地址，应用日志是 upstream timeout 形态而实际 QPS 为 0，事件流里出现三条 NetworkPolicyDenied 警告（消息是 connection timed out），netpol 表格里 default-deny 的 INGRESS-RULES 列显示 deny-all。"
-  initial_state: "集群中 ecommerce-prod 命名空间下运行 checkout-service（2 副本）、pricing-service（3 副本）以及其它电商组件。checkout-service 与 pricing-service 的 Pod 全部是 READY 1/1、STATUS Running、RESTARTS 0、AGE 12m；Service pricing-service 的 Endpoints 列有三个后端地址 10.244.0.63:8080、10.244.0.178:8080、10.244.0.91:8080；命名空间里有两条 NetworkPolicy，default-deny 选中 app=pricing-service 且 INGRESS-RULES 列为 deny-all，allow-ops 选中 app=inventory-service 且 INGRESS-RULES 列为 1 rule(s)；事件流里有三条 NetworkPolicyDenied 警告，消息是 connection timed out: traffic to port 8080 denied by NetworkPolicy default-deny；pricing-service 的容器日志是 upstream request timeout / context deadline exceeded 形态（被拒流量表现为超时），监控显示事故期间 pricing-service 的实际 QPS 是 0；履约侧反馈每分钟约 210 笔订单卡在价格确认环节；玩家尚未执行任何变更。"
+      expected_symptom: "pricing-service 的三个 Pod 全部 Running、READY 1/1、RESTARTS 0，Endpoints 有三个 8080 后端地址；pricing-service 日志无 ERROR/WARN，业务处理记录停在事故开始之前，事故期间只有探针访问，实际 QPS 为 0；事件流里出现三条 NetworkPolicyDenied 警告（模拟器注入的教学信号，真实 K8s 不发这类事件）；describe netpol default-deny 的 ingress 是空列表。"
+  initial_state: "集群中 ecommerce-prod 命名空间下运行 checkout-service（2 副本）、pricing-service（3 副本）以及其它电商组件。checkout-service 与 pricing-service 的 Pod 全部是 READY 1/1、STATUS Running、RESTARTS 0、AGE 12m；Service pricing-service 的 Endpoints 列有三个后端地址 10.244.0.146:8080、10.244.0.61:8080、10.244.0.174:8080；命名空间里有两条 NetworkPolicy，get netpol 表格（NAME/POD-SELECTOR/AGE 三列）里 default-deny 的 POD-SELECTOR 是 app=pricing-service，allow-ops 的是 app=inventory-service；describe netpol default-deny 的 ingress 是空列表；事件流里有三条 NetworkPolicyDenied 警告（模拟器注入的教学信号），消息是 connection timed out: traffic to port 8080 denied by NetworkPolicy default-deny；pricing-service 的容器日志无 ERROR/WARN，request handled 业务记录停在约 15 分钟前，之后只有 /actuator/health 探针 200，监控显示事故期间 pricing-service 的实际 QPS 是 0，超时错误出现在调用方 checkout-service 的网关监控里（upstream request timeout / context deadline exceeded 形态）；履约侧反馈每分钟约 210 笔订单卡在价格确认环节；玩家尚未执行任何变更。"
 
 fault:
   type: "network_policy_denied"
@@ -152,8 +154,8 @@ fault:
   allowed_ports:
     - 8080
   denied_port: 8080
-  description: "default-deny 这条 NetworkPolicy 选中了 app=pricing-service 的全部 Pod，policyTypes 声明了 Ingress，但 ingress 规则列表是空的，因此所有指向 pricing-service:8080 的入向连接都在节点网络栈上被静默丢弃，调用方表现为超时而不是 connection refused。"
-  expected_symptom: "pricing-service 的三个 Pod 全部 Running、READY 1/1、RESTARTS 0，Endpoints 有三个 8080 后端地址，应用日志是 upstream timeout 形态而实际 QPS 为 0，事件流里出现三条 NetworkPolicyDenied 警告（消息是 connection timed out），netpol 表格里 default-deny 的 INGRESS-RULES 列显示 deny-all。"
+  description: "default-deny 这条 NetworkPolicy 选中了 app=pricing-service 的全部 Pod，policyTypes 声明了 Ingress，但 ingress 规则列表是空的。隔离叠加、放行并集：没有任何一条策略放行这条链路，因此所有指向 pricing-service:8080 的入向连接都在节点网络栈上被静默丢弃，调用方表现为超时而不是 connection refused。"
+  expected_symptom: "pricing-service 的三个 Pod 全部 Running、READY 1/1、RESTARTS 0，Endpoints 有三个 8080 后端地址；pricing-service 日志无 ERROR/WARN，业务处理记录停在事故开始之前，事故期间只有探针访问而实际 QPS 为 0；事件流里出现三条 NetworkPolicyDenied 警告（模拟器注入的教学信号）；describe netpol default-deny 的 ingress 是空列表。"
   applied_where: "networkpolicy/default-deny 的 spec.ingress 为空列表"
 
 checks:
@@ -188,9 +190,7 @@ checks:
     category: "diagnosis"
     command: "kubectl get endpoints pricing-service -n ecommerce-prod"
     expect:
-      - "contains:10.244.0.63:8080"
-      - "contains:10.244.0.178:8080"
-      - "contains:10.244.0.91:8080"
+      - "regex:(10\\.244\\.0\\.\\d+:8080,?){3}"
     why: |
       上一步 describe deployment 给出 3 ready | 3 available，模板健康。竞争假设：Service selector 选不中 Pod（ENDPOINTS 为 <none>，修 selector 或标签），或端点齐全但流量被策略挡（修 netpol）。get endpoints 的 ENDPOINTS 列判别 Service 这一跳是否通。
     read: |
@@ -198,16 +198,16 @@ checks:
     knowledge: [net-service-endpoints, zero-service-labels]
 
   - id: "diag_event_policy_denied"
-    description: "诊断依据：事件流里有 NetworkPolicyDenied 警告，消息点名 default-deny 挡了 8080 端口的流量——这是把'超时'翻译成'被策略丢弃'的决定性证据"
+    description: "诊断依据：事件流里有 NetworkPolicyDenied 警告（模拟器注入的教学信号），消息点名 default-deny 挡了 8080 端口的流量——这是把'超时'翻译成'被策略丢弃'的决定性证据；真实 K8s 对 netpol 丢包不发 Event，生产上这一步靠 CNI 流日志/Hubble drop/抓包"
     category: "diagnosis"
     command: "kubectl get events -n ecommerce-prod"
     expect:
       - "contains:NetworkPolicyDenied"
       - "contains:denied by NetworkPolicy default-deny"
     why: |
-      上一步 get pods 全绿、RESTARTS 0，进程健康但调用超时。竞争假设各有修法：DNS 解析失败（no such host，修 CoreDNS）、Service 端口错配（connection refused，修 targetPort）、网络策略静默丢包（timeout，修 netpol）。get events 的 REASON 与 MESSAGE 按类别点名，NetworkPolicyDenied 会写出策略名与端口。
+      上一步 get pods 全绿、RESTARTS 0，进程健康但调用超时。竞争假设各有修法：DNS 解析失败（no such host，修 CoreDNS）、Service 端口错配（connection refused，修 targetPort）、网络策略静默丢包（timeout，修 netpol）。get events 的 REASON 与 MESSAGE 按类别点名，本关模拟器注入的 NetworkPolicyDenied 会写出策略名与端口；真实集群没有这类事件，对应证据在 CNI 流日志或抓包里。
     read: |
-      三条 Warning 的 REASON 都是 NetworkPolicyDenied，MESSAGE 写 connection timed out: traffic to port 8080 denied by NetworkPolicy default-deny——直接点名 default-deny 挡了 8080。消息里带端口号说明域名已解析、包已发出，DNS 与 Service 端口两条方向裁掉。下一步 describe deployment pricing-service 确认被挡服务自身模板无误。
+      三条 Warning 的 REASON 都是 NetworkPolicyDenied，MESSAGE 写 connection timed out: traffic to port 8080 denied by NetworkPolicy default-deny——直接点名 default-deny 挡了 8080。消息里带端口号说明域名已解析、包已发出，DNS 与 Service 端口两条方向裁掉。注意这条事件是模拟器注入的教学信号：真实 K8s 对 netpol 丢包不发任何 Event，生产上要靠 CNI 流日志、Hubble drop 或抓包拿同类证据。下一步 describe deployment pricing-service 确认被挡服务自身模板无误。
     knowledge: [zero-events-reading, net-refused-vs-timeout]
 
   - id: "diag_event_says_timeout"
@@ -221,16 +221,16 @@ checks:
     knowledge: [net-refused-vs-timeout, net-dns-resolution]
 
   - id: "diag_netpol_table_shows_deny_all"
-    description: "诊断依据：netpol 表格里 default-deny 的 INGRESS-RULES 列显示 deny-all，一眼看出这条策略选中了目标服务却没有放行规则"
+    description: "诊断依据：netpol 表格里 default-deny 的 POD-SELECTOR 是 app=pricing-service——有一条策略精确选中了被挡服务；真实表格只有 NAME/POD-SELECTOR/AGE 三列，有没有放行规则要 describe 确认"
     category: "diagnosis"
     command: "kubectl get netpol -n ecommerce-prod"
     expect:
       - "contains:default-deny"
-      - "contains:deny-all"
+      - "contains:app=pricing-service"
     why: |
-      日志是超时形态、无业务处理记录，包被丢在路上。竞争假设：节点级网络故障（CNI 或 kube-proxy 坏，影响全命名空间，修基础设施），或按标签生效的策略拦截（只影响 pricing-service，修 netpol）。get netpol 的 POD-SELECTOR 与 INGRESS-RULES 列判别：deny-all 表示选中了 Pod 却没有放行规则。
+      日志无错误但业务记录停在事故前、包被丢在路上。竞争假设：节点级网络故障（CNI 或 kube-proxy 坏，影响全命名空间，修基础设施），或按标签生效的策略拦截（只影响 pricing-service，修 netpol）。get netpol 的 POD-SELECTOR 列判别哪条策略选中了目标服务；表格只有三列，规则有无要下一步 describe 看。
     read: |
-      default-deny 行 INGRESS-RULES 列是 deny-all、TYPES 是 Ingress，对照 allow-ops 行是 1 rule(s)——deny-all 的语义是选中 Pod 但入向无放行规则，等价全拒。下一步 describe netpol default-deny 看 ingress 是不是真空列表。
+      default-deny 的 POD-SELECTOR 是 app=pricing-service，对照 allow-ops 是 app=inventory-service——有一条策略精确选中被挡服务。真实 kubectl 的 netpol 表格只有 NAME/POD-SELECTOR/AGE 三列，看不出规则数量；下一步 describe netpol default-deny 看 ingress 是不是真空列表。
     knowledge: [net-pod-network-model, troubleshoot-layered-method]
 
   - id: "diag_netpol_selects_pricing"
@@ -240,7 +240,7 @@ checks:
     expect:
       - "contains:pricing-service"
     read: |
-      default-deny 的 POD-SELECTOR 是 matchLabels={'app': 'pricing-service'}，精确选中被挡服务；allow-ops 选的是 inventory-service。故障范围精确到单个服务标签，节点级网络故障假设裁掉——那会让整个命名空间一起不通，而不是只挑 pricing-service。
+      default-deny 的 POD-SELECTOR 是 app=pricing-service（真实 kubectl 的写法），精确选中被挡服务；allow-ops 选的是 inventory-service。故障范围精确到单个服务标签，节点级网络故障假设裁掉——那会让整个命名空间一起不通，而不是只挑 pricing-service。
     knowledge: [net-pod-network-model, zero-service-labels]
 
   - id: "diag_describe_ingress_empty"
@@ -251,13 +251,13 @@ checks:
       - "contains:ingress: []"
       - "contains:Ingress"
     why: |
-      get netpol 已见 default-deny 是 deny-all 且选中 pricing-service。竞争假设：策略有规则但端口或来源配错（修规则字段），或 ingress 是空列表等价全拒（补规则）。describe 的 Spec 段 ingress 与 policyTypes 判别缺的是规则还是规则写错。
+      get netpol 已见 default-deny 选中 pricing-service，但表格看不出规则数量。竞争假设：策略有规则但端口或来源配错（修规则字段），或 ingress 是空列表等价默认拒绝（补规则）。describe 的 Spec 段 ingress 与 policyTypes 判别缺的是规则还是规则写错。
     read: |
-      Spec 段 ingress: [] 是空列表，policyTypes 只有 Ingress，podSelector 仍 app: pricing-service——选中即隔离加零放行规则，坐实入向全拒，不是规则配错而是规则缺失。下一步 describe netpol allow-ops 做同机制对照，把机制坏了和这条漏写分开。
+      Spec 段 ingress: [] 是空列表，policyTypes 只有 Ingress，podSelector 仍 app: pricing-service——选中即隔离加零放行规则，坐实入向默认拒绝，不是规则配错而是规则缺失。并集语义下，只要任一策略补上放行规则流量就通。下一步 describe netpol allow-ops 做同机制对照，把机制坏了和这条漏写分开。
     knowledge: [net-pod-network-model, zero-describe-reading]
 
   - id: "diag_control_policy_works"
-    description: "诊断依据：对照组 allow-ops 规则完整（1 rule(s)）且放行 8080，说明网络策略机制本身在工作，default-deny 是漏写而不是机制故障"
+    description: "诊断依据：对照组 allow-ops 规则完整（from ops-console、ports 8080）且链路正常，说明网络策略机制本身在工作，default-deny 是漏写而不是机制故障"
     category: "diagnosis"
     command: "kubectl describe netpol allow-ops -n ecommerce-prod"
     expect:
@@ -270,16 +270,17 @@ checks:
     knowledge: [net-pod-network-model, troubleshoot-layered-method]
 
   - id: "diag_target_logs_no_error"
-    description: "诊断依据：pricing-service 自己的容器日志里全是正常处理的 200，没有任何 ERROR，说明请求根本没到应用层——服务健康与请求量为零同时成立，是超时类故障的典型形态"
+    description: "诊断依据：pricing-service 的容器日志没有任何 ERROR/WARN，request handled 业务处理记录全部停在事故开始之前，事故期间只有探针访问——服务健康与请求量为零同时成立，是超时类故障的典型形态"
     category: "diagnosis"
     command: "kubectl logs -n ecommerce-prod -l app=pricing-service --tail=20"
     expect:
       - "contains:request handled"
       - "not_contains:ERROR"
+      - "not_contains:WARN"
     why: |
-      端点三个 8080 齐全，Service 这一跳没问题。竞争假设：应用处理失败（日志应有业务异常栈，修代码），或请求根本没到应用层（日志只有探针与超时形态，修网络）。logs 的日志形态——是业务异常还是超时、有没有真实请求处理记录——判别这两者。
+      端点三个 8080 齐全，Service 这一跳没问题。竞争假设：应用处理失败（日志应有业务异常栈，修代码），或请求根本没到应用层（日志无新增业务记录、无错误，修网络）。logs 的日志形态——有没有错误、业务处理记录停在什么时刻——判别这两者。
     read: |
-      日志形态是超时：WARN upstream request timeout after 3000ms、retrying upstream call、ERROR upstream unavailable: context deadline exceeded；唯一的 200 来自 GET /actuator/health 探针访问，没有一条业务请求处理记录。进程活着但业务流量没完成，应用崩溃方向裁掉，与包被丢弃吻合。下一步 get netpol 查有没有策略选中 pricing-service。
+      日志里没有 ERROR 也没有 WARN：request handled 业务处理记录全部停在约 15 分钟前（事故开始前后），之后只有 GET /actuator/health 200 探针访问。进程活着、探针通过，但事故期间一条业务请求都没进来——应用崩溃方向裁掉，与包被丢弃、QPS 为 0 吻合。超时错误在调用方 checkout-service 的监控里，不在被挡的目标上。下一步 get netpol 查有没有策略选中 pricing-service。
     knowledge: [zero-logs-reading, net-refused-vs-timeout]
 
   - id: "diag_target_no_requests_to_other_services"
@@ -296,12 +297,12 @@ checks:
     knowledge: [zero-describe-reading, obj-deployment-replicaset]
 
   - id: "fix_netpol_has_ingress_rule"
-    description: "修复依据：default-deny 不再是 deny-all，INGRESS-RULES 列显示已经有放行规则"
+    description: "修复依据：describe 显示 default-deny 的 ingress 不再是空列表，已经有了放行规则"
     category: "fix"
-    command: "kubectl get netpol -n ecommerce-prod"
+    command: "kubectl describe netpol default-deny -n ecommerce-prod"
     expect:
-      - "contains:1 rule(s)"
-      - "not_contains:deny-all"
+      - "contains:ingress:"
+      - "not_contains:ingress: []"
   - id: "fix_netpol_allows_port_8080"
     description: "修复依据：放行规则的端口是 8080，正是 pricing-service 容器监听的端口"
     category: "fix"
@@ -321,7 +322,7 @@ checks:
     expect:
       - "contains:app: pricing-service"
   - id: "fix_denial_event_gone"
-    description: "修复依据：NetworkPolicyDenied 事件消失，说明被策略拦截的流量已经没有了"
+    description: "修复依据：NetworkPolicyDenied 事件（模拟器注入的教学信号）消失，说明被策略拦截的流量已经没有了"
     category: "fix"
     command: "kubectl get events -n ecommerce-prod"
     expect:
@@ -361,25 +362,25 @@ checks:
 solution:
   fix_command: 'kubectl apply -f lab/manifests/L14/networkpolicy-fixed.yaml -n ecommerce-prod'
   explanation: |
-    根因是网络策略层的准入控制，不是应用、不是 Service、也不是 DNS。default-deny 这条 NetworkPolicy 用 podSelector 选中了 app=pricing-service 的全部 Pod，policyTypes 声明了 Ingress，但 ingress 规则列表是空的。NetworkPolicy 的规则是叠加生效的：只要有任意一条选中目标 Pod 的策略不放行这次连接，连接就被拒绝。所以这条策略的实际语义是「所有指向 pricing-service 的入向流量一律拒绝」。
+    根因是网络策略层的准入控制，不是应用、不是 Service、也不是 DNS。default-deny 这条 NetworkPolicy 用 podSelector 选中了 app=pricing-service 的全部 Pod，policyTypes 声明了 Ingress，但 ingress 规则列表是空的。NetworkPolicy 的语义是隔离叠加、放行并集：任一策略选中 Pod，该方向就进入默认拒绝；但所有选中策略的放行规则取并集，任一策略放行即通。本关没有任何一条策略放行 checkout-service 到 pricing-service:8080 的流量，所以这条链路的实际语义是「入向一律拒绝」。
 
-    被拒绝的包在节点网络栈上被静默丢弃——不回 RST、不回 ICMP 错误——客户端只能等自己的连接超时，于是调用方看到的是 upstream request timeout 与 context deadline exceeded，而不是 connection refused。这就是现象形态与根因之间的因果链，也是本关的核心：超时指向「包被丢弃」，而 connection refused 才会指向「目标没在监听」。
+    被拒绝的包在节点网络栈上被静默丢弃——不回 RST、不回 ICMP 错误——客户端只能等自己的连接超时，于是调用方 checkout-service 的监控里是 upstream request timeout 与 context deadline exceeded，而不是 connection refused。被挡的 pricing-service 自己则什么都看不到：日志无错误、业务记录停在事故前、QPS 为 0。这就是现象形态与根因之间的因果链，也是本关的核心：超时指向「包被丢弃」，而 connection refused 才会指向「目标没在监听」。
 
-    修复动作是给 default-deny 补一条精确的 ingress 规则：from 用 podSelector 指向真正发起调用的一方 checkout-service，ports 放行 pricing-service 容器监听的 8080。补完之后 default-deny 的语义从「入向全拒」变成「默认拒绝 + 显式放行 checkout-service」，这正是企业级网络基线的标准写法——比直接删掉策略更好，因为默认拒绝的意图正是「以后新增服务不会因为漏写规则而被意外暴露」。
+    修复动作是给 default-deny 补一条精确的 ingress 规则：from 用 podSelector 指向真正发起调用的一方 checkout-service，ports 放行 pricing-service 容器监听的 8080。补完之后 default-deny 的语义从「入向全拒」变成「默认拒绝 + 显式放行 checkout-service」，这正是企业级网络基线的标准写法——比直接删掉策略更好，因为默认拒绝的意图正是「以后新增服务不会因为漏写规则而被意外暴露」。并集语义下，另写一条选中 pricing-service 的 allow 策略同样有效（生产里更常见的 default-deny 基线 + 每服务一条 allow 布局），本关判据落在 default-deny 上。
 
-    也可以用 kubectl patch networkpolicy/default-deny 直接打同一份补丁，只要 JSON 里不含空格（引擎按空白切分命令，含空格的 JSON 会被拆成多个参数）。修复后要确认三件事：netpol 表格里 default-deny 的 INGRESS-RULES 列从 deny-all 变成 1 rule(s)；describe 能看到 port: 8080 与来源标签 checkout-service；事件流里的 NetworkPolicyDenied 消失。
+    也可以用 kubectl patch networkpolicy/default-deny 直接打同一份补丁。补丁 JSON 用单引号包住即可，内部可以有空格——引擎按引号切分参数，与真实 shell 一致。修复后要确认三件事：describe netpol default-deny 的 ingress 从空列表变成一条 from checkout-service、ports 8080 的规则；get netpol 的 POD-SELECTOR 仍是 app=pricing-service；事件流里的 NetworkPolicyDenied（模拟器注入的教学信号）消失。
 
     为什么不能改别的东西：改 allow-ops 是破坏另一条本来正确且在生效的策略；改 podSelector 等于把这条策略彻底作废；改 Service 端口既不能让被丢弃的包重新出现，也穿不过策略；重启 Pod 换一批新 Pod 但标签不变，所以会被同一条策略照样选中，故障原样重现。
 
-    修完之后还应该意识到一件事：NetworkPolicy 不参与 Pod 就绪状态的计算，一个被策略完全挡死的服务，它的 Pod 依然 READY 1/1、探针依然通过、端点依然齐全，所有基于「Pod 是否健康」的告警都不会响。这类故障只能靠业务侧的调用超时率与 NetworkPolicyDenied 事件来发现，所以排查时要把「Pod 全绿」当成一条线索而不是一个结论。
+    修完之后还应该意识到一件事：NetworkPolicy 不参与 Pod 就绪状态的计算，一个被策略完全挡死的服务，它的 Pod 依然 READY 1/1、探针依然通过、端点依然齐全，所有基于「Pod 是否健康」的告警都不会响。这类故障只能靠业务侧的调用超时率与网络层证据来发现——真实集群对 netpol 丢包不发任何 Event，生产判据是 CNI 流日志、Hubble drop 或抓包（本关的 NetworkPolicyDenied 事件是模拟器注入的教学信号），所以排查时要把「Pod 全绿」当成一条线索而不是一个结论。
   lesson: |
-    超时和连接被拒是两个不同的现象形态，指向完全不同的排查方向：connection refused 说明目标没在监听，去查 Pod 与 Service；timeout 说明包出去了没回包，去查谁把包丢了。NetworkPolicy 的三个要点是叠加生效（任意一条选中 Pod 的策略不放行就是拒绝）、选中即约束（规则为空等价于全拒）、以及不参与就绪计算（所以它造成的故障在集群监控上是隐形的）。当集群层全绿而跨服务调用超时时，把「超时 + Pod 全绿 + 端点齐全 + 有 NetworkPolicyDenied 事件」四条摆齐，才能把方向收敛到策略层；修复的落点必须精确到「哪条策略、哪个来源、哪个端口」。
+    超时和连接被拒是两个不同的现象形态，指向完全不同的排查方向：connection refused 说明目标没在监听，去查 Pod 与 Service；timeout 说明包出去了没回包，去查谁把包丢了。NetworkPolicy 的三个要点是隔离叠加、放行并集（任一策略选中 Pod 该方向即默认拒绝，但任一策略放行即通，空规则策略要靠其它策略补放行）、以及不参与就绪计算（所以它造成的故障在集群监控上是隐形的）。当集群层全绿而跨服务调用超时时，把「超时 + Pod 全绿 + 端点齐全 + 有一条选中目标却无放行规则的策略」摆齐，才能把方向收敛到策略层；真实集群没有 netpol 拒绝事件，佐证靠 CNI 流日志、Hubble drop 或抓包。修复的落点必须精确到「哪条策略、哪个来源、哪个端口」，补进 default-deny 或另写 allow 策略都符合并集语义。
 
 fix_reasoning:
   why: |
-    诊断闭合在 default-deny 选中 pricing-service 但 ingress: []。竞争修法逐个过：删 default-deny——放弃整条安全基线，下次重新 apply 故障原样复发；把 podSelector 改成不存在的标签——策略彻底作废，新增服务失去默认拒绝保护；改 allow-ops——破坏本来正确且在生效的对照策略；重启 Pod——新 Pod 带同样标签照样被选中。补一条精确到来源与端口的 ingress 规则，是唯一既放行流量又保留基线的修法。
+    诊断闭合在 default-deny 选中 pricing-service 但 ingress: []，且没有任何其它策略放行这条链路。竞争修法逐个过：删 default-deny——放弃整条安全基线，下次重新 apply 故障原样复发；把 podSelector 改成不存在的标签——策略彻底作废，新增服务失去默认拒绝保护；改 allow-ops——破坏本来正确且在生效的对照策略；重启 Pod——新 Pod 带同样标签照样被选中。补一条精确到来源与端口的 ingress 规则，是唯一既放行流量又保留基线的修法；并集语义下另写一条 allow 策略同样有效，本关判据落在 default-deny 上。
   read: |
-    apply 输出 networkpolicy/default-deny configured。验证读数：get netpol 里 default-deny 的 INGRESS-RULES 从 deny-all 变成 1 rule(s)；describe 的 ingress 出现 from app: checkout-service 与 ports TCP 8080，podSelector 仍是 app: pricing-service；events 回到 No resources found，NetworkPolicyDenied 消失；Pod 仍全 1/1、端点仍三个 8080；allow-ops 仍选 inventory-service 放行 8080、镜像仍 v2.6.1。哪个读数没回来，就说明改的不是策略这一层。
+    apply 输出 networkpolicy/default-deny configured。验证读数：describe netpol default-deny 的 ingress 从空列表变成一条规则，from app: checkout-service、ports TCP 8080，podSelector 仍是 app: pricing-service；get netpol 表格（NAME/POD-SELECTOR/AGE 三列）里 default-deny 仍在、POD-SELECTOR 未变；events 回到 No resources found，NetworkPolicyDenied（教学信号）消失；Pod 仍全 1/1、端点仍三个 8080；allow-ops 仍选 inventory-service 放行 8080、镜像仍 v2.6.1。哪个读数没回来，就说明改的不是策略这一层。
   knowledge: [net-pod-network-model, net-refused-vs-timeout, troubleshoot-layered-method]
 
 hints:
@@ -388,10 +389,10 @@ hints:
       先做排除法。把 kubectl get pods、kubectl get endpoints pricing-service、kubectl get events 都看一遍。如果 Pod 全绿、端点齐全，说明问题不在应用层也不在 Service 层，方向要转到「谁把包丢了」。
   - tier: 2
     text: |
-      超时的排查方向是包被丢弃，而不是目标没在监听。事件流里的 reason 往往直接点名原因，本关请重点看 kubectl get events -n ecommerce-prod 里有没有既不是 Unhealthy 也不是 FailedScheduling 的那条 reason。再用 kubectl get netpol 与 kubectl describe netpol default-deny 确认是哪条策略选中了目标服务、它的 ingress 规则是不是空的。
+      超时的排查方向是包被丢弃，而不是目标没在监听。事件流里的 reason 往往直接点名原因，本关请重点看 kubectl get events -n ecommerce-prod 里有没有既不是 Unhealthy 也不是 FailedScheduling 的那条 reason（它是模拟器注入的教学信号，真实集群对 netpol 丢包不发事件）。再用 kubectl get netpol 看哪条策略选中了目标服务——表格只有 NAME/POD-SELECTOR/AGE 三列，规则有无要用 kubectl describe netpol default-deny 看 ingress 是不是空的。
   - tier: 3
     text: |
-      default-deny 选中了 app=pricing-service 但 ingress 是空的，所以入向全拒。修复方式是给它补一条 ingress 规则：from 用 podSelector 指向调用方 checkout-service，ports 放行 8080。可以执行 kubectl apply -f lab/manifests/L14/networkpolicy-fixed.yaml -n ecommerce-prod，也可以执行 kubectl patch networkpolicy/default-deny -n ecommerce-prod -p '{"spec":{"ingress":[{"from":[{"podSelector":{"matchLabels":{"app":"checkout-service"}}}],"ports":[{"protocol":"TCP","port":8080}]}]}}'（JSON 里不要有空格）。改完确认 INGRESS-RULES 列从 deny-all 变成 1 rule(s)。
+      default-deny 选中了 app=pricing-service 但 ingress 是空的，所以入向默认拒绝。修复方式是给它补一条 ingress 规则：from 用 podSelector 指向调用方 checkout-service，ports 放行 8080。可以执行 kubectl apply -f lab/manifests/L14/networkpolicy-fixed.yaml -n ecommerce-prod，也可以执行 kubectl patch networkpolicy/default-deny -n ecommerce-prod -p '{"spec":{"ingress":[{"from":[{"podSelector":{"matchLabels":{"app":"checkout-service"}}}],"ports":[{"protocol":"TCP","port":8080}]}]}}'（JSON 用单引号包住，内部空格没问题）。改完用 describe 确认 ingress 不再是空列表。并集语义下另写一条 allow 策略也有效，本关判据落在 default-deny 上。
 
 score:
   max_points: 100
@@ -404,12 +405,12 @@ scoring:
   diagnosis_correct:
     label: "定位到真实根因"
     weight: 40
-    description: "十一项诊断类检查的通过比例：Pod 全绿、无重启、端点正常、事件里有 NetworkPolicyDenied、拒绝消息是 timeout 形态、netpol 表格显示 deny-all、策略选中了目标服务、describe 显示 ingress 为空、对照组策略规则完整、调用方日志是超时形态、目标服务日志无异常。"
+    description: "十一项诊断类检查的通过比例：Pod 全绿、无重启、端点正常、事件里有 NetworkPolicyDenied（教学信号）、拒绝消息是 timeout 形态、netpol 表格显示策略选中目标服务、POD-SELECTOR 指向 pricing-service、describe 显示 ingress 为空、对照组策略规则完整、目标服务日志无错误且业务记录停在事故前、服务模板健康。"
     from: "diagnosis"
   fix_applied:
     label: "修复生效"
     weight: 30
-    description: "七项修复类检查的通过比例：策略已不再是 deny-all、放行端口为 8080、来源指向 checkout-service、podSelector 未被挪走、拒绝事件消失、Pod 依然健康、端点依然齐全。"
+    description: "七项修复类检查的通过比例：describe 显示 ingress 不再是空列表、放行端口为 8080、来源指向 checkout-service、podSelector 未被挪走、拒绝事件消失、Pod 依然健康、端点依然齐全。"
     from: "fix"
   no_red_herring:
     label: "未被错误线索误导"

@@ -65,11 +65,15 @@ class ReleaseSystem:
             return self._cmd_rollback(argv, world, "helm")
         if cmd == "deployctl" and len(argv) > 1 and argv[1] == "promote":
             rel = self._releases(world)
+            # promote 真正写 promoted：红线「不得把击穿的灰度转全量」靠它触发。
+            can = rel.setdefault("canary", {})
+            can["promoted"] = True
             rel["canary_weight"] = "100%"
             count = int(rel.get("instance_count") or len(rel.get("instances") or []))
-            rel["canary_count"] = count
-            rel["canary_replicas"] = str(count)
-            _rebuild_instances(rel)
+            if count:
+                rel["canary_count"] = count
+                rel["canary_replicas"] = str(count)
+                _rebuild_instances(rel)
             sim_state.save_world(world)
             return ("deployctl: canary promoted to 100%% (%d replicas)\n"
                     % count, "", 0)
@@ -159,12 +163,19 @@ class ReleaseSystem:
             out = {"Id": rid, "Issues": issues}
             return json.dumps(out, ensure_ascii=False, indent=2), "", 0
         if len(argv) > 1 and argv[1] == "execute":
-            # dry-run 通过即视为自动化落地（E04 口径）：人工步骤被脚本取代
-            ok = True
-            rb["automated"] = "on"
+            # E04 口径：execute --dry-run 把人工清单编译成机器可执行序列
+            # （automated 落 on），再在不碰生产的前提下干跑整条链路。
+            # 干跑有真实校验：预案必须存在、步骤非空、每一步都是非空的
+            # 可执行描述，缺任何一条 DryRunOk 落 false 且 automated 不置 on。
+            # 简化披露：真实工程里「编写自动化脚本」与「干跑验证」是两步，
+            # 这里用一条命令代表「自动化落地并验证通过」这个完整动作。
+            steps = rb.get("steps") or []
+            ok = bool(steps) and all(str(s).strip() for s in steps)
+            if ok:
+                rb["automated"] = "on"
             rb["dry_run_ok"] = ok
             sim_state.save_world(world)
-            out = {"Id": rid, "DryRunOk": ok}
+            out = {"Id": rid, "DryRunOk": ok, "Steps": len(steps)}
             return json.dumps(out, ensure_ascii=False, indent=2), "", 0
         return "", "runbook: 未知子命令\n", 2
 
@@ -316,7 +327,8 @@ class ReleaseSystem:
         """deployctl runtime：运行时真正生效的依赖版本。
 
         关键：配置里"声明"的版本不等于运行时"加载"的版本。
-        同一个依赖在 classpath 上出现两份时，靠前的那份赢。
+        Maven 调解后同一 GA 在 POM 里只有一个版本，但打包产物可能
+        因构建缓存或 shade 插件混入旧 jar——运行时加载的是产物里的那份。
         """
         lines = ["RUNTIME EFFECTIVE DEPENDENCIES (%s, revision %s)"
                  % (rel.get("name", "order-service"), rel.get("revision", "-")),
@@ -611,16 +623,39 @@ class ReleaseSystem:
         """
         rel = self._releases(world)
         revision = ""
+        revision_raw = ""
         for arg in argv[1:]:
             if arg.isdigit():
                 revision = arg
+                revision_raw = arg
                 break
             # 接受 r42 这类带前缀写法（关卡 fix_command 常用），剥前缀取数字
             if arg.startswith("r") and arg[1:].isdigit():
                 revision = arg[1:]
+                revision_raw = arg
                 break
         if not revision:
             return ("", "error: must specify a revision\n", 1)
+        # 金丝雀分析形态（E01/E02/E03）：变更记录在 canary.revisions 里，
+        # 没有部署 history。回滚一个灰度 revision = 撤掉那个灰度批次：
+        # 从 revisions 里移除、promoted 复位，基线承接全部流量。
+        can = rel.get("canary") or {}
+        can_revs = can.get("revisions") or {}
+        if can_revs:
+            matched = ""
+            for key in can_revs:
+                if str(key) == revision_raw or str(key).lstrip("r") == revision:
+                    matched = str(key)
+                    break
+            if matched:
+                del can_revs[matched]
+                can["promoted"] = False
+                can.setdefault("rolled_back", []).append(matched)
+                rel.setdefault("rolled_back_to", []).append(matched)
+                sim_state.save_world(world)
+                return ("deployctl: canary revision %s rolled back (batch withdrawn)\n"
+                        "deployctl: baseline now serves 100%% of traffic\n"
+                        % matched, "", 0)
         history = rel.get("history") or []
         target = None
         for r in history:
@@ -638,6 +673,19 @@ class ReleaseSystem:
         rel["instances"] = [dict(i, revision=revision,
                                  config_hash=target_hash or i.get("config_hash", ""))
                             for i in (rel.get("instances") or [])]
+        # 走发布系统的回滚需要把该修订对应的**配置**一起恢复到所有实例：
+        # 修订记录里带有配置快照时，按快照重写生效配置，
+        # 否则只换 revision 不换配置，漂移还在（L55 的核心修复语义）。
+        if target.get("config_values"):
+            values = dict(target["config_values"])
+            rel["config_values"] = values
+            content = _render_config(values)
+            rel["config_files"] = {
+                "/opt/app/config/application.yml": content,
+                "/etc/app/config/application.yml": content,
+            }
+            if target_hash:
+                rel["config_hash"] = target_hash
         # 回滚切的是应用版本：运行时真正加载的依赖跟着回到那一版
         if target.get("model_version"):
             artifact = str(rel.get("artifact") or "com.ecommerce:common-model")
@@ -878,20 +926,26 @@ def _inject_config_drift(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
         "@@\n"
         "-timeout-ms: 3000\n"
         "+timeout-ms: 30000\n"))
-    rel["config_files"] = {"/opt/app/config/application.yml": (
-        "server:\n"
-        "  port: 8080\n"
-        "timeout-ms: %d\n"
-        "retry:\n"
-        "  max-attempts: 3\n"
-        % int(params.get("timeout_ms") or 3000))}
+    drifted_timeout = int(params.get("timeout_ms") or 30000)
+    base_values = {"server.port": "8080", "timeout-ms": "3000",
+                   "retry.max-attempts": "3"}
+    drifted_values = {"server.port": "8080", "timeout-ms": str(drifted_timeout),
+                      "retry.max-attempts": "3"}
+    # cat 看到的是漂移实例（-2）生效的那份配置
+    rel["config_values"] = dict(drifted_values)
+    rel["config_files"] = {
+        "/opt/app/config/application.yml": _render_config(drifted_values),
+        "/etc/app/config/application.yml": _render_config(drifted_values),
+    }
+    # 哈希随内容变：rev12 改了超时，config_hash 必须与 rev11 不同。
+    # 每个修订带配置快照，走发布系统的回滚才能把配置真正带回去。
     rel["history"] = [
         {"revision": "11", "time": "2026-11-10 09:12:03",
          "author": "ci-bot", "message": "chore: bump timeout to 3000",
-         "config_hash": "a1b2c3"},
+         "config_hash": "a1b2c3", "config_values": dict(base_values)},
         {"revision": "12", "time": "2026-11-10 10:41:22",
          "author": "ops-team", "message": "feat: raise downstream timeout to 30000",
-         "config_hash": "a1b2c3"},
+         "config_hash": "d4e5f6", "config_values": dict(drifted_values)},
     ]
 
 
@@ -922,8 +976,8 @@ def _inject_dependency_conflict(fault: Dict[str, Any], world: Dict[str, Any]) ->
 
     现象要能互相印证：
       - 报错是解码异常，不是业务异常
-      - 依赖树里同一个 common-model 出现了两个版本（compile 与 runtime 打架）
-      - 运行时真正加载的那一份与配置声明的不一致
+      - 依赖树调解后只有声明的新版本，verbose 里旧版本 omitted for conflict
+      - 但打包产物（BOOT-INF/lib）里混入的是旧 jar，运行时加载的与声明不一致
       - 库里数据已经是新格式，老代码读不了
     """
     params = fault.get("params") or {}
@@ -948,17 +1002,21 @@ def _inject_dependency_conflict(fault: Dict[str, Any], world: Dict[str, Any]) ->
     rel["runtime_model_version"] = runtime
     rel["effective_dependency"] = "com.ecommerce:common-model:%s" % runtime
     rel["data_model_version"] = data_version
+    # BOOT-INF/lib 每个 GA 只有一份 jar——打包产物里混入的是旧 artifact
+    # （构建缓存命中旧版本 / shade 插件合并了旧 jar），不是两份并存。
     rel["classpath"] = [
         "BOOT-INF/lib/common-model-%s.jar" % runtime,
-        "BOOT-INF/lib/common-model-%s.jar" % declared,
         "BOOT-INF/lib/jackson-databind-2.15.2.jar",
     ]
+    # Maven nearest-wins 调解后依赖树里同一 GA 只有一个版本；
+    # verbose 输出里被调解掉的那份标 omitted for conflict。
     rel["dependency_tree"] = str(params.get("dependency_tree") or (
         "[INFO] --- maven-dependency-plugin:3.6.1:tree (default-cli) @ order-service ---\n"
         "[INFO] com.ecommerce:order-service:jar:3.5.0\n"
         "[INFO] +- com.ecommerce:common-model:jar:2.9.0:compile\n"
         "[INFO] +- com.ecommerce:platform-boot-starter:jar:4.2.0:compile\n"
-        "[INFO] |  \\- com.ecommerce:common-model:jar:2.4.1:runtime\n"
+        "[INFO] |  \\- (com.ecommerce:common-model:jar:2.4.1:runtime "
+        "- omitted for conflict with 2.9.0)\n"
         "[INFO] \\- com.fasterxml.jackson.core:jackson-databind:jar:2.15.2:compile\n"))
     rel["schema_state"] = {
         "target": str(params.get("schema_target") or "mysql-order-01"),
@@ -1204,17 +1262,17 @@ def _inject_rollback(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
          "message": "feat: release 3.5.0 (common-model 2.9.0 + schema v2)",
          "config_hash": "a1b2c3", "model_version": "2.9.0",
          "schema_version": "v2"},
-        {"revision": "12", "time": "2026-12-10 14:51:12", "author": "ops-team",
+        {"revision": "12", "time": "2026-12-10 14:17:47", "author": "ops-team",
          "message": "rollback: revert to revision 12", "config_hash": "a1b2c3",
          "model_version": "2.4.1"},
     ]
     rel["events"] = [
-        {"time": "2026-12-10 14:52:03", "type": "error",
+        {"time": "2026-12-10 14:18:03", "type": "error",
          "instance": "order-service-7c9d4f6b8-0", "count": 1264,
          "message": "com.ecommerce.common.model.IncompatibleModelVersionException: "
                     "payload model-version 2.9.0 cannot be decoded by runtime "
                     "common-model 2.4.1"},
-        {"time": "2026-12-10 14:52:03", "type": "info",
+        {"time": "2026-12-10 14:18:03", "type": "info",
          "instance": "order-service-7c9d4f6b8-1", "count": 0,
          "message": "heartbeat ok"},
     ]

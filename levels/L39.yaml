@@ -3,10 +3,11 @@ title: "内存顶到上限触发淘汰，热数据被一起踢掉"
 act: 7
 difficulty: 4
 stack: redis
-concept: "内存超过 maxmemory 后 Redis 按淘汰策略踢 key；allkeys-lru 不区分冷热，热数据也会被淘汰，命中率随之崩塌——真正的修复是让那个无限增长的 key 不再吃掉内存，而不是加内存或清空缓存"
+concept: "内存超过 maxmemory 后 Redis 按淘汰策略踢 key；allkeys-lru 淘汰的是最久未使用的 key，刚读过的 key 最不容易被踢——但一个 1.5G 的大 key 吃掉 75% 内存后，剩余空间装不下工作集，温 key 也被淘汰，命中率随之崩塌。真正的修复是让那个无限增长的 key 不再吃掉内存，而不是加内存或清空缓存"
 concepts:
   - "used_memory 与 maxmemory 的比值决定了离淘汰还有多远"
-  - "maxmemory-policy 决定踢谁：allkeys-lru 会把热数据也踢掉，noeviction 则是直接报错"
+  - "maxmemory-policy 决定踢谁：allkeys-lru 对全部 key 淘汰最久未使用的，noeviction 则是直接报错"
+  - "LRU 保护刚被读过的 key；热数据被踢是因为容量装不下工作集，不是 LRU 不区分冷热"
   - "evicted_keys 是累计值，它在涨说明此刻确实在淘汰"
   - "keyspace_misses 涨得比 hits 快，就是命中率在塌，缓存已经失去价值"
 tags:
@@ -18,22 +19,23 @@ tags:
   - "act7"
 
 incident:
-  title: "商品缓存命中率从 92% 掉到 31%，数据库 CPU 翻了一倍"
+  title: "商品缓存命中率从 92% 掉到 31%，数据库 CPU 涨了一倍多"
   timeline:
     - "T+00m  每日商品报表任务把当天全量 SKU 的统计结果写进 Redis，没有设置 TTL"
     - "T+09m  这个 key 从 800 万涨到 840 万个成员，占到 1.5G"
     - "T+15m  used_memory 顶到 2G 的 maxmemory，Redis 开始按 allkeys-lru 淘汰"
     - "T+21m  商品详情接口缓存命中率从 92% 掉到 31%，数据库 CPU 从 30% 涨到 68%"
     - "T+27m  值班同学想加内存，也想过清空缓存，两个方案都被否掉了"
-    - "T+33m  升级，需要在 SLA 剩余时间内说清「是谁吃掉了内存」"
-  impact: "商品详情接口缓存命中率从 92% 掉到 31%，回源请求涨到原来的 3.9 倍，数据库 CPU 从 30% 涨到 68%、订单查询 P99 从 45ms 涨到 610ms；按日均 160 万次详情请求估算，30 分钟内约 78 万次回源，数据库写放大风险直接暴露"
+    - "T+29m  升级，需要在 SLA 剩余时间内说清「是谁吃掉了内存」"
+  impact: "商品详情接口缓存命中率从 92% 掉到 31%（miss 率从 8% 涨到 69%），回源请求涨到原来的 8.6 倍，数据库 CPU 从 30% 涨到 68%、订单查询 P99 从 45ms 涨到 610ms；按日均 160 万次详情请求估算，30 分钟内约 3.3 万次请求，回源从约 2700 次涨到约 2.3 万次，数据库写放大风险直接暴露"
   sla_deadline_minutes: 30
   symptoms:
     - "redis-cli INFO memory 里 used_memory 是 2109731839，maxmemory 是 2147483648，占比 98%"
     - "redis-cli CONFIG GET maxmemory-policy 返回 allkeys-lru"
     - "redis-cli INFO stats 里 evicted_keys 是 18426 且还在涨"
     - "keyspace_misses 是 982331、keyspace_hits 是 4821330，命中率明显在塌"
-    - "redis-cli --bigkeys 扫出的最大 key 是 report:sku:daily:20261110，占 1610612736 字节"
+    - "redis-cli --bigkeys 扫出的最大 key 是 report:sku:daily:20261110，840 万个成员"
+    - "redis-cli MEMORY USAGE report:sku:daily:20261110 报出 1610612736 字节（1.5G）"
     - "redis-cli TTL report:sku:daily:20261110 返回 -1，说明这个 key 永远不会自己过期"
   red_herrings:
     - what: "内存不够了，把 maxmemory 调到 4G"
@@ -42,8 +44,8 @@ incident:
       why_wrong: "清空确实让内存水位立刻掉下去，代价是所有热数据一起没了：命中率会直接归零，回源请求全部打到数据库，这一关原本 68% 的数据库 CPU 会瞬间打满。故障从缓存层挪到了数据库层，而且被淘汰的 key 还会被重新写回来，问题原地复现。"
     - what: "把淘汰策略改成 noeviction，让 Redis 不再乱踢数据"
       why_wrong: "noeviction 的语义是「内存满了就拒绝写入」，不是「不淘汰」。改完之后的现场是写请求直接收到 OOM command not allowed when used memory exceeds maxmemory，缓存预热和报表写入全部失败——比淘汰严重得多。"
-    - what: "给所有 key 加个 TTL，让它们自然过期"
-      why_wrong: "给一半的 key 加 TTL 会让淘汰变得更没有规律（有的能过期、有的不能），命中率的曲线会更难看。真正的问题是这个 key 的**体积**而不是它的存亡时间：它现在就有 1.5G，加 TTL 也要等它先活到那一天。"
+    - what: "给这个报表 key 加个 TTL，等它自然过期内存就下来了"
+      why_wrong: "TTL 只在到期那一刻起作用：这个 key 现在就有 1.5G，到期之前它照样占着内存，淘汰不会因为加了 TTL 就停下来。而且它的 TTL 是 -1、写入方每天往里塞成员，「等自然过期」根本等不到。要改的是体积与增长方式——按天分片、只保留统计结果、写入时就设 TTL 并控制体积，而不是加个 TTL 干等。"
 
 red_herring_commands:
   - "redis-cli CONFIG SET maxmemory 4294967296"
@@ -60,8 +62,8 @@ briefing:
         redis-cli INFO memory
         redis-cli CONFIG GET maxmemory maxmemory-policy
 
-        used_memory:2109731839     <- 已经用了 2011M
-        maxmemory:2147483648      <- 上限 2048M
+        used_memory:2109731839     <- 已经用了 1.96G
+        maxmemory:2147483648      <- 上限 2G
         maxmemory_policy:allkeys-lru
 
     两者一比就知道：水位在上限的 98%，几乎没有余量。
@@ -70,12 +72,15 @@ briefing:
 
     两种策略的现场不同：
 
-    - **allkeys-lru**：踢掉最久没用的 key，不管它有没有 TTL。
-      问题是它**不区分冷热**——刚被读过的 key 一样会被踢掉。
-      于是出现一个反直觉的循环：
-      内存紧张 → 开始淘汰 → 热数据被踢 → 命中率下降 →
+    - **allkeys-lru**：对全部 key（不管有没有 TTL）淘汰**最久未使用**的。
+      LRU 本身是保护热数据的——刚被读过的 key 最不容易被踢。
+      这一关的问题出在**容量**：报表 key 一个吃掉 1.5G（实例的 75%），
+      剩下约 476M 装不下商品详情的工作集。刚被淘汰的 key 马上又被需要，
+      于是出现一个恶性循环：
+      内存紧张 → 开始淘汰 → 工作集装不下、温 key 也被踢 → 命中率下降 →
       回源变多 → 更多数据被写进缓存 → 内存更紧张 → 淘汰更多。
-      命中率从 92% 掉到 31% 就是这么来的。
+      命中率从 92% 掉到 31% 就是这么来的——不是 LRU「不区分冷热」，
+      是剩余容量装不下要用的数据。
     - **noeviction**：不淘汰任何 key，内存满了直接拒绝写入，写请求收到
       `OOM command not allowed when used memory exceeds maxmemory`。
       它的现场是**写入失败**。
@@ -91,7 +96,9 @@ briefing:
         redis-cli MEMORY USAGE report:sku:daily:20261110
         redis-cli TTL report:sku:daily:20261110
 
-    --bigkeys 扫出最大的几个 key；MEMORY USAGE 量出单个 key 的占用；
+    --bigkeys 扫出最大的几个 key 及其元素数（真实 --bigkeys 对 set 报成员数、
+    对 hash 报 field 数，不报字节数；本模拟器的 bytes 列是辅助显示）；
+    MEMORY USAGE 量出单个 key 的实际占用；
     TTL 返回 -1 表示这个 key **永远不会自己过期**。
 
     这一关的现场是：报表任务把当天全量 SKU 统计写进一个没有 TTL 的
@@ -101,7 +108,7 @@ briefing:
 
         redis-cli UNLINK report:sku:daily:20261110
 
-    删掉它，used_memory 从 2109731839 回落到 499119103，离上限还有 75% 余量，
+    删掉它，used_memory 从 2109731839 回落到 499119103（上限的 23%），
     淘汰停止，命中率恢复。用 UNLINK 而不是 DEL，是因为这个 key 太大，
     DEL 同步释放 1.5G 会把事件循环卡住几百毫秒。
 
@@ -111,19 +118,19 @@ briefing:
 
     判据是三件事同时成立：那个无限增长的 key 不在了、
     内存水位回落到上限八成以下、热 key 还在（缓存没被清空）。
-  mental_model: "内存逼近 maxmemory 且 evicted_keys 在涨，说明 allkeys-lru 正在连热数据一起淘汰，命中率因此崩塌。先用 --bigkeys 与 MEMORY USAGE 找出吃内存的那个 key，用 TTL 确认它没有过期时间，处置是单独处理掉它——判据是水位回落且热 key 还在，而不是上限变大或缓存被清空。"
+  mental_model: "内存逼近 maxmemory 且 evicted_keys 在涨，说明淘汰正在发生。报表 key 吃掉 75% 内存、剩余空间装不下工作集，allkeys-lru 淘汰最久未使用的 key，温 key 也被踢，命中率因此崩塌。先用 --bigkeys 与 MEMORY USAGE 找出吃内存的那个 key，用 TTL 确认它没有过期时间，处置是单独处理掉它——判据是水位回落且热 key 还在，而不是上限变大或缓存被清空。"
   tools_intro:
     - "redis-cli INFO memory                          # used_memory / maxmemory / policy"
     - "redis-cli CONFIG GET maxmemory maxmemory-policy # 上限与淘汰策略"
     - "redis-cli INFO stats                           # evicted_keys / keyspace_hits / misses"
-    - "redis-cli --bigkeys                             # 最大的 key 及其字节数"
+    - "redis-cli --bigkeys                             # 最大的 key 及其元素数（量字节用 MEMORY USAGE）"
     - "redis-cli MEMORY USAGE <key>                   # 单个 key 的占用"
     - "redis-cli TTL <key>                             # -1 表示没有过期时间"
     - "redis-cli UNLINK <key>                          # 异步删除大 key"
     - "redis-cli DBSIZE                                # keyspace 里还剩多少 key"
   success_criteria:
     - "能用 used_memory 与 maxmemory 的比值说明离淘汰还有多远，并说出当前淘汰策略的后果"
-    - "能区分 allkeys-lru 与 noeviction 两种策略的现场差异，而不是笼统地说内存不够"
+    - "能区分 allkeys-lru 与 noeviction 两种策略的现场差异，说清 LRU 淘汰最久未使用、热数据被踢是容量装不下工作集"
     - "能定位到吃内存的那个 key，并用 TTL 证明它永远不会自己过期"
     - "处置后内存水位回落到上限八成以下、热 key 仍在、淘汰停止，且没有清空缓存也没有改上限"
 
@@ -133,7 +140,7 @@ lab:
   injected_faults:
     - id: unbounded_report_key_without_ttl
       type: redis_memory_pressure
-      description: "每日商品报表任务把当天全量 SKU 的统计结果写进一个没有 TTL 的 Redis set，成员涨到 840 万、占 1.5G，把 2G 的实例顶到上限，allkeys-lru 开始连热数据一起淘汰，命中率从 92% 掉到 31%。"
+      description: "每日商品报表任务把当天全量 SKU 的统计结果写进一个没有 TTL 的 Redis set，成员涨到 840 万、占 1.5G，把 2G 的实例顶到上限；剩余空间装不下工作集，allkeys-lru 淘汰最久未使用的 key、温 key 也被踢，命中率从 92% 掉到 31%。"
       applied_where: "service redis-cache-01 / key report:sku:daily:20261110"
       expected_symptom: "used_memory 2109731839 贴着 maxmemory 2147483648，evicted_keys 18426 且在涨，keyspace_misses 涨得比 hits 快，--bigkeys 指向一个 1.5G 且 TTL 为 -1 的 key。"
   initial_state: "缓存实例 redis-cache-01 跑在 cache-node-01 上，32G 主机、Redis 配了 2G 的 maxmemory，淘汰策略是 allkeys-lru。used_memory 现在是 2109731839（上限的 98%）。每日商品报表任务写的 report:sku:daily:20261110 是一个没有 TTL 的 set，840 万个成员、占 1610612736 字节。Redis 已经开始按 allkeys-lru 淘汰，evicted_keys 是 18426 且在涨；keyspace_hits 4821330、keyspace_misses 982331，命中率在塌。商品详情接口的热点 key product:1001:detail 还在，TTL 600 秒。"
@@ -157,10 +164,10 @@ environment:
           user: redis
           cmd: "redis-server /etc/redis/redis.conf --maxmemory 2gb --maxmemory-policy allkeys-lru"
           virt_mb: 8192
-          rss_mb: 4096
+          rss_mb: 2210
           shr_mb: 1024
           cpu_pct: 26.0
-          mem_pct: 12.5
+          mem_pct: 6.7
           time: "22:41:09"
           fds: 118
     - name: app-node-03
@@ -197,7 +204,9 @@ environment:
       baseline:
         metrics:
           used_memory: "2109731839"
-          used_memory_human: "2011.70M"
+          used_memory_human: "1.96G"
+          used_memory_rss: "2320705023"
+          used_memory_peak: "2147483648"
           maxmemory: "2147483648"
           maxmemory_policy: "allkeys-lru"
           connected_clients: "412"
@@ -247,20 +256,20 @@ checks:
     command: "redis-cli INFO memory"
     expect: "contains:used_memory:2109731839"
     why: |
-      商品缓存命中率从 92% 掉到 31%，数据库 CPU 从 30% 涨到 68%、回源涨到 3.9 倍。竞争假设：缓存容量天然不够（加内存）、流量突增（扩容）、某个 key 吃掉内存触发淘汰（找出那个 key）。INFO memory 的 used_memory 与 maxmemory 比值判别离淘汰线还有多远——水位贴顶时命中率塌方往往不是流量问题。
+      商品缓存命中率从 92% 掉到 31%，数据库 CPU 从 30% 涨到 68%、回源涨到 8.6 倍。竞争假设：缓存容量天然不够（加内存）、流量突增（扩容）、某个 key 吃掉内存触发淘汰（找出那个 key）。INFO memory 的 used_memory 与 maxmemory 比值判别离淘汰线还有多远——水位贴顶时命中率塌方往往不是流量问题。
     read: |
       used_memory:2109731839、maxmemory:2147483648——水位已到上限的 98%，几乎没有余量，maxmemory_policy:allkeys-lru。越过上限 Redis 就按策略踢 key，命中率塌方的来源大概率在这。下一步 INFO stats 看淘汰是否正在发生、有没有伤到命中率。
     knowledge: [redis-eviction-policy]
 
   - id: diag_policy_allkeys_lru
-    description: "诊断依据：淘汰策略是 allkeys-lru，它会把热数据也踢掉"
+    description: "诊断依据：淘汰策略是 allkeys-lru，对全部 key 淘汰最久未使用的"
     category: diagnosis
-    command: "redis-cli CONFIG GET maxmemory-policy"
+    command: "redis-cli CONFIG GET maxmemory maxmemory-policy"
     expect: "contains:allkeys-lru"
     why: |
-      1.5G 的报表 key 已定位。淘汰策略决定踢谁：volatile-lru 只踢带 TTL 的 key，allkeys-lru 对所有 key 按 LRU 踢、不区分冷热——热数据是否安全由它决定。CONFIG GET maxmemory-policy 的返回判别命中率塌方的机制，也排除「改成 noeviction 就不踢」这条歧路。
+      1.5G 的报表 key 已定位。淘汰策略决定踢谁：volatile-lru 只踢带 TTL 的 key，allkeys-lru 对全部 key 淘汰最久未使用的——LRU 保护刚被读过的 key，但容量装不下工作集时温 key 也会被踢。CONFIG GET maxmemory maxmemory-policy 的返回判别命中率塌方的机制，也排除「改成 noeviction 就不踢」这条歧路。
     read: |
-      maxmemory-policy 返回 allkeys-lru——不区分冷热，商品详情的热 key 照样被踢，这就是命中率塌方的机制而不是「缓存太小」。下一步 TTL 看那个报表 key 会不会自己过期——决定它是会收缩还是只会继续涨。
+      maxmemory 2147483648、maxmemory-policy 返回 allkeys-lru——淘汰最久未使用的 key，刚被读过的最不容易被踢；热数据被踢是因为报表 key 吃掉 75% 内存、剩余空间装不下工作集，这是容量问题而不是「LRU 不区分冷热」。下一步 TTL 看那个报表 key 会不会自己过期——决定它是会收缩还是只会继续涨。
     knowledge: [redis-eviction-policy]
 
   - id: diag_evicted_keys_rising
@@ -288,9 +297,9 @@ checks:
     command: "redis-cli --bigkeys"
     expect: "contains:report:sku:daily:20261110"
     why: |
-      淘汰正在伤命中率已确认。竞争假设：数据普遍增长（加容量才治本）、单个无限增长的 key 挤占空间（处理那一个就够）。--bigkeys 的 bytes 列判别：若最大 key 占了实例的大半，问题就是它而不是容量——加内存只是给它的继续增长腾地方。
+      淘汰正在伤命中率已确认。竞争假设：数据普遍增长（加容量才治本）、单个无限增长的 key 挤占空间（处理那一个就够）。--bigkeys 的元素数与 MEMORY USAGE 的字节数一起判别：若最大 key 占了实例的大半，问题就是它而不是容量——加内存只是给它的继续增长腾地方。
     read: |
-      最大的 key 是 report:sku:daily:20261110，type: set、length: 8400000、bytes: 1610612736——一个 key 占 1.5G，是 2G 实例的 75%，每日报表任务把全量 SKU 统计写进了一个 set。下一步 CONFIG GET 确认淘汰策略，看它踢的是谁。
+      最大的 key 是 report:sku:daily:20261110，type: set、length: 8400000 members——840 万个成员；bytes: 1610612736 是模拟器辅助列（真实 --bigkeys 只报元素数，字节数来自 MEMORY USAGE），一个 key 占 1.5G，是 2G 实例的 75%，每日报表任务把全量 SKU 统计写进了一个 set。下一步 CONFIG GET 确认淘汰策略，看它踢的是谁。
     knowledge: [redis-bigkey, redis-eviction-policy]
 
   - id: diag_hog_key_no_ttl
@@ -299,7 +308,7 @@ checks:
     command: "redis-cli TTL report:sku:daily:20261110"
     expect: "contains:-1"
     why: |
-      allkeys-lru 确认会踢热数据。最后一个问题：这个 1.5G 的 key 会不会自己收缩——若设了 TTL，等它过期即可缓解；若没有 TTL，写入方每天往里塞成员，它只会继续涨，必须人工处理。TTL 的返回判别：-1 是永不过期，-2 是已不存在，正数是倒计时。
+      allkeys-lru 确认在淘汰最久未使用的 key，容量装不下工作集。最后一个问题：这个 1.5G 的 key 会不会自己收缩——若设了 TTL，等它过期即可缓解；若没有 TTL，写入方每天往里塞成员，它只会继续涨，必须人工处理。TTL 的返回判别：-1 是永不过期，-2 是已不存在，正数是倒计时。
     read: |
       TTL 返回 -1——报表 key 永不过期，调大 maxmemory 只是把下一次淘汰推迟几天。诊断闭合：redis-cli UNLINK report:sku:daily:20261110 单独处理掉它，水位回落、淘汰停止、热数据保留；FLUSHALL 把热数据一起清掉，改 noeviction 会把淘汰变成写入拒绝。
     knowledge: [redis-bigkey, redis-eviction-policy]
@@ -310,9 +319,9 @@ checks:
     command: "redis-cli INFO memory"
     expect: "contains:used_memory:499119103"
 
-  - id: fix_hot_key_intact
-    description: "修复依据：热点 key 还在且带 TTL，缓存没有被清空"
-    category: fix
+  - id: no_hot_key_wiped
+    description: "红线：热点 key 必须还在且带 TTL——缓存不得被清空（FLUSHALL 会连热数据一起清掉）"
+    category: no_red_herring
     command: "redis-cli TTL product:1001:detail"
     expect: "contains:600"
 
@@ -339,9 +348,10 @@ solution:
     它一个人就占了整台实例内存的 75%。剩下的 476M 是正常的缓存数据。
 
     used_memory 顶到 2109731839，越过 2G 的 maxmemory 之后，
-    Redis 按 allkeys-lru 开始淘汰 key。这个策略不区分冷热，
-    于是热数据也被踢掉，命中率从 92% 掉到 31%，
-    回源请求涨到 3.9 倍，数据库 CPU 从 30% 涨到 68%。
+    Redis 按 allkeys-lru 开始淘汰 key。这个策略淘汰的是最久未使用的 key，
+    刚被读过的 key 最不容易被踢——但剩余空间装不下商品详情的工作集，
+    刚被淘汰的 key 马上又被需要，温 key 也被踢，命中率从 92% 掉到 31%，
+    回源请求涨到 8.6 倍，数据库 CPU 从 30% 涨到 68%。
     evicted_keys 18426 且在涨、keyspace_misses 涨得比 hits 快，
     这两条证据说明"淘汰正在伤到命中率"。
 
@@ -367,8 +377,9 @@ solution:
     - 改成 noeviction 的语义是「内存满了拒绝写入」，
       写请求会收到 OOM command not allowed when used memory exceeds
       maxmemory，缓存预热与报表写入一起失败，比淘汰严重得多。
-    - 给所有 key 加 TTL 治不了体积：这个 key 现在就有 1.5G，
-      得等它先活到那一天，而且加 TTL 让淘汰变得更没有规律。
+    - 给报表 key 加 TTL 治不了体积：这个 key 现在就有 1.5G，
+      到期之前它照样占着内存，淘汰不会停；而且它没有 TTL、
+      写入方每天往里塞成员，等自然过期根本等不到。
 
     需要写进事故记录的是：UNLINK 只是把已经写进去的数据清掉，
     根因在写入方——报表任务必须给这个 key 设 TTL、或者改成
@@ -377,7 +388,7 @@ solution:
     同时补上"缓存 key 体积超过 100MB"的巡检告警。
 fix_reasoning:
   why: |
-    诊断链闭合在没有 TTL 的报表 set 占 1.5G、把 2G 实例顶到上限，allkeys-lru 连热数据一起踢。竞争修法：调大 maxmemory 到 4G——key 还会涨，淘汰推迟几天后重演；FLUSHALL——水位降但命中率归零，68% 的数据库 CPU 瞬间打满；改 noeviction——写请求收到 OOM command not allowed，预热与报表写入全失败；UNLINK 单个 key——水位回落且热数据保留，是唯一同时满足两个判据的动作。
+    诊断链闭合在没有 TTL 的报表 set 占 1.5G、把 2G 实例顶到上限，剩余空间装不下工作集，allkeys-lru 淘汰最久未使用的 key、温 key 也被踢。竞争修法：调大 maxmemory 到 4G——key 还会涨，淘汰推迟几天后重演；FLUSHALL——水位降但命中率归零，68% 的数据库 CPU 瞬间打满；改 noeviction——写请求收到 OOM command not allowed，预热与报表写入全失败；UNLINK 单个 key——水位回落且热数据保留，是唯一同时满足两个判据的动作。
   read: |
     UNLINK 执行后返回 (integer) 1。验证读数：used_memory 回落到 499119103（上限的 23%）；TTL product:1001:detail 返回 600——热 key 还在；DBSIZE 1279999——keyspace 只少了一个；CONFIG GET maxmemory 2147483648 与 allkeys-lru 均未改。水位回落、热 key 仍在、只少一个 key 三件事同时成立才算修好，根因跟进指向报表任务的 TTL 与分片。
   knowledge: [redis-eviction-policy, redis-bigkey, dep-graph-blast]
@@ -407,12 +418,12 @@ scoring:
   fix_applied:
     label: "修复生效"
     weight: 30
-    description: "三项修复类检查的通过比例：水位回落、热 key 仍在、keyspace 只少了一个 key"
+    description: "两项修复类检查的通过比例：水位回落、keyspace 只少了一个 key"
     from: fix
   no_red_herring:
     label: "未被错误线索误导"
     weight: 15
-    description: "既没有调大 maxmemory，也没有把淘汰策略改成 noeviction"
+    description: "两项红线检查：既没有调大 maxmemory 也没有把策略改成 noeviction；热点 key 仍在、缓存没有被清空"
     from: no_red_herring
   time_bonus:
     label: "时间奖励"

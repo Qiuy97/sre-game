@@ -6,10 +6,11 @@ metadata:
   labels:
     app: shop-frontend
 data:
-  # 对外域名与路由表
+  # 对外域名与路由表（故障态：/promotion 的 upstream 已被同步任务改成
+  # promotion-service-mall，与 changelog 记录一致；该 Service 尚未创建）
   external.host: "shop.ecommerce.com"
   route.promotion.path: "/promotion"
-  route.promotion.upstream: "promotion-service.ecommerce-prod.svc.cluster.local:80"
+  route.promotion.upstream: "promotion-service-mall.ecommerce-prod.svc.cluster.local:80"
   route.api.path: "/api"
   route.api.upstream: "shop-api.ecommerce-prod.svc.cluster.local:80"
   ingress.class: "nginx"

@@ -35,9 +35,9 @@ incident:
   red_herrings:
   - what: 伸缩组数量配置不对，调大 MaxSize 或 DesiredCapacity 再扩一次。
     why_wrong: 数量配置正常且扩容已触发，失败发生在创建之后的启动阶段。改 Min/Max/Desired 只改变扩多少台，新实例仍按同一份旧镜像配置创建，扩十台失败十台。数量参数与形态参数是两层，改数量不碰形态。
-  - what: 镜像仓库故障拉不下来，等仓库恢复。
-    why_wrong: 旧镜像 m-bp1appv2-old 是存在的自定义镜像，拉取成功，失败在启动阶段：旧版本应用读不到新版依赖的配置项而退出。镜像拉取失败的表象是创建阶段报 ImagePull
-      类错误，与启动后退出是两个阶段。
+  - what: 镜像不可用，等镜像恢复。
+    why_wrong: 旧镜像 m-bp1appv2-old 是存在的自定义镜像，实例能创建出来，失败在启动阶段：旧版本应用读不到新版依赖的配置项而退出。若镜像
+      ID 不存在或不可用，伸缩创建会在创建阶段直接报 InvalidImageId.NotFound 类错误、实例根本建不出来，与启动后退出是两个阶段。
   - what: 手动 RunInstances 用新镜像补几台，先把峰值扛过去。
     why_wrong: 手动补容量能临时止血，但绕过了弹性机制：伸缩配置里的旧镜像还在，下一次自动扩容照样失败，而且手动实例不在伸缩组管理内，缩容时不会被回收，成本与一致性都失控。止血可以做，但根因修复必须是改伸缩配置。
   - what: 存量实例也有问题，重启存量实例释放资源。
@@ -250,9 +250,9 @@ checks:
   command: aliyun ecs DescribeInstances
   expect: 'contains:"Status": "Running"'
   why: |
-    促销扩容新实例全部启动失败，存量却正常。三个方向：镜像仓库故障（等恢复）、存量实例也有问题（重启存量）、伸缩配置缺陷（新实例按错误配置创建）。DescribeInstances 的 Status 判别存量健康，故障只发生在创建时刻。
+    促销扩容新实例全部启动失败，存量却正常。三个方向：镜像不可用（创建阶段报 InvalidImageId，等镜像恢复）、存量实例也有问题（重启存量）、伸缩配置缺陷（新实例按错误配置创建）。DescribeInstances 的 Status 判别存量健康，故障只发生在创建时刻。
   read: |
-    存量 i-bp1app01 Status Running，InstanceType ecs.c7.xlarge。存量健康业务正常只是容量不够，仓库故障与存量故障方向排除；失败只出现在新创建实例。下一步 DescribeScalingConfigurations 查扩容用的模板。
+    存量 i-bp1app01 Status Running，InstanceType ecs.c7.xlarge。存量健康业务正常只是容量不够，镜像不可用与存量故障方向排除；失败只出现在新创建实例。下一步 DescribeScalingConfigurations 查扩容用的模板。
   knowledge: [cloud-fault-ess-iops, troubleshooting-signal-order]
 - id: fix_config_new_image
   description: 修复依据：伸缩配置 ImageId 已换为当前版本 m-bp1appv3
@@ -340,9 +340,9 @@ solution:
 
     为什么不选替代方案：改 Min/Max/Desired 只改变扩多少台，
 
-    新实例仍按旧镜像创建，扩十台失败十台；等镜像仓库恢复方向错误，
+    新实例仍按旧镜像创建，扩十台失败十台；等镜像恢复方向错误，
 
-    旧镜像拉取成功，失败在启动阶段；手动 RunInstances 补容量
+    旧镜像存在、实例能创建，失败在启动阶段；手动 RunInstances 补容量
 
     绕过弹性机制，配置缺陷还在且手动实例脱离伸缩组管理；
 
@@ -361,7 +361,7 @@ solution:
   lesson: 伸缩组管数量、伸缩配置管形态，配置缺陷只在扩容时刻暴露。存量全绿而新实例失败，查伸缩配置镜像。ModifyScalingConfiguration 换镜像是根因修复，改数量与手动补机都不是；镜像升级必须联动伸缩配置。
 fix_reasoning:
   why: |
-    竞争修法逐个过：调大 MaxSize 或 DesiredCapacity 再扩，新实例仍用旧镜像启动失败；等镜像仓库恢复，仓库没故障是配置引用了旧版本；手动 RunInstances 用新镜像补几台，绕过弹性下次扩容复发；重启存量实例，存量本就健康。ModifyScalingConfiguration 换 ImageId 才把创建时刻的缺陷修掉。
+    竞争修法逐个过：调大 MaxSize 或 DesiredCapacity 再扩，新实例仍用旧镜像启动失败；等镜像恢复，镜像没故障是配置引用了旧版本；手动 RunInstances 用新镜像补几台，绕过弹性下次扩容复发；重启存量实例，存量本就健康。ModifyScalingConfiguration 换 ImageId 才把创建时刻的缺陷修掉。
   read: |
     ModifyScalingConfiguration 执行后返回 RequestId。验证读数：DescribeScalingConfigurations 的 ImageId 变为 m-bp1appv3，不再有 m-bp1appv2-old；DescribeScalingGroups 的 MinSize 仍 2、MaxSize 8、DesiredCapacity 4、LifecycleState Active。数量参数没动，改的是形态缺陷，下一次扩容用新镜像启动。
   knowledge: [cloud-fault-ess-iops, release-config-drift]

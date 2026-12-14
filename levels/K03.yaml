@@ -25,7 +25,7 @@ briefing:
     三数是否相等判断收敛完成；不等就是还在收敛或卡住。本关 scale 到 3 观察收敛。
   tools_intro:
   - kubectl get deployments -n ecommerce-prod：读当前收敛 2/2
-  - kubectl get deployments -n ecommerce-prod：scale 后收敛到 3/3
+  - kubectl get deployment checkout-service -n ecommerce-prod：scale 后收敛到 3/3
   success_criteria:
   - 原理通过操作验证
   mental_model: 懂工作原理，不是背命令。
@@ -36,7 +36,7 @@ lab:
   - path: lab/manifests/Z01/deployment.yaml
     purpose: 健康基线版本的 checkout-service Deployment，DATABASE_URL 完整存在。
   - path: lab/manifests/Z01/configmap.yaml
-    purpose: 配置源，含 database-url 与 payment-gateway-url 两个 key。
+    purpose: 配置源，含 database-url、payment-gateway-url、feature-flags.yaml、log-level 四个 key。
   - path: lab/manifests/Z01/service.yaml
     purpose: selector 与 Pod 标签完全一致的 Service，端点正常填充。
   - path: lab/manifests/Z01/node-1.yaml
@@ -64,15 +64,15 @@ checks:
     checkout-service 行 READY 2/2、UP-TO-DATE 2、AVAILABLE 2：三数相等且等于期望 2，收敛完成的健康基线。scale 把 spec.replicas 改成 3 后，控制器要新建 Pod 并等它就绪，读数会先后追到 3——动手扩容后再读同一张表验证。
   knowledge: [k8s-spec-status, zero-spec-status]
 - id: k03_c1
-  description: scale 后收敛到 3/3
+  description: scale 后 checkout-service 收敛到 3/3
   category: fix
-  command: kubectl get deployments -n ecommerce-prod
+  command: kubectl get deployment checkout-service -n ecommerce-prod
   expect: contains:3/3
 fix_reasoning:
   why: |
     spec 是期望、status 是事实，扩容改的是期望而不是直接造 Pod。竞争操作：set env 加 DEBUG——改模板环境变量，副本数不动；rollout undo——回滚旧模板，与扩容无关；scale --replicas=3——只改 spec.replicas，控制器 reconcile 补建 Pod 直到就绪数追上期望，恰好演示期望驱动事实的收敛。
   read: |
-    scale 输出 deployment.apps/checkout-service scaled。get deployments 的 checkout-service 行 READY 变 3/3、AVAILABLE 变 3，get pods 多出第三行 b3v8t 1/1 Running。本环境 UP-TO-DATE 列不随 scale 刷新、仍显示 2；真实集群收敛完成后三数应同为 3，验收以 READY 与 AVAILABLE 追上期望 3 为准。
+    scale 输出 deployment.apps/checkout-service scaled。get deployment checkout-service 的 READY 变 3/3、AVAILABLE 变 3，get pods -l app=checkout-service 多出第三行 b3v8t 1/1 Running。本环境 UP-TO-DATE 列不随 scale 刷新、仍显示 2；真实集群收敛完成后三数应同为 3，验收以 READY 与 AVAILABLE 追上期望 3 为准。
   knowledge: [k8s-spec-status, zero-spec-status]
 scoring:
   diagnosis_correct:

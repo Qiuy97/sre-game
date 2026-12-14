@@ -6,7 +6,7 @@ concept: 健康基线：READY、STATUS、endpoints、副本收敛四个读数正
 concepts:
 - READY 1/1 表示容器通过就绪检查，STATUS Running 表示容器活着，两者含义不同
 - endpoints 有地址表示 Service 选中了就绪的后端 Pod
-- Deployment 的 desired/updated/ready/available 四个数相等表示收敛完成
+- Deployment 的 desired/updated/total/ready/available 五个数相等表示收敛完成
 - 先记住正常的样子，异常才有对照物
 tags:
 - observability
@@ -55,7 +55,7 @@ lab:
   - path: lab/manifests/Z01/deployment.yaml
     purpose: 健康基线版本的 checkout-service Deployment，DATABASE_URL 完整存在。
   - path: lab/manifests/Z01/configmap.yaml
-    purpose: 配置源，含 database-url 与 payment-gateway-url 两个 key。
+    purpose: 配置源，含 database-url、payment-gateway-url、feature-flags.yaml、log-level 四个 key。
   - path: lab/manifests/Z01/service.yaml
     purpose: selector 与 Pod 标签完全一致的 Service，端点正常填充。
   - path: lab/manifests/Z01/node-1.yaml
@@ -110,7 +110,7 @@ checks:
   command: kubectl describe deployment checkout-service -n ecommerce-prod
   expect: contains:2 ready | 2 available
   why: |
-    上一步 Conditions Ready True 确认单 Pod 真就绪。但单 Pod 就绪不等于整个 Deployment 收敛：可能期望副本全部就绪、无需动作，也可能滚动更新卡住、新旧模板混跑，要去查 rollout。Replicas 行五个数判别：updated 低于 desired 说明新模板没铺完，ready 低于 total 说明有副本未就绪。
+    上一步 Conditions Ready True 与表格 1/1 互证一致，就绪信号自洽，但都源于探针放行，假就绪假设被削弱而未独立证伪。单 Pod 就绪不等于整个 Deployment 收敛：可能期望副本全部就绪、无需动作，也可能滚动更新卡住、新旧模板混跑，要去查 rollout。Replicas 行五个数判别：updated 低于 desired 说明新模板没铺完，ready 低于 total 说明有副本未就绪。
   read: |
     Replicas 行 2 desired | 2 updated | 2 total | 2 ready | 2 available，五数相等，滚动更新卡住的假设排除；Events 段只有 Normal ScalingReplicaSet，无失败记录。下一步 get endpoints 换到流量侧：Pod 就绪不代表 Service 选中了它们。
   knowledge:
@@ -154,9 +154,9 @@ checks:
   command: kubectl exec checkout-service-7c9d4f6b8-m9z7q -n ecommerce-prod -- curl -s localhost:8080/actuator/health/readiness
   expect: contains:UP
   why: |
-    上一步三节点全 Ready，被动信号已经多源一致。但被动信号有同源风险：探针太宽松时表格、Conditions、endpoints 会一起绿，要改探针；应用真健康则无需动作。exec curl 绕过所有 Kubernetes 状态直接问应用的 readiness 端点，响应体的 status 字段是应用自己的回答。
+    上一步三节点全 Ready，被动信号已经多源一致。但被动信号有同源风险：探针太宽松时表格、Conditions、endpoints 会一起绿，要改探针；应用真健康则无需动作。exec curl 绕过 Kubernetes 状态直接问应用，拿的是应用自述；不过它打的正是探针自己的 readiness 端点，与探针同源，探针恒真时它同样恒真，只能互证自洽、不能独立证伪假就绪——要独立证伪需打业务端点或审健康实现语义。
   read: |
-    响应 {"status":"UP"}，应用自述就绪，与被动信号一致，探针造假绿假设裁掉。多源印证闭合，健康基线成立，进入结算：本关五个读数就是后续所有故障判据的对照物。
+    响应 {"status":"UP"}，应用自述就绪，与被动信号一致。但这条 curl 打的正是探针自己的 readiness 端点，与探针同源，假就绪假设被削弱而非独立证伪；要独立证伪需打业务端点或审健康实现语义。多源印证在信号自洽层面闭合，健康基线成立，进入结算：本关四个健康读数与三源印证就是后续所有故障判据的对照物。
   knowledge:
   - probe-liveness-readiness
   - troubleshooting-signal-order
@@ -164,7 +164,7 @@ scoring:
   diagnosis_correct:
     label: 健康基线读数全部读对
     weight: 100
-    description: 五项观察类检查的通过比例：READY、STATUS、endpoints、Replicas 收敛、节点 Ready。
+    description: 八项观察类检查的通过比例：Pod 表格、endpoints、Replicas 收敛、节点 Ready 四个健康读数，加 describe/endpoints/exec 三源印证。
     from: diagnosis
 hints:
 - tier: 1
@@ -175,5 +175,5 @@ hints:
   text: 确认=多源一致：describe Conditions + endpoints 地址 + exec curl UP。不一致本身就是线索。
 solution:
   fix_command: ''
-  explanation: 本关为观察训练，不存在修复动作。结算只依据五项健康读数是否观察到。
-  lesson: 先建立基线再谈异常：READY/STATUS/endpoints/Replicas/节点五个读数正常时的样子，是后面所有故障判据的对照物。
+  explanation: 本关为观察训练，不存在修复动作。结算依据八项观察检查（四个健康读数加三源印证）是否通过。
+  lesson: 先建立基线再谈异常：Pod 表格、endpoints、Replicas 收敛、节点四个健康读数正常时的样子，加上多源印证，是后面所有故障判据的对照物。

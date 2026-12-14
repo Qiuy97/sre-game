@@ -66,6 +66,8 @@ spec:
             # 故障点：这个 ConfigMap 在集群里不存在。
             # kubelet 在挂载卷之前会先确认 ConfigMap 存在，
             # 找不到就卡在 MountVolume.SetUp failed，容器永远创建不出来。
-            # 注意这与"env 引用了缺失的 ConfigMap"是两种不同表现：
-            # env 方式是容器能起来但拿不到值，volume 方式是容器根本起不来。
+            # 与 env 引用的区别在于阶段：非 optional 的 env 引用缺失会让容器停在
+            # CreateContainerConfigError（创建容器时解析 env 失败），volume 缺失则
+            # 卡在更早的 ContainerCreating/FailedMount（创建容器前准备卷失败）；
+            # 只有 optional: true 的 env 引用才会在对象缺失时跳过、容器照常启动。
             name: order-service-config

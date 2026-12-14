@@ -179,7 +179,7 @@ fix_reasoning:
   why: |
     诊断链闭合：guest 22 监听正常，断点是安全组缺 22/22 与 EIP 解绑。竞争修法逐个过：restart sshd 或 iptables -F——guest 本来就健康，平台状态一个字节不变；StopInstance 再 StartInstance 或换盘——重启不重建安全组规则也不绑 EIP，换盘丢现场；重置实例密码——密码错误是 Permission denied 认证失败而非连接超时，查错了层。AuthorizeSecurityGroup 补回 22/22 ingress accept、AssociateEipAddress 把 eip-bp1ssh 绑回 i-bp1ops01，两条命令各修一环才是治本。
   read: |
-    fix_command 输出两个 RequestId sim 响应，对应放行与绑定两条命令各自生效。验证读数：DescribeSecurityGroupAttribute 的 Permissions 在 80/80、443/443 之外新增 22/22 ingress accept 条目；DescribeInstanceAttribute 的 EipAddress.IpAddress 回到 47.98.77.12、AllocationId 为 eip-bp1ssh，PublicIpAddress 同步填充。任一读数没回来就说明对应那一环没修到：缺 22/22 查放行参数，IpAddress 仍空查绑定的 AllocationId 与 InstanceId。
+    fix_command 输出两个 RequestId sim 响应，对应放行与绑定两条命令各自生效（AssociateEipAddress 属 vpc 产品，不是 ecs）。验证读数：DescribeSecurityGroupAttribute 的 Permissions 在 80/80、443/443 之外新增 22/22 ingress accept 条目；DescribeInstanceAttribute 的 EipAddress.IpAddress 回到 47.98.77.12、AllocationId 为 eip-bp1ssh，PublicIpAddress 仍是空列表——VPC 实例绑定的 EIP 落在 EipAddress 字段，不会填进 PublicIpAddress。任一读数没回来就说明对应那一环没修到：缺 22/22 查放行参数，IpAddress 仍空查绑定的 AllocationId 与 InstanceId。
   knowledge: [cloud-ecs-ssh-chain, cloud-deploy-sg, cloud-ecs-platform-vs-guest]
 scoring:
   diagnosis_correct:
@@ -210,6 +210,6 @@ hints:
   - tier: 3
     text: "AuthorizeSecurityGroup 放行 22/22，再 AssociateEipAddress 把 eip-bp1ssh 绑回 i-bp1ops01。"
 solution:
-  fix_command: "aliyun ecs AuthorizeSecurityGroup --SecurityGroupId sg-bp1ops --IpProtocol tcp --PortRange 22/22 --SourceCidrIp 0.0.0.0/0 && aliyun ecs AssociateEipAddress --AllocationId eip-bp1ssh --InstanceId i-bp1ops01"
+  fix_command: "aliyun ecs AuthorizeSecurityGroup --SecurityGroupId sg-bp1ops --IpProtocol tcp --PortRange 22/22 --SourceCidrIp 0.0.0.0/0 && aliyun vpc AssociateEipAddress --AllocationId eip-bp1ssh --InstanceId i-bp1ops01"
   explanation: "断点在平台侧两环：安全组缺 22 放行、EIP 解绑。guest 自始至终正常，任何 guest 内操作都修不好平台状态。"
   lesson: "连不上先分环：超时查路径（入口/安全组/路由），拒绝查监听，认证失败查密钥。guest 监听正常就把注意力移到平台侧。"

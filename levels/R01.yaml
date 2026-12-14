@@ -30,14 +30,14 @@ incident:
   sla_deadline_minutes: 30
   symptoms:
   - res show --service checkout 显示 RetryMax 为 3、TimeoutMs 为 3000，重试与超时都偏大。
-  - res show --service payment 显示 RetryMax 为 3、TimeoutMs 为 2000，而通道契约上限是 1000ms。
+  - res show --service payment 显示 RetryMax 为 3、TimeoutMs 为 2000，覆盖不了直接下游 gateway 最坏总耗时 4500ms。
   - res show --service gateway 显示 RetryMax 为 2，对非幂等扣款操作仍在自动重试。
   - res cascade --trace 显示 Chain 为 checkout→payment→gateway，RetryAmplification 为 48。
-  - res cascade --trace 显示 AmplifiedTimeoutMs 为 24500，用户侧最坏等待 24.5 秒。
+  - res cascade --trace 显示 AmplifiedTimeoutMs 为 24500（契约口径合成指标），UserWorstWaitMs 为 12000：用户侧最坏等待由入口 4 次尝试×3000ms 决定，为 12 秒。
   - 通道侧监控错误率仅 8%，说明大部分失败是上游超时主动放弃，不是通道拒绝。
   red_herrings:
   - what: 通道慢了，给 payment 加超时到 5000ms，等通道恢复。
-    why_wrong: 通道契约承诺 1000ms 内必返回，超过 1000ms 的响应永远不会来。把超时加到 5000ms 只是让线程多占 4000ms，加速线程池耗尽。方向反了：应该收紧超时到通道上限之内让失败快速暴露，而不是延长等待。
+    why_wrong: payment 的直接下游是 gateway，修前 gateway 最坏总耗时 3 次尝试×1500ms=4500ms，把 payment 加到 5000ms 确实覆盖了这个最坏——但这是在迁就 gateway 的超配配置：payment 最坏总耗时变成 4×5000=20000ms，checkout 层更加覆盖不了，线程占用更久、池满更快。根因是 gateway 超出通道契约与三层重试放大，正确方向是先把 gateway 收进契约，再让 payment 覆盖收紧后的 gateway 最坏 800ms，而不是放大 payment 去迁就错误配置。
   - what: 重试不够，把 retry_max 提到 5，多重试几次总能成功。
     why_wrong: 通道错误率 8% 是持续性的，不是瞬时抖动。重试 5 次让沿链放大从 48 涨到 6×6×3=108，下游负载翻倍，把本来还能响应的通道彻底压垮。而且 gateway 对接的是扣款，盲目重试有重复扣款风险。重试只适用于瞬时抖动，不适用于持续失败。
   - what: 加机器，把 checkout 从 4 实例扩到 12 实例吸收排队。
@@ -72,7 +72,17 @@ briefing:
 
     depth 从 0 起算：3000×1 + 2000×4 + 1500×9 = 24500ms。
 
-    用户侧最坏要等 24.5 秒，而每一层等待期间线程都被占着。
+    注意这是一个契约口径合成指标：各层单次超时按重试权重加权求和，
+
+    度量沿链预算超支的量级，用于修复前后对比，不是用户侧墙钟等待。
+
+    用户等待由入口层决定：checkout 最多尝试 4 次、每次最多 3000ms，
+
+    UserWorstWaitMs = 4×3000 = 12000ms，用户最坏等 12 秒——
+
+    更深层的等待嵌套在 checkout 的单次尝试之内，不叠加到用户等待上。
+
+    每一层等待期间线程都被占着。
 
     线程池是有限的，等待越多可用线程越少，新请求排队，
 
@@ -93,9 +103,21 @@ briefing:
 
     携带同一幂等键，通道侧据此去重，重试才是安全的。
 
-    第二是超时预算：通道契约承诺 1000ms 内必返回，这是服务端硬上限，
+    第二是超时预算，比较对象是直接下游的最坏总耗时。
 
-    payment 等 2000ms 是在等一个永远不会来的响应，多出的 1000ms 纯粹占线程。
+    通道契约承诺 1000ms 内必返回，这个硬上限约束的是 gateway→通道这一跳：
+
+    gateway 超时 1500ms 超出契约 500ms，那 500ms 在等一个永远不会来的响应。
+
+    payment 的直接下游是 gateway 而不是通道——修前 gateway 最坏总耗时
+
+    3 次尝试×1500ms=4500ms，payment 单次 2000ms 覆盖不了，
+
+    会在 gateway 仍在合法重试时提前放弃，制造本可避免的失败；
+
+    checkout 单次 3000ms 同样覆盖不了 payment 最坏 4×2000=8000ms。
+
+    三层各自失配：最下层超出对端契约，上两层覆盖不了直接下游最坏。
 
     把 payment 超时收到 900ms、gateway 收到 800ms、checkout 收到 2000ms，
 
@@ -103,14 +125,22 @@ briefing:
 
     payment 单次 900ms 覆盖 gateway 最坏 1×800=800ms，
 
-    gateway 800ms 落在通道 1000ms 上限之内。每一层都给下游留了余量，
+    gateway 800ms 落在通道 1000ms 上限之内。
 
-    又都不超过对端能给出响应的最长时间。
+    gateway 取 800ms 是止血取舍而不是免费午餐：通道 P99 已升到 900ms，
+
+    800ms 会截掉一部分本可在契约内成功的合法尾部。级联期间线程是最稀缺
+
+    资源，牺牲尾部成功率换快速失败与线程释放是本关的设计选择；
+
+    通道恢复后可以把 gateway 预算放宽回 950ms（仍在契约上限内）收回尾部。
 
 
     修复后 RetryAmplification 从 48 降到 2×2×1=4，
 
-    AmplifiedTimeoutMs 从 24500 降到 2000+1800+800=4600ms。
+    AmplifiedTimeoutMs 从 24500 降到 2000+1800+800=4600ms，
+
+    UserWorstWaitMs 从 12000 降到 2×2000=4000ms，用户最坏等待从 12 秒降到 4 秒。
 
     判据不是现在快不快，而是放大系数与超时预算是否落回设计值。
 
@@ -126,9 +156,9 @@ briefing:
   mental_model: 尝试次数=重试+1，沿链相乘是放大系数；超时等待占线程，占满就雪崩。收紧预算而不是加资源：上游单次超时覆盖下游最坏总耗时，最下游落在对端契约上限内，非幂等层禁止自动重试。
   tools_intro:
   - 'res show --service checkout    # 看入口层超时与重试预算'
-  - 'res show --service payment     # 看中间层超时是否超出通道上限'
+  - 'res show --service payment     # 看中间层超时是否覆盖直接下游最坏总耗时'
   - 'res show --service gateway     # 看最下游是否对非幂等操作重试'
-  - 'res cascade --trace            # 看沿链放大系数与最坏超时'
+  - 'res cascade --trace            # 看沿链放大系数与契约口径预算指标'
   - 'res set --service <s> --retry-max N --timeout-ms N    # 收紧重试与超时预算'
   success_criteria:
   - 能用尝试次数=重试次数+1 沿链相乘算出 RetryAmplification，解释一次点击为何变成 48 次通道调用
@@ -141,13 +171,13 @@ lab:
   injected_faults:
   - id: retry_timeout_budget_unbounded
     type: res_retry_amplification
-    description: checkout/payment/gateway 三层各自配置了过大的重试次数与超时，沿依赖链相乘形成 48 倍调用放大与 24500ms 最坏等待，通道变慢时线程池被占满形成雪崩。
+    description: checkout/payment/gateway 三层各自配置了过大的重试次数与超时，沿依赖链相乘形成 48 倍调用放大与 24500ms 契约口径预算合成指标（用户侧最坏等待 12 秒），通道变慢时线程池被占满形成雪崩。
     applied_where: environment.res.services 的 checkout/payment/gateway 超时与重试配置
-    expected_symptom: res cascade --trace 显示 RetryAmplification 48、AmplifiedTimeoutMs 24500，支付成功率下跌而通道侧错误率仅
+    expected_symptom: res cascade --trace 显示 RetryAmplification 48、AmplifiedTimeoutMs 24500、UserWorstWaitMs 12000，支付成功率下跌而通道侧错误率仅
       8%。
   initial_state: 电商集群 checkout/payment/gateway 三层调用链，gateway 对接第三方支付通道，通道契约服务端上限 1000ms。checkout 超时 3000ms
     重试 3 次，payment 超时 2000ms 重试 3 次，gateway 超时 1500ms 重试 2 次，三层熔断均关闭、无降级。通道 P99 升到 900ms、错误率 8%，沿链放大 48
-    倍、最坏等待 24500ms，checkout 线程池排队。备份与演练状态健康，与本关故障无关。
+    倍、契约口径合成指标 24500ms、用户侧最坏等待 12 秒，checkout 线程池排队。备份与演练状态健康，与本关故障无关。
 environment:
   res:
     services:
@@ -187,7 +217,7 @@ environment:
       drill_last: '2026-12-01'
       restored: true
       downtime_min: 22
-      restore_downtime: 75
+      restore_downtime: 22
       drill_downtime: 22
 fault:
   type: res_retry_amplification
@@ -195,11 +225,13 @@ fault:
   params:
     service: payment
     max_retry: 1
-    downstream_timeout: 1000
-  description: checkout/payment/gateway 三层重试与超时预算过大，沿链放大 48 倍、最坏等待 24500ms；通道契约上限 1000ms，payment 超时 2000ms
-    远超上限。
-  expected_symptom: res cascade --trace 显示 RetryAmplification 48、AmplifiedTimeoutMs 24500；支付成功率 62% 而通道错误率仅
-    8%。
+    downstream: gateway
+    margin_ms: 100
+    contract_ms: 1000
+  description: checkout/payment/gateway 三层重试与超时预算过大，沿链放大 48 倍、契约口径合成指标 24500ms；payment 单次 2000ms 覆盖不了直接下游 gateway
+    最坏总耗时 4500ms，gateway 1500ms 超出通道契约 1000ms。
+  expected_symptom: res cascade --trace 显示 RetryAmplification 48、AmplifiedTimeoutMs 24500（契约口径）、UserWorstWaitMs 12000；支付成功率 62%
+    而通道错误率仅 8%。
   applied_where: environment.res.services checkout/payment/gateway 的 retry_max 与 timeout_ms
 checks:
 - id: diag_checkout_retry
@@ -208,19 +240,19 @@ checks:
   command: res show --service checkout
   expect: 'contains:"RetryMax": 3'
   why: |
-    上一步 cascade 给出 48 倍放大与 24500ms 最坏等待，正反馈成立。入口层 checkout 的竞争假设：超时 3000ms 偏小导致过早放弃，该加大；或重试 3 次是放大第一层乘数，该收紧。res show --service checkout 的 RetryMax 与 TimeoutMs 给出入口层实际预算，判别它在链上贡献的是等待还是放大。
+    上一步 cascade 给出 48 倍放大与 24500ms 契约口径合成指标，正反馈成立。入口层 checkout 的竞争假设：超时 3000ms 偏小导致过早放弃，该加大；或重试 3 次是放大第一层乘数，该收紧。res show --service checkout 的 RetryMax 与 TimeoutMs 给出入口层实际预算，判别它在链上贡献的是等待还是放大。
   read: |
-    RetryMax 为 3，尝试次数 4，是沿链放大的第一层乘数；TimeoutMs 为 3000。入口层重试偏大坐实，下一步看中间层 payment 的超时是否超出通道契约上限。
+    RetryMax 为 3，尝试次数 4，是沿链放大的第一层乘数；TimeoutMs 3000 也覆盖不了 payment 当前最坏总耗时 4×2000=8000ms——入口层重试偏大与超时失配并存。但加大超时去迁就下游的错误配置是错方向，正确是沿链一起收紧：payment 收敛到 2×900=1800ms 后，checkout 2000ms 覆盖并留余量。下一步看中间层 payment。
   knowledge: [res-retry-amplification]
 - id: diag_payment_timeout
-  description: 诊断依据：payment 超时 2000ms，超出通道契约 1000ms 上限一倍，多出的等待纯粹占线程
+  description: 诊断依据：payment 超时 2000ms 覆盖不了直接下游 gateway 最坏总耗时 4500ms，提前放弃；通道契约 1000ms 只约束 gateway→通道这一跳
   category: diagnosis
   command: res show --service payment
-  expect: 'contains:"TimeoutMs": 2000'
+  expect: 'contains:"TimeoutMs": 2000,'
   why: |
-    checkout 重试 3 次贡献第一个 4 倍乘数。中间层 payment 的竞争假设：通道变慢需要更长超时等它恢复；或通道契约承诺 1000ms 内必返回，超过上限的等待纯粹占线程。res show --service payment 的 TimeoutMs 对照通道 1000ms 硬上限判别等待是否有意义。
+    checkout 重试 3 次贡献第一个 4 倍乘数。中间层 payment 的竞争假设：通道变慢需要更长超时等它恢复；或 payment 单次 2000ms 覆盖不了直接下游 gateway 的最坏总耗时 3×1500=4500ms，会在 gateway 仍在合法处理时提前放弃，制造本可避免的失败。res show --service payment 的 TimeoutMs 对照 gateway 最坏总耗时判别等待够不够；通道契约 1000ms 约束的是 gateway→通道这一跳，不能跳过 gateway 直接拿来比 payment。
   read: |
-    TimeoutMs 为 2000，超出通道契约 1000ms 上限一倍——多出的 1000ms 在等一个永远不会来的响应；RetryMax 为 3 贡献第二个 4 倍乘数。加超时方向被裁掉，下一步看最下游 gateway 是否对非幂等操作重试。
+    TimeoutMs 为 2000，RetryMax 为 3 贡献第二个 4 倍乘数。比较对象必须是直接下游：gateway 最坏总耗时 3 次尝试×1500ms=4500ms，payment 等 2000ms 就放弃，gateway 可能还在第二、三次尝试上合法处理——这次放弃是提前的，用户拿到本可避免的失败，重试又叠加在仍在处理的请求上。「超过通道契约 1000ms 的响应永远不会来」只成立于 gateway→通道这一跳，不能跳过 gateway 套到 payment 头上。下一步看最下游 gateway 是否对非幂等操作重试。
   knowledge: [res-timeout-budget, dep-timeout-strategy]
 - id: diag_gateway_retry
   description: 诊断依据：gateway 对非幂等扣款操作仍自动重试 2 次，有重复扣款风险
@@ -228,9 +260,9 @@ checks:
   command: res show --service gateway
   expect: 'contains:"RetryMax": 2'
   why: |
-    payment 超时 2000ms 超上限、重试 3 次。最下游 gateway 对接扣款，竞争假设：重试是瞬时抖动的保险，多试几次总能成功；或扣款非幂等，自动重试有重复扣款风险，去重该靠幂等键。res show --service gateway 的 RetryMax 判别最下游是否在盲目重试。
+    payment 单次 2000ms 覆盖不了 gateway 最坏总耗时 4500ms、重试 3 次。最下游 gateway 对接扣款，竞争假设：重试是瞬时抖动的保险，多试几次总能成功；或扣款非幂等，自动重试有重复扣款风险，去重该靠幂等键。res show --service gateway 的 RetryMax 判别最下游是否在盲目重试。
   read: |
-    RetryMax 为 2，尝试次数 3，是第三个乘数，4×4×3=48 闭合；TimeoutMs 为 1500 也超出通道 1000ms 上限。非幂等扣款层仍在自动重试，重复扣款风险成立。诊断链闭合：收紧预算而不是加资源——retry_max 沿链收到 1/1/0，超时收到 2000/900/800 形成逐层覆盖，gateway 800ms 落在通道上限内。
+    RetryMax 为 2，尝试次数 3，是第三个乘数，4×4×3=48 闭合；TimeoutMs 为 1500 超出通道 1000ms 契约上限，多出的 500ms 在等一个永远不会来的响应。非幂等扣款层仍在自动重试，重复扣款风险成立。诊断链闭合：收紧预算而不是加资源——retry_max 沿链收到 1/1/0，超时收到 2000/900/800 形成逐层覆盖，gateway 800ms 落在通道上限内（截掉 P99 900ms 合法尾部是止血取舍，通道恢复后可放宽回 950ms）。
   knowledge: [res-retry-amplification, coord-idempotency-backstop]
 - id: diag_amplification
   description: 诊断依据：沿链放大系数 48，一次用户点击最坏变成 48 次通道调用
@@ -238,33 +270,63 @@ checks:
   command: res cascade --trace
   expect: 'contains:"RetryAmplification": 48'
   why: |
-    支付成功率从 99% 跌到 62%，checkout P99 涨到 12s，而通道侧错误率只有 8%——大部分失败不是通道拒绝。竞争假设：通道故障需要加超时等恢复；或算力不足需要扩容；或重试与超时沿链放大，上游等不及主动放弃再重试形成正反馈。res cascade --trace 的 RetryAmplification 与 AmplifiedTimeoutMs 把一次用户点击在最下游变成多少次调用、最坏等多久直接算出来。
+    支付成功率从 99% 跌到 62%，checkout P99 涨到 12s，而通道侧错误率只有 8%——大部分失败不是通道拒绝。竞争假设：通道故障需要加超时等恢复；或算力不足需要扩容；或重试与超时沿链放大，上游等不及主动放弃再重试形成正反馈。res cascade --trace 的 RetryAmplification 与 AmplifiedTimeoutMs 把一次用户点击在最下游变成多少次调用、契约口径预算超支量级直接算出来，用户侧最坏等待另看 UserWorstWaitMs。
   read: |
-    Chain 是 checkout→payment→gateway，RetryAmplification 为 48——尝试次数等于重试加一，沿链相乘 4×4×3，一次点击最坏变成 48 次通道调用。通道错误率仅 8% 而支付失败 38%，差额来自上游主动放弃后的自我放大，「通道拒绝导致失败」被裁掉。
+    Chain 是 checkout→payment→gateway，RetryAmplification 为 48——尝试次数等于重试加一，沿链相乘 4×4×3，一次点击最坏变成 48 次通道调用。UserWorstWaitMs 为 12000：用户侧最坏等待由入口 4 次尝试×3000ms 决定，为 12 秒。通道错误率仅 8% 而支付失败 38%，差额来自上游主动放弃后的自我放大，「通道拒绝导致失败」被裁掉。
   knowledge: [res-retry-amplification, dep-retry-budget]
 - id: diag_amplified_timeout
-  description: 诊断依据：按契约口径最坏等待 24500ms，线程被长时间占住形成正反馈
+  description: 诊断依据：契约口径合成指标 24500ms，沿链预算超支，线程被长时间占住形成正反馈
   category: diagnosis
   command: res cascade --trace
   expect: 'contains:"AmplifiedTimeoutMs": 24500'
   read: |
-    AmplifiedTimeoutMs 为 24500，按 depth 加权 3000×1+2000×4+1500×9，用户侧最坏等 24.5 秒，每层等待期间线程被占住，占满就排队、排队触发更多超时重试。放大系数与最坏等待都远超设计值，下一步逐层 res show 定位哪一层的预算该收。
+    AmplifiedTimeoutMs 为 24500，按 depth 加权 3000×1+2000×4+1500×9——这是契约口径合成指标，度量沿链预算超支的量级，不是用户墙钟等待；用户侧最坏等待是 UserWorstWaitMs 12000ms（入口 4 次尝试×3000ms）。每层等待期间线程被占住，占满就排队、排队触发更多超时重试。放大系数与预算合成指标都远超设计值，下一步逐层 res show 定位哪一层的预算该收。
   knowledge: [res-timeout-budget]
 - id: fix_payment_timeout
-  description: 修复依据：payment 超时收到 900ms，落在通道 1000ms 上限之内且覆盖 gateway 最坏 800ms
+  description: 修复依据：payment 超时收到 900ms，覆盖 gateway 最坏 800ms 加余量且落在通道 1000ms 上限之内
   category: fix
   command: res show --service payment
-  expect: 'contains:"TimeoutMs": 900'
+  expect: 'contains:"TimeoutMs": 900,'
+- id: fix_payment_retry
+  description: 修复依据：payment 重试降为 1，第二个乘数从 4 收敛到 2
+  category: fix
+  command: res show --service payment
+  expect: 'contains:"RetryMax": 1,'
+- id: fix_checkout_retry
+  description: 修复依据：checkout 重试降为 1，第一个乘数从 4 收敛到 2
+  category: fix
+  command: res show --service checkout
+  expect: 'contains:"RetryMax": 1,'
+- id: fix_checkout_timeout
+  description: 修复依据：checkout 超时收到 2000ms，覆盖 payment 最坏 2×900=1800ms 加余量
+  category: fix
+  command: res show --service checkout
+  expect: 'contains:"TimeoutMs": 2000,'
 - id: fix_gateway_no_retry
   description: 修复依据：gateway 重试降为 0，非幂等扣款层不再自动重试
   category: fix
   command: res show --service gateway
-  expect: 'contains:"RetryMax": 0'
+  expect: 'contains:"RetryMax": 0,'
+- id: fix_gateway_timeout
+  description: 修复依据：gateway 超时收到 800ms，落在通道契约 1000ms 上限之内
+  category: fix
+  command: res show --service gateway
+  expect: 'contains:"TimeoutMs": 800,'
 - id: fix_amplification_cut
-  description: 修复依据：沿链放大系数不再是 48，重试正反馈被切断
+  description: 修复依据：沿链放大系数降到 4，重试正反馈被切断
   category: fix
   command: res cascade --trace
-  expect: 'not_contains:"RetryAmplification": 48'
+  expect: 'contains:"RetryAmplification": 4,'
+- id: fix_amplified_budget
+  description: 修复依据：契约口径合成指标降到 4600ms，预算落回设计值
+  category: fix
+  command: res cascade --trace
+  expect: 'contains:"AmplifiedTimeoutMs": 4600,'
+- id: fix_user_wait
+  description: 修复依据：用户侧最坏等待降到 4000ms（入口 2 次尝试×2000ms）
+  category: fix
+  command: res cascade --trace
+  expect: 'regex:"UserWorstWaitMs": 4000\s*\}'
 score:
   max_points: 100
   breakdown:
@@ -276,12 +338,12 @@ scoring:
   diagnosis_correct:
     label: 定位到真实根因
     weight: 40
-    description: 五项诊断类检查的通过比例：checkout 重试过大、payment 超时超上限、gateway 非幂等重试、放大系数 48、最坏等待 24500ms。
+    description: 五项诊断类检查的通过比例：checkout 重试过大、payment 超时覆盖不了直接下游最坏、gateway 非幂等重试、放大系数 48、契约口径合成指标 24500ms。
     from: diagnosis
   fix_applied:
     label: 修复生效
     weight: 30
-    description: 三项修复类检查的通过比例：payment 超时收到 900ms、gateway 重试降为 0、放大系数不再是 48。
+    description: 九项修复类检查的通过比例：三层重试 1/1/0、三层超时 2000/900/800、放大系数降到 4、契约口径合成指标降到 4600、用户侧最坏等待降到 4000。
     from: fix
   no_red_herring:
     label: 未被错误线索误导
@@ -314,6 +376,10 @@ solution:
 
     48 次通道调用。超时按契约口径 3000×1+2000×4+1500×9=24500ms，
 
+    这是预算超支量级的合成指标，不是用户墙钟等待；用户侧最坏等待
+
+    由入口决定，4 次尝试×3000ms=12000ms 即 12 秒。
+
     每层等待期间线程被占住，线程池耗尽后新请求排队，
 
     排队触发更多超时与重试，正反馈把通道 8% 的错误率放大成 38% 的支付失败。
@@ -321,29 +387,49 @@ solution:
 
     为什么表象是通道只慢一点而全站雪崩：通道 P99 从 200ms 升到 900ms，
 
-    本身还能响应大部分请求，但上游 2000ms 超时远超通道 1000ms 契约上限，
+    本身还能响应大部分请求。三层预算各自失配：gateway 1500ms 超出
 
-    等不到响应就放弃并重试，重试又叠加在仍在处理的请求上。
+    通道契约 1000ms，多出的 500ms 在等永远不会来的响应；payment 单次
 
-    大部分失败不是通道拒绝，是上游主动放弃后再重试造成的自我放大。
+    2000ms 覆盖不了直接下游 gateway 最坏总耗时 3×1500=4500ms，
+
+    在 gateway 仍在合法重试时提前放弃；checkout 3000ms 同样覆盖不了
+
+    payment 最坏 4×2000=8000ms。放弃之后又重试，重试叠加在仍在处理
+
+    的请求上。大部分失败不是通道拒绝，是上游主动放弃后再重试造成
+
+    的自我放大。
 
 
     修复动作如何切断因果链：把 retry_max 沿链收到 1/1/0，
 
     放大系数从 48 降到 2×2×1=4；把超时收到 2000/900/800，
 
-    形成逐层覆盖的预算，最坏等待从 24500ms 降到 4600ms。
+    形成逐层覆盖的预算：checkout 2000 覆盖 payment 最坏 1800，
+
+    payment 900 覆盖 gateway 最坏 800，gateway 800 落在通道契约内。
+
+    契约口径合成指标从 24500ms 降到 4600ms，用户侧最坏等待从
+
+    12 秒降到 4 秒（UserWorstWaitMs 4000）。gateway 取 800ms 截掉了
+
+    通道 P99 900ms 的合法尾部，是级联期间保线程的止血取舍，
+
+    通道恢复后可放宽回 950ms 收回尾部。
 
     gateway 重试降为 0 是因为扣款非幂等，自动重试有重复扣款风险，
 
     去重靠幂等键而不是靠重试次数。判据是 res cascade --trace 里
 
-    RetryAmplification 不再是 48，且 payment 超时落在通道上限之内。
+    RetryAmplification 降到 4，且三层超时落在逐层覆盖的设计值。
 
 
-    为什么不选替代方案：加超时到 5000ms 只是让线程多占 4000ms，
+    为什么不选替代方案：把 payment 超时加到 5000ms 是迁就 gateway
 
-    通道超过 1000ms 的响应永远不会来；加重试到 5 次让放大涨到 108，
+    的错误配置，payment 最坏总耗时膨胀到 20000ms，线程占得更久；
+
+    加重试到 5 次让放大涨到 108，
 
     把还能响应的通道彻底压垮；加机器不切断正反馈，
 
@@ -360,7 +446,7 @@ solution:
   lesson: 尝试次数=重试+1，沿链相乘是放大系数不是相加。超时等待占线程，占满就雪崩。止血是收紧预算而不是加资源：上游单次超时覆盖下游最坏总耗时，最下游落在对端契约上限内，非幂等扣款层禁止自动重试。
 fix_reasoning:
   why: |
-    诊断链闭合：三层预算过大沿链相乘成 48 倍放大与 24500ms 最坏等待。竞争修法：加超时到 5000ms——通道超过 1000ms 的响应永远不会来，只是让线程多占；加重试到 5 次——放大涨到 6×6×3=108，把还能响应的通道压垮，扣款重试还有重复扣款风险；扩到 12 实例——不切断正反馈，只是让更多线程一起等同一批慢调用，还把下游负载翻 3 倍。res set 沿链收紧重试与超时是唯一切断正反馈的动作。
+    诊断链闭合：三层预算过大沿链相乘成 48 倍放大与 24500ms 契约口径合成指标（用户侧最坏等待 12 秒）。竞争修法：把 payment 超时加到 5000ms——迁就 gateway 的错误最坏 4500ms，payment 最坏总耗时膨胀到 20000ms，线程占得更久池满更快；加重试到 5 次——放大涨到 6×6×3=108，把还能响应的通道压垮，扣款重试还有重复扣款风险；扩到 12 实例——不切断正反馈，只是让更多线程一起等同一批慢调用，还把下游负载翻 3 倍。res set 沿链收紧重试与超时是唯一切断正反馈的动作。
   read: |
-    fix_command 三段 res set 各输出 RequestId 为 sim。验证读数：res show --service payment 的 TimeoutMs 为 900、RetryMax 为 1；gateway 的 RetryMax 为 0、TimeoutMs 为 800；res cascade --trace 的 RetryAmplification 从 48 降到 4，AmplifiedTimeoutMs 从 24500 降到 4600。放大系数与最坏等待落回设计值才算修好，任一读数没回来说明改的不是预算这一层。
+    fix_command 三段 res set 各输出 RequestId 为 sim。验证读数：res show --service payment 的 TimeoutMs 为 900、RetryMax 为 1；checkout 的 TimeoutMs 为 2000、RetryMax 为 1；gateway 的 RetryMax 为 0、TimeoutMs 为 800；res cascade --trace 的 RetryAmplification 从 48 降到 4，AmplifiedTimeoutMs 从 24500 降到 4600，UserWorstWaitMs 从 12000 降到 4000。放大系数与预算落回设计值才算修好，任一读数没回来说明改的不是预算这一层。gateway 800ms 截掉通道 P99 900ms 的合法尾部是止血取舍，通道恢复后可放宽回 950ms。
   knowledge: [res-timeout-budget, res-retry-amplification]

@@ -4,8 +4,9 @@ act: 6
 difficulty: 2
 concept: 全链路实战：本栈核心判据一次读全
 concepts:
-- dig 读解析应答
-- nslookup 交叉印证解析
+- dig 读解析应答（NOERROR 且 ANSWER>0 且记录符合预期才算健康）
+- nslookup 交叉印证解析（真实输出形态 Server/Address + Name/Address）
+- openssl s_client 读证书链与校验结果
 - curl 读真实响应码
 - ping 读连通与丢包
 tags:
@@ -23,14 +24,16 @@ incident:
   symptoms:
   - dig 读解析应答
   - nslookup 交叉印证解析
+  - openssl 读证书链与校验结果
   - curl 读真实响应码
   - ping 读连通与丢包
   red_herrings: []
 briefing:
-  theory: SRE 负责全链路：ECS/容器/k8s/底层服务都要能读。本关把本栈的核心判据命令一次跑全，每条命令读哪个字段见候选动作释义。健康时读基线，故障时这些读数就是判据。
+  theory: SRE 负责全链路：ECS/容器/k8s/底层服务都要能读。本关把本栈的核心判据命令一次跑全，每条命令读哪个字段见候选动作释义。健康时读基线，故障时这些读数就是判据。注意 dig 的 NOERROR 还要配 ANSWER>0 且记录符合预期才算解析健康——NOERROR 但 ANSWER 0 是 NODATA（没答案），不是健康。
   tools_intro:
-  - dig shop.internal：dig 读解析应答
+  - dig shop.internal：dig 读解析应答（status + ANSWER 计数 + A 记录）
   - nslookup shop.internal：nslookup 交叉印证解析
+  - openssl s_client -connect shop.internal:443：openssl 读证书链与校验结果
   - curl -s -o /dev/null -w '%{http_code}' http://shop.internal/api/orders：curl 读真实响应码
   - ping -c 2 shop.internal：ping 读连通与丢包
   success_criteria:
@@ -40,9 +43,7 @@ lab:
   namespace: ecommerce-prod
   manifests: []
   injected_faults: []
-  initial_state: 入口网关 edge-node-01（10.20.3.11）上跑着 nginx，443 在监听，进程自 11 月 4 日起没重启过。网关后面有两个上游：订单服务 order-api
-    在 app-node-03（10.20.3.44:8080），库存服务 inventory-api 在 app-node-04（10.20.3.55:8080）。当前 order-api 的进程没有起来，8080
-    上没有进程在听；inventory-api 进程活着但慢到 31 秒。网关的 proxy_read_timeout 是 30 秒。DNS 解析正常，ping 网关与上游都通。
+  initial_state: 入口网关 edge-node-01（10.20.3.11）上跑着 nginx，80 与 443 都在监听，证书有效（Verify return code 0），进程自 11 月 4 日起没重启过。网关后面有两个健康上游：订单服务 order-api 在 app-node-03（10.20.3.44:8080）、库存服务 inventory-api 在 app-node-04（10.20.3.55:8080），都正常应答（约 12 毫秒）。DNS 解析正常（shop.internal 解析到网关 10.20.3.11，NOERROR 且有答案），ping 网关与上游都通、零丢包。本关无故障，把健康基线读全。
 environment:
   hosts:
   - name: edge-node-01
@@ -80,10 +81,10 @@ environment:
     - order-api
     baseline:
       load:
-      - 0.3
-      - 0.4
-      - 0.3
-      cpu_used_pct: 4
+      - 0.8
+      - 0.9
+      - 0.9
+      cpu_used_pct: 12
       mem_total_mb: 16384
       mem_used_mb: 4096
       disk_total_gb: 100
@@ -99,6 +100,16 @@ environment:
       mem_pct: 0.3
       time: '12:04:11'
       fds: 22
+    - pid: 2901
+      user: app
+      cmd: java -jar order-api.jar
+      virt_mb: 8192
+      rss_mb: 4096
+      shr_mb: 512
+      cpu_pct: 11.0
+      mem_pct: 25.0
+      time: '12:41:52'
+      fds: 132
   - name: app-node-04
     role: application
     os: CentOS 7.9
@@ -107,40 +118,40 @@ environment:
     - inventory-api
     baseline:
       load:
-      - 4.6
-      - 5.2
-      - 5.8
-      cpu_used_pct: 71
+      - 0.9
+      - 1.0
+      - 1.0
+      cpu_used_pct: 12
       mem_total_mb: 16384
-      mem_used_mb: 9216
+      mem_used_mb: 4608
       disk_total_gb: 100
-      disk_used_gb: 52
+      disk_used_gb: 40
     processes:
     - pid: 2915
       user: app
       cmd: java -jar inventory-api.jar
       virt_mb: 8192
-      rss_mb: 6144
+      rss_mb: 4608
       shr_mb: 512
-      cpu_pct: 71.0
-      mem_pct: 37.5
-      time: 04:41:52
-      fds: 218
+      cpu_pct: 12.0
+      mem_pct: 28.1
+      time: '12:41:48'
+      fds: 128
   services:
   - name: shop-gateway
     kind: service
     host: edge-node-01
     port: 443
     role: 对外入口网关，代理订单与库存两条链路
-    healthy: false
-    state: degraded
+    healthy: true
+    state: running
   - name: order-api
     kind: service
     host: app-node-03
     port: 8080
     role: 订单主链路后端
-    healthy: false
-    state: stopped
+    healthy: true
+    state: running
   - name: inventory-api
     kind: service
     host: app-node-04
@@ -155,40 +166,46 @@ environment:
     - inventory-api
 fault:
   type: none
+  target_host: edge-node-01
   namespace: ecommerce-prod
   description: 全链路巡检，不注入故障。
   expected_symptom: 本栈健康。
   applied_where: 无
 checks:
 - id: l61_c0
-  description: dig 读解析应答状态
+  description: dig 读解析应答状态（NOERROR 且有正确答案）
   category: diagnosis
   command: dig shop.internal
-  expect: contains:NOERROR
+  expect:
+  - "contains:status: NOERROR"
+  - "contains:ANSWER: 1"
+  - "contains:10.20.3.11"
   why: |
-    网络排查第一步是解析：域名访问不了有三种局面——解析失败（NXDOMAIN/SERVFAIL）要查 DNS 链路，解析正常但连不上要查端口与进程，连上了但响应慢要查上游。dig 的 status 字段先把解析层排除，Query time 给出解析自身耗时，SERVER 行指认应答的解析器。
+    网络排查第一步是解析：域名访问不了有三种局面——解析失败（NXDOMAIN/SERVFAIL）要查 DNS 链路，解析正常但连不上要查端口与进程，连上了但响应慢要查上游。dig 的 status 字段先把解析层排除，但 NOERROR 还不够：ANSWER 0 是 NODATA（没答案），必须 ANSWER>0 且记录符合预期才算健康。Query time 给出解析自身耗时，SERVER 行指认应答的解析器。
   read: |
-    ->>HEADER<<- 的 status: NOERROR，Query time: 3 msec，SERVER 是 10.96.0.10#53——解析器 3 毫秒内正常应答，解析层健康。若 status 是 NXDOMAIN 为域名不存在或 search 域没拼上，SERVFAIL 为上游 DNS 故障，两者修法不同。下一步 nslookup 交叉印证，排除单工具缓存假象。
+    ->>HEADER<<- 的 status: NOERROR、ANSWER: 1，ANSWER 段给出 shop.internal. 300 IN A 10.20.3.11（网关自身地址），Query time: 3 msec，SERVER 是 10.96.0.10#53——解析器 3 毫秒内给出正确答案，解析层健康。若 status 是 NXDOMAIN 为域名不存在，SERVFAIL 为上游 DNS 故障，NOERROR 但 ANSWER 0 是 NODATA，三者都不是健康。下一步 nslookup 交叉印证，排除单工具缓存假象。
   knowledge: [net-dns-resolution-chain]
 - id: l61_c1
   description: nslookup 交叉印证解析
   category: diagnosis
   command: nslookup shop.internal
-  expect: contains:NOERROR
+  expect:
+  - "contains:Non-authoritative answer"
+  - "contains:10.20.3.11"
   why: |
     单工具的 NOERROR 可能是本地缓存或 hosts 文件的假象：两种局面要分清——真由 DNS 服务器应答（跨工具一致）与本地捷径（hosts/静态缓存，换解析器验证）。nslookup 再问一次同一域名，与 dig 的应答交叉印证，两者一致才排除解析层。
   read: |
-    nslookup 的应答同样 status: NOERROR、Query time: 3 msec，SERVER 同为 10.96.0.10#53——与 dig 交叉印证一致，不是单工具缓存假象，解析层正式排除。下一步 openssl 读 TLS 握手与证书，验证 443 入口的证书链与有效期。
+    nslookup 输出 Server: 10.96.0.10 / Address: 10.96.0.10#53，Non-authoritative answer 段 Name: shop.internal、Address: 10.20.3.11——与 dig 的 A 记录一致，不是单工具缓存假象，解析层正式排除。下一步 openssl 读 TLS 握手与证书，验证 443 入口的证书链与校验结果。
   knowledge: [net-dns-resolution-chain, zero-corroboration]
 - id: l61_c2
-  description: openssl 读证书链
+  description: openssl 读证书链与校验结果
   category: diagnosis
   command: openssl s_client -connect shop.internal:443
-  expect: contains:Server certificate
+  expect: "contains:Verify return code: 0 (ok)"
   why: |
-    解析与连通正常不代表 HTTPS 可用：证书层有两种故障形态——证书过期或域名不匹配（握手失败，客户端报证书错误）与证书链不完整（部分客户端报错部分正常）。s_client 的 subject/issuer、notBefore/notAfter 与 Verify return code 是证书健康的判别读数。
+    解析与连通正常不代表 HTTPS 可用：证书层有两种故障形态——证书过期或域名不匹配（握手失败，客户端报证书错误）与证书链不完整（部分客户端报错部分正常）。s_client 的 Certificate chain、subject/issuer 与末尾 Verify return code 是证书健康的判别读数；有效期 notBefore/notAfter 要把证书交给 openssl x509 -noout -dates 才读得到，s_client 默认输出里没有。
   read: |
-    证书链从 depth=2 的 Internal Root CA 到 depth=0 的 CN=shop.internal 完整，subject 与访问域名一致，notAfter 到 2027 年 3 月仍在有效期，Verify return code: 0 (ok)——握手与校验都通过，健康基线。若 Verify return code 非 0（如 10 为过期、62 为域名不匹配），修法是换证书或补链，不是查网络。下一步 ping 读连通与丢包。
+    证书链从 depth=2 的 Internal Root CA 到 depth=0 的 CN=shop.internal 完整，subject 与访问域名一致，末尾 Verify return code: 0 (ok)——握手与校验都通过，健康基线（有效期可用 openssl x509 -noout -dates 复核，到 2027 年 3 月）。若 Verify return code 非 0（如 10 为过期、62 为域名不匹配），修法是换证书或补链，不是查网络。下一步 ping 读连通与丢包。
   knowledge: [net-tls-cert-lifecycle]
 - id: l61_c3
   description: ping 读连通与丢包

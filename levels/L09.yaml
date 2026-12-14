@@ -6,8 +6,8 @@ concept: "调度器在挑节点之前必须先确认卷能绑定，卷绑定不�
 concepts:
   - "调度过滤是多轮的：污点与容忍、节点资源、亲和性、卷绑定，每一类都有对应的失败措辞"
   - "PVC 是对存储的请求，PV 是实际存储，两者绑定后 Pod 才能挂载"
-  - "Pending 且事件是 PVCNotBound，说明卡在卷绑定而不是资源或污点"
-  - "ReadWriteOnce 的卷只能被一个节点上的 Pod 挂载，多副本共享同一个 RWO 卷会冲突"
+  - "Pending 且事件是 pod has unbound immediate PersistentVolumeClaims，说明卡在卷绑定而不是资源或污点"
+  - "ReadWriteOnce 的卷只能被一个节点挂载，同节点多 Pod 可共挂；多副本分散到不同节点共享同一个 RWO 卷才会冲突"
   - "卷绑不上的常见原因：PVC 不存在、StorageClass 不存在、访问模式不被满足"
 tags:
   - "pvc"
@@ -33,11 +33,11 @@ incident:
   symptoms:
     - "kubectl get pods -n ecommerce-prod -l app=order-service 显示两个副本都是 Pending，RESTARTS 为 0"
     - "kubectl describe pod 显示 Conditions 里 PodScheduled 的 Status 是 False，State 是 ContainerCreating"
-    - "kubectl get events -n ecommerce-prod 里有 FailedScheduling 事件，Message 是 persistentvolumeclaim \"order-data\" not found"
+    - "kubectl get events -n ecommerce-prod 里有 FailedScheduling 事件，Message 是 0/3 nodes are available: 3 pod has unbound immediate PersistentVolumeClaims."
     - "kubectl get pvc -n ecommerce-prod 里查不到 order-data 这个 PVC"
-    - "kubectl describe deployment order-service 显示 Pod 模板挂载了名为 order-data 的卷，claimName 是 order-data"
+    - "kubectl describe deployment order-service 显示 Pod 模板挂载了名为 order-data 的卷，claimName 是 order-data，nodeSelector 把两个副本钉在 node-1"
     - "kubectl get nodes 显示集群资源充裕，节点 CPU 使用率不到 25%"
-    - "kubectl get storageclass 能查到 standard 这个存储类，集群里是有可用存储的"
+    - "kubectl get pvc -n ecommerce-prod 返回 No resources found：order-data 这个 PVC 对象根本不存在，不是供给失败"
   red_herrings:
     - what: "节点资源充裕却排不上，怀疑调度器的资源计算有问题，申请扩了两个节点。"
       why_wrong: >
@@ -45,11 +45,14 @@ incident:
         调度器在过滤节点时，卷绑定是一道独立的门：
         就算把所有节点的资源都算够，只要 Pod 引用的 PVC 不存在或绑不上，
         调度器就不会把这个 Pod 放到任何节点上。
-        而且事件的措辞是 persistentvolumeclaim not found，不是 Insufficient cpu。
-    - what: "怀疑是 StorageClass 缺失或没有默认存储类，去查 kubectl get storageclass。"
+        而且事件的措辞是 pod has unbound immediate PersistentVolumeClaims，不是 Insufficient cpu。
+    - what: "怀疑是 StorageClass 缺失或没有默认存储类，去查存储供给侧。"
       why_wrong: >
         这一条值得查，但方向要摆正：
-        集群里确实有 standard 这个 StorageClass，所以不是存储供给侧的问题。
+        如果是 StorageClass/供应者问题，PVC 对象会先被创建、卡在 Pending，
+        并带上 provisioner 相关事件。而这里 get pvc 是 No resources found——
+        PVC 对象根本没被创建，调度器报的是 unbound immediate PersistentVolumeClaims。
+        问题在「没人创建这个 PVC」，不在「存储类缺失」。
         而且如果 PVC 对象本身不存在，存储类配得再对也没用——
         得先有那个 PVC，调度器才有东西可绑。
         正确顺序是先看 PVC 在不在，再看它绑不上是因为什么。
@@ -83,7 +86,7 @@ briefing:
     "untolerated taint" 是污点那轮，
     "Insufficient cpu" 是资源那轮，
     "exceeded quota" 是准入那轮，
-    "persistentvolumeclaim ... not found" 是卷绑定那轮。
+    "pod has unbound immediate PersistentVolumeClaims" 是卷绑定那轮。
     背这些措辞不如理解结构，但读懂措辞能省掉大量无效尝试。
 
     接下来是卷绑定这一轮，也是本关的主角。
@@ -105,16 +108,19 @@ briefing:
 
     **第二，StorageClass 不存在，或没有默认存储类。**
     PVC 声明的 storageClassName 在集群里找不到对应条目，
-    就没有供应者去创建 PV。查 kubectl get storageclass。
+    就没有供应者去创建 PV。真实集群里用 kubectl get storageclass 与 describe pvc 的供应者事件排查；
+    本关的现场是 PVC 对象本身不存在（get pvc 为空），不属于这一类。
 
     **第三，访问模式不被满足。**
-    最典型的是 ReadWriteOnce（RWO）：它只能被**一个节点**上的 Pod 挂载，
-    多个副本声明同一个 RWO 卷，第二个 Pod 就绑不上——
-    因为它需要另一个节点，而那个节点上的卷不能同时被挂。
+    最典型的是 ReadWriteOnce（RWO）：它只能被**一个节点**挂载，
+    但同一节点上的多个 Pod 可以共挂这一个 RWO 卷。
+    多个副本若分散到不同节点又声明同一个 RWO 卷，落到第二个节点的那个 Pod 就绑不上——
+    因为卷不能跨节点同时被挂。本关用 nodeSelector 把两个副本钉在同一节点（node-1），
+    所以共挂一个 RWO PVC 是成立的，补建 PVC 后两副本都能起来。
     这条对多副本 Deployment 是很实际的约束：
+    要么把副本钉在同一节点（牺牲可用性），
     要么用 ReadWriteMany（需要支持 RWX 的后端），
-    要么用 StatefulSet 的 volumeClaimTemplates 让每个副本各有一个卷，
-    要么就干脆不用持久卷。
+    要么用 StatefulSet 的 volumeClaimTemplates 让每个副本各有一个卷。
 
     **第四，后端存储供应者不可用。**
     云盘、NAS 这类后端挂了或配额满了，PVC 会一直 Pending 且没有 PV。
@@ -135,7 +141,7 @@ briefing:
     Retain 保留 PV（状态变 Released，需手工清 claimRef 才能重新绑定），
     Delete 连后端存储一起删（数据彻底消失）。
 
-  mental_model: "Pending 看事件措辞定位到哪一轮：untolerated taint 是污点、Insufficient cpu 是资源、exceeded quota 是准入、persistentvolumeclaim not found 是卷绑定。卷绑定这轮要求 PVC 先存在，再看它能不能绑上。"
+  mental_model: "Pending 看事件措辞定位到哪一轮：untolerated taint 是污点、Insufficient cpu 是资源、exceeded quota 是准入、pod has unbound immediate PersistentVolumeClaims 是卷绑定。卷绑定这轮要求 PVC 先存在，再看它能不能绑上。"
   tools_intro:
     - "kubectl get pods -n ecommerce-prod -l app=order-service"
     - "kubectl describe pod <pod-name> -n ecommerce-prod"
@@ -169,7 +175,7 @@ lab:
     - id: "pending_pvc_pending"
       description: "Pod 模板引用的 PVC order-data 在集群里不存在，调度器在卷绑定那一轮过滤掉所有节点，两个副本一直 Pending，容器从未创建。"
       applied_where: "pvc/order-data 不存在"
-      expected_symptom: "两个副本都是 Pending，RESTARTS 为 0，IP 与 Node 均为空，容器状态 ContainerCreating；Events 里 FailedScheduling 的 Message 是 persistentvolumeclaim \"order-data\" not found；get pvc 查不到 order-data；节点 CPU 使用率不到 25%；集群里有 standard 这个 StorageClass。"
+      expected_symptom: "两个副本都是 Pending，RESTARTS 为 0，IP 与 Node 均为空，容器状态 ContainerCreating；Events 里 FailedScheduling 的 Message 是 0/3 nodes are available: 3 pod has unbound immediate PersistentVolumeClaims.；get pvc 查不到 order-data；节点 CPU 使用率不到 25%；集群里有 standard 这个 StorageClass。"
   initial_state: >
     ecommerce-prod 命名空间下运行着 order-service 的 Deployment（2 副本）、
     同名的 ClusterIP Service、order-service-config ConfigMap，
@@ -185,7 +191,7 @@ fault:
   target_deployment: "order-service"
   target_pvc: "order-data"
   description: "Pod 模板引用的 PVC order-data 在集群里不存在，调度器在卷绑定那一轮过滤掉所有节点，两个副本一直 Pending。"
-  expected_symptom: "两个副本 Pending，FailedScheduling 的 Message 是 persistentvolumeclaim \"order-data\" not found，get pvc 查不到它。"
+  expected_symptom: "两个副本 Pending，FailedScheduling 的 Message 是 0/3 nodes are available: 3 pod has unbound immediate PersistentVolumeClaims.，get pvc 查不到它。"
   applied_where: "pvc/order-data 不存在"
 
 checks:
@@ -216,32 +222,21 @@ checks:
       探针要等 Pod 落到节点后才执行。这组读数把方向压到调度器的过滤轮次上，去 events 找具体措辞。
     knowledge:
       - zero-scheduling-basics
-  - id: "diag_pvc_not_found_event"
-    description: "诊断依据：事件里写明是卷找不到，卡在卷绑定那一轮"
+  - id: "diag_pvc_event"
+    description: "诊断依据：事件措辞是 pod has unbound immediate PersistentVolumeClaims，卡在卷绑定那一轮"
     category: "diagnosis"
     command: "kubectl get events -n ecommerce-prod"
-    expect: "contains:persistentvolumeclaim"
+    expect: "contains:unbound immediate PersistentVolumeClaims"
     why: |
       上一步确认 Pending、0/1、RESTARTS 0，卡在调度。调度过滤有多轮，竞争假设各对应不同修法：
       资源不足要扩容，污点要补 toleration，卷绑定失败要补存储对象。
-      FailedScheduling 的 Message 是判别字段——它按轮次给出措辞，persistentvolumeclaim 字样指向卷绑定这一轮。
+      FailedScheduling 的 Message 是判别字段——卷绑定轮的真实措辞是 pod has unbound immediate PersistentVolumeClaims。
     read: |
-      两条 FailedScheduling 的 Message 都是 persistentvolumeclaim "order-data" not found——
+      两条 FailedScheduling 的 Message 都是 0/3 nodes are available: 3 pod has unbound immediate PersistentVolumeClaims.——
       不是 untolerated taint 也不是 Insufficient cpu，污点与资源两条方向裁掉，病因在卷绑定轮。
-      下一步确认 Deployment 模板引用的卷名与事件点名的是否同一个。
+      下一步 describe deployment 核对模板引用的 PVC 名字。
     knowledge:
       - sched-pending-quota
-      - zero-storage-basics
-  - id: "diag_pvc_name"
-    description: "诊断依据：事件里点名了缺的是 order-data 这个 PVC"
-    category: "diagnosis"
-    command: "kubectl get events -n ecommerce-prod"
-    expect: "contains:order-data"
-    read: |
-      事件点名的缺失对象是 order-data，给出了要补的 PVC 名字。措辞是 not found（对象不存在）
-      而不是绑定失败——这区分了"补建 PVC"与"查 StorageClass/访问模式"两种修法。
-      下一步 describe deployment 核对模板里的引用。
-    knowledge:
       - zero-storage-basics
   - id: "diag_pvc_absent"
     description: "诊断依据：命名空间里确实查不到 order-data 这个 PVC"
@@ -249,7 +244,7 @@ checks:
     command: "kubectl get pvc -n ecommerce-prod"
     expect: "not_contains:order-data"
     why: |
-      模板引用与事件点名一致，剩下最后一种可能：PVC 对象存在但绑不上（要查 StorageClass 与访问模式），
+      模板引用了 order-data，剩下最后一种可能：PVC 对象存在但绑不上（要查 StorageClass 与访问模式），
       或者根本不存在（要补提交清单）。get pvc 列表直接判别：查不到 order-data 就是后者，
       StorageClass 方向可以整个裁掉。
     read: |
@@ -265,13 +260,12 @@ checks:
     command: "kubectl describe deployment order-service -n ecommerce-prod"
     expect: "contains:order-data"
     why: |
-      事件说 order-data 这个 PVC 找不到。竞争假设：模板引用写错了名字（修法改 Deployment 的卷引用），
+      事件指向卷绑定轮。竞争假设：模板引用写错了名字（修法改 Deployment 的卷引用），
       或 PVC 确实没提交（修法单独 apply PVC 清单）。describe deployment 的 Mounts 段给出模板实际引用的名字，
-      与事件点名对照即可判别是哪一边错。
+      据此知道要补的 PVC 叫什么。
     read: |
-      Pod Template 里 Mounts 行是 order-data -> /var/lib/order (read-write)，
-      模板引用的名字与事件点名的完全一致——引用没写错，是集群里缺这个对象。
-      Replicas 行 0 ready 与 Pending 吻合。下一步 get pvc 直接确认命名空间里有没有它。
+      Pod Template 里 Mounts 行是 order-data -> /var/lib/order (read-write)，volumes 的 claimName 是 order-data——
+      要补的 PVC 名字就是 order-data。Replicas 行 0 ready 与 Pending 吻合。下一步 get pvc 直接确认命名空间里有没有它。
     knowledge:
       - zero-storage-basics
       - core-declarative-vs-imperative
@@ -312,7 +306,7 @@ solution:
     PVC 不存在就绑不上，于是所有节点在这一轮被过滤掉，
     两个副本一直停在 Pending，容器从未创建。
 
-    判据是事件里那句 persistentvolumeclaim "order-data" not found。
+    判据是事件里那句 0/3 nodes are available: 3 pod has unbound immediate PersistentVolumeClaims.。
     它精确地告诉你卡在卷绑定这一轮，而不是污点（untolerated taint）
     或资源（Insufficient cpu）。
     再用 kubectl get pvc -n ecommerce-prod 确认这个 PVC 确实不存在，
@@ -341,7 +335,7 @@ solution:
   lesson: >
     Pending 看事件措辞定位到哪一轮过滤：untolerated taint 是污点、
     Insufficient cpu 是资源、exceeded quota 是准入、
-    persistentvolumeclaim not found 是卷绑定。
+    pod has unbound immediate PersistentVolumeClaims 是卷绑定。
     PVC 绑定失败的排查顺序是：PVC 在不在 → StorageClass 在不在 →
     访问模式满不满足 → 供应者有没有报错。
     Deployment 里写了 volumes 段不等于 PVC 会被自动创建，两份清单要分别提交。
@@ -364,7 +358,7 @@ fix_reasoning:
 
 hints:
   - tier: 1
-    text: "先看 kubectl get events -n ecommerce-prod。FailedScheduling 的 Message 是 persistentvolumeclaim \"order-data\" not found——这个措辞说明调度器卡在卷绑定那一轮，不是污点也不是资源。接下来核对一下 PVC 到底在不在：kubectl get pvc -n ecommerce-prod。"
+    text: "先看 kubectl get events -n ecommerce-prod。FailedScheduling 的 Message 是 0/3 nodes are available: 3 pod has unbound immediate PersistentVolumeClaims.——这个措辞说明调度器卡在卷绑定那一轮，不是污点也不是资源。接下来核对一下 PVC 到底在不在：kubectl get pvc -n ecommerce-prod。"
   - tier: 2
     text: "确认 PVC 不存在之后，再去核对引用关系：kubectl describe deployment order-service -n ecommerce-prod，看 Pod 模板的 volumes 段里 claimName 写的是什么。同时确认一下集群里有没有可用的 StorageClass（kubectl get storageclass），以排除存储供给侧的问题。"
   - tier: 3

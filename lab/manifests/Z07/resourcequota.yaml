@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: ecommerce-prod-quota
+  namespace: ecommerce-prod
+  labels:
+    app: checkout-service
+spec:
+  hard:
+    requests.cpu: "8"
+    limits.cpu: "16"
+    pods: "40"

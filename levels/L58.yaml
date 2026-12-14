@@ -28,7 +28,7 @@ incident:
     - "T+06m  值班同学判断是新版本的问题，执行 deployctl rollback 12"
     - "T+09m  应用回到 revision 12，实例全部就绪，但接口错误率还是 6.3%"
     - "T+15m  怀疑是回滚没生效，看 deployctl status 确认 revision 确实变成 12 了"
-    - "T+21m  重启了全部实例、清了本地缓存，错误率仍然 6.3%"
+    - "T+21m  清了本地缓存，错误率仍 6.3%；有人提议重启全部实例，但重启改不了依赖版本与库里数据，被否决"
     - "T+28m  升级，需要搞清楚回滚之后为什么故障还在"
   impact: "订单查询与履约接口错误率 6.3%，10 分钟内约 1264 次请求失败；库里已有 4.27 万行按新格式写入的运价快照无法被当前应用读取，用户侧表现为「回滚之后订单还是查不出来」"
   sla_deadline_minutes: 30
@@ -72,8 +72,9 @@ briefing:
         数据：schema v2，按 2.9.0 格式写的（没退）
 
     这时候旧代码拿着旧的反序列化器去读新格式的数据，
-    报的还是解码异常——**故障没有变，只是换了原因**。
-    从"新代码读不了旧数据"变成了"旧代码读不了新数据"。
+    报的还是解码异常——**故障没有消失，只是换了原因**：
+    回滚前是下游消费者不兼容 rev13 的新格式，
+    回滚后变成应用（2.4.1）读不了已迁移的新数据（2.9.0）。
 
     排查这类问题的判据链是：
 
@@ -101,6 +102,12 @@ briefing:
     数据已经是 2.9.0 格式，13 那一版用的正是 common-model 2.9.0，
     三者重新对齐，故障消失，而这次发布要交付的功能也保住了。
 
+    为什么切回 13 之后错误率能归零：这次迁移已全量完成，
+    4.27 万行全部是 2.9.0 格式，没有旧格式行残留，
+    所以应用切回 2.9.0 后每一行都读得懂。
+    如果迁移只完成了一部分，切回新代码仍会读不了剩下的旧行——
+    那时要先把迁移补完再切应用，否则错误率不会归零。
+
     这里还有一条要记住的原则：**回滚不是万能的撤销键**。
     判断能不能回滚，要先问一句"这次变更除了代码还动了什么"。
     动过数据结构的话，回滚之前就得先把数据结构回滚的方案准备好，
@@ -126,10 +133,10 @@ lab:
   injected_faults:
     - id: rollback_app_only_schema_left_new
       type: release_rollback_mismatch
-      description: "revision 13 把 common-model 升到 2.9.0 并执行了 order 表的 schema v2 迁移，4.27 万行数据已经按新格式写入；随后值班同学执行 deployctl rollback 12，应用退回了 2.4.1，但配置中心的 order.model-version 仍是 2.9.0、数据结构仍是 v2，旧代码读不了新格式的数据。"
+      description: "revision 13 把 common-model 升到 2.9.0 并执行了 order 表的 schema v2 迁移，4.27 万行数据已全量按新格式写入；下游消费者不兼容新格式报解析失败，值班误判为应用缺陷执行 deployctl rollback 12，应用退回了 2.4.1，但配置中心的 order.model-version 仍是 2.9.0、数据结构仍是 v2，旧代码读不了新格式的数据。"
       applied_where: "host app-node-03 / order-service revision 12 after rollback"
       expected_symptom: "报错是 IncompatibleModelVersionException；历史里有 rollback 记录；运行时 2.4.1、配置声明 2.9.0、数据格式 2.9.0 三者对不齐。"
-  initial_state: "order-service 当前跑在 revision 12（3.4.0，三个实例 order-service-7c9d4f6b8-0/1/2 全部就绪）。14:03:47 上线的 revision 13（3.5.0）把 common-model 升到了 2.9.0，并执行了 order 表的迁移 20261210-01，schema 变成 v2，4.27 万行运价快照已按 2.9.0 格式写入。14:51:12 值班同学执行了 deployctl rollback 12：应用与它带的依赖退回了 2.4.1，但配置中心的 order.model-version 仍是 2.9.0，数据结构仍是 v2。旧代码读新格式数据，解码异常持续了 6.3% 的错误率。"
+  initial_state: "order-service 当前跑在 revision 12（3.4.0，三个实例 order-service-7c9d4f6b8-0/1/2 全部就绪，restarts 0）。14:03:47 上线的 revision 13（3.5.0）把 common-model 升到了 2.9.0，并执行了 order 表的迁移 20261210-01，schema 变成 v2，4.27 万行运价快照已全量按 2.9.0 格式写入，没有旧格式行残留。rev13 上线 8 分钟后下游结算消费者因不兼容新格式报订单事件解析失败，值班误判为应用缺陷，14:17:47 执行了 deployctl rollback 12：应用与它带的依赖退回了 2.4.1，但配置中心的 order.model-version 仍是 2.9.0，数据结构仍是 v2。旧代码读新格式数据，解码异常持续了 6.3% 的错误率。"
 
 environment:
   hosts:
@@ -208,7 +215,7 @@ checks:
     why: |
       解码异常持续，要区分回滚引发的次生故障与原本故障没修好：历史里有回滚记录且报错时间在其后，说明回滚只切了应用没切数据，要并排三个版本；没有回滚记录则前一个判断不成立，要重查发布内容。history 的 REVISION/TIME/MESSAGE 列给出完整变更时间线。
     read: |
-      时间线清楚：14:03:47 revision 13 上线，MESSAGE 是 release 3.5.0 (common-model 2.9.0 + schema v2)；14:51:12 ops-team 执行 rollback: revert to revision 12——发布同时动了依赖与数据结构，回滚记录在案。下一步 status 确认应用确实退回了，排除回滚没生效。
+      时间线清楚：14:03:47 revision 13 上线，MESSAGE 是 release 3.5.0 (common-model 2.9.0 + schema v2)；14:17:47 ops-team 执行 rollback: revert to revision 12——发布同时动了依赖与数据结构，回滚记录在案。下一步 status 确认应用确实退回了，排除回滚没生效。
     knowledge: [release-rollback-boundary, release-rollback-data-mismatch]
 
   - id: diag_app_rolled_back
@@ -254,7 +261,7 @@ checks:
     why: |
       运行时 2.4.1 已确认，修复方向完全取决于数据侧：数据也退回老格式则是配置或缓存问题，要查配置来源；数据仍是新格式则回滚制造了旧代码读新数据的次生故障，只能往前修对齐。schema 的 schema-version、model-format 与 rows-in-current-format 是判别读数。
     read: |
-      schema-version: v2、model-format: 2.9.0、rows-in-current-format: 42680，applied-by 是 order-service revision 13 (migration 20261210-01)——迁移由独立流水线执行，不在回滚范围内，4.27 万行已是新格式。往后退堵死：退到 11 只会带上更老的 2.3.0。下一步 cat 配置凑齐三版本对照。
+      schema-version: v2、model-format: 2.9.0、rows-in-current-format: 42680，applied-by 是 order-service revision 13 (migration 20261210-01)——迁移由独立流水线执行，不在回滚范围内，4.27 万行已全量迁到新格式、无旧格式残留。往后退堵死：退到 11 只会带上更老的 2.3.0。下一步 cat 配置凑齐三版本对照。
     knowledge: [release-rollback-data-mismatch]
 
   - id: fix_runtime_matches_data
@@ -304,13 +311,16 @@ solution:
 
     旧代码用 2.4.1 的反序列化器去读 2.9.0 格式的行，
     报的仍然是 IncompatibleModelVersionException。
-    **故障没有消失，只是从「新代码读不了旧数据」换成了「旧代码读不了新数据」。**
+    **故障没有消失，只是换了原因：回滚前是下游消费者不兼容 rev13 的新格式，
+    回滚后变成应用（2.4.1）读不了已迁移的新数据（2.9.0）。**
 
     修复动作如何切断因果链：deployctl rollback 13 把应用切到 revision 13。
     deployctl 的 rollback 语义是「切到指定的 revision」，不是「只能往回退」，
     当前在 12，所以这条命令是一次向前修复。
     13 那一版用的正是 common-model 2.9.0，与数据结构、与配置声明重新对齐，
     解码异常消失，错误率回落到 0，这次发布要交付的功能也保住了。
+    错误率能归零的前提是迁移已全量完成：4.27 万行全部 2.9.0、无旧格式残留，
+    切回 2.9.0 后每一行都读得懂；若迁移只完成一部分，要先补完迁移再切应用。
 
     为什么不选替代方案：
 
@@ -334,7 +344,7 @@ fix_reasoning:
   why: |
     根因是回滚只切了应用与依赖，配置中心的值和 schema v2 迁移都不在回滚范围内。竞争修法：再退到 revision 11——那一版 common-model 2.3.0 更老，与新格式数据离得更远；重启——不改变依赖版本、配置值与库里数据；清本地缓存——脏数据在库里不在缓存，清完照样用 2.4.1 读新格式行。rollback 13 把应用切到带 2.9.0 的那一版，三个版本重新对齐，是往前修不是往后退。
   read: |
-    fix_command 输出 order-service switched to revision 13 (was 12)。验证读数：runtime 的 effective 变为 com.ecommerce:common-model:2.9.0，classpath 只剩 2.9.0 的 jar；status 的 REVISION 13、READY 3/3、restarts: 0；events 的 error-rate: 0.0%，IncompatibleModelVersionException 消失。effective 没变 2.9.0，说明切到的版本仍与数据格式不匹配。跟进单：跨版本数据结构变更必须有独立的 down 迁移方案。
+    fix_command 输出 order-service switched to revision 13 (was 12)。验证读数：runtime 的 effective 变为 com.ecommerce:common-model:2.9.0，classpath 只剩 2.9.0 的 jar；status 的 REVISION 13、READY 3/3、restarts: 0；events 的 error-rate: 0.0%，IncompatibleModelVersionException 消失。若 effective 仍不是 2.9.0，说明切到的版本与数据格式不匹配。跟进单：跨版本数据结构变更必须有独立的 down 迁移方案。
   knowledge: [release-rollback-data-mismatch, release-rollback-boundary]
 hints:
   - tier: 1

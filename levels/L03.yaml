@@ -1,12 +1,12 @@
 id: L03
-title: "服务在、Pod 全绿，就是没有流量：product-page-service 的 selector 写错了一个字符"
+title: "服务在、Pod 全绿，就是没有流量：product-page-service 的 selector 写错了一个键值"
 act: 1
 difficulty: 3
 concept: "Service 与 Deployment 是解耦的，Service 靠 selector 找后端；selector 匹配失败是静默故障"
 concepts:
   - "Service 拥有 ClusterIP 与 DNS 名，但它不持有后端，后端由 selector 选中的 Pod 决定"
   - "选择器是精确字符串匹配，app 键多一个 -canary 后缀就不相等，不存在前缀或语义等价"
-  - "selector 不匹配时控制器不报错，只是安静地什么都不做"
+  - "selector 不匹配时控制器不报错、不发事件，只是安静地什么都不做"
   - "Endpoints 与 EndpointSlice 是 Service 的后端清单，空端点意味着 kube-proxy 没有规则可写"
   - "Service 存在不等于有后端，这是 Service 与 Deployment 解耦的代价"
 tags:
@@ -18,6 +18,7 @@ tags:
 
 incident:
   title: "商品详情页全部返回 503，但所有 Pod 都是 Running 且 READY 1/1"
+  severity: p1
   timeline:
     - "T+00m  10:12 运维执行 Helm 升级，把 product-page-service 升到 v1.3.0，滚动更新完成，Pod 全部 Running。"
     - "T+06m  商品详情页开始大量 503，错误率升到 92%。"
@@ -33,8 +34,7 @@ incident:
     - "kubectl get pods -n ecommerce-prod -l app=product-page-service 显示三个副本全部 Running，READY 为 1/1，RESTARTS 为 0"
     - "kubectl get svc product-page-service -n ecommerce-prod 显示 ClusterIP 正常存在，端口配置正常"
     - "kubectl get endpoints product-page-service -n ecommerce-prod 显示 ENDPOINTS 为 <none>，也就是后端列表为空"
-    - "kubectl get events -n ecommerce-prod 里能看到 NoEndpoints 事件"
-    - "kubectl describe svc product-page-service -n ecommerce-prod 显示 Selector 是 app=product-page-service-canary,version=v1.3.0"
+    - "kubectl describe svc product-page-service -n ecommerce-prod 显示 Selector 是 app=product-page-service-canary,version=v1.3.0，Events 段是 <none>（控制器没有为选不中后端发任何事件）"
     - "kubectl get pods -n ecommerce-prod --show-labels 显示 Pod 实际的标签是 app=product-page-service,version=v1.3.0，与 Service 的 app=product-page-service-canary 差了一个 -canary 后缀"
     - "kubectl logs 拿得到正常的业务请求日志，Pod 内部一切正常"
   red_herrings:
@@ -60,7 +60,7 @@ incident:
     - what: "怀疑是就绪探针配置过严导致 Pod 被摘出后端列表，去调大 timeoutSeconds。"
       why_wrong: >
         就绪探针失败时，Pod 会被摘出 Endpoints，但 Pod 自身的 READY 列会变成 0/1，
-        而集群里能看到探针失败的事件。当前 Pod 是 1/1，说明就绪探针是通过的，
+        而且集群里能看到探针失败的事件。当前 Pod 是 1/1，说明就绪探针是通过的，
         它们根本没有被摘除——问题是压根没被选中过。
     - what: "怀疑 DNS 解析有问题，去 CoreDNS 里查解析记录。"
       why_wrong: >
@@ -83,7 +83,8 @@ briefing:
     **selector 匹配不上时，控制器不会报错，它只是安静地什么都不做。**
     不会有一条 Event 说"你的 selector 写错了"，不会有任何 Pod 状态异常，
     Service 该有的一切都有——ClusterIP 分配好了、DNS 记录写好了、端口定义好了。
-    但 Endpoints 是空的。
+    但 Endpoints 是空的。describe svc 的 Events 段是 <none>，
+    上游不会因为"选不中后端"而发任何事件，判据只能落在 Endpoints 本身。
 
     端点为空的后果是：kube-proxy 没有规则可写，于是所有发往 ClusterIP 的连接被直接拒绝。
     表现就是 connection refused 或者 503，而不是超时。
@@ -96,43 +97,41 @@ briefing:
     接下来是 selector 的匹配语义。它是**精确的字符串相等比较**，
     不是前缀匹配，不是语义等价，也不是正则。
     所以 app=product-page-service 和 app=product-page-service-canary 是两个完全不同的值。
-    这个坑在实践中特别常见，因为人眼会把 v1.3 看成 v1.3.0 的缩写，
-    但对控制器来说这是两个标签值。
+    这个坑在实践中特别常见，因为人眼会把 -canary 后缀当成"同一个服务的灰度变体"，
+    但对控制器来说这是两个标签值，差一个字符就选不中。
     同类的错误还有：标签缺失（模板里有 selector 要求的标签但 Pod 模板没打）、
     以及把 Deployment 的 `spec.selector.matchLabels` 和 Service 的 `spec.selector` 搞混——
     前者是 Deployment 认领自己 Pod 的依据，后者是 Service 找后端的依据，
     两处都要匹配得上，且通常需要保持一致。
 
     排查这类故障的顺序是固定的，因为要沿着因果链从上游往下走：
-    第一步 `kubectl get endpoints <svc>`，空与非空是一个分水岭，
-    它把问题分成"后端没选上"和"后端选上了但转发有问题"两半；
-    第二步 `kubectl get svc <svc> -o yaml` 拿 selector，
-    第三步 `kubectl get pods --show-labels` 拿 Pod 的实际标签，
-    第四步逐字比对。
-    还要记得看一眼 `kubectl describe svc` 的 Events 段，
-    NoEndpoints 事件会明确写出来。
+    第一步 `kubectl get pods -l app=<svc>`，确认工作负载本身健康（READY 1/1）；
+    第二步 `kubectl get pods --show-labels` 拿 Pod 的实际标签；
+    第三步 `kubectl describe svc <svc>` 拿 selector，与 Pod 标签逐字比对；
+    第四步 `kubectl get endpoints <svc>`，空与非空是一个分水岭，
+    它把问题分成"后端没选上"和"后端选上了但转发有问题"两半。
+    不要指望 describe svc 的 Events 段会告诉你 selector 错了——它是 <none>。
 
     修复方式很直接：让 selector 和 Pod 标签对上。
     改 Service 的 selector 还是改 Pod 模板的标签，取决于哪一边才是期望值——
-    如果是升级时写错了版本号，改 selector；
-    如果是版本标签本就该是 v1.3.0 而 Service 忘了跟着改，改 Service；
+    如果是升级时把 selector 的 app 误写成了灰度组的 -canary 值，改 selector；
     如果 Pod 模板漏打了标签，改模板。
     改哪边都是让**两个集合的交集非空**，这一点没有偏好。
 
     最后提醒一个容易踩的顺序问题：改完之后要观察 Endpoints 重新填充、
-    Pod 的 READY 变成 1/1，而不是以为改完就立刻生效。
+    Pod 的 READY 保持 1/1，而不是以为改完就立刻生效。
     Endpoints 控制器是异步调谐的，有秒级的延迟。
-  mental_model: "Service = 稳定入口 + 后端选择规则，两半解耦。出问题时先 get endpoints 判死活：空就是没选上后端（selector 问题），非空才往 kube-proxy 和端口方向查。"
+  mental_model: "Service = 稳定入口 + 后端选择规则，两半解耦。出问题时先 get endpoints 判死活：空就是没选上后端（selector 问题），非空才往 kube-proxy 和端口方向查。selector 是精确字符串匹配，app 多一个 -canary 后缀就选不中，且控制器不发任何事件。"
   tools_intro:
-    - "kubectl get endpoints product-page-service -n ecommerce-prod"
-    - "kubectl get svc product-page-service -n ecommerce-prod -o yaml"
+    - "kubectl get pods -n ecommerce-prod -l app=product-page-service"
     - "kubectl get pods -n ecommerce-prod --show-labels"
     - "kubectl describe svc product-page-service -n ecommerce-prod"
-    - "kubectl get events -n ecommerce-prod"
-    - "kubectl describe pod <pod-name> -n ecommerce-prod"
+    - "kubectl get endpoints product-page-service -n ecommerce-prod"
+    - "kubectl get svc product-page-service -n ecommerce-prod -o yaml"
+    - "kubectl logs <pod-name> -n ecommerce-prod"
   success_criteria:
     - "通过 get endpoints 确认后端列表为空，定位到 selector 选不中 Pod"
-    - "逐字比对出 Service 的 selector 与 Pod 实际标签的差异"
+    - "逐字比对出 Service 的 selector 与 Pod 实际标签在 app 键上的差异"
     - "让 selector 与标签匹配上，Endpoints 重新填充出后端地址"
     - "所有副本保持 Running 且 READY 1/1，没有为了排查而破坏工作负载"
     - "在 45 分钟 SLA 内完成以上全部动作"
@@ -141,21 +140,21 @@ lab:
   namespace: "ecommerce-prod"
   manifests:
     - path: "lab/manifests/L03/deployment.yaml"
-      purpose: "product-page-service 的 Deployment，3 个副本，Pod 标签 version=v1.3.0。"
+      purpose: "product-page-service 的 Deployment，3 个副本，Pod 标签 app=product-page-service、version=v1.3.0。"
     - path: "lab/manifests/L03/service.yaml"
-      purpose: "product-page-service 的 ClusterIP Service。清单里 selector 的 version 写成 v1.3，与 Pod 模板的 v1.3.0 不匹配，端点因此为空。"
+      purpose: "product-page-service 的 ClusterIP Service。清单里 selector 本来正确，引擎构建时把 app 注入成 product-page-service-canary，与 Pod 标签 app=product-page-service 不匹配，端点因此为空。"
   injected_faults:
     - id: "service_no_endpoints"
-      description: "Service product-page-service 的 selector 里 app 被引擎注入改成 product-page-service-canary，而 Pod 模板打的标签是 app=product-page-service，两者字符串不相等，Service 选不中任何 Pod，Endpoints 为空，kube-proxy 没有规则可写，所有请求被拒绝。"
+      description: "Service product-page-service 的 selector 里 app 被注入改成 product-page-service-canary，而 Pod 模板打的标签是 app=product-page-service，两者字符串不相等，Service 选不中任何 Pod，Endpoints 为空，kube-proxy 没有规则可写，所有请求被拒绝。version 两侧都是 v1.3.0，真正不匹配的键是 app。"
       applied_where: "service/product-page-service.spec.selector.app"
-      expected_symptom: "三个 Pod 全部 Running 且 READY 为 1/1，RESTARTS 为 0，logs 有正常业务日志；Service 存在且有 ClusterIP；Endpoints 显示 <none>；事件里有 NoEndpoints；describe svc 显示 Selector 为 app=product-page-service,version=v1.3。"
+      expected_symptom: "三个 Pod 全部 Running 且 READY 为 1/1，RESTARTS 为 0，logs 有正常业务日志；Service 存在且有 ClusterIP；Endpoints 显示 <none>；describe svc 显示 Selector 为 app=product-page-service-canary,version=v1.3.0，Events 段 <none>。"
   initial_state: >
     ecommerce-prod 命名空间下运行着 product-page-service 的 Deployment（3 副本）、
     同名的 ClusterIP Service，以及 checkout-service、payment-service 等其它业务组件。
     product-page-service 的三个 Pod 全部处于 Running，READY 1/1，RESTARTS 为 0，
     容器日志里有正常的商品详情请求记录。
     Service 存在并分配到了 ClusterIP，DNS 可以解析，
-    但 Endpoints 的后端列表是空的，事件里有 NoEndpoints。
+    但 Endpoints 的后端列表是空的，describe svc 的 Events 段是 <none>。
     集群其它组件一切正常，玩家尚未执行任何变更操作。
 
 fault:
@@ -163,31 +162,11 @@ fault:
   namespace: "ecommerce-prod"
   target_deployment: "product-page-service"
   target_service: "product-page-service"
-  description: "product-page-service 的 Service selector 里 version 写的是 v1.3，而 Pod 的标签是 version=v1.3.0，选择器集合精确匹配，两组标签互不相等，端点控制器因此选不中任何副本，端点为空导致请求被直接拒绝。"
-  expected_symptom: "Pod 全部 Running 且 READY 1/1，但 Service 的 ENDPOINTS 显示 <none>，事件里只有 NoEndpoints。"
-  applied_where: "service product-page-service 的 spec.selector"
+  description: "product-page-service 的 Service selector 里 app 写的是 product-page-service-canary，而 Pod 的标签是 app=product-page-service，选择器集合精确匹配，两组标签互不相等，端点控制器因此选不中任何副本，端点为空导致请求被直接拒绝。version 两侧都是 v1.3.0，真正不匹配的键是 app。"
+  expected_symptom: "Pod 全部 Running 且 READY 1/1，但 Service 的 ENDPOINTS 显示 <none>，describe svc 的 Events 段 <none>。"
+  applied_where: "service product-page-service 的 spec.selector.app"
 checks:
   # ---- 诊断类：断言"故障还在时"能观察到的现象 ----
-  - id: "diag_endpoints_empty"
-    description: "诊断依据：Endpoints 的后端列表为空，说明 Service 没有选中任何 Pod"
-    category: "diagnosis"
-    command: "kubectl get endpoints product-page-service -n ecommerce-prod"
-    expect: "contains:<none>"
-    why: |
-      上一步比对出 selector 的 app 值带 -canary 后缀而 Pod 没有。竞争假设：端点为空（选取失败，修 selector）、端点非空但转发失败（查 kube-proxy/iptables 与 targetPort）。get endpoints 的 ENDPOINTS 列是分水岭，直接验证上一步的推断，也决定修复落在哪一层。
-    read: |
-      ENDPOINTS 列是 <none>——后端清单为空，与 selector 不匹配的推断吻合；kube-proxy 没有规则可写，发往 ClusterIP 的连接被直接拒绝，表现为 503。诊断链闭合：apply 修正后的 Service 清单（lab/manifests/L03/service-fixed.yaml），把 selector 的 app 改回 product-page-service、保留 version=v1.3.0；健康的 Pod 一个都不用动。
-    knowledge: [net-service-endpoints, net-kube-proxy-forwarding]
-  - id: "diag_no_endpoints_event"
-    description: "诊断依据：事件里有 NoEndpoints，控制器明确记录了后端为空"
-    category: "diagnosis"
-    command: "kubectl get events -n ecommerce-prod"
-    expect: "contains:NoEndpoints"
-    why: |
-      上一步拿到 Pod 标签 app=product-page-service,version=v1.3.0。竞争假设：selector 不匹配（控制器静默选不中，事件应有 NoEndpoints）、kube-proxy 规则未同步（端点应非空但转发不通）、DNS 故障（名字解析不到 ClusterIP，而现场 DNS 正常）。get events 找端点控制器的显式记录，把没选上与选上了但转发坏分开。
-    read: |
-      三条 Warning 的 REASON 全是 NoEndpoints，MESSAGE 是 Service "product-page-service" has no endpoints——控制器明确记录后端为空，问题在选取环节，kube-proxy 与 DNS 方向排除。下一步 describe service 拿 Selector 行，与 Pod 标签逐字比对。
-    knowledge: [net-service-endpoints, zero-events-reading]
   - id: "diag_pods_all_ready"
     description: "诊断依据：Pod 全部 Running 且就绪，说明问题不在工作负载本身"
     category: "diagnosis"
@@ -198,27 +177,36 @@ checks:
     read: |
       三个副本全部 1/1、Running、RESTARTS 为 0——工作负载完全健康，重启 Pod、重建 Deployment 的方向排除。503 出在流量路径上，下一步 --show-labels 拿 Pod 实际标签，为与 Service selector 逐字比对做准备。
     knowledge: [net-service-endpoints, troubleshoot-state-branching]
-  - id: "diag_selector_version_is_short"
-    description: "诊断依据：Service 的 selector 里 version 写的是 v1.3，而 Pod 标签是 v1.3.0，集合匹配要求完全相等"
-    category: "diagnosis"
-    command: "kubectl describe service product-page-service -n ecommerce-prod"
-    expect: "contains:product-page-service-canary"
-    why: |
-      上一步 NoEndpoints 事件确认后端为空。竞争假设：selector 的 app 键值不一致、version 键值不一致（如 v1.3 对 v1.3.0）、Pod 缺 selector 要求的某个键。describe service 的 Selector 行是比对的另一半；上一步已知 Pod 侧标签齐全，所以差异必然在 selector 这侧的某个值上。
-    read: |
-      Selector: app=product-page-service-canary,version=v1.3.0——与 Pod 标签 app=product-page-service 逐字比对，app 的值多了 -canary 后缀，两者不相等；version 两侧其实都是 v1.3.0，真正不匹配的键是 app。下一步 get endpoints 验证后端清单确实为空，把证据链闭合。
-    knowledge: [zero-service-labels, zero-describe-reading]
-
-  - id: "diag_pod_label_version_is_full"
-    description: "诊断依据：Pod 实际带的标签是 app=product-page-service，与 Service selector 不一致"
+  - id: "diag_pod_label_app"
+    description: "诊断依据：Pod 实际带的标签是 app=product-page-service（不带 -canary），这是比对的一方"
     category: "diagnosis"
     command: "kubectl get pods -n ecommerce-prod -l app=product-page-service --show-labels"
     expect: "contains:app=product-page-service,"
     why: |
       上一步确认 Pod 全部 1/1 Running。竞争假设：Pod 标签缺失或值不一致导致 Service 选不中（修标签或 selector）、就绪探针把 Pod 摘出后端（但 READY 应变 0/1）、端口映射错（端点应非空而转发失败）。--show-labels 的 LABELS 列给出匹配一方的事实，selector 是精确字符串相等，没有前缀或语义等价。
     read: |
-      LABELS 列是 app=product-page-service,version=v1.3.0,component=product,pod-template-hash=7c9d4f6b8——Pod 侧标签齐全，version 是完整的 v1.3.0。是否匹配要看 Service 那半，下一步 get events 看端点控制器有没有留下 NoEndpoints 记录。
+      LABELS 列是 app=product-page-service,version=v1.3.0,component=product,pod-template-hash=3e250fbb5——Pod 侧 app 是 product-page-service（不带 -canary），version 是完整的 v1.3.0。是否匹配要看 Service 那半，下一步 describe svc 拿 Selector 行逐字比对。
     knowledge: [zero-service-labels, net-service-endpoints]
+  - id: "diag_selector_app_canary"
+    description: "诊断依据：Service 的 selector 里 app 是 product-page-service-canary，与 Pod 的 app=product-page-service 不相等"
+    category: "diagnosis"
+    command: "kubectl describe service product-page-service -n ecommerce-prod"
+    expect: "contains:product-page-service-canary"
+    why: |
+      上一步拿到 Pod 标签 app=product-page-service,version=v1.3.0。竞争假设：selector 的 app 键值不一致、version 键值不一致、Pod 缺 selector 要求的某个键。describe service 的 Selector 行是比对的另一半；上一步已知 Pod 侧标签齐全，所以差异必然在 selector 这侧的某个值上。
+    read: |
+      Selector: app=product-page-service-canary,version=v1.3.0——与 Pod 标签逐字比对，app 的值多了 -canary 后缀，两者不相等；version 两侧其实都是 v1.3.0，真正不匹配的键是 app。Events 段是 <none>，控制器没有为选不中后端发任何事件。下一步 get endpoints 验证后端清单确实为空，把证据链闭合。
+    knowledge: [zero-service-labels, zero-describe-reading]
+  - id: "diag_endpoints_empty"
+    description: "诊断依据：Endpoints 的后端列表为空，说明 Service 没有选中任何 Pod"
+    category: "diagnosis"
+    command: "kubectl get endpoints product-page-service -n ecommerce-prod"
+    expect: "contains:<none>"
+    why: |
+      上一步比对出 selector 的 app 值带 -canary 后缀而 Pod 没有。竞争假设：端点为空（选取失败，修 selector）、端点非空但转发失败（查 kube-proxy/iptables 与 targetPort）。get endpoints 的 ENDPOINTS 列是分水岭，直接验证上一步的推断，也决定修复落在哪一层。
+    read: |
+      ENDPOINTS 列是 <none>——后端清单为空，与 selector 不匹配的推断吻合；kube-proxy 没有规则可写，发往 ClusterIP 的连接被直接拒绝，表现为 503。诊断链闭合：apply 修正后的 Service 清单（lab/manifests/L03/service-fixed.yaml），把 selector 的 app 改回 product-page-service、保留 version=v1.3.0；健康的 Pod 一个都不用动。
+    knowledge: [net-service-endpoints, net-kube-proxy-forwarding]
 
   # ---- 修复类：断言"修好之后"的样子 ----
   - id: "fix_endpoints_populated"
@@ -231,62 +219,63 @@ checks:
     category: "fix"
     command: "kubectl get endpoints product-page-service -n ecommerce-prod -o jsonpath='{.subsets[*].addresses[*].ip}'"
     expect: "exists"
+  - id: "fix_selector_corrected"
+    description: "Service 的 selector 已改回能选中 Pod 的 app 值，不再带 -canary 后缀"
+    category: "fix"
+    command: "kubectl describe service product-page-service -n ecommerce-prod"
+    expect: "not_contains:-canary"
   - id: "fix_pods_still_ready"
     description: "工作负载本身没有被破坏，三个副本仍然就绪"
-    category: "fix"
+    category: "no_red_herring"
     command: "kubectl get pods -n ecommerce-prod -l app=product-page-service"
     expect: "contains:1/1"
-  - id: "fix_no_noendpoints_event"
-    description: "事件里不再有 NoEndpoints"
-    category: "fix"
-    command: "kubectl get events -n ecommerce-prod"
-    expect: "not_contains:NoEndpoints"
 
 solution:
   fix_command: "kubectl apply -f lab/manifests/L03/service-fixed.yaml"
   explanation: >
-    根因是 Service product-page-service 的 selector 里 version 写成了 v1.3，
-    而 Pod 模板打的标签是 version=v1.3.0。选择器做的是精确字符串比较，
-    两个值不相等，于是 Service 选不中任何 Pod。
+    根因是 Service product-page-service 的 selector 里 app 写成了 product-page-service-canary，
+    而 Pod 模板打的标签是 app=product-page-service。选择器做的是精确字符串比较，
+    两个值不相等，于是 Service 选不中任何 Pod。version 两侧其实都是 v1.3.0，
+    真正不匹配的键是 app，不是 version。
     控制器不会为这件事报错或告警，Service 照常分配 ClusterIP、
-    照常写 DNS 记录、Pod 照常 Running 且 READY 1/1，
+    照常写 DNS 记录、Pod 照常 Running 且 READY 1/1，describe svc 的 Events 段是 <none>，
     只有 Endpoints 是空的——kube-proxy 没有规则可写，连接被直接拒绝，
     商品详情页返回 503。
 
-    修复是把 selector 改回 version=v1.3.0，与 Pod 模板的标签对齐。
+    修复是把 selector 的 app 改回 product-page-service，与 Pod 模板的标签对齐。
     判据是 get endpoints 从 <none> 变成三个后端地址，
-    同时 NoEndpoints 事件消失。
+    同时 describe svc 的 Selector 不再带 -canary 后缀。
 
     这里要说明为什么选"改 Service"而不是"改 Pod 模板的标签"：
-    Pod 模板的 version=v1.3.0 是与镜像版本一致的期望值，
-    是这次 Helm 升级有意产生的结果；是 Service 的 selector 没跟着升级走，
-    停留在旧值上。改 Pod 标签去迁就 selector 会让标签与镜像版本脱节，
-    后续按版本做灰度、按版本选 Pod 的能力就坏了。
+    Pod 模板的 app=product-page-service 是与 Deployment 一致的期望值，
+    是这次 Helm 升级有意保留的结果；是 Service 的 selector 在升级时被误写成了
+    灰度组的 -canary 值。改 Pod 标签去迁就 selector 会让标签与 Deployment 脱节，
+    后续按 app 选 Pod、按版本做灰度的能力就坏了。
 
     另外提醒一个顺序问题：改完之后要观察 Endpoints 重新填充，
     而不是假定改完立刻生效。Endpoints 控制器是异步调谐的，
     填好之前的那一小段时间里连接仍然会被拒绝。
   lesson: >
-    Service 存在不等于有后端。selector 匹配不上时控制器不报错，只是安静地什么都不做，
+    Service 存在不等于有后端。selector 匹配不上时控制器不报错、不发事件，只是安静地什么都不做，
     这是解耦设计必须付出的代价，也是"看起来正常"最危险的地方。
     排查顺序固定：先 get endpoints 判死活——空就是没选上后端，
     非空才往 kube-proxy 与端口方向查。
-    选择器是精确字符串匹配，v1.3 与 v1.3.0 不是同一个值。
+    选择器是精确字符串匹配，app=product-page-service 与 app=product-page-service-canary 不是同一个值。
 
 fix_reasoning:
   why: |
-    诊断链闭合：selector 的 app=product-page-service-canary 选不中标签 app=product-page-service 的 Pod。竞争修法：改 Pod 模板标签去迁就 -canary——标签会与真实部署版本脱节，按版本灰度、按版本选 Pod 的能力被破坏，还触发全量重建；重启 Pod 或重新 apply Deployment——selector 一字未变，新 Pod 照样选不中；查 kube-proxy/iptables——端点为空是上游原因，下游只是忠实执行没有后端就不写规则。apply service-fixed.yaml 修正 selector 是唯一治本动作，只改 Service 对象。
+    诊断链闭合：selector 的 app=product-page-service-canary 选不中标签 app=product-page-service 的 Pod。竞争修法：改 Pod 模板标签去迁就 -canary——标签会与 Deployment 脱节，按 app 选 Pod、按版本灰度的能力被破坏，还触发全量重建；重启 Pod 或重新 apply Deployment——selector 一字未变，新 Pod 照样选不中；查 kube-proxy/iptables——端点为空是上游原因，下游只是忠实执行没有后端就不写规则。apply service-fixed.yaml 修正 selector 是唯一治本动作，只改 Service 对象。
   read: |
-    fix_command 输出 service/product-page-service configured。验证读数：get endpoints 的 ENDPOINTS 列出现三个带 :8080 的地址，jsonpath 输出三个 Pod IP；get pods 仍是 1/1、Running、RESTARTS 为 0，工作负载未被破坏；get events 输出 No resources found，NoEndpoints 消失。端点由控制器异步填充，若仍是 <none>，说明 selector 与标签还有键值没对上。
+    fix_command 输出 service/product-page-service configured。验证读数：get endpoints 的 ENDPOINTS 列出现三个带 :8080 的地址，jsonpath 输出三个 Pod IP；describe svc 的 Selector 变为 app=product-page-service,version=v1.3.0（不再带 -canary）；get pods 仍是 1/1、Running、RESTARTS 为 0，工作负载未被破坏。端点由控制器异步填充，若仍是 <none>，说明 selector 与标签还有键值没对上。
   knowledge: [net-service-endpoints, zero-service-labels, net-kube-proxy-forwarding]
 
 hints:
   - tier: 1
     text: "先别动 Pod。这一关的所有 Pod 都是 Running 且 READY 1/1，日志也正常——工作负载本身是健康的。问题在 Service 这一侧。第一个命令应该是 kubectl get endpoints product-page-service -n ecommerce-prod，看后端列表是空还是非空。"
   - tier: 2
-    text: "端点为空说明 Service 没选中任何 Pod。接下来拿两样东西做逐字比对：kubectl describe svc product-page-service -n ecommerce-prod 里的 Selector，和 kubectl get pods -n ecommerce-prod --show-labels 里 Pod 实际的标签。注意选择器是精确字符串匹配，v1.3 和 v1.3.0 不相等。"
+    text: "端点为空说明 Service 没选中任何 Pod。接下来拿两样东西做逐字比对：kubectl describe svc product-page-service -n ecommerce-prod 里的 Selector，和 kubectl get pods -n ecommerce-prod --show-labels 里 Pod 实际的标签。注意选择器是精确字符串匹配，app 多一个 -canary 后缀就不相等。"
   - tier: 3
-    text: "Service 的 selector 里 version 写成了 v1.3，而 Pod 标签是 version=v1.3.0。改法：用 kubectl apply 提交一份修正后的 Service 清单（lab/manifests/L03/service-fixed.yaml），把 selector 的 version 改成 v1.3.0，命名空间 ecommerce-prod。改完观察 get endpoints 是否填上了后端地址。"
+    text: "Service 的 selector 里 app 写成了 product-page-service-canary，而 Pod 标签是 app=product-page-service（version 两侧都是 v1.3.0，不匹配的键是 app）。改法：用 kubectl apply 提交一份修正后的 Service 清单（lab/manifests/L03/service-fixed.yaml），把 selector 的 app 改成 product-page-service，命名空间 ecommerce-prod。改完观察 get endpoints 是否填上了后端地址。"
 
 score:
   max_points: 100

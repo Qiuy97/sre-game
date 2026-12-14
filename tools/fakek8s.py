@@ -738,22 +738,27 @@ def fault_is_resolved(cfg: Dict[str, Any], ns_data: Dict[str, Any]) -> Tuple[boo
     if ftype == "leader_election_split_brain":
         lease_name = cfg.get("target_lease") or cfg.get("lease_name") or "leader-election-lease"
         lease = ns_data.get("resources", {}).get("leases", {}).get(lease_name)
+        dep = _target_deployment(cfg, ns_data)
+        replicas = int(dep.get("spec", {}).get("replicas", 1) or 1) if dep is not None else 1
+        if cfg.get("split_brain_mode") == "double_write":
+            # 双写脑裂：renewTime 本来就是近期的（两个实例都在写），不能用它判定。
+            # 唯一能在 kubectl 层落地的止血是把副本降到 1，让处理权结构上唯一。
+            if dep is not None and replicas <= 1:
+                return True, "副本数已降为 1，只剩一个处理者，双写脑裂在结构上不可能"
+            return False, "仍有 %d 个实例在双写 Lease，脑裂窗口未关闭" % replicas
+        # 旧模型（selftest 合成用例）：续期恢复，或只剩一个处理者。
         if lease is not None:
             spec = lease.get("spec", {}) or {}
             renew = str(spec.get("renewTime", "") or "")
             duration = int(spec.get("leaseDurationSeconds", 15) or 15)
             if renew:
                 try:
-                    # 必须用 UTC 解析：time.mktime 会把字符串当成**本地时间**，
-                    # 在 UTC+8 的机器上会凭空差出 8 小时，
-                    # 于是"刚刚续期"会被算成"已经过期 8 小时"。
                     stamp = calendar.timegm(time.strptime(renew, "%Y-%m-%dT%H:%M:%SZ"))
                 except (ValueError, TypeError):
                     stamp = 0
                 if SIM_EPOCH - stamp <= duration:
                     return True, "Lease %s 的续期已恢复（最后续期在有效期内）" % lease_name
-        dep = _target_deployment(cfg, ns_data)
-        if dep is not None and int(dep.get("spec", {}).get("replicas", 1) or 1) == 1:
+        if dep is not None and replicas == 1:
             return True, "副本数已降为 1，只剩一个处理者，不会再重复"
         if lease is None:
             return False, "找不到 Lease %s，无法判定" % lease_name
@@ -860,42 +865,11 @@ def fault_is_resolved(cfg: Dict[str, Any], ns_data: Dict[str, Any]) -> Tuple[boo
         return False, "%s requests 仍为 %s，超过节点容量 %d" % (key, requests, limit)
 
     if ftype == "quota_exceeded":
-        # 命名空间配额超限：上限是**命名空间**能用的总量，
-        # 所以判据是"所有副本的 requests 之和 <= 配额"，
-        # 而不是"单个 Pod 的 requests <= 配额"。
-        #
-        # 两条修复路径都要认：
-        #   1) 降低 Pod 的 cpu requests，让总量落回配额之内；
-        #   2) 调高命名空间 ResourceQuota 的 hard 上限，把额度放开。
-        # 只看 Pod 的 requests 会漏掉第 2 条路径，因为改配额时 Pod 模板没动。
-        limit = cfg.get("request_limit_cpu")
-        requests = []
-        for c in containers:
-            req = (c.get("resources", {}) or {}).get("requests", {}) or {}
-            requests.append(_parse_cpu(req.get("cpu", "")))
-        replicas = 1
-        dep = _target_deployment(cfg, ns_data)
-        if dep is not None:
-            replicas = int(dep.get("spec", {}).get("replicas", 1) or 1)
-        total = sum(requests) * max(replicas, 1)
-        if limit is not None and requests and total <= int(limit):
-            return True, "cpu requests 总量 %d（%d 副本）已降到配额上限 %d 以内" % (
-                total, replicas, limit)
-        # 检查命名空间里实际的 ResourceQuota 是否已经放宽
-        quotas = ns_data.get("resources", {}).get("resourcequotas", {}) or {}
-        for quota in quotas.values():
-            spec = quota.get("spec", {}) or {}
-            hard = spec.get("hard", {}) or {}
-            used = spec.get("used", {}) or {}
-            hard_cpu = _parse_cpu(hard.get("requests.cpu", ""))
-            used_cpu = _parse_cpu(used.get("requests.cpu", ""))
-            if hard_cpu and used_cpu and used_cpu < hard_cpu:
-                return True, "命名空间 ResourceQuota 已放宽到 %s（当前用量 %s）" % (
-                    hard.get("requests.cpu"), used.get("requests.cpu"))
-        if limit is None:
-            return False, "未声明 request_limit_cpu，且 ResourceQuota 尚未放宽，无法判定"
-        return False, "cpu requests 总量 %d（%d 副本），超过配额上限 %d" % (
-            total, replicas, limit)
+        # 命名空间配额是准入控制：判据是"背景账本 used + 目标副本 requests 之和
+        # <= hard"。两条修复路径都认：降 Pod requests，或调高 quota 的 hard。
+        # 有 ResourceQuota 对象时按账本判定；没有时退化为 request_limit_cpu
+        # （兼容 selftest 合成用例）。_quota_fits 同时驱动准入拒绝渲染。
+        return _quota_fits(cfg, ns_data)
 
     if ftype == "pending_pvc_pending":
         want = cfg.get("target_pvc") or "data"
@@ -1020,6 +994,21 @@ def fault_config(fault: Dict[str, Any]) -> Dict[str, Any]:
     cfg.setdefault("duplicate_batch", "2026-12-08-batch-0071")
     # 消费主题名，出现在 leader 实例的日志里。
     cfg.setdefault("consumer_topic", "order-events")
+    # 脑裂机制：stale_renewal（续期停滞、租约过期，旧模型）或
+    # double_write（两个实例都写 Lease、holder 落在最后写入者、renewTime 近期）。
+    cfg.setdefault("split_brain_mode", "stale_renewal")
+    cfg.setdefault("lease_transitions", 47)
+    # 配额准入：命名空间账本的背景用量（常驻服务+批处理），与 hard 一起决定准入。
+    cfg.setdefault("quota_used_cpu", None)
+    cfg.setdefault("quota_used_memory", None)
+    cfg.setdefault("quota_used_pods", None)
+    # DNS 故障：被解析的上游名字与应用回退使用的解析器（缺 DNS_RESOLVER_CONF 时）。
+    cfg.setdefault("dns_lookup_name", "db.default.svc.cluster.local")
+    cfg.setdefault("dns_fallback_resolver", "")
+    # CrashLoop 故障：自定义错误日志行（替换默认的 connection refused + NPE）。
+    cfg.setdefault("crash_error_lines", None)
+    # 挂载类故障：缺失对象对应的卷名（构建时从模板派生）。
+    cfg.setdefault("volume_name", "")
 
     # ---- leader election 故障的默认约定 ------------------------------
     # leader election 这一类故障有两条硬性要求，关卡不写也得满足：
@@ -1188,12 +1177,13 @@ def container_state_for(cfg: Dict[str, Any], pod: Dict[str, Any],
         kind = "configmap" if ftype == "configmap_missing" else "secret"
         want = (cfg.get("target_configmap") if ftype == "configmap_missing"
                 else cfg.get("target_secret")) or "app-config"
+        vol = cfg.get("volume_name") or kind
         return {
             "state": {
                 "waiting": {
                     "reason": "ContainerCreating",
-                    "message": "MountVolume.SetUp failed for volume %s : %s \"%s\" not found"
-                               % (kind, kind, want),
+                    "message": "MountVolume.SetUp failed for volume \"%s\" : %s \"%s\" not found"
+                               % (vol, kind, want),
                 }
             },
             "lastState": {},
@@ -1305,13 +1295,10 @@ def container_state_for(cfg: Dict[str, Any], pod: Dict[str, Any],
             "ready": False,
         }
 
-    # Pending 类故障：容器还没启动
+    # Pending 类故障：容器还没启动。调度失败的具体措辞在 Conditions 与 Events 里，
+    # 容器状态本身只是 ContainerCreating（未创建），不带挂载阶段的 not found 消息。
     if pod_phase_for(cfg, pod) == "Pending":
-        reason = "ContainerCreating"
-        message = ""
-        if ftype == "pending_pvc_pending":
-            message = "persistentvolumeclaim \"%s\" not found" % (cfg.get("target_pvc") or "data")
-        state = {"waiting": {"reason": reason, "message": message}}
+        state = {"waiting": {"reason": "ContainerCreating", "message": ""}}
         return {"state": state, "lastState": {}, "restartCount": 0, "ready": False}
 
     return idle
@@ -1349,18 +1336,22 @@ def pod_status_text(cfg: Dict[str, Any], pod: Dict[str, Any]) -> Dict[str, Any]:
 
     if phase == "Pending":
         reason = "Unschedulable"
-        message = "0/1 nodes are available: 1 Insufficient cpu."
+        message = "0/3 nodes are available: 3 Insufficient cpu."
         if cfg["type"] == "pending_insufficient_memory":
-            message = "0/1 nodes are available: 1 Insufficient memory."
+            message = "0/3 nodes are available: 3 Insufficient memory."
         elif cfg["type"] == "pending_pvc_pending":
-            reason = "PVCNotBound"
-            message = "persistentvolumeclaim \"%s\" not found" % (cfg.get("target_pvc") or "data")
+            # 真实调度器条件 reason 是 Unschedulable，措辞是 unbound immediate
+            # PersistentVolumeClaims；PVCNotBound 是自造 reason（审计 E6/L09）。
+            message = "0/3 nodes are available: 3 pod has unbound immediate PersistentVolumeClaims."
         elif cfg["type"] == "quota_exceeded":
-            reason = "FailedScheduling"
-            message = "0/1 nodes are available: 1 exceeded quota."
+            message = "0/3 nodes are available: 3 exceeded quota."
         elif cfg["type"] == "node_not_ready":
             reason = "NodeNotReady"
             message = "node(s) were not ready: %s" % (cfg.get("target_node") or "node-1")
+        elif cfg["type"] == "pending_unschedulable":
+            message = "0/3 nodes are available: 3 node(s) had untolerated taint {special: true}."
+        if cfg.get("failed_scheduling_message"):
+            message = cfg["failed_scheduling_message"]
         status["reason"] = reason
         status["message"] = message
         status["conditions"] = [
@@ -1389,7 +1380,7 @@ def pod_status_text(cfg: Dict[str, Any], pod: Dict[str, Any]) -> Dict[str, Any]:
         ]
     else:
         status["podIP"] = "10.244.0.%d" % _ip_suffix(pod)
-        status["hostIP"] = "172.18.0.2"
+        status["hostIP"] = _node_ip(pod.get("spec", {}).get("nodeName", ""))
         ready_status = "True" if ready_count == total else "False"
         reason = ""
         message = ""
@@ -1438,6 +1429,70 @@ def _ip_suffix(pod: Dict[str, Any]) -> int:
     return 3 + h
 
 
+def _node_ip(node_name: str) -> str:
+    """由节点名派生稳定的 InternalIP（node-N -> 172.18.0.(N+1)）。"""
+    m = re.search(r"(\d+)$", node_name or "")
+    return "172.18.0.%d" % (int(m.group(1)) + 1) if m else "172.18.0.2"
+
+
+def _cluster_node_names(cluster: Dict[str, Any]) -> List[str]:
+    names: List[str] = []
+    for ns_data in (cluster.get("namespaces", {}) or {}).values():
+        for n in (ns_data.get("resources", {}).get("nodes", {}) or {}):
+            if n not in names:
+                names.append(n)
+    return sorted(names)
+
+
+def _all_node_names() -> List[str]:
+    """从当前状态的所有命名空间收集节点名（节点是集群级对象）。"""
+    names: List[str] = []
+    for ns in list_namespaces():
+        for n in (load_namespace(ns).get("resources", {}).get("nodes", {}) or {}):
+            if n not in names:
+                names.append(n)
+    return sorted(names)
+
+
+def _ensure_nodes(cluster: Dict[str, Any], cfg: Dict[str, Any]) -> None:
+    """没有任何 Node 对象时补三个默认 Ready 节点。
+
+    运行中的 Pod 必须绑定节点（审计 E1）：describe pod 的 Node 不能是 <none>，
+    且 get nodes 要能列出这些节点，二者才一致。关卡自带 Node 清单时不覆盖。
+    """
+    if _cluster_node_names(cluster):
+        return
+    ns = cfg.get("namespace") or next(iter(cluster.get("namespaces", {})), DEFAULT_NAMESPACE)
+    ns_data = cluster["namespaces"].setdefault(ns, {"namespace": ns, "resources": {}})
+    nodes = ns_data.setdefault("resources", {}).setdefault("nodes", {})
+    for i, name in enumerate(["node-1", "node-2", "node-3"]):
+        nodes[name] = {
+            "metadata": {"name": name, "labels": {"kubernetes.io/hostname": name}},
+            "spec": {},
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "addresses": [{"type": "InternalIP", "address": _node_ip(name)}],
+                "capacity": {"cpu": "8", "memory": "32Gi", "pods": "110"},
+                "allocatable": {"cpu": "8", "memory": "32Gi", "pods": "110"},
+            },
+        }
+
+
+def _assign_pod_nodes(ns_data: Dict[str, Any], cfg: Dict[str, Any],
+                      node_names: List[str]) -> None:
+    """给已调度（非 Pending）的 Pod 补 nodeName。Pending Pod 保持空。"""
+    if not node_names:
+        return
+    for pod in (ns_data.get("resources", {}).get("pods", {}) or {}).values():
+        if pod.get("spec", {}).get("nodeName"):
+            continue
+        if pod_phase_for(cfg, pod) == "Pending":
+            continue
+        name = pod.get("metadata", {}).get("name", "")
+        h = sum(ord(c) for c in name)
+        pod.setdefault("spec", {})["nodeName"] = node_names[h % len(node_names)]
+
+
 # --------------------------------------------------------------------------
 # 事件（events）模拟
 # --------------------------------------------------------------------------
@@ -1473,8 +1528,8 @@ def build_events(cfg: Dict[str, Any], namespace: str,
         if target_pod:
             return target_pod
         if target_dep:
-            return "%s-7c9d4f6b8-x2k4p" % target_dep
-        return "app-7c9d4f6b8-x2k4p"
+            return "%s-%s-x2k4p" % (target_dep, _pod_template_hash(target_dep))
+        return "app-%s-x2k4p" % _pod_template_hash("app")
 
     def ev(name: str, reason: str, message: str, kind: str = "Normal",
            count: int = 1, age_min: int = 5) -> Dict[str, Any]:
@@ -1511,8 +1566,9 @@ def build_events(cfg: Dict[str, Any], namespace: str,
                          "Back-off restarting failed container %s in pod %s"
                          % (cfg.get("target_container") or "app", pod_name()), "Warning", 9, 2))
         events.append(ev("OOMKilling", "OOMKilling",
-                         "Memory cgroup out of memory: Killed process %s (app) total-vm:1024kB, anon-rss:512kB"
-                         % (cfg.get("target_container") or "app"), "Warning", 9, 2))
+                         "Memory cgroup out of memory: Killed process 4213 (java) "
+                         "total-vm:3216896kB, anon-rss:1638400kB, file-rss:0kB, shmem-rss:0kB",
+                         "Warning", 9, 2))
         events.append(ev("Failed", "Failed", "Error: exit code 137", "Warning", 9, 2))
     elif ftype == "readiness_probe_failure":
         events.append(ev("Unhealthy", "Unhealthy",
@@ -1520,55 +1576,75 @@ def build_events(cfg: Dict[str, Any], namespace: str,
         events.append(ev("Started", "Started", "Started container %s" % (cfg.get("target_container") or "app"),
                          "Normal", 1, 20))
     elif ftype == "liveness_probe_failure":
+        # 探针路径写错时应用仍在监听，探测返回 404（不是 connection refused）。
+        # 真实 kubelet 措辞是 HTTP probe failed with statuscode: 404（审计 C14/L06）。
         events.append(ev("Unhealthy", "Unhealthy",
-                         "Liveness probe failed: Get \"http://10.244.0.5:8080/healthz\": dial tcp: connect: connection refused",
+                         "Liveness probe failed: HTTP probe failed with statuscode: 404",
                          "Warning", 8, 1))
         events.append(ev("Killing", "Killing", "Container %s failed liveness probe, will be restarted"
                          % (cfg.get("target_container") or "app"), "Warning", 8, 1))
     elif ftype == "pending_unschedulable":
-        events.append(ev("FailedScheduling", "FailedScheduling",
-                         "0/1 nodes are available: 1 node(s) had untolerated taint. " + cfg.get("message", ""),
-                         "Warning", 30, 25))
+        msg = cfg.get("failed_scheduling_message") or (
+            "0/3 nodes are available: 3 node(s) had untolerated taint {special: true}.")
+        events.append(ev("FailedScheduling", "FailedScheduling", msg, "Warning", 30, 25))
     elif ftype == "pending_insufficient_cpu":
         events.append(ev("FailedScheduling", "FailedScheduling",
-                         "0/1 nodes are available: 1 Insufficient cpu. " + cfg.get("message", ""),
+                         "0/3 nodes are available: 3 Insufficient cpu. " + cfg.get("message", ""),
                          "Warning", 30, 25))
     elif ftype == "pending_insufficient_memory":
         events.append(ev("FailedScheduling", "FailedScheduling",
-                         "0/1 nodes are available: 1 Insufficient memory. " + cfg.get("message", ""),
+                         "0/3 nodes are available: 3 Insufficient memory. " + cfg.get("message", ""),
                          "Warning", 30, 25))
     elif ftype == "pending_pvc_pending":
-        events.append(ev("FailedScheduling", "FailedScheduling",
-                         "persistentvolumeclaim \"%s\" not found" % (cfg.get("target_pvc") or "data"), "Warning", 20, 30))
+        # 真实调度器卷绑定轮的措辞是 unbound immediate PersistentVolumeClaims，
+        # 不是 "persistentvolumeclaim not found"（后者是 kubelet 挂载阶段，审计 L09）。
+        msg = cfg.get("failed_scheduling_message") or (
+            "0/3 nodes are available: 3 pod has unbound immediate PersistentVolumeClaims.")
+        events.append(ev("FailedScheduling", "FailedScheduling", msg, "Warning", 20, 30))
     elif ftype == "quota_exceeded":
-        events.append(ev("FailedScheduling", "FailedScheduling",
-                         "0/1 nodes are available: 1 exceeded quota: compute-quota. " + cfg.get("message", ""),
-                         "Warning", 15, 20))
+        if cfg.get("quota_admission_blocked"):
+            # 准入拒绝：Pod 不被创建，ReplicaSet 报 FailedCreate/exceeded quota。
+            quota_name = cfg.get("quota_name") or "ecommerce-prod-quota"
+            dep_name = cfg.get("target_deployment") or "app"
+            rs_name = "%s-%s" % (dep_name, _pod_template_hash(dep_name))
+            msg = ("Error creating: pods \"%s-\" is forbidden: exceeded quota: %s, "
+                   "requested: requests.cpu=%s, used: requests.cpu=%s, limited: requests.cpu=%s"
+                   % (rs_name, quota_name, cfg.get("quota_requested_cpu", "500m"),
+                      cfg.get("quota_used_cpu_display", "7"), cfg.get("quota_hard_cpu", "8")))
+            events.append(ev("FailedCreate", "FailedCreate", msg, "Warning", 15, 20))
+            events[-1]["involvedObject"] = {"kind": "ReplicaSet", "name": rs_name, "namespace": ns}
+            events[-1]["source"] = "replicaset-controller"
+        else:
+            events.append(ev("FailedScheduling", "FailedScheduling",
+                             "0/3 nodes are available: 3 exceeded quota. " + cfg.get("message", ""),
+                             "Warning", 15, 20))
     elif ftype == "node_not_ready":
         node = cfg.get("target_node") or "node-1"
         events.append(ev("NodeNotReady", "NodeNotReady",
                          "Node %s status is now: NodeNotReady" % node, "Warning", 45, 40))
     elif ftype == "service_no_endpoints":
-        svc = cfg.get("target_service") or "web"
-        # 端点为空的真实事件是 EndpointsController 报 no endpoints
-        events.append(ev("NoEndpoints", "NoEndpoints",
-                         "Service \"%s\" has no endpoints" % svc, "Warning", 4, 6))
-        events[-1]["involvedObject"] = {"kind": "Service", "name": svc, "namespace": ns}
-        events[-1]["source"] = "endpoints-controller"
+        # 真实上游对"selector 选不中 Pod / 端点为空"不发任何 Event——
+        # 端点控制器只是安静地什么都不做（这正是 L03 的教学点）。
+        # 早前自造 NoEndpoints 事件并被关卡当成真实判据（审计 E6/L03），移除。
+        pass
     elif ftype == "configmap_missing":
+        vol = cfg.get("volume_name") or "config"
         events.append(ev("FailedMount", "FailedMount",
-                         "MountVolume.SetUp failed for volume \"config\" : configmap \"%s\" not found"
-                         % (cfg.get("target_configmap") or "app-config"), "Warning", 10, 15))
+                         "MountVolume.SetUp failed for volume \"%s\" : configmap \"%s\" not found"
+                         % (vol, cfg.get("target_configmap") or "app-config"), "Warning", 10, 15))
     elif ftype == "secret_missing":
+        vol = cfg.get("volume_name") or "secret"
         events.append(ev("FailedMount", "FailedMount",
-                         "MountVolume.SetUp failed for volume \"secret\" : secret \"%s\" not found"
-                         % (cfg.get("target_secret") or "app-secret"), "Warning", 10, 15))
+                         "MountVolume.SetUp failed for volume \"%s\" : secret \"%s\" not found"
+                         % (vol, cfg.get("target_secret") or "app-secret"), "Warning", 10, 15))
     elif ftype == "wrong_port":
-        events.append(ev("Unhealthy", "Unhealthy",
-                         "Readiness probe failed: connection refused", "Warning", 5, 5))
+        # kubelet 探针直连 Pod IP，从不经过 Service；targetPort 错配不可能
+        # 导致 readiness 探针失败。移除自造的 Unhealthy readiness 事件（审计 C15）。
+        pass
     elif ftype == "dns_failure":
         events.append(ev("Failed", "Failed",
-                         "Error: failed to resolve upstream address (lookup db.default.svc.cluster.local: no such host)",
+                         "Error: failed to resolve upstream address (lookup %s: no such host)"
+                         % (cfg.get("dns_lookup_name") or "db.default.svc.cluster.local"),
                          "Warning", 6, 3))
     return events
 
@@ -1633,6 +1709,35 @@ def _non_leader_pods(cfg: Dict[str, Any], pod: Dict[str, Any]) -> List[str]:
     return []
 
 
+_SERVICE_REQUEST_PATHS = {
+    "order-service": "/api/orders",
+    "checkout-service": "/api/checkout/submit",
+    "payment-service": "/api/payment/callback",
+    "product-page-service": "/api/product/detail",
+    "inventory-service": "/api/inventory/query",
+    "order-processor": "/api/orders/process",
+    "nginx-gateway": "/api/gateway/route",
+}
+
+
+def _request_path(pod: Dict[str, Any]) -> str:
+    """按服务名给出贴合的业务请求路径（审计 E5：checkout 不该打 /api/orders）。"""
+    meta = pod.get("metadata", {}) or {}
+    app = (meta.get("labels", {}) or {}).get("app") or meta.get("ownerDeployment") or ""
+    return _SERVICE_REQUEST_PATHS.get(app, "/")
+
+
+def _business_lines(pod: Dict[str, Any], count: int, start: int,
+                    port: int = 8080) -> List[str]:
+    """统一格式的健康业务日志：一行启动 + 若干请求处理行，全部带时间戳与级别。"""
+    path = _request_path(pod)
+    out = ["[%s] INFO  app started, listening on port %d" % (now_stamp(start), port)]
+    for i in range(max(count - 1, 1)):
+        out.append("[%s] INFO  request handled GET %s 200 in %dms"
+                   % (now_stamp(start + 1 + i), path, 12 + i))
+    return out
+
+
 def build_logs(cfg: Dict[str, Any], pod: Dict[str, Any], container: Dict[str, Any],
                previous: bool = False) -> str:
     """生成容器日志文本。"""
@@ -1643,9 +1748,7 @@ def build_logs(cfg: Dict[str, Any], pod: Dict[str, Any], container: Dict[str, An
     count = int(cfg.get("log_lines", 20))
 
     if not _fault_applies_to_pod(cfg, pod) or not _fault_applies_to_container(cfg, cname):
-        for i in range(count):
-            lines.append("[%s] app started, listening on port 8080" % now_stamp(-300 + i))
-        return "\n".join(lines)
+        return "\n".join(_business_lines(pod, count, -300))
 
     # 新增故障类型有各自的日志形态（超时、握手失败、优雅停机被打断）。
     # 早前只接了事件没接日志，导致这些类型的容器日志一律是默认的
@@ -1660,29 +1763,29 @@ def build_logs(cfg: Dict[str, Any], pod: Dict[str, Any], container: Dict[str, An
         return ""
 
     if ftype == "crash_loop_backoff":
+        # 默认错误行是"连数据库被拒 + 空指针"（L01 缺 DATABASE_URL）；
+        # 关卡可用 crash_error_lines 覆盖成贴合自身根因的错误（L11 缺新配置）。
+        err_lines = cfg.get("crash_error_lines") or [
+            "ERROR Failed to connect to database: connection refused",
+            "ERROR NullPointerException at com.shop.App.main(App.java:42)",
+        ]
         if previous:
             for i in range(min(count, 6)):
                 lines.append("[%s] INFO  starting app, config loaded" % now_stamp(-120 + i))
-            lines.append("[%s] ERROR Failed to connect to database: connection refused" % now_stamp(-115))
-            lines.append("[%s] ERROR NullPointerException at com.shop.App.main(App.java:42)" % now_stamp(-114))
+            for j, msg in enumerate(err_lines):
+                lines.append("[%s] %s" % (now_stamp(-115 + j), msg))
             return "\n".join(lines)
         for i in range(min(count, 8)):
             lines.append("[%s] INFO  starting app, config loaded" % now_stamp(-60 + i))
-        lines.append("[%s] ERROR Failed to connect to database: connection refused" % now_stamp(-55))
-        lines.append("[%s] ERROR NullPointerException at com.shop.App.main(App.java:42)" % now_stamp(-54))
-        lines.append("[%s] INFO  shutting down" % now_stamp(-53))
+        for j, msg in enumerate(err_lines):
+            lines.append("[%s] %s" % (now_stamp(-55 + j), msg))
+        lines.append("[%s] INFO  shutting down" % now_stamp(-53 + len(err_lines)))
         return "\n".join(lines)
 
     if ftype == "oom_killed":
-        if previous:
-            lines.append("[%s] INFO  app started, heap=256m" % now_stamp(-300))
-            for i in range(6):
-                lines.append("[%s] WARN  GC overhead limit exceeded, heap usage 98%%" % now_stamp(-290 + i))
-            lines.append("[%s] ERROR java.lang.OutOfMemoryError: Java heap space" % now_stamp(-280))
-            return "\n".join(lines)
-        lines.append("[%s] INFO  app started, heap=256m" % now_stamp(-120))
-        lines.append("[%s] ERROR java.lang.OutOfMemoryError: Java heap space" % now_stamp(-115))
-        return "\n".join(lines)
+        # cgroup 超限是内核直接 SIGKILL，JVM 没机会抛 OutOfMemoryError，
+        # 日志里只有正常业务记录然后戛然而止（审计 C14：不能出现 Java heap OOM）。
+        return "\n".join(_business_lines(pod, count, -300 if previous else -120))
 
     if ftype == "readiness_probe_failure":
         lines.append("[%s] INFO  app started, listening on 8080" % now_stamp(-600))
@@ -1692,17 +1795,19 @@ def build_logs(cfg: Dict[str, Any], pod: Dict[str, Any], container: Dict[str, An
         return "\n".join(lines)
 
     if ftype == "liveness_probe_failure":
-        if previous:
-            lines.append("[%s] INFO  app started, listening on 8080" % now_stamp(-700))
-            lines.append("[%s] ERROR main thread blocked on synchronized lock, healthz timed out" % now_stamp(-690))
-            return "\n".join(lines)
-        lines.append("[%s] INFO  app started, listening on 8080" % now_stamp(-300))
-        lines.append("[%s] ERROR health check timed out after 10s" % now_stamp(-290))
-        return "\n".join(lines)
+        # 探针路径写错杀的是健康应用：日志全是正常启动与业务请求，
+        # 没有异常堆栈（审计 C14：previous 不能出现"主线程卡死/healthz 超时"）。
+        return "\n".join(_business_lines(pod, count, -700 if previous else -300))
 
     if ftype == "dns_failure":
-        lines.append("[%s] INFO  resolving upstream db.default.svc.cluster.local" % now_stamp(-240))
-        lines.append("[%s] ERROR failed to resolve upstream address (lookup db.default.svc.cluster.local: no such host)" % now_stamp(-235))
+        lookup = cfg.get("dns_lookup_name") or "db.default.svc.cluster.local"
+        fallback = cfg.get("dns_fallback_resolver") or ""
+        lines.append("[%s] INFO  resolving upstream %s" % (now_stamp(-240), lookup))
+        if fallback:
+            lines.append("[%s] WARN  DNS_RESOLVER_CONF not set, falling back to resolver %s"
+                         % (now_stamp(-238), fallback))
+        lines.append("[%s] ERROR failed to resolve upstream address (lookup %s: no such host)"
+                     % (now_stamp(-235), lookup))
         lines.append("[%s] ERROR retrying in 5s" % now_stamp(-234))
         return "\n".join(lines)
 
@@ -1711,9 +1816,9 @@ def build_logs(cfg: Dict[str, Any], pod: Dict[str, Any], container: Dict[str, An
         return ""
 
     if ftype == "wrong_port":
-        lines.append("[%s] INFO  app started, listening on 9090" % now_stamp(-400))
-        lines.append("[%s] WARN  service expects port 8080 but container listens on 9090" % now_stamp(-395))
-        return "\n".join(lines)
+        # 容器在 9090 上正常监听并处理请求；应用无从知道 Service 的 targetPort，
+        # 日志里不该出现"service expects port 8080"这种全知视角（审计 C15/E5）。
+        return "\n".join(_business_lines(pod, count, -400, port=9090))
 
     if ftype == "leader_election_split_brain":
         # 脑裂故障的日志是这一关**唯一**能看出异常的观察点：
@@ -1729,13 +1834,11 @@ def build_logs(cfg: Dict[str, Any], pod: Dict[str, Any], container: Dict[str, An
         return "\n".join(_leader_election_log_lines(cfg, name, pod))
 
     if ftype == "service_no_endpoints":
-        lines.append("[%s] INFO  app started, listening on 8080" % now_stamp(-500))
-        return "\n".join(lines)
+        # Pod 本身健康，正常处理业务请求；问题在 Service 选不中它。
+        return "\n".join(_business_lines(pod, count, -500))
 
     # 默认健康
-    for i in range(count):
-        lines.append("[%s] INFO  request handled GET /api/orders 200 in %dms" % (now_stamp(-600 + i), 12 + i))
-    return "\n".join(lines)
+    return "\n".join(_business_lines(pod, count, -600))
 
 
 # --------------------------------------------------------------------------
@@ -1779,10 +1882,15 @@ def build_cluster(manifests: List[Dict[str, Any]], fault: Dict[str, Any],
         _inject_service_fault(cluster["namespaces"][namespace], cfg)
     _inject_node_taint(cluster, cfg)
     _inject_lease_fault(cluster, cfg)
+    _inject_quota_fault(cluster, cfg)
+    _derive_fault_volume(cluster, cfg)
+    _ensure_nodes(cluster, cfg)
+    node_names = _cluster_node_names(cluster)
 
     # 事件与 Endpoints 是派生产物
     for namespace in list(cluster["namespaces"].keys()):
         ns_data = cluster["namespaces"][namespace]
+        _assign_pod_nodes(ns_data, cfg, node_names)
         emap: Dict[str, Any] = {}
         pods = ns_data.get("resources", {}).get("pods", {})
         # 事件是按 Pod 生成的：每个受影响的副本各有一份
@@ -1885,16 +1993,16 @@ def _materialize(cluster: Dict[str, Any], ns_data: Dict[str, Any], kind: str, ap
                  .get("template", {}).get("spec", {})},
                 ns_data["namespace"], cfg, labels)
             pod["metadata"]["ownerDeployment"] = name
-            pod["metadata"]["labels"]["controller-revision-hash"] = "7c9d4f6b8"
+            pod["metadata"]["labels"]["controller-revision-hash"] = _pod_template_hash(name)
             res.setdefault("pods", {})[pod_name] = pod
     elif kind == "Deployment":
         dep = _build_deployment(name, manifest, ns_data["namespace"], cfg, labels)
         res.setdefault("deployments", {})[name] = dep
         # Deployment 自动派生 ReplicaSet 与 Pod
-        rs_name = "%s-7c9d4f6b8" % name
+        rs_name = "%s-%s" % (name, _pod_template_hash(name))
         replicas = int(manifest.get("spec", {}).get("replicas", 1))
         rs_labels = dict(labels)
-        rs_labels["pod-template-hash"] = "7c9d4f6b8"
+        rs_labels["pod-template-hash"] = _pod_template_hash(name)
         rs = {
             "metadata": {
                 "name": rs_name,
@@ -1917,7 +2025,7 @@ def _materialize(cluster: Dict[str, Any], ns_data: Dict[str, Any], kind: str, ap
             }
             pod = _build_pod(pod_name, pod_manifest, ns_data["namespace"], cfg, labels)
             pod["metadata"]["ownerDeployment"] = name
-            pod["metadata"]["labels"]["pod-template-hash"] = "7c9d4f6b8"
+            pod["metadata"]["labels"]["pod-template-hash"] = _pod_template_hash(name)
             res.setdefault("pods", {})[pod_name] = pod
     elif kind == "Service":
         svc = {
@@ -1977,10 +2085,23 @@ def _materialize(cluster: Dict[str, Any], ns_data: Dict[str, Any], kind: str, ap
         spec = manifest.get("spec", {}) or {}
         hard = spec.get("hard", {}) or {}
         quota_name = name
-        if cfg.get("type") == "quota_exceeded":
-            # 用量取上限的九成，模拟"批处理把额度吃掉但没完全占满"的真实状态。
-            # used 的取值格式必须与 hard 一致（这里 hard 用的是核数如 "4"），
-            # 否则 _parse_cpu 会把 "3000" 当成 3000 核，换算后完全对不上。
+        declared_used = spec.get("used") or {}
+        if declared_used:
+            # 清单显式声明了账本用量（常驻服务+批处理的背景账本），原样采用。
+            used = {key: str(declared_used.get(key, "0")) for key in hard}
+        elif cfg.get("type") == "quota_exceeded" and cfg.get("quota_used_cpu") is not None:
+            used = {}
+            for key in hard:
+                if key == "requests.cpu":
+                    used[key] = str(cfg.get("quota_used_cpu"))
+                elif key == "requests.memory":
+                    used[key] = str(cfg.get("quota_used_memory") or "0")
+                elif key == "pods":
+                    used[key] = str(cfg.get("quota_used_pods") or "0")
+                else:
+                    used[key] = "0"
+        elif cfg.get("type") == "quota_exceeded":
+            # 未声明账本时退化为上限的七成五（兼容旧合成用例）。
             used = {}
             for key, value in hard.items():
                 if key == "pods":
@@ -2059,6 +2180,24 @@ def _kind_key(kind: str, api: str) -> str:
     return lower + "s"
 
 
+def _pod_template_hash(workload: str) -> str:
+    """每个 Deployment/StatefulSet 独立的 pod-template-hash。
+
+    真实集群里每个 ReplicaSet 的 hash 由 Pod 模板算出，互不相同；
+    早前全集群共享 7c9d4f6b8，导致跨服务 Pod 后缀复用、describe 里
+    所有 Deployment 的 RS 同名（审计 E4）。这里按工作负载名派生稳定 hash。
+
+    兼容约束：selftest 与 levels_api 的 COMMON_CHOICES 冻结引用了
+    web-7c9d4f6b8-* 与 checkout-service-7c9d4f6b8-*，这两个名字保留旧 hash，
+    其余工作负载各得其所。二者不会出现在同一个集群里，不构成真实冲突。
+    """
+    legacy = {"web": "7c9d4f6b8", "checkout-service": "7c9d4f6b8"}
+    if workload in legacy:
+        return legacy[workload]
+    import hashlib
+    return hashlib.md5(("pod-template:" + workload).encode("utf-8")).hexdigest()[:9]
+
+
 def _pod_suffix(index: int) -> str:
     """生成稳定的 Pod 后缀（模仿 ReplicaSet 随机后缀）。"""
     suffixes = ["x2k4p", "m9z7q", "b3v8t", "h7n2w", "r4c6y", "k1d9s"]
@@ -2078,7 +2217,7 @@ def _pod_name_for(workload: str, index: int, stable: bool = False) -> str:
     """
     if stable:
         return "%s-%d" % (workload, index)
-    return "%s-7c9d4f6b8-%s" % (workload, _pod_suffix(index))
+    return "%s-%s-%s" % (workload, _pod_template_hash(workload), _pod_suffix(index))
 
 
 def _fill_pods(ns_data: Dict[str, Any], ns: str, dep: Dict[str, Any],
@@ -2090,6 +2229,10 @@ def _fill_pods(ns_data: Dict[str, Any], ns: str, dep: Dict[str, Any],
     按 len(owned) 直接取名会撞上幸存 Pod 的名字，把幸存 Pod 覆盖掉。
     """
     name = dep["metadata"]["name"]
+    # 配额准入正在拒绝目标 Pod 时不创建（RS 报 FailedCreate，Pod 不存在）。
+    if (cfg.get("target_deployment") == name
+            and _quota_admission_blocked(cfg, ns_data)):
+        return
     pods = ns_data.setdefault("resources", {}).setdefault("pods", {})
     desired = int(dep["spec"].get("replicas", 1))
     owned = [p for p in pods.values()
@@ -2110,7 +2253,9 @@ def _fill_pods(ns_data: Dict[str, Any], ns: str, dep: Dict[str, Any],
             dict((template.get("metadata") or {}).get("labels") or {}),
         )
         pod["metadata"]["ownerDeployment"] = name
-        pod["metadata"]["labels"]["pod-template-hash"] = "7c9d4f6b8"
+        pod["metadata"]["labels"]["pod-template-hash"] = _pod_template_hash(name)
+        # 重建/扩容出的新副本：creationTimestamp 归零，AGE 从 0s 起算。
+        pod["metadata"]["creationTimestamp"] = now_stamp(0)
         pods[pod_name] = pod
         owned.append(pod)
 
@@ -2141,6 +2286,7 @@ def _build_pod(name: str, manifest: Dict[str, Any], namespace: str, cfg: Dict[st
             "namespace": namespace,
             "labels": dict(labels),
             "ownerDeployment": "",
+            "creationTimestamp": now_stamp(-720),
         },
         "spec": pod_spec,
         "status": {},
@@ -2214,6 +2360,9 @@ def _sync_deployments(cluster: Dict[str, Any], ns_data: Dict[str, Any], cfg: Dic
         dep["status"]["readyReplicas"] = ready
         dep["status"]["availableReplicas"] = ready
         dep["status"]["replicas"] = len(owned)
+        # 模拟器里所有存量 Pod 都属当前模板，updatedReplicas 跟随实际 Pod 数。
+        # 配额准入拒绝时 Pod 不存在 → updated 0（而不是恒等于期望副本数）。
+        dep["status"]["updatedReplicas"] = len(owned)
 
 
 def _sync_endpoints(cluster: Dict[str, Any], ns_data: Dict[str, Any], cfg: Dict[str, Any]) -> None:
@@ -2268,8 +2417,7 @@ def _inject_lease_fault(cluster: Dict[str, Any], cfg: Dict[str, Any]) -> None:
         return
     lease_name = cfg.get("target_lease") or cfg.get("lease_name") or "leader-election-lease"
     duration = int(cfg.get("lease_duration_seconds", 15) or 15)
-    # renewTime 停滞在租约时长之外，一眼就能看出"已过期"
-    stale = now_stamp(-(duration * 3))
+    mode = cfg.get("split_brain_mode", "stale_renewal")
     for ns_data in cluster.get("namespaces", {}).values():
         leases = ns_data.setdefault("resources", {}).setdefault("leases", {})
         lease = leases.get(lease_name)
@@ -2282,13 +2430,172 @@ def _inject_lease_fault(cluster: Dict[str, Any], cfg: Dict[str, Any]) -> None:
             leases[lease_name] = lease
         spec = lease.setdefault("spec", {})
         spec["leaseDurationSeconds"] = duration
-        # holderIdentity 在真实集群里就是持有者的 Pod 名，
-        # 所以它的格式必须与 Pod 名一致（连字符），否则玩家对照不上。
-        spec["holderIdentity"] = cfg.get("lease_holder") or (
-            "%s-0" % (cfg.get("target_deployment") or "app"))
-        spec["acquireTime"] = now_stamp(-(duration * 4))
-        spec["renewTime"] = stale
-        spec["leaseTransitions"] = int(spec.get("leaseTransitions", 0) or 0) + 1
+        if mode == "double_write":
+            # 真实双写脑裂：两个实例都认为自己持有租约、都在周期性写 Lease，
+            # holderIdentity 落在最后一个写入者上，renewTime 是近期的（租约看起来
+            # 仍有效），leaseTransitions 因来回翻转而异常偏高。这与"无人续期、
+            # 租约过期"是两种不同机制——后者与"已有实例接管"互斥（审计 C13）。
+            holders = _double_write_holders(cfg, ns_data)
+            spec["holderIdentity"] = holders[-1] if holders else (
+                cfg.get("lease_holder") or "%s-0" % (cfg.get("target_deployment") or "app"))
+            spec["acquireTime"] = now_stamp(-8)
+            spec["renewTime"] = now_stamp(-3)
+            spec["leaseTransitions"] = int(cfg.get("lease_transitions", 47) or 47)
+        else:
+            # 旧模型（仅 selftest 合成用例使用）：续期停滞、租约过期。
+            spec["holderIdentity"] = cfg.get("lease_holder") or (
+                "%s-0" % (cfg.get("target_deployment") or "app"))
+            spec["acquireTime"] = now_stamp(-(duration * 4))
+            spec["renewTime"] = now_stamp(-(duration * 3))
+            spec["leaseTransitions"] = int(spec.get("leaseTransitions", 0) or 0) + 1
+
+
+def _double_write_holders(cfg: Dict[str, Any], ns_data: Dict[str, Any]) -> List[str]:
+    """双写脑裂里宣称持有租约的实例 Pod 名（按序号），最后一个是当前 holder。"""
+    dep = cfg.get("target_deployment") or "app"
+    leaders = cfg.get("leader_instances") or [1, 2]
+    pods = ns_data.get("resources", {}).get("pods", {}) or {}
+    names = []
+    for i in sorted(int(x) for x in leaders):
+        pname = "%s-%d" % (dep, i)
+        if pname in pods:
+            names.append(pname)
+    if not names:
+        holder = cfg.get("lease_holder") or ""
+        if holder:
+            names.append(re.sub(r"_(?=\d+$)", "-", holder))
+    return names
+
+
+def _quota_fits(cfg: Dict[str, Any], ns_data: Dict[str, Any]) -> Tuple[bool, str]:
+    """配额账本能否容纳目标 Deployment 的全部副本（准入判据）。
+
+    used 是命名空间的背景账本（常驻服务+批处理，静态声明），target 的 requests
+    乘以副本数单独叠加。没有 ResourceQuota 对象时退化为 request_limit_cpu 判据
+    （兼容 selftest 的合成用例）。
+    """
+    dep = _target_deployment(cfg, ns_data)
+    containers = _template_containers(cfg, ns_data)
+    replicas = int(dep.get("spec", {}).get("replicas", 1) or 1) if dep is not None else 1
+    req_cpu = sum(_parse_cpu((c.get("resources", {}) or {}).get("requests", {}).get("cpu", ""))
+                  for c in containers) * max(replicas, 1)
+    req_mem = sum(_parse_memory((c.get("resources", {}) or {}).get("requests", {}).get("memory", ""))
+                  for c in containers) * max(replicas, 1)
+    quotas = ns_data.get("resources", {}).get("resourcequotas", {}) or {}
+    if not quotas:
+        limit = cfg.get("request_limit_cpu")
+        if limit is None:
+            return False, "未声明 request_limit_cpu 且无 ResourceQuota，无法判定"
+        if req_cpu <= int(limit):
+            return True, "cpu requests 总量 %d 已降到上限 %d 以内" % (req_cpu, int(limit))
+        return False, "cpu requests 总量 %d 超过上限 %d" % (req_cpu, int(limit))
+    for quota in quotas.values():
+        spec = quota.get("spec", {}) or {}
+        hard = spec.get("hard", {}) or {}
+        used = spec.get("used", {}) or {}
+        if "requests.cpu" in hard:
+            hard_cpu = _parse_cpu(hard.get("requests.cpu", ""))
+            used_cpu = _parse_cpu(used.get("requests.cpu", "0"))
+            if used_cpu + req_cpu > hard_cpu:
+                return False, "requests.cpu 用量 %d + 新增 %d 超过配额 %d" % (used_cpu, req_cpu, hard_cpu)
+        if "requests.memory" in hard:
+            hard_mem = _parse_memory(hard.get("requests.memory", ""))
+            used_mem = _parse_memory(used.get("requests.memory", "0"))
+            if used_mem + req_mem > hard_mem:
+                return False, "requests.memory 超配额"
+        if "pods" in hard:
+            try:
+                hard_pods = int(hard.get("pods", "0"))
+                used_pods = int(used.get("pods", "0"))
+            except (TypeError, ValueError):
+                hard_pods = used_pods = 0
+            if used_pods + replicas > hard_pods:
+                return False, "pods 用量 %d + 新增 %d 超过配额 %d" % (used_pods, replicas, hard_pods)
+    return True, "配额账本可容纳 %d 个副本（requests.cpu 新增 %d 毫核）" % (replicas, req_cpu)
+
+
+def _quota_admission_blocked(cfg: Dict[str, Any], ns_data: Dict[str, Any]) -> bool:
+    """配额准入是否正在拒绝目标 Pod 的创建（有配额对象且账本放不下）。"""
+    if cfg.get("type") != "quota_exceeded":
+        return False
+    if not (ns_data.get("resources", {}).get("resourcequotas", {}) or {}):
+        return False
+    fits, _ = _quota_fits(cfg, ns_data)
+    return not fits
+
+
+def _inject_quota_fault(cluster: Dict[str, Any], cfg: Dict[str, Any]) -> None:
+    """配额准入拒绝：目标 Pod 根本不被创建，RS 报 FailedCreate（审计 C11）。
+
+    真实 ResourceQuota 是准入控制：超限时 Pod 不被创建，ReplicaSet 报
+    FailedCreate/exceeded quota，而不是先创建出 Pending Pod 再 FailedScheduling。
+    """
+    if cfg.get("type") != "quota_exceeded":
+        return
+    for ns_data in cluster.get("namespaces", {}).values():
+        if not _quota_admission_blocked(cfg, ns_data):
+            continue
+        cfg["quota_admission_blocked"] = True
+        # 从配额对象与模板派生 FailedCreate 消息所需字段，保证读数自洽。
+        quotas = ns_data.get("resources", {}).get("resourcequotas", {}) or {}
+        for qname, quota in quotas.items():
+            qspec = quota.get("spec", {}) or {}
+            hard = qspec.get("hard", {}) or {}
+            used = qspec.get("used", {}) or {}
+            if "requests.cpu" in hard:
+                cfg["quota_name"] = qname
+                cfg["quota_hard_cpu"] = str(hard.get("requests.cpu"))
+                cfg["quota_used_cpu_display"] = str(used.get("requests.cpu", "0"))
+                break
+        containers = _template_containers(cfg, ns_data)
+        if containers:
+            req = (containers[0].get("resources", {}) or {}).get("requests", {}) or {}
+            cfg["quota_requested_cpu"] = str(req.get("cpu", "500m"))
+        dep = _target_deployment(cfg, ns_data)
+        if dep is None:
+            continue
+        name = dep["metadata"]["name"]
+        pods = ns_data.get("resources", {}).get("pods", {}) or {}
+        for pn in list(pods):
+            if pods[pn].get("metadata", {}).get("ownerDeployment") == name:
+                del pods[pn]
+        for rs in (ns_data.get("resources", {}).get("replicasets", {}) or {}).values():
+            if rs.get("metadata", {}).get("name", "").startswith(name + "-"):
+                rs["status"] = {"replicas": 0, "readyReplicas": 0}
+
+
+def _reconcile_quota_pods(ns_data: Dict[str, Any], cfg: Dict[str, Any]) -> None:
+    """改动后按准入状态收敛目标 Pod：仍被拒则移除，已修好则补齐。"""
+    if cfg.get("type") == "quota_exceeded" and _quota_admission_blocked(cfg, ns_data):
+        dep = _target_deployment(cfg, ns_data)
+        if dep is not None:
+            name = dep["metadata"]["name"]
+            pods = ns_data.get("resources", {}).get("pods", {}) or {}
+            for pn in list(pods):
+                if pods[pn].get("metadata", {}).get("ownerDeployment") == name:
+                    del pods[pn]
+    elif cfg.get("type") == "none":
+        for dep in (ns_data.get("resources", {}).get("deployments", {}) or {}).values():
+            _fill_pods(ns_data, ns_data.get("namespace", DEFAULT_NAMESPACE), dep, cfg)
+
+
+def _derive_fault_volume(cluster: Dict[str, Any], cfg: Dict[str, Any]) -> None:
+    """挂载类故障：从模板卷里派生缺失对象对应的卷名（审计 B5 卷名一致）。"""
+    if cfg.get("type") not in ("configmap_missing", "secret_missing"):
+        return
+    want = (cfg.get("target_configmap") if cfg["type"] == "configmap_missing"
+            else cfg.get("target_secret")) or ""
+    key = "configMap" if cfg["type"] == "configmap_missing" else "secret"
+    for ns_data in cluster.get("namespaces", {}).values():
+        dep = _target_deployment(cfg, ns_data)
+        if dep is None:
+            continue
+        volumes = dep.get("spec", {}).get("template", {}).get("spec", {}).get("volumes", []) or []
+        for vol in volumes:
+            src = vol.get(key) or {}
+            if src.get("name") == want:
+                cfg["volume_name"] = vol.get("name", "")
+                return
 
 
 def _inject_node_taint(cluster: Dict[str, Any], cfg: Dict[str, Any]) -> None:
@@ -2417,6 +2724,40 @@ def _selector_to_string(selector: Dict[str, str]) -> str:
     return ",".join("%s=%s" % (k, v) for k, v in (selector or {}).items())
 
 
+def _selector_text(selector: Any) -> str:
+    """把 Deployment 的 selector 渲染成 kubectl 的纯文本 app=x 形式（审计 E3）。
+
+    Deployment 的 spec.selector 是 {matchLabels: {...}, matchExpressions: [...]}，
+    早前直接对顶层 dict 做 k=v 拼接，渲染出 Python dict repr
+    （matchLabels={'app': 'x'}）。真实 kubectl 显示的是 app=x。
+    Service 的 selector 是扁平 map，两种都要兼容。
+    """
+    sel = selector or {}
+    if not isinstance(sel, dict):
+        return str(sel)
+    parts: List[str] = []
+    match_labels = sel.get("matchLabels")
+    if isinstance(match_labels, dict):
+        parts.extend("%s=%s" % (k, v) for k, v in match_labels.items())
+    for expr in sel.get("matchExpressions") or []:
+        key = expr.get("key", "")
+        op = expr.get("operator", "")
+        vals = expr.get("values") or []
+        if op == "In":
+            parts.append("%s in (%s)" % (key, ",".join(vals)))
+        elif op == "NotIn":
+            parts.append("%s notin (%s)" % (key, ",".join(vals)))
+        elif op == "Exists":
+            parts.append(key)
+        elif op == "DoesNotExist":
+            parts.append("!%s" % key)
+    if not parts:
+        # 扁平 map（Service selector）或空
+        parts.extend("%s=%s" % (k, v) for k, v in sel.items()
+                     if k not in ("matchLabels", "matchExpressions"))
+    return ",".join(parts)
+
+
 def _service_target_port(svc: Dict[str, Any]) -> int:
     """取 Service 的目标端口。"""
     spec = svc.get("spec") or {}
@@ -2534,7 +2875,7 @@ def render_table(kind: str, items: List[Dict[str, Any]], cfg: Dict[str, Any],
                 + ([
                     ",".join(c["name"] for c in containers),
                     ",".join(c["image"] for c in containers),
-                    _selector_to_string(spec.get("selector") or {}),
+                    _selector_text(spec.get("selector")),
                 ] if wide else [])
             )
     elif kind == "services":
@@ -2662,17 +3003,18 @@ def render_table(kind: str, items: List[Dict[str, Any]], cfg: Dict[str, Any],
                 ]
             )
     elif kind == "leases":
-        # Lease 的表格形态对齐 kubectl get lease。
-        # 关键列是 HOLDER 与 RENEW TIME：
-        # 脑裂故障的判据是"renewTime 停滞在过去、租约已过期"，
-        # 所以这两个值必须直接看得见。
+        # 真实 kubectl get lease 的列是 NAME / HOLDER / AGE，AGE 是对象年龄，
+        # 不是 renewTime 的过期文案（审计 B30：AGE 带 expired 是自造字段）。
+        # 续期是否近期要 describe lease 看 Renew Time。旧模型保留过期文案兼容 selftest。
         header = ["NAME", "HOLDER", "AGE"]
         for item in items:
             lease = item.get("lease") or item.get("obj", {})
             meta = lease.get("metadata", {}) or {}
             spec = lease.get("spec", {}) or {}
             renew = spec.get("renewTime", "") or ""
-            if renew:
+            if cfg.get("split_brain_mode") == "double_write":
+                age = _age_of(lease)
+            elif renew:
                 age = _lease_age_text(renew, spec.get("leaseDurationSeconds", 15))
             else:
                 age = "<none>"
@@ -2763,8 +3105,33 @@ def _pod_status_short(cfg: Dict[str, Any], pod: Dict[str, Any], st: Dict[str, An
     return "Running"
 
 
+def _format_age(seconds: int) -> str:
+    """把秒数渲染成 kubectl 风格的 AGE（0s / 5s / 12m / 3h / 2d）。"""
+    if seconds < 0:
+        seconds = 0
+    if seconds < 60:
+        return "%ds" % seconds
+    if seconds < 3600:
+        return "%dm" % (seconds // 60)
+    if seconds < 86400:
+        return "%dh" % (seconds // 3600)
+    return "%dd" % (seconds // 86400)
+
+
 def _age_of(obj: Dict[str, Any]) -> str:
-    """生成一个稳定的 AGE 字符串。"""
+    """AGE 字符串。有 creationTimestamp 时按模拟时刻动态计算，否则恒 12m。
+
+    Pod 带 creationTimestamp：初始副本建于 12 分钟前（AGE 12m），被删除后
+    控制器重建的新副本 creationTimestamp 归零（AGE 0s）——这给"删了被重建"
+    一个可观测、可在删除前 FAIL 的信号（K01 教学点）。其它对象无时间戳，恒 12m。
+    """
+    ts = (obj.get("metadata", {}) or {}).get("creationTimestamp", "")
+    if ts:
+        try:
+            stamp = calendar.timegm(time.strptime(ts, "%Y-%m-%dT%H:%M:%SZ"))
+            return _format_age(int(SIM_EPOCH - stamp))
+        except (ValueError, TypeError):
+            pass
     return "12m"
 
 
@@ -2993,7 +3360,18 @@ def describe_pod(pod: Dict[str, Any], cfg: Dict[str, Any]) -> str:
         lines.append("Annotations:      %s" % ", ".join("%s=%s" % (k, v) for k, v in annotations.items()))
     lines.append("Status:           %s" % st["phase"])
     lines.append("IP:               %s" % (st["podIP"] or "<none>"))
-    lines.append("Controlled By:    %s" % (meta.get("ownerDeployment") or "<none>"))
+    owner = meta.get("ownerDeployment") or ""
+    if owner:
+        # 真实 kubectl 的 Controlled By 带控制器层：Deployment 的 Pod 由
+        # ReplicaSet 认领（ReplicaSet/<dep>-<hash>），StatefulSet 的 Pod
+        # 由 StatefulSet 认领。早前直接写 Deployment 名，缺了 RS 层（审计 E2）。
+        if "controller-revision-hash" in labels:
+            controlled = "StatefulSet/%s" % owner
+        else:
+            controlled = "ReplicaSet/%s-%s" % (owner, _pod_template_hash(owner))
+    else:
+        controlled = "<none>"
+    lines.append("Controlled By:    %s" % controlled)
     node = pod.get("spec", {}).get("nodeName", "")
     lines.append("Node:             %s" % (node or "<none>"))
     lines.append("QoS Class:        %s" % _qos_class(pod))
@@ -3184,7 +3562,7 @@ def describe_deployment(dep: Dict[str, Any], cfg: Dict[str, Any]) -> str:
     lines.append("Namespace:              %s" % meta.get("namespace", DEFAULT_NAMESPACE))
     labels = meta.get("labels", {}) or {}
     lines.append("Labels:                 %s" % (", ".join("%s=%s" % (k, v) for k, v in labels.items()) or "<none>"))
-    lines.append("Selector:               %s" % _selector_to_string(spec.get("selector") or {}))
+    lines.append("Selector:               %s" % (_selector_text(spec.get("selector")) or "<none>"))
     lines.append("Replicas:               %d desired | %d updated | %d total | %d ready | %d available"
                  % (
                      spec.get("replicas", 0),
@@ -3193,8 +3571,15 @@ def describe_deployment(dep: Dict[str, Any], cfg: Dict[str, Any]) -> str:
                      status.get("readyReplicas", 0),
                      status.get("availableReplicas", 0),
                  ))
-    lines.append("StrategyType:           RollingUpdate")
-    lines.append("RollingUpdateStrategy:   25% max unavailable, 25% max surge")
+    strategy = spec.get("strategy") or {}
+    stype = strategy.get("type", "RollingUpdate")
+    lines.append("StrategyType:           %s" % stype)
+    if stype == "RollingUpdate":
+        ru = strategy.get("rollingUpdate") or {}
+        max_unavail = ru.get("maxUnavailable", "25%")
+        max_surge = ru.get("maxSurge", "25%")
+        lines.append("RollingUpdateStrategy:   %s max unavailable, %s max surge"
+                     % (max_unavail, max_surge))
     lines.append("")
     lines.append("Pod Template:")
     lines.append("  Labels:  %s" % (", ".join("%s=%s" % (k, v) for k, v in labels.items()) or "<none>"))
@@ -3202,6 +3587,11 @@ def describe_deployment(dep: Dict[str, Any], cfg: Dict[str, Any]) -> str:
     for c in spec["template"]["spec"]["containers"]:
         lines.append("   %s:" % c["name"])
         lines.append("    Image:  %s" % c["image"])
+        requests = (c.get("resources", {}) or {}).get("requests", {}) or {}
+        if requests:
+            lines.append("    Requests:")
+            for k, v in requests.items():
+                lines.append("      %-6s  %s" % (k, v))
         limits = (c.get("resources", {}) or {}).get("limits", {}) or {}
         if limits:
             lines.append("    Limits:")
@@ -3243,8 +3633,8 @@ def describe_deployment(dep: Dict[str, Any], cfg: Dict[str, Any]) -> str:
     lines.append("Events:")
     lines.append("  Type     Reason     Age   From               Message")
     lines.append("  ----     ------     ----  ----               -------")
-    lines.append("  Normal   ScalingReplicaSet  12m  deployment-controller  Scaled up replica set %s-7c9d4f6b8 to %d"
-                 % (meta["name"], spec.get("replicas", 1)))
+    lines.append("  Normal   ScalingReplicaSet  12m  deployment-controller  Scaled up replica set %s-%s to %d"
+                 % (meta["name"], _pod_template_hash(meta["name"]), spec.get("replicas", 1)))
     return "\n".join(lines)
 
 
@@ -3293,9 +3683,9 @@ def describe_node(node: Dict[str, Any]) -> str:
 def describe_lease(lease: Dict[str, Any], cfg: Dict[str, Any]) -> str:
     """生成 kubectl describe lease 的输出。
 
-    协调类故障（脑裂）的全部可观测信号都在这个对象上，
-    所以 holderIdentity、租约时长、续期时间都必须直接渲染出来，
-    玩家才能判断"租约是否已过期"与"是谁在持有"。
+    协调类故障（脑裂）的全部可观测信号都在这个对象上。双写模型按真实 kubectl
+    的 Spec 段渲染（Holder Identity / Lease Duration Seconds / Renew Time /
+    Lease Transitions），不含自造的 Lease State 行（审计 B30/E6）。
     """
     meta = lease.get("metadata", {}) or {}
     spec = lease.get("spec", {}) or {}
@@ -3308,6 +3698,16 @@ def describe_lease(lease: Dict[str, Any], cfg: Dict[str, Any]) -> str:
         "%s=%s" % (k, v) for k, v in (meta.get("labels") or {}).items()) or "<none>"))
     lines.append("Annotations:       %s" % (", ".join(
         "%s=%s" % (k, v) for k, v in (meta.get("annotations") or {}).items()) or "<none>"))
+    if cfg.get("split_brain_mode") == "double_write":
+        lines.append("Spec:")
+        lines.append("  Acquire Time:            %s" % (spec.get("acquireTime", "") or "<none>"))
+        lines.append("  Holder Identity:         %s" % (spec.get("holderIdentity", "") or "<none>"))
+        lines.append("  Lease Duration Seconds:  %d" % duration)
+        lines.append("  Lease Transitions:       %s" % spec.get("leaseTransitions", 0))
+        lines.append("  Renew Time:              %s" % (renew or "<none>"))
+        lines.append("Events:            <none>")
+        return "\n".join(lines)
+    # 旧模型（仅 selftest 合成用例）：保留 Lease State 行以兼容既有断言。
     lines.append("Status:")
     lines.append("  Holder Identity:  %s" % (spec.get("holderIdentity", "") or "<none>"))
     lines.append("  Lease Duration:   %ds" % duration)
@@ -3317,6 +3717,41 @@ def describe_lease(lease: Dict[str, Any], cfg: Dict[str, Any]) -> str:
         lines.append("  Lease State:      %s" % _lease_age_text(renew, duration))
     lines.append("  Lease Transitions: %s" % spec.get("leaseTransitions", 0))
     lines.append("Events:            <none>")
+    return "\n".join(lines)
+
+
+def describe_replicaset(rs: Dict[str, Any], cfg: Dict[str, Any], namespace: str) -> str:
+    """生成 kubectl describe replicaset 的输出。
+
+    配额准入拒绝时 FailedCreate 事件挂在 ReplicaSet 上（不是 Pod，Pod 根本没被
+    创建），玩家要能 describe rs 看到这条事件（审计 C11）。
+    """
+    meta = rs.get("metadata", {}) or {}
+    spec = rs.get("spec", {}) or {}
+    status = rs.get("status", {}) or {}
+    labels = meta.get("labels", {}) or {}
+    selector = {k: v for k, v in labels.items() if k != "pod-template-hash"}
+    lines: List[str] = []
+    lines.append("Name:           %s" % meta.get("name", ""))
+    lines.append("Namespace:      %s" % meta.get("namespace", namespace))
+    lines.append("Selector:       %s" % (_selector_text(selector) or "<none>"))
+    lines.append("Labels:         %s" % (", ".join("%s=%s" % (k, v) for k, v in labels.items()) or "<none>"))
+    lines.append("Replicas:       %d current / %d desired" % (
+        int(status.get("replicas", 0)), int(spec.get("replicas", 0))))
+    lines.append("Pods Status:    %d Running / %d Waiting / %d Succeeded / %d Failed" % (
+        int(status.get("readyReplicas", 0)), 0, 0, 0))
+    lines.append("Events:")
+    lines.append("  Type     Reason        Age   From                    Message")
+    lines.append("  ----     ------        ----  ----                    -------")
+    evs = [e for e in build_events(cfg, namespace, pod=None)
+           if (e.get("involvedObject", {}) or {}).get("name") == meta.get("name")]
+    if not evs:
+        lines.append("  <none>")
+    for e in evs:
+        lines.append("  %-8s %-13s %-5s %-23s %s" % (
+            e.get("type", "Normal"), e.get("reason", ""),
+            _short_age(e.get("lastTimestamp", "")), e.get("source", ""),
+            e.get("message", "")))
     return "\n".join(lines)
 
 
@@ -3572,6 +4007,14 @@ class FakeK8s:
                 return self._err('Error from server (NotFound): coordination.k8s.io "%s" not found' % name)
             self._out(describe_lease(lease, cfg))
             return 0
+        if rkind == "replicasets":
+            rs = load_namespace(ns).get("resources", {}).get("replicasets", {}).get(name)
+            if rs is None:
+                rs = self._find_in_namespaces("replicasets", name)
+            if rs is None:
+                return self._err('Error from server (NotFound): replicasets.apps "%s" not found' % name)
+            self._out(describe_replicaset(rs, cfg, ns))
+            return 0
         return self._err("describe 暂不支持资源类型：%s" % kind)
 
     def _find_in_namespaces(self, rkind: str, name: str) -> Optional[Dict[str, Any]]:
@@ -3653,10 +4096,11 @@ class FakeK8s:
             self._out("::1\tlocalhost")
             return 0
         if cmd == "cat /etc/resolv.conf":
-            # 真实集群里的 resolv.conf 内容：集群 DNS 服务地址与搜索域
+            # 真实集群里的 resolv.conf：集群 DNS 地址与搜索域。
+            # 搜索域是 <ns>.svc.cluster.local svc.cluster.local cluster.local
+            # （早前第一域重复、缺 svc.cluster.local，审计 C16）。
             self._out("nameserver 10.96.0.10")
-            self._out("search %s.svc.cluster.local %s.svc.cluster.local cluster.local"
-                      % (ns, ns))
+            self._out("search %s.svc.cluster.local svc.cluster.local cluster.local" % ns)
             self._out("options ndots:5")
             return 0
         if cmd in ("env", "printenv"):
@@ -3781,6 +4225,9 @@ class FakeK8s:
         """
         self._reevaluate_fault(ns_data, ns)
         cfg = self._cfg()
+        # 配额准入：故障还在时目标 Pod 不被创建；修好后补齐到期望副本数。
+        _reconcile_quota_pods(ns_data, cfg)
+        _assign_pod_nodes(ns_data, cfg, _all_node_names())
         _sync_deployments({"namespaces": {}}, ns_data, cfg)
         _sync_endpoints({"namespaces": {}}, ns_data, cfg)
         _regenerate_events(ns_data, cfg, ns)
@@ -4161,7 +4608,7 @@ class FakeK8s:
             key=lambda p: p["metadata"]["name"],
         )
         template = dep.get("spec", {}).get("template", {})
-        while len(owned) < desired:
+        while len(owned) < desired and not _quota_admission_blocked(self._cfg(), ns_data):
             pod_name = _pod_name_for(name, len(owned),
                                      bool(self._cfg().get("stable_pod_names")))
             pod = _build_pod(
@@ -4172,7 +4619,8 @@ class FakeK8s:
                 dict((template.get("metadata") or {}).get("labels") or {}),
             )
             pod["metadata"]["ownerDeployment"] = name
-            pod["metadata"]["labels"]["pod-template-hash"] = "7c9d4f6b8"
+            pod["metadata"]["labels"]["pod-template-hash"] = _pod_template_hash(name)
+            pod["metadata"]["creationTimestamp"] = now_stamp(0)
             pods[pod_name] = pod
             owned.append(pod)
         while len(owned) > desired:

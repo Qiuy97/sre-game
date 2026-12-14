@@ -19,10 +19,10 @@ tags:
 incident:
   title: 支付通道错误率 60%，payment 没有熔断也没有降级，线程堆满
   timeline:
-  - T+00m  第三方支付通道发布故障公告，错误率从 1% 升到 60%，响应仍在 1000ms 契约内。
-  - T+02m  payment 对 gateway 的调用 60% 失败，retry_max=1 让每次失败再试一次，线程占用翻倍。
-  - T+05m  payment 没有熔断器，失败调用持续占用线程，线程池使用率从 30% 涨到 95%。
-  - T+08m  checkout 熔断器越过 50% 阈值跳闸，降级到 order_pending，订单能下但支付被推迟。
+  - T+00m  第三方支付通道发布故障公告，错误率从 1% 升到 60%；失败请求在契约内快速返回错误，成功请求被劣化拖到 P99 接近 900ms。
+  - T+02m  payment 对 gateway 的调用 60% 失败，retry_max=1 让每次失败再试一次，慢成功占线程叠加重试占用，线程压力翻倍。
+  - T+05m  payment 没有熔断器，全部流量持续打向故障通道，线程池使用率从 30% 涨到 95%。
+  - T+08m  payment 排队使 checkout 观测的调用失败率约 65%（业务失败 36% 加排队超时约 29%），越过 50% 阈值跳闸，降级到 order_pending，订单能下但支付被推迟。
   - T+12m  值班发现 checkout 已降级而 payment 仍在硬扛，支付成功率跌到 35%，即时支付转化几乎归零。
   - T+16m  升级，需要在 SLA 剩余时间内给 payment 补上熔断与降级路径。
   impact: 支付成功率从 99% 跌到 35%，即时支付转化几乎归零；按模拟口径每分钟 1200 次支付请求估算，16 分钟约 1.92 万次请求，其中约 1.25 万次失败或被推迟。checkout
@@ -36,7 +36,7 @@ incident:
   - 通道侧错误率 60% 且持续，不是瞬时抖动，重试无法穿透持续性故障。
   red_herrings:
   - what: 把 payment 超时加到 3000ms，给通道更多恢复时间。
-    why_wrong: 通道返回的是错误响应而不是慢响应，60% 的请求在 1000ms 内就明确失败。加超时不会让失败变成功，只是让线程多占 2100ms，加速线程池耗尽。R01 已经确立超时预算，这一关的缺口是熔断与降级，不是超时。
+    why_wrong: 60% 的失败请求在契约内就快速返回错误响应，加超时不会让失败变成功；40% 的慢成功已接近契约上限，加到 3000ms 只会让线程在排队与尾部等待上占得更久，加速线程池耗尽。R01 已经确立超时预算，这一关的缺口是熔断与降级，不是超时。
   - what: 把 retry_max 提到 5，多重试几次穿透故障。
     why_wrong: 60% 错误率是持续性的，重试 5 次成功的概率仍然只有 1-0.6^6≈95%，但代价是每次支付最多发 6 次通道调用，把故障通道压得更死，而且扣款重试有重复扣款风险。重试适用于瞬时抖动，不适用于持续故障；持续故障要靠熔断切断调用、靠降级保留业务。
   - what: 把熔断阈值设到 10%，越早跳闸越安全。
@@ -47,11 +47,19 @@ incident:
 briefing:
   theory: '超时预算解决的是慢，熔断与降级解决的是持续失败。R01 把重试与超时
 
-    收进预算之后，链不再被放大，但当通道错误率持续停在 60%，
+    收进预算之后，链不再被放大，但通道错误率持续停在 60% 时，线程
 
-    每一次调用仍然要等满 900ms 再失败，线程照样被占住。
+    照样被占住：40% 的成功请求是被通道劣化拖到接近契约上限的慢成功
 
-    预算正确不等于能扛住故障，这是这一关要补的缺口。
+    （P99 接近 900ms），每个都占住 payment 线程接近超时上限；60% 的
+
+    失败请求虽然在契约内快速返回错误响应，retry_max=1 却让每次失败
+
+    再试一次，调用量与线程占用叠加。慢成功占线程、重试叠占用，
+
+    没有熔断又让全部流量持续打向故障通道，线程池使用率从 30% 涨到
+
+    95%。预算正确不等于能扛住故障，这是这一关要补的缺口。
 
 
     熔断器是一个三态开关。closed 态正常放行调用，同时统计滚动窗口内的
@@ -75,9 +83,11 @@ briefing:
 
     之前线程早已堆满，熔断器还没跳闸系统已经雪崩。阈值必须落在
 
-    噪声地板之上、线程耗尽点之下。这条链的正常错误率 1%、
+    噪声地板之上、线程耗尽点之下。这条链的正常噪声地板 1-3%，
 
-    线程池在错误率约 70% 时耗尽，50% 是合理中位：既不被抖动误触发，
+    60% 错误率下慢成功叠加重试已把线程池推到 95%，阈值必须在池满
+
+    之前跳闸，50% 是这条链标定过的合理中位：既不被抖动误触发，
 
     又在线程堆满之前切断调用。
 
@@ -102,6 +112,22 @@ briefing:
     降级到 order_pending，保住了下单。但 payment 自己没有熔断也没有降级，
 
     它的线程仍在硬扛故障通道，支付成功率跌到 35%。
+
+    这里有一笔要算清的账：checkout 熔断器统计的是 checkout→payment
+
+    的调用失败，不是通道错误。payment 的业务失败率是 0.6×0.6=36%
+
+    （两次尝试都失败），单看这个数字够不到 50% 阈值；但 payment
+
+    线程池 95% 造成排队，排队加处理超过 checkout 单次 2000ms 预算
+
+    的调用被 checkout 放弃并计为失败——模拟口径这部分再加约 29 个
+
+    百分点，checkout 观测的失败率约 65%，越过 50% 跳闸。排队超时
+
+    也是失败：熔断器统计的是「这次调用没在预算内拿到结果」，
+
+    不是「下游返回了错误」。
 
     边缘保护只让边缘不挂，中间层调用故障下游时同样需要自己的熔断与降级，
 
@@ -146,8 +172,8 @@ lab:
     expected_symptom: res show --service payment 显示 CircuitBreaker off、Fallback 空；支付成功率 35% 而 checkout
       已降级到 order_pending。
   initial_state: checkout/payment/gateway 三层调用链，超时与重试预算已按 R01 收紧（checkout 2000ms/重试1，payment 900ms/重试1，gateway
-    800ms/重试0）。通道错误率持续 60%。checkout 熔断 on、阈值 50、降级 order_pending；payment 熔断 off、无降级；gateway 熔断 off、无降级。payment
-    线程池使用率 95%，支付成功率 35%。
+    800ms/重试0）。通道错误率持续 60%，失败请求快速返回错误、成功请求 P99 接近 900ms。checkout 熔断 on、阈值 50、降级 order_pending；payment 熔断 off、无降级；gateway 熔断 off、无降级。payment
+    线程池使用率 95%（慢成功占线程叠加重试与排队），支付成功率 35%。
 environment:
   res:
     services:
@@ -187,7 +213,7 @@ environment:
       drill_last: '2026-12-01'
       restored: true
       downtime_min: 22
-      restore_downtime: 75
+      restore_downtime: 22
       drill_downtime: 22
 fault:
   type: res_no_fallback
@@ -207,9 +233,9 @@ checks:
   command: res show --service payment
   expect: 'contains:"CircuitBreaker": "off"'
   why: |
-    通道错误率持续 60%，响应仍在 1000ms 契约内——返回的是错误不是慢，payment 线程池使用率涨到 95%。竞争假设：超时预算不对需要调整；或重试不够需要多试穿透；或持续失败需要熔断切断调用加降级保留业务。res show --service payment 的 CircuitBreaker、Fallback 与 TimeoutMs 三个字段一起判别缺口在预算还是在结构性保护。
+    通道错误率持续 60%：失败请求在契约内快速返回错误，成功请求是被劣化拖到接近 900ms 的慢成功，payment 线程池使用率涨到 95%。竞争假设：超时预算不对需要调整；或重试不够需要多试穿透；或持续失败需要熔断切断调用加降级保留业务。res show --service payment 的 CircuitBreaker、Fallback 与 TimeoutMs 三个字段一起判别缺口在预算还是在结构性保护。
   read: |
-    CircuitBreaker 为 off，对持续失败的通道没有任何切断机制，每次调用等满超时再失败，线程照样被占住。熔断缺位坐实。
+    CircuitBreaker 为 off，对持续失败的通道没有任何切断机制：慢成功占线程接近超时上限，失败触发重试再叠占用，全部流量持续打向故障通道，线程池 95%。熔断缺位坐实。
   knowledge: [res-circuit-breaker]
 - id: diag_payment_no_fallback
   description: 诊断依据：payment 降级路径为空，熔断即使打开也没有流量去向
@@ -257,6 +283,11 @@ checks:
   category: fix
   command: res show --service payment
   expect: 'contains:"CircuitBreaker": "on"'
+- id: fix_payment_threshold
+  description: 修复依据：熔断打开且阈值保持 50 的标定中位，没有被调到误熔断的低位
+  category: fix
+  command: res show --service payment
+  expect: 'regex:"CircuitBreaker": "on",\s*"Threshold": 50,'
 score:
   max_points: 100
   breakdown:
@@ -273,7 +304,7 @@ scoring:
   fix_applied:
     label: 修复生效
     weight: 30
-    description: 两项修复类检查的通过比例：payment 降级路径指向备用通道、payment 熔断器打开。
+    description: 三项修复类检查的通过比例：payment 降级路径指向备用通道、payment 熔断器打开、阈值保持 50 的标定中位。
     from: fix
   no_red_herring:
     label: 未被错误线索误导
@@ -287,35 +318,37 @@ scoring:
     from: builtin:time_bonus
 hints:
 - tier: 1
-  text: 通道返回的是错误不是慢，60% 的请求在契约时间内就明确失败。超时预算已经正确，缺口是持续失败时没有切断调用、没有降级路径。
+  text: 60% 的失败请求在契约内快速返回错误，成功请求是接近 900ms 的慢成功。超时预算已经正确，缺口是持续失败时没有切断调用、没有降级路径。
 - tier: 2
   text: 用 res show --service payment 看 CircuitBreaker 与 Fallback。对比 checkout：边缘熔断已打开降级到 order_pending，但
     payment 中间层熔断 off、fallback 空，线程仍在硬扛。
 - tier: 3
   text: res set --service payment --circuit-breaker on --threshold 50 --fallback backup_channel。阈值 50
-    落在噪声地板 1-3% 之上、线程耗尽点约 70% 之下；备用通道费率翻倍成功率降 5pp，是带代价的降级，不是免费开关。
+    落在噪声地板 1-3% 之上、线程耗尽点之下（60% 错误率下线程池已 95%，必须在池满前跳闸）；备用通道费率翻倍成功率降 5pp，是带代价的降级，不是免费开关。
 solution:
   fix_command: res set --service payment --circuit-breaker on --threshold 50 --fallback backup_channel
   explanation: '根因是 payment 调用持续失败的通道却没有熔断器也没有降级路径。
 
     通道错误率 60% 是持续性故障，不是瞬时抖动，重试无法穿透。
 
-    每次调用等满 900ms 再失败，retry_max=1 让失败再试一次，
+    40% 的慢成功占线程接近 900ms，60% 的快速失败被 retry_max=1
 
-    线程占用翻倍，线程池使用率涨到 95%。checkout 边缘熔断越过 50%
+    再试一次，占用叠加，线程池使用率涨到 95%。payment 排队使
 
-    阈值跳闸降级到 order_pending，保住了下单，但 payment 内部没有保护，
+    checkout 观测的调用失败率约 65%（业务失败 36% 加排队超时约 29%），
 
-    支付成功率跌到 35%，即时支付转化几乎归零。
+    越过 50% 阈值跳闸降级到 order_pending，保住了下单，但 payment
+
+    内部没有保护，支付成功率跌到 35%，即时支付转化几乎归零。
 
 
     为什么超时预算正确仍然雪崩：R01 收紧的预算解决的是慢与放大，
 
-    但持续失败时每次调用仍然要占满超时时间才失败。
+    但持续失败时慢成功仍占线程接近超时上限，重试叠加调用量，
 
-    预算正确不等于能扛住故障，持续失败需要熔断器把占线程
+    全部流量持续打向故障通道。预算正确不等于能扛住故障，持续失败
 
-    变成快速失败，需要降级路径把流量导向别处。
+    需要熔断器把占线程变成快速失败，需要降级路径把流量导向别处。
 
 
     修复动作如何切断因果链：打开 payment 熔断器、阈值 50、

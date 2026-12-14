@@ -9,6 +9,7 @@ concepts:
 - df 读文件系统水位
 - vmstat 读运行队列与 IO 等待
 - iostat 读磁盘饱和
+- ls /proc/<pid>/fd 读句柄水位
 - ss 读监听与连接
 tags:
 - linux
@@ -28,6 +29,7 @@ incident:
   - df 读文件系统水位
   - vmstat 读运行队列与 IO 等待
   - iostat 读磁盘饱和
+  - ls /proc/<pid>/fd 读句柄水位
   - ss 读监听与连接
   red_herrings: []
 briefing:
@@ -38,6 +40,7 @@ briefing:
   - df -h：df 读文件系统水位
   - vmstat 1 2：vmstat 读运行队列与 IO 等待
   - iostat -x 1 2：iostat 读磁盘饱和
+  - ls /proc/3207/fd | wc -l：数进程持有的句柄，对照 /proc/<pid>/limits 的上限
   - ss -lntp：ss 读监听与连接
   success_criteria:
   - 本栈核心判据各观察到一次
@@ -46,9 +49,8 @@ lab:
   namespace: ecommerce-prod
   manifests: []
   injected_faults: []
-  initial_state: app-node-03 上运行 order-service（Java 进程，pid 3871）。8 核 16G 机器，内存 used 4G、CPU 空闲、磁盘 /data
-    使用率 61%。order-service 进程当前持有 60000 多个 fd，方向全部是 /var/log/app/order-service-*.log。机器上还跑着 nginx worker
-    与备份 rsync，它们各持有几十个 fd，一切正常。
+  initial_state: app-node-03 上运行 order-service（Java 进程，pid 3207）。8 核 16G 机器，内存 used 4G、CPU 空闲、磁盘 /data
+    使用率 61%。order-service 进程持有 42 个句柄（上限 65536），nginx worker 与备份 rsync 各持有几十个，日志里只有正常的订单受理记录。整机无故障，本关把健康基线一次读全。
 environment:
   hosts:
   - name: app-node-03
@@ -71,7 +73,7 @@ environment:
       disk_total_gb: 100
       disk_used_gb: 61
       fd_limit: 65536
-      fd_used: 1200
+      fd_used: 88
       proc_limit: 32768
       proc_count: 412
     processes:
@@ -106,18 +108,17 @@ environment:
       time: 00:00:22
       fds: 18
     logs:
-    - 'Nov 10 03:12:01 app-node-03 order-service[3871]: INFO  order accepted, orderNo=B20261110000921'
-    - 'Nov 10 03:12:04 app-node-03 order-service[3871]: ERROR java.io.IOException: Too many open files'
-    - 'Nov 10 03:12:04 app-node-03 order-service[3871]: ERROR java.io.IOException: Too many open files'
-    - 'Nov 10 03:12:07 app-node-03 kernel: TCP: request_sock_TCP: Possible SYN flooding on port 8080.'
+    - 'Nov 10 03:12:01 app-node-03 order-service[3207]: INFO  order accepted, orderNo=B20261110000921'
+    - 'Nov 10 03:12:04 app-node-03 order-service[3207]: INFO  order accepted, orderNo=B20261110000922'
+    - 'Nov 10 03:12:07 app-node-03 order-service[3207]: INFO  startup complete, listening on 8080'
   services:
   - name: order-service
     kind: service
     host: app-node-03
     port: 8080
     role: 订单主链路入口
-    healthy: false
-    state: degraded
+    healthy: true
+    state: running
   links:
   - - order-service
     - app-node-03
@@ -176,8 +177,18 @@ checks:
   why: |
     vmstat 的 wa 只说明有人在等磁盘，不说明磁盘忙不忙：两种局面修法不同——磁盘真饱和（%util 趋近 100、await 上涨）要降 IO 或换盘；IO 形态问题（tps 不高但 await 高）要查随机小 IO 或队列深度。iostat -x 的 %util 与 await 列是磁盘饱和度的判别读数。
   read: |
-    sda 与 dm-0 的 %util 都是 8、await 1.0ms、tps 30——磁盘很闲，请求毫秒级返回，健康基线。若 %util 贴着 100 且 await 到几十毫秒，是磁盘饱和；若 %util 不高但 await 异常，查 IO 形态。下一步 ss 读监听与连接，收齐主机层最后一项。
+    sda 与 dm-0 的 %util 都是 8、await 1.0ms、tps 60——磁盘很闲，请求毫秒级返回，健康基线。若 %util 贴着 100 且 await 到几十毫秒，是磁盘饱和；若 %util 不高但 await 异常，查 IO 形态。下一步 ls /proc/<pid>/fd 读句柄水位。
   knowledge: [linux-iowait]
+- id: l60_c6
+  description: ls /proc/<pid>/fd 读句柄水位
+  category: diagnosis
+  command: ls /proc/3207/fd | wc -l
+  expect: contains:42
+  why: |
+    句柄水位是 CPU/内存/磁盘之外的第四项资源读数：两种局面都会让接口报错但 top 看着正常——句柄泄漏（fd 数单调增长直到撞上进程级 ulimit，open 报 Too many open files）与正常高占用（稳定在某个量级，如连接池）。ls /proc/<pid>/fd 的条目数就是该进程持有的句柄数，对照 /proc/<pid>/limits 的 Max open files 判别是否贴线。
+  read: |
+    输出 42——order-service（3207）持有 42 个句柄，cat /proc/3207/limits 的 Max open files 是 65536，占用不到 0.1%，健康基线；同机 nginx 28、rsync 18，都正常。若这个数持续爬向 65536 就是泄漏，用 lsof -p 看打开的是什么。下一步 ss 读监听与连接，收齐主机层最后一项。
+  knowledge: [linux-fd-leak, linux-fd-limits]
 - id: l60_c5
   description: ss 读监听与连接
   category: diagnosis
@@ -186,13 +197,13 @@ checks:
   why: |
     最后一步读网络入口基线：服务不可达有两种局面——进程根本没监听（无 LISTEN 行，连接被拒）与监听但积压满（Recv-Q 逼近 Send-Q，新连接被丢）。ss -lntp 的 State、Local Address:Port 与 Recv-Q/Send-Q 列区分这两者，进程列再指认监听者。
   read: |
-    tcp LISTEN 0.0.0.0:8080，Recv-Q 0、Send-Q 128——order-service 端口在全地址监听，accept 队列为空，backlog 上限 128，健康基线。若 8080 没有 LISTEN 行，连接会被拒绝，去查进程；若 Recv-Q 持续贴着 Send-Q，是 accept 队列溢出。六项读数齐了：算力、内存、磁盘、队列、IO、监听都在健康水位，巡检结算，这份基线留作故障时的对照。
+    tcp LISTEN 0.0.0.0:8080，Recv-Q 0、Send-Q 128——order-service 端口在全地址监听，accept 队列为空，backlog 上限 128，健康基线。若 8080 没有 LISTEN 行，连接会被拒绝，去查进程；若 Recv-Q 持续贴着 Send-Q，是 accept 队列溢出。七项读数齐了：算力、内存、磁盘、队列、IO、句柄、监听都在健康水位，巡检结算，这份基线留作故障时的对照。
   knowledge: [net-refused-vs-timeout]
 scoring:
   diagnosis_correct:
     label: 本栈判据读全
     weight: 100
-    description: 6 项观察检查。
+    description: 7 项观察检查。
     from: diagnosis
 hints:
 - tier: 1

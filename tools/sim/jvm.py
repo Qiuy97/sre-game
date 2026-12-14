@@ -79,8 +79,31 @@ class JVMSystem:
         return hosts.get(target) or (list(hosts.values())[0] if hosts else {})
 
     def _jvm(self, world: Dict[str, Any]) -> Dict[str, Any]:
-        """JVM 级别的状态（GC、堆、线程池、堆外内存）。"""
-        return self._host(world).get("jvm") or {}
+        """JVM 级别的状态（GC、堆、线程池、堆外内存）。
+
+        巡检关（fault:none）没有注入器去建 JVM 状态。运行中的进程不可能
+        堆 0K / GC 0 / 无线程，所以这里给一份真实的健康基线，而不是空 dict
+        渲染出一堆 0。健康基线就是 _base_state（老年代⊆堆、region 自洽）。
+        """
+        host = self._host(world)
+        jvm = host.get("jvm")
+        if jvm:
+            return jvm
+        ftype = str((world.get("fault") or {}).get("type") or "")
+        if ftype in ("", "none") and host:
+            params: Dict[str, Any] = {}
+            for proc in host.get("processes") or []:
+                if "java" in str(proc.get("cmd", "")):
+                    params["pid"] = proc.get("pid")
+                    cmd = str(proc.get("cmd", ""))
+                    if "-jar" in cmd:
+                        jar = cmd.split("-jar", 1)[1].strip().split()[0]
+                        params["app_name"] = jar.replace(".jar", "")
+                    break
+            jvm = _base_state(params)
+            host["jvm"] = jvm
+            return jvm
+        return {}
 
     def _proc(self, argv: List[str], world: Dict[str, Any]) -> Dict[str, Any]:
         """认出是哪个 JVM 进程。"""
@@ -138,7 +161,7 @@ class JVMSystem:
         if interval <= 0:
             interval = 1000
         if mode == "gc":
-            return _render_jstat_gc(gc, interval, count), "", 0
+            return _render_jstat_gc(gc, interval, count, jvm.get("heap") or {}), "", 0
         return _render_jstat_gcutil(gc, interval, count), "", 0
 
     # -- jstack ------------------------------------------------------
@@ -212,6 +235,8 @@ class JVMSystem:
             return _render_thread_dump(jvm), "", 0
         if sub == "thread":
             return _render_thread_blocking(jvm), "", 0
+        if sub == "mbean":
+            return _render_mbean(jvm, rest), "", 0
         if sub == "profiler":
             return _cmd_profiler(jvm, world, rest), "", 0
         if sub == "trace":
@@ -331,23 +356,47 @@ def _render_jstat_gcutil(gc: Dict[str, Any], interval: int, count: int) -> str:
     return head + "\n" + "\n".join(rows)
 
 
-def _render_jstat_gc(gc: Dict[str, Any], interval: int, count: int) -> str:
-    head = ("  %6s  %6s  %7s  %8s  %7s  %6s  %6s  %7s  %5s  %6s  %7s"
-            % ("S0C", "S1C", "EC", "OC", "MC", "CCSC", "YGC", "YGCT",
-               "FGC", "FGCT", "GCT"))
-    heap = gc.get("capacity") or {}
-    rows = []
-    base_f = int(gc.get("fgc_count") or 0)
+def _render_jstat_gc(gc: Dict[str, Any], interval: int, count: int,
+                     heap: Optional[Dict[str, Any]] = None) -> str:
+    """jstat -gc（JDK11 列：S0C S1C EC EU OC OU MC MU CCSC CCSU YGC YGCT FGC FGCT GCT）。
+
+    容量与用量都从 heap 取当下快照。G1 的 OC/OU 是老年代 region 的
+    当前合计，不是固定容量。GC 计数按采样间隔递增（与 gcutil 同口径）。
+    """
+    heap = heap or {}
+    head = ("  %6s %6s %8s %8s %8s %8s %8s %8s %8s %8s %6s %7s %5s %6s %7s"
+            % ("S0C", "S1C", "EC", "EU", "OC", "OU", "MC", "MU",
+               "CCSC", "CCSU", "YGC", "YGCT", "FGC", "FGCT", "GCT"))
+    fgc_interval = int(gc.get("fgc_interval_ms") or 0)
+    ygc_interval = int(gc.get("ygc_interval_ms") or 0)
+    fgc_pause = float(gc.get("fgc_pause_ms") or 450) / 1000.0
+    ygc_pause = float(gc.get("ygc_pause_ms") or 12) / 1000.0
     base_y = int(gc.get("ygc_count") or 0)
-    for _ in range(count):
+    base_yt = float(gc.get("ygc_time") or 0)
+    base_f = int(gc.get("fgc_count") or 0)
+    base_ft = float(gc.get("fgc_time") or 0)
+    base_gt = float(gc.get("gct_time") or 0)
+    s1c = int(heap.get("survivor_k") or 0)
+    ec = int(heap.get("eden_capacity_k") or 0)
+    eu = int(heap.get("eden_used_k") or 0)
+    oc = int(heap.get("old_capacity_k") or 0)
+    ou = int(heap.get("old_used_k") or 0)
+    mc = int(heap.get("metaspace_committed_k") or 0)
+    mu = int(heap.get("metaspace_used_k") or 0)
+    ccsc = int(heap.get("class_space_committed_k") or 0)
+    ccsu = int(heap.get("class_space_used_k") or 0)
+    rows = []
+    for i in range(count):
+        elapsed = i * interval
+        d_f = (elapsed // fgc_interval) if fgc_interval else 0
+        d_y = (elapsed // ygc_interval) if ygc_interval else 0
         rows.append(
-            "  %6d  %6d  %7d  %8d  %7d  %6d  %6d  %7.2f  %5d  %6.2f  %7.2f"
-            % (int(heap.get("s0_k") or 0), int(heap.get("s1_k") or 0),
-               int(heap.get("e_k") or 0), int(heap.get("o_k") or 0),
-               int(heap.get("m_k") or 0), int(heap.get("ccs_k") or 0),
-               base_y, float(gc.get("ygc_time") or 0),
-               base_f, float(gc.get("fgc_time") or 0),
-               float(gc.get("gct_time") or 0)))
+            "  %6.1f %6.1f %8.1f %8.1f %8.1f %8.1f %8.1f %8.1f %8.1f %8.1f %6d %7.2f %5d %6.2f %7.2f"
+            % (0.0, float(s1c), float(ec), float(eu), float(oc), float(ou),
+               float(mc), float(mu), float(ccsc), float(ccsu),
+               base_y + d_y, base_yt + d_y * ygc_pause,
+               base_f + d_f, base_ft + d_f * fgc_pause,
+               base_gt + d_f * fgc_pause + d_y * ygc_pause))
     return head + "\n" + "\n".join(rows)
 
 
@@ -356,20 +405,22 @@ def _render_jstat_gc(gc: Dict[str, Any], interval: int, count: int) -> str:
 # --------------------------------------------------------------------------
 
 def _render_heap_info(jvm: Dict[str, Any]) -> str:
+    """jcmd GC.heap_info（G1 / JDK11 真实形态）。
+
+    G1 没有固定的老年代容量——老年代是一组动态 region，所以真实输出里
+    没有「old generation used X of Y」这种固定容量行。老年代占比看
+    jstat -gcutil 的 O 列或 jstat -gc 的 OU/OC（都是当下快照，不是定值）。
+    """
     heap = jvm.get("heap") or {}
     total = int(heap.get("total_k") or 0)
     used = int(heap.get("used_k") or 0)
-    old_cap = int(heap.get("old_capacity_k") or 1) or 1
-    old_used = int(heap.get("old_used_k") or 0)
-    return (" garbage-first heap   total %dK, used %dK [0x00000000e0000000, 0x0000000100000000]\n"
+    return (" garbage-first heap   total %dK, used %dK [0x0000000080000000, 0x0000000080100000, 0x0000000100000000)\n"
             "  region size 1024K, %d young (%dK), %d survivors (%dK)\n"
-            " old generation    used %dK of %dK (%.1f%%)\n"
             " Metaspace       used %dK, committed %dK, reserved %dK\n"
-            " class space    used %dK, committed %dK, reserved %dK\n"
+            "  class space    used %dK, committed %dK, reserved %dK\n"
             % (total, used,
-               int(heap.get("young_regions") or 24), int(heap.get("young_k") or 24576),
-               int(heap.get("survivor_count") or 3), int(heap.get("survivor_k") or 49152),
-               old_used, old_cap, old_used * 100.0 / old_cap,
+               int(heap.get("young_regions") or 0), int(heap.get("young_k") or 0),
+               int(heap.get("survivor_count") or 0), int(heap.get("survivor_k") or 0),
                int(heap.get("metaspace_used_k") or 0),
                int(heap.get("metaspace_committed_k") or 0),
                int(heap.get("metaspace_reserved_k") or 0),
@@ -387,8 +438,8 @@ def _render_heap_dump_summary(jvm: Dict[str, Any]) -> str:
             " Metaspace       used %dK\n"
             " class space    used %dK\n"
             % (int(heap.get("total_k") or 0), int(heap.get("used_k") or 0),
-               int(heap.get("young_regions") or 24), int(heap.get("young_k") or 24576),
-               int(heap.get("survivor_count") or 3), int(heap.get("survivor_k") or 49152),
+               int(heap.get("young_regions") or 0), int(heap.get("young_k") or 0),
+               int(heap.get("survivor_count") or 0), int(heap.get("survivor_k") or 0),
                int(heap.get("metaspace_used_k") or 0),
                int(heap.get("class_space_used_k") or 0)))
 
@@ -438,66 +489,137 @@ def _render_sysprop(jvm: Dict[str, Any]) -> str:
 
 
 def _render_vmoption(jvm: Dict[str, Any]) -> str:
+    """as.sh vmoption：只列运行时可改（manageable）的 VM 参数。
+
+    MaxHeapSize / MaxGCPauseMillis / UseG1GC 这些是 product 参数，
+    不在 manageable 列表里，vmoption 根本看不到它们——要看全部参数
+    用 jcmd VM.flags。这正是「在线调大堆」走不通的原因。
+    """
     flags = jvm.get("flags") or {}
     lines = [" NAME                          VALUE          TYPE      FLAGS"]
+    shown = 0
     for key in sorted(flags):
+        if key not in MANAGEABLE_FLAGS:
+            continue
         lines.append(" %-28s %-14s %-9s %s"
-                     % (key, flags[key], "int", "(manageable)"))
+                     % (key, flags[key], "boolean", "(manageable)"))
+        shown += 1
+    if not shown:
+        lines.append(" (no manageable options changed from default)")
     return "\n".join(lines)
 
 
 def _render_native_memory(jvm: Dict[str, Any]) -> str:
+    """jcmd VM.native_memory summary（NMT 真实形态，单位 KB）。
+
+    前提：进程启动时带了 -XX:NativeMemoryTracking=summary（见 flags）。
+    没带这个参数时真实 jcmd 会回「Native memory tracking is not enabled」，
+    不会给出汇总——本模拟器的 JVM 默认启用了 NMT，所以直接给汇总。
+    直接内存（ByteBuffer.allocateDirect）走 malloc，落在 Other 段。
+    """
     native = jvm.get("native") or {}
-    def mb(key: str) -> int:
-        return int(native.get(key) or 0)
-    total_c = mb("total_committed_mb")
-    total_r = mb("total_reserved_mb")
+    def kb(key: str) -> int:
+        return int(native.get(key) or 0) * 1024
     return (
-        "Native memory tracking is not enabled; 以下为 NMT 汇总：\n"
-        "Total: reserved=%d, committed=%d\n"
-        "-                 Java Heap (reserved=%d, committed=%d)\n"
-        "-                     Class (reserved=%d, committed=%d)\n"
-        "-                    Thread (reserved=%d, committed=%d)\n"
-        "-                      Code (reserved=%d, committed=%d)\n"
-        "-                        GC (reserved=%d, committed=%d)\n"
-        "-                  Internal (reserved=%d, committed=%d)\n"
-        "-                    Other (reserved=%d, committed=%d)\n"
-        "                        (malloc=%d + arena=0)\n"
-        "                        (  mmap: reserved=%d, committed=%d)\n"
-        % (total_r * 1024 * 1024, total_c * 1024 * 1024,
-           mb("heap_reserved_mb") * 1024 * 1024, mb("heap_committed_mb") * 1024 * 1024,
-           mb("class_reserved_mb") * 1024 * 1024, mb("class_mb") * 1024 * 1024,
-           mb("thread_reserved_mb") * 1024 * 1024, mb("thread_mb") * 1024 * 1024,
-           mb("code_reserved_mb") * 1024 * 1024, mb("code_mb") * 1024 * 1024,
-           mb("gc_reserved_mb") * 1024 * 1024, mb("gc_mb") * 1024 * 1024,
-           mb("internal_reserved_mb") * 1024 * 1024, mb("internal_mb") * 1024 * 1024,
-           mb("other_reserved_mb") * 1024 * 1024, mb("other_mb") * 1024 * 1024,
-           mb("other_mb") * 1024 * 1024,
-           mb("other_reserved_mb") * 1024 * 1024, mb("other_mb") * 1024 * 1024))
+        "Native Memory Tracking:\n"
+        "\n"
+        "Total: reserved=%dKB, committed=%dKB\n"
+        "\n"
+        "-                 Java Heap (reserved=%dKB, committed=%dKB)\n"
+        "                            (mmap: reserved=%dKB, committed=%dKB)\n"
+        "\n"
+        "-                     Class (reserved=%dKB, committed=%dKB)\n"
+        "                            (mmap: reserved=%dKB, committed=%dKB)\n"
+        "\n"
+        "-                    Thread (reserved=%dKB, committed=%dKB)\n"
+        "                            (thread #%d)\n"
+        "                            (malloc=%dKB)\n"
+        "\n"
+        "-                      Code (reserved=%dKB, committed=%dKB)\n"
+        "                            (mmap: reserved=%dKB, committed=%dKB)\n"
+        "\n"
+        "-                        GC (reserved=%dKB, committed=%dKB)\n"
+        "                            (mmap: reserved=%dKB, committed=%dKB)\n"
+        "\n"
+        "-                  Internal (reserved=%dKB, committed=%dKB)\n"
+        "                            (malloc=%dKB)\n"
+        "\n"
+        "-                     Other (reserved=%dKB, committed=%dKB)\n"
+        "                            (malloc=%dKB)\n"
+        % (kb("total_reserved_mb"), kb("total_committed_mb"),
+           kb("heap_reserved_mb"), kb("heap_committed_mb"),
+           kb("heap_reserved_mb"), kb("heap_committed_mb"),
+           kb("class_reserved_mb"), kb("class_mb"),
+           kb("class_reserved_mb"), kb("class_mb"),
+           kb("thread_reserved_mb"), kb("thread_mb"),
+           int((jvm.get("thread_stats") or {}).get("total") or 0),
+           kb("thread_mb"),
+           kb("code_reserved_mb"), kb("code_mb"),
+           kb("code_reserved_mb"), kb("code_mb"),
+           kb("gc_reserved_mb"), kb("gc_mb"),
+           kb("gc_reserved_mb"), kb("gc_mb"),
+           kb("internal_reserved_mb"), kb("internal_mb"),
+           kb("internal_mb"),
+           kb("other_reserved_mb"), kb("other_mb"),
+           kb("other_mb")))
 
 
 def _render_perf_counter(jvm: Dict[str, Any]) -> str:
+    """jcmd PerfCounter.print：JVM 内部 perf counter（sun.*/java.* 命名空间）。
+
+    这里只有 JVM 自己埋的计数器。HikariCP 连接池、NIO BufferPool 是
+    JMX MBean，不在 perf counter 里——要看它们用 Arthas mbean（JMX），
+    不是 PerfCounter.print。线程数的 perf counter 名是 java.threads.live，
+    不是 ThreadMXBean.threadCount（那是 JMX 属性名）。
+    """
     gc = jvm.get("gc") or {}
-    heap = jvm.get("heap") or {}
-    native = jvm.get("native") or {}
     stats = jvm.get("thread_stats") or {}
-    pool = (jvm.get("pool") or {}).get("db") or {}
+    props = jvm.get("props") or {}
     lines = [
-        "java.lang.management.ThreadMXBean.threadCount = %d" % int(stats.get("total") or 0),
-        "java.lang.management.ThreadMXBean.peakThreadCount = %d" % int(stats.get("total") or 0),
-        "sun.rt.java.lang.VM.maxHeapSize = %d" % (int(heap.get("total_k") or 0) * 1024),
-        "sun.rt.java.lang.VM.initHeapSize = %d" % (int(heap.get("total_k") or 0) * 1024),
+        "java.threads.live = %d" % int(stats.get("total") or 0),
+        "java.threads.livePeak = %d" % int(stats.get("total") or 0),
+        "java.threads.daemon = %d" % int(stats.get("daemon") or 0),
+        "java.threads.started = %d" % (int(stats.get("total") or 0) + 692),
+        "sun.gc.collector.0.name = G1 Young Generation",
         "sun.gc.collector.0.invocations = %d" % int(gc.get("ygc_count") or 0),
+        "sun.gc.collector.1.name = G1 Old Generation",
         "sun.gc.collector.1.invocations = %d" % int(gc.get("fgc_count") or 0),
-        "java.nio.BufferPool.direct.used = %d" % (int(native.get("direct_mb") or 0) * 1024 * 1024),
-        "java.nio.BufferPool.direct.count = %d" % int(native.get("direct_count") or 0),
-        "java.nio.BufferPool.direct.capacity = %d" % (int(native.get("direct_mb") or 0) * 1024 * 1024),
-        "com.zaxxer.hikari.HikariPool.total.connections = %d" % int(pool.get("max") or 0),
-        "com.zaxxer.hikari.HikariPool.active.connections = %d" % int(pool.get("active") or 0),
-        "com.zaxxer.hikari.HikariPool.idle.connections = %d" % int(pool.get("idle") or 0),
-        "com.zaxxer.hikari.HikariPool.pending.connections = %d" % int(pool.get("pending") or 0),
+        "sun.gc.policy.generationCount = 2",
+        "sun.os.hrt.frequency = 1000000000",
+        "sun.rt.javaCommand = %s.jar" % jvm.get("app_name", "order-service"),
+        "java.property.java.version = %s" % props.get("java.version", "11.0.21"),
+        "java.property.java.vm.name = %s" % props.get("java.vm.name", "OpenJDK 64-Bit Server VM"),
     ]
     return "\n".join(lines)
+
+
+def _render_mbean(jvm: Dict[str, Any], args: List[str]) -> str:
+    """as.sh mbean <name-pattern>：读 JMX MBean 属性。
+
+    HikariCP 把池状态注册成 JMX MBean（com.zaxxer.hikari:type=Pool），
+    属性是 ActiveConnections / IdleConnections / TotalConnections /
+    ThreadsAwaitingConnection。这才是看连接池 pending 的真实入口。
+    """
+    pool = (jvm.get("pool") or {}).get("db") or {}
+    pattern = " ".join(args) if args else ""
+    if "hikari" in pattern.lower() or not pattern:
+        return (" com.zaxxer.hikari:type=Pool (hikari-order-pool)\n"
+                "  ActiveConnections: %d\n"
+                "  IdleConnections: %d\n"
+                "  TotalConnections: %d\n"
+                "  ThreadsAwaitingConnection: %d\n"
+                % (int(pool.get("active") or 0), int(pool.get("idle") or 0),
+                   int(pool.get("max") or 0), int(pool.get("pending") or 0)))
+    if "BufferPool" in pattern or "bufferpool" in pattern.lower():
+        native = jvm.get("native") or {}
+        return (" java.nio:type=BufferPool,name=direct\n"
+                "  Count: %d\n"
+                "  MemoryUsed: %d\n"
+                "  TotalCapacity: %d\n"
+                % (int(native.get("direct_count") or 0),
+                   int(native.get("direct_mb") or 0) * 1024 * 1024,
+                   int(native.get("direct_mb") or 0) * 1024 * 1024))
+    return (" No MBean matched: %s\n" % pattern)
 
 
 # --------------------------------------------------------------------------
@@ -506,7 +628,7 @@ def _render_perf_counter(jvm: Dict[str, Any]) -> str:
 
 def _render_thread_dump(jvm: Dict[str, Any]) -> str:
     detail = jvm.get("threads") or []
-    lines = ["Full thread dump OpenJDK 64-Bit Server VM (1.8.0_382-b05 mixed mode):",
+    lines = ["Full thread dump OpenJDK 64-Bit Server VM (11.0.21+9-LTS mixed mode):",
              ""]
     for t in detail:
         name = t.get("name", "thread")
@@ -536,7 +658,13 @@ def _render_thread_dump(jvm: Dict[str, Any]) -> str:
 
 
 def _render_thread_blocking(jvm: Dict[str, Any]) -> str:
-    """as.sh thread -b：找出阻塞别人的线程。"""
+    """as.sh thread -b：找出阻塞其它线程的线程。
+
+    真实 thread -b 只识别 synchronized monitor 阻塞（谁持有别人在等的锁）。
+    大量线程各自 park 在同一个下游调用上（慢依赖）或等连接池时，没有
+    monitor 持有者，真实输出是「No most blocking thread found」——
+    这本身就是判据：不是锁争抢，是大家都在等同一个外部资源。
+    """
     deadlock = jvm.get("deadlock")
     stats = jvm.get("thread_stats") or {}
     lines = ["as.sh thread -b: 找出阻塞其它线程的线程"]
@@ -548,9 +676,12 @@ def _render_thread_blocking(jvm: Dict[str, Any]) -> str:
                             int(item.get("blocked") or 1),
                             item.get("held_by", "thread")))
         return "\n".join(lines)
-    lines.append(" thread \"%s\" blocked %d others"
-                 % (stats.get("busiest_thread", "http-nio-8080-exec-1"),
-                    int(stats.get("busiest_blocked") or 0)))
+    blocked = int(stats.get("busiest_blocked") or 0)
+    name = str(stats.get("busiest_thread") or "")
+    if blocked > 0 and name:
+        lines.append(' thread "%s" blocked %d others' % (name, blocked))
+    else:
+        lines.append(" No most blocking thread found.")
     return "\n".join(lines)
 
 
@@ -649,13 +780,17 @@ def _cmd_profiler(jvm: Dict[str, Any], world: Dict[str, Any],
         profiler["running"] = False
         frames = list(jvm.get("profiler_frames") or [])
         lines = [" Profiler stopped. Flame graph: /tmp/cpu-flame.html",
-                 " Top frames (self CPU):"]
+                 " Top frames (inclusive% / self%):"]
         if not frames:
             lines.append("   (no samples)")
             return "\n".join(lines)
-        for item in frames:
-            lines.append("  %5.1f%%  %s" % (float(item.get("self_pct") or 0),
-                                           item.get("method", "")))
+        ordered = sorted(frames, key=lambda f: float(f.get("incl_pct") or 0),
+                         reverse=True)
+        for item in ordered:
+            lines.append("  %5.1f%% / %4.1f%%  %s"
+                         % (float(item.get("incl_pct") or 0),
+                            float(item.get("self_pct") or 0),
+                            item.get("method", "")))
         return "\n".join(lines)
     if action == "list":
         return (" Profiler is %s\n" % ("running" if profiler.get("running") else "not running"))
@@ -704,7 +839,16 @@ def _set_property(jvm: Dict[str, Any], world: Dict[str, Any],
 
 def _set_vm_option(jvm: Dict[str, Any], world: Dict[str, Any],
                    key: str, value: str) -> Tuple[str, str, int]:
-    """as.sh vmoption <name> <value>：改一个可写的 VM 参数。"""
+    """as.sh vmoption <name> <value>：改一个 manageable VM 参数。
+
+    非 manageable 参数（MaxHeapSize 等）运行时改不了——真实 Arthas 会
+    报「not manageable / no such option」。这里如实拒绝，不落世界，
+    让「在线调大堆」这条红鲱鱼真的走不通，而不是假装改了。
+    """
+    if key not in MANAGEABLE_FLAGS:
+        return ("", "Option '%s' is not manageable (read-only at runtime); "
+                    "use jcmd VM.flags to view, change it via JVM startup args "
+                    "and restart.\n" % key, 1)
     flags = jvm.setdefault("flags", {})
     old = flags.get(key, "<undefined>")
     flags[key] = value
@@ -733,16 +877,20 @@ def _cancel_order(jvm: Dict[str, Any], world: Dict[str, Any],
                   url: str) -> Tuple[str, str, int]:
     """curl -X POST .../admin/orders/<orderNo>/cancel：取消在途订单。
 
-    订单被取消 → 应用回滚这笔业务 → 环上的锁被释放 → 死锁解开。
+    真实语义：取消请求自己也要拿订单锁。死锁环上的锁永远不会被持有线程
+    释放（持有线程自己在等另一把锁），所以 cancel 请求会一起 BLOCKED，
+    最终超时——它解不了死锁。只有进程健康时 cancel 才正常生效。
     """
     m = re.search(r"/admin/orders/([A-Za-z0-9]+)/cancel", url)
     order_no = m.group(1) if m else ""
     if not order_no:
         return ("", "curl: (3) URL using bad/illegal format\n", 3)
+    if jvm.get("deadlock"):
+        return ("", "curl: (28) Operation timed out after 30000 milliseconds "
+                    "with 0 bytes received\n", 28)
     jvm["cancelled_orders"] = list(jvm.get("cancelled_orders") or []) + [order_no]
-    _on_config_change(world, jvm, "cancel", order_no, order_no)
     _save(world)
-    return ('{"orderNo":"%s","status":"CANCELLED","rollback":true,"releasedLocks":2}\n'
+    return ('{"orderNo":"%s","status":"CANCELLED","rollback":true}\n'
             % order_no, "", 0)
 
 
@@ -776,9 +924,10 @@ def _cmd_gc_run(jvm: Dict[str, Any], world: Dict[str, Any]) -> str:
     heap["old_used_k"] = max(int(heap.get("old_used_k") or 0) - reclaimed, 0)
     heap["used_k"] = max(int(heap.get("used_k") or 0) - reclaimed, 0)
     _save(world)
-    return ("[GC pause (Manual) (System.gc())  0.452s]\n"
-            "[Full GC (Manual)  %dK->%dK(%dK)  0.452s]\n"
-            % (int(heap.get("total_k") or 0), int(heap.get("old_used_k") or 0),
+    return ("[info][gc] GC(%d) Pause Full (G1 Compaction Pause) %dK->%dK(%dK) 452.318ms\n"
+            % (int(gc.get("fgc_count") or 0),
+               int(heap.get("used_k") or 0) + reclaimed,
+               int(heap.get("used_k") or 0),
                int(heap.get("total_k") or 0)))
 
 
@@ -802,11 +951,19 @@ def _on_config_change(world: Dict[str, Any], jvm: Dict[str, Any],
             except ValueError:
                 return
             if size > 0:
-                _restore(jvm, "gc")
+                # FGC/FGCT 是累计值，修复后不能回退。把诊断采样期间已经
+                # 发生的两次 Full GC 计入计数，然后停止增长（interval=0）。
+                gc = jvm.setdefault("gc", {})
+                gc["fgc_count"] = int(gc.get("fgc_count") or 0) + 2
+                gc["fgc_time"] = round(float(gc.get("fgc_time") or 0) + 0.90, 2)
+                gc["gct_time"] = round(float(gc.get("gct_time") or 0) + 0.90, 2)
+                gc["fgc_interval_ms"] = 0
+                gc["o"] = 29.7
+                gc["o_step"] = 0.3
+                gc["e"] = 34.6
+                gc["e_step"] = 6.6
                 _restore(jvm, "heap")
                 _restore(jvm, "histogram")
-        elif kind == "flag" and key == "MaxHeapSize":
-            _apply_heap_size(jvm, value)
         return
 
     if ftype == "jvm_thread_pool_exhausted":
@@ -823,22 +980,19 @@ def _on_config_change(world: Dict[str, Any], jvm: Dict[str, Any],
         return
 
     if ftype == "jvm_deadlock":
-        if kind == "cancel":
-            # 订单被取消 → 这笔业务回滚 → 环上的两把锁被释放 → 死锁解开
-            jvm["deadlock"] = None
-            _restore(jvm, "threads")
-            _restore(jvm, "thread_stats")
-            _restore(jvm, "http")
+        # monitor 死锁无法从外部解开：cancel 请求自己也要拿同一把锁，
+        # 会一起 BLOCKED。唯一能立刻解环的现场动作是重启/隔离实例
+        # （环随旧进程消失），见 _restart_jvm。这里不再处理 cancel。
         return
 
     if ftype == "jvm_connection_pool":
         if kind == "prop" and key == "order.report.async-enabled":
             if str(value).strip().lower() in ("false", "0", "no"):
-                # 异步上报那条路不再借连接，池子自然恢复
-                _restore(jvm, "pool")
-                _restore(jvm, "threads")
-                _restore(jvm, "thread_stats")
-                _restore(jvm, "http")
+                # 关开关只切断泄漏源（不再有新连接被借走不还）。
+                # 已经被异步任务借走的连接不会自动回池：HikariCP 的
+                # maxLifetime 只驱逐空闲连接，在用连接不收回；
+                # leakDetectionThreshold 只告警。已泄漏的连接要靠重启释放。
+                jvm["leak_stopped"] = True
         elif kind == "prop" and key == "order.jdbc.pool.max-size":
             _apply_pool_size(jvm, "db", value)
         return
@@ -851,15 +1005,28 @@ def _on_config_change(world: Dict[str, Any], jvm: Dict[str, Any],
                 _restore(jvm, "profiler_frames")
                 _restore(jvm, "http")
                 jvm["cpu_pct"] = 12.0
+                jvm["machine_cpu_pct"] = 12.0
                 _sync_cpu(world, jvm)
         return
 
     if ftype == "jvm_slow_api":
         if kind == "prop" and key == "order.cache.retry.enabled":
             if str(value).strip().lower() in ("false", "0", "no"):
-                _restore(jvm, "trace")
-                _restore(jvm, "trace_total_ms")
-                _restore(jvm, "http")
+                # 摘掉放大器：缓存只被调用一次。但下游仍然慢（296ms），
+                # 根因在缓存组，所以总耗时回落到 296+6=302ms，不是 20ms。
+                jvm["trace"] = [
+                    {"depth": 1,
+                     "text": "com.ecommerce.order.OrderService.submit(OrderService.java:118)",
+                     "ms": 302},
+                    {"depth": 2,
+                     "text": "com.ecommerce.order.cache.CacheClient.get(CacheClient.java:64)",
+                     "ms": 296},
+                    {"depth": 2,
+                     "text": "com.ecommerce.order.dao.OrderDao.select(OrderDao.java:41)",
+                     "ms": 6},
+                ]
+                jvm["trace_total_ms"] = 302
+                jvm["http"] = {"status": 200, "rt_ms": 302}
         return
 
 
@@ -941,8 +1108,19 @@ def _restart_jvm(world: Dict[str, Any], jvm: Dict[str, Any],
     jvm["uptime"] = "0 分 47 秒"
     jvm["stopped"] = False
     jvm["manual_gc"] = 0
-    # 进程内的在途状态一起没了：新进程不知道哪些订单被取消过
+    # 新进程的 GC 计数从 0 起——不能带着旧进程的累计 FGC/GC time，
+    # 否则会出现 uptime 47s 但 GC time 134s 的不可能读数。
+    gc = jvm.setdefault("gc", {})
+    gc["fgc_count"] = 0
+    gc["fgc_time"] = 0.0
+    gc["ygc_count"] = 0
+    gc["ygc_time"] = 0.0
+    gc["gct_time"] = 0.0
+    # 进程内的在途状态一起没了：新进程不知道哪些订单被取消过，
+    # 死锁环上的那笔在途订单也随旧进程消失（需要业务核对补偿）。
     jvm["cancelled_orders"] = []
+    jvm.pop("order_no", None)
+    jvm.pop("leak_stopped", None)
     jvm["profiler"] = {"running": False,
                        "frames": copy.deepcopy(jvm.get("profiler_frames") or [])}
     # 配置里已经改过的项保留，重新按当前配置把故障装回去
@@ -979,7 +1157,10 @@ def _reapply_fault(world: Dict[str, Any], jvm: Dict[str, Any]) -> None:
         if retry in ("true", "1", "yes"):
             _apply_slow_fault(jvm, params)
     elif ftype == "jvm_deadlock":
-        _apply_deadlock_fault(jvm, params)
+        # 死锁是运行期状态，重启把环上的线程一起换掉，环就消失了。
+        # 锁序缺陷还在代码里，但要等下一笔「同一订单并发下单+取消」
+        # 才会重新成环——不是重启后立刻复现。所以这里不重装故障。
+        pass
     elif ftype == "jvm_offheap_leak":
         # 堆外泄漏是运行期累积出来的，重启把它清掉——
         # 这也是它和其它几个故障不同的地方。
@@ -998,7 +1179,8 @@ def _sync_cpu(world: Dict[str, Any], jvm: Dict[str, Any]) -> None:
     if not host:
         return
     cpu = float(jvm.get("cpu_pct") or 0)
-    host["cpu_used_pct"] = int(cpu)
+    machine = float(jvm.get("machine_cpu_pct") or cpu)
+    host["cpu_used_pct"] = int(machine)
     for proc in host.get("processes") or []:
         if "java" in str(proc.get("cmd", "")):
             proc["cpu_pct"] = cpu
@@ -1014,6 +1196,7 @@ def _sync_process(world: Dict[str, Any], host: Dict[str, Any],
         + int(native.get("code_mb") or 0) + int(native.get("gc_mb") or 0) \
         + int(native.get("internal_mb") or 0) + 180
     cpu = float(jvm.get("cpu_pct") or 0)
+    machine = float(jvm.get("machine_cpu_pct") or cpu)
     for proc in host.get("processes") or []:
         if "java" not in str(proc.get("cmd", "")):
             continue
@@ -1023,19 +1206,40 @@ def _sync_process(world: Dict[str, Any], host: Dict[str, Any],
         total = max(int(host.get("mem_total_mb") or 8192), 1)
         proc["mem_pct"] = round(rss * 100.0 / total, 1)
     host["mem_used_mb"] = rss
-    host["cpu_used_pct"] = int(cpu)
+    host["cpu_used_pct"] = int(machine)
 
 
 # --------------------------------------------------------------------------
 # 基础状态
 # --------------------------------------------------------------------------
 
+# 运行时可在线修改的 VM 参数（JDK manageable  flags）。
+# MaxHeapSize / MaxGCPauseMillis / UseG1GC 等是 product 参数，
+# 只能在启动时定，Arthas vmoption 改不动它们——这不是模拟器的限制，
+# 是 JVM 本身的语义。红鲱鱼「在线调大堆」之所以错，一部分原因就在这里。
+MANAGEABLE_FLAGS = {
+    "HeapDumpAfterFullGC", "HeapDumpBeforeFullGC", "HeapDumpOnOutOfMemoryError",
+    "HeapDumpPath", "MinHeapFreeRatio", "MaxHeapFreeRatio",
+    "PrintGC", "PrintGCDetails", "PrintGCDateStamps", "PrintClassHistogram",
+    "PrintConcurrentLocks", "UnlockCommercialFeatures", "FlightRecorder",
+}
+
+
 def _base_state(params: Dict[str, Any]) -> Dict[str, Any]:
-    """一套健康的 JVM 状态，七个场景共用。"""
+    """一套健康的 JVM 状态，七个场景共用。
+
+    口径自洽是硬要求：老年代用量必须包含在堆用量里
+    （old 311296K + eden 90704K + survivor 25000K = used 427000K），
+    region 数与容量对得上（eden 256 + survivor 25 = 281 young），
+    NMT 的 Java Heap committed 与 heap_info 的 total 一致（2G），
+    NMT 的 Class committed 与 heap_info 的 Metaspace committed 一致（190M）。
+    JDK 统一为 11：dump 头、java.version、Unsafe.park 包名、Thread.run 行号
+    都是 11 的形态，不再 8/9 混用。
+    """
     return {
         "app_name": str(params.get("app_name") or "order-service"),
         "pid": int(params.get("pid") or 3871),
-        "uptime": "12 分 43 秒",
+        "uptime": "3 天 2 小时 17 分",
         "cpu_pct": 12.0,
         "manual_gc": 0,
         "cancelled_orders": [],
@@ -1046,10 +1250,11 @@ def _base_state(params: Dict[str, Any]) -> Dict[str, Any]:
             "MaxGCPauseMillis": "200",
             "ThreadStackSize": "1024",
             "UseG1GC": "true",
+            "NativeMemoryTracking": "summary",
         },
         "props": {
-            "java.version": "1.8.0_382",
-            "java.vm.name": "Java HotSpot(TM) 64-Bit Server VM",
+            "java.version": "11.0.21",
+            "java.vm.name": "OpenJDK 64-Bit Server VM",
             "order.snapshot.cache.maxSize": "0",
             "order.http.pool.max-size": "200",
             "order.http.pool.queue.capacity": "4096",
@@ -1059,6 +1264,7 @@ def _base_state(params: Dict[str, Any]) -> Dict[str, Any]:
             "order.jdbc.pool.connection-timeout-ms": "30000",
             "order.cache.retry.enabled": "true",
             "order.cache.retry.count": "3",
+            "order.cache.retry.on-slow-ms": "200",
             "order.cache.timeout.ms": "1000",
             "order.sku.rebuild.enabled": "true",
             "order.lock.timeout.ms": "0",
@@ -1066,7 +1272,7 @@ def _base_state(params: Dict[str, Any]) -> Dict[str, Any]:
             "order.sku.rebuild.threads": "6",
         },
         "gc": {
-            "s0": 0.0, "s1": 12.5, "e": 34.6, "o": 29.7, "m": 96.4, "ccs": 88.2,
+            "s0": 0.0, "s1": 97.7, "e": 34.6, "o": 29.7, "m": 96.4, "ccs": 88.2,
             "ygc_count": 1842, "ygc_time": 92.40,
             "fgc_count": 37, "fgc_time": 41.80, "gct_time": 134.20,
             "fgc_interval_ms": 0, "ygc_interval_ms": 1000,
@@ -1074,15 +1280,15 @@ def _base_state(params: Dict[str, Any]) -> Dict[str, Any]:
             "o_step": 0.3, "e_step": 6.6,
         },
         "heap": {
-            "total_k": 2097152, "used_k": 132461,
+            "total_k": 2097152, "used_k": 427000,
             "old_capacity_k": 1048576, "old_used_k": 311296,
             "eden_capacity_k": 262144, "eden_used_k": 90704,
-            "survivor_used_k": 25000, "young_regions": 24, "young_k": 24576,
-            "survivor_count": 3, "survivor_k": 49152,
+            "survivor_used_k": 25000, "young_regions": 281, "young_k": 287744,
+            "survivor_count": 25, "survivor_k": 25600,
             "metaspace_used_k": 184320, "metaspace_committed_k": 194560,
-            "metaspace_reserved_k": 196608,
+            "metaspace_reserved_k": 1048576,
             "class_space_used_k": 40960, "class_space_committed_k": 45056,
-            "class_space_reserved_k": 458752,
+            "class_space_reserved_k": 1048576,
         },
         "histogram": [
             {"class": "com.ecommerce.order.OrderSnapshot",
@@ -1095,15 +1301,15 @@ def _base_state(params: Dict[str, Any]) -> Dict[str, Any]:
              "instances": 1204, "bytes": 96320},
         ],
         "native": {
-            "heap_reserved_mb": 2048, "heap_committed_mb": 1056,
-            "class_reserved_mb": 1024, "class_mb": 180,
+            "heap_reserved_mb": 2048, "heap_committed_mb": 2048,
+            "class_reserved_mb": 1024, "class_mb": 190,
             "thread_reserved_mb": 1024, "thread_mb": 96,
             "code_reserved_mb": 240, "code_mb": 48,
             "gc_reserved_mb": 128, "gc_mb": 60,
             "internal_reserved_mb": 128, "internal_mb": 24,
             "other_reserved_mb": 128, "other_mb": 24,
             "direct_mb": 0, "direct_count": 0,
-            "total_committed_mb": 1488, "total_reserved_mb": 4720,
+            "total_committed_mb": 2490, "total_reserved_mb": 4720,
         },
         "threads": [
             {"name": "http-nio-8080-exec-1", "id": 71, "state": "RUNNABLE",
@@ -1111,19 +1317,23 @@ def _base_state(params: Dict[str, Any]) -> Dict[str, Any]:
                        "com.ecommerce.order.OrderController.submit(OrderController.java:52)"]},
             {"name": "http-nio-8080-exec-2", "id": 72, "state": "WAITING",
              "stack": ["jdk.internal.misc.Unsafe.park(Native Method)",
+                       "java.util.concurrent.locks.LockSupport.park(LockSupport.java:194)",
+                       "java.util.concurrent.LinkedBlockingQueue.take(LinkedBlockingQueue.java:442)",
                        "java.util.concurrent.ThreadPoolExecutor.getTask(ThreadPoolExecutor.java:1053)",
-                       "com.ecommerce.order.OrderService.submit(OrderService.java:118)"]},
+                       "java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1114)",
+                       "java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:628)",
+                       "java.lang.Thread.run(Thread.java:829)"]},
             {"name": "GC Thread#0", "id": 20, "state": "RUNNABLE",
              "stack": ["java.lang.Thread.run(Thread.java:829)"]},
         ],
         "thread_stats": {"total": 128, "active": 12, "daemon": 116,
-                         "busiest_thread": "http-nio-8080-exec-1",
+                         "busiest_thread": "",
                          "busiest_blocked": 0},
         "pool": {
             "http": {"core": 50, "max": 200, "active": 12, "queue": 0,
                      "rejected": 0},
             "db": {"active": 8, "idle": 2, "pending": 0, "max": 10,
-                   "db_used": 12, "db_max": 500, "instances": 4},
+                   "db_used": 48, "db_max": 500, "instances": 4},
         },
         "deadlock": None,
         "trace": [
@@ -1264,20 +1474,40 @@ def _resolved_gc(world: Dict[str, Any]) -> Tuple[bool, str]:
 # --------------------------------------------------------------------------
 
 def _apply_offheap_fault(jvm: Dict[str, Any], params: Dict[str, Any]) -> None:
-    """堆外内存泄漏：堆很空，进程 RSS 却一直涨。"""
+    """堆外内存泄漏：堆很空，进程 RSS 却一直涨。
+
+    两组工具读数必须一致：NMT 的 Java Heap committed = heap_info 的 total
+    （2G）；NMT 的 Class committed = heap_info 的 Metaspace committed（1G，
+    动态类加载不卸载）。直接内存走 ByteBuffer.allocateDirect（malloc），
+    落在 NMT 的 Other 段，也被 BufferPoolMXBean / dashboard 统计到。
+    进程是 OOMKilled 后重启的新实例，GC 计数从 0 起，不能带着旧进程的
+    134s GC time / 37 次 FGC。
+    """
     native = jvm.setdefault("native", {})
+    native["heap_reserved_mb"] = 2048
+    native["heap_committed_mb"] = 2048
     native["direct_mb"] = int(params.get("direct_mb") or 5632)
     native["direct_count"] = int(params.get("direct_count") or 11264)
     native["other_mb"] = int(params.get("other_mb") or 5632)
     native["other_reserved_mb"] = int(params.get("other_reserved_mb") or 8192)
     native["class_mb"] = int(params.get("class_mb") or 1024)
-    native["class_reserved_mb"] = 1024
+    native["class_reserved_mb"] = 1088
     native["thread_mb"] = int(params.get("thread_mb") or 320)
     native["thread_reserved_mb"] = 1024
-    native["total_committed_mb"] = int(params.get("total_committed_mb") or 8164)
-    native["total_reserved_mb"] = int(params.get("total_reserved_mb") or 8448)
+    native["total_committed_mb"] = int(params.get("total_committed_mb") or 9156)
+    native["total_reserved_mb"] = int(params.get("total_reserved_mb") or 12848)
     heap = jvm.setdefault("heap", {})
-    heap["used_k"] = int(params.get("used_k") or 630528)
+    heap["used_k"] = int(params.get("used_k") or 427000)
+    heap["metaspace_used_k"] = 1048576
+    heap["metaspace_committed_k"] = 1048576
+    heap["metaspace_reserved_k"] = 1114112
+    gc = jvm.setdefault("gc", {})
+    gc["fgc_count"] = 0
+    gc["fgc_time"] = 0.0
+    gc["ygc_count"] = 942
+    gc["ygc_time"] = 11.30
+    gc["gct_time"] = 11.30
+    gc["fgc_interval_ms"] = 0
     jvm["memory_limit_mb"] = int(params.get("memory_limit_mb") or 8192)
 
 
@@ -1288,7 +1518,7 @@ def _inject_offheap(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
         return
     params = fault.get("params") or {}
     _apply_offheap_fault(jvm, params)
-    jvm["uptime"] = "3 小时 12 分"
+    jvm["uptime"] = "2 小时 38 分"
     _sync_process(world, host, jvm)
 
 
@@ -1320,33 +1550,41 @@ def _resolved_offheap(world: Dict[str, Any]) -> Tuple[bool, str]:
 # --------------------------------------------------------------------------
 
 def _apply_pool_fault(jvm: Dict[str, Any], params: Dict[str, Any]) -> None:
-    """线程池被慢下游占满：新任务全在队列里排队。"""
+    """线程池被慢下游占满：新任务全在队列里排队。
+
+    经典陷阱：阻塞式 socket 读在 jstack 里是 RUNNABLE（线程在内核里
+    等数据，JVM 不把它标成 WAITING），栈顶是 socketRead0 而不是
+    LockSupport.park。所以判据不是「WAITING 多」，而是「大量 RUNNABLE
+    线程停在同一个下游调用帧上」。这些线程各自独立等下游，没有 monitor
+    持有者，thread -b 找不到阻塞源（No most blocking thread found）。
+    """
     stats = jvm.setdefault("thread_stats", {})
     stats["total"] = int(params.get("total_threads") or 512)
     stats["active"] = int(params.get("active_threads") or 200)
     stats["daemon"] = int(params.get("total_threads") or 512) - 4
-    stats["busiest_thread"] = str(params.get("busiest_thread")
-                                   or "http-nio-8080-exec-137")
-    stats["busiest_blocked"] = int(params.get("blocked") or 187)
+    stats["busiest_thread"] = ""
+    stats["busiest_blocked"] = 0
     pools = jvm.setdefault("pool", {})
     http = pools.setdefault("http", {})
     http["core"] = int(params.get("pool_core") or 200)
     http["max"] = int(params.get("pool_max") or 200)
     http["active"] = int(params.get("pool_active") or 200)
-    http["queue"] = int(params.get("queue_length") or 18432)
-    http["rejected"] = int(params.get("rejected") or 0)
+    http["queue"] = int(params.get("queue_length") or 4096)
+    http["rejected"] = int(params.get("rejected") or 18432)
     jvm["http"] = {"status": 504, "rt_ms": int(params.get("rt_ms") or 60000)}
     waiting = []
-    for i in range(6):
+    for i in range(7):
         waiting.append({
             "name": "http-nio-8080-exec-%d" % (131 + i),
-            "id": 131 + i, "state": "WAITING",
+            "id": 131 + i, "state": "RUNNABLE",
             "stack": [
-                "sun.nio.ch.SocketChannelImpl.read(SocketChannelImpl.java:412)",
+                "java.net.SocketInputStream.socketRead0(Native Method)",
+                "java.net.SocketInputStream.socketRead(SocketInputStream.java:115)",
+                "java.net.SocketInputStream.read(SocketInputStream.java:170)",
                 "com.ecommerce.order.http.InventoryClient.fetch(InventoryClient.java:88)",
                 "com.ecommerce.order.OrderService.submit(OrderService.java:118)",
                 "java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:624)",
-            ]})
+                "java.lang.Thread.run(Thread.java:829)"]})
     jvm["threads"] = waiting + [
         {"name": "http-nio-8080-exec-1", "id": 71, "state": "RUNNABLE",
          "stack": ["com.ecommerce.order.OrderService.submit(OrderService.java:118)"]},
@@ -1363,6 +1601,7 @@ def _inject_pool(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     params = fault.get("params") or {}
     _apply_pool_fault(jvm, params)
     jvm["cpu_pct"] = 18.0
+    jvm["uptime"] = "7 小时 35 分"
     _sync_process(world, host, jvm)
 
 
@@ -1449,6 +1688,7 @@ def _inject_deadlock(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
     params = fault.get("params") or {}
     _apply_deadlock_fault(jvm, params)
     jvm["cpu_pct"] = 6.0
+    jvm["uptime"] = "5 天 3 小时 26 分"
     _sync_process(world, host, jvm)
 
 
@@ -1456,21 +1696,19 @@ def _inject_deadlock(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
 def _resolved_deadlock(world: Dict[str, Any]) -> Tuple[bool, str]:
     """死锁解开了吗？
 
-    判据：死锁环消失，环上的业务被回滚。
-    只重启进程也能让环消失，但那是把问题推到下一次并发；
-    所以要求那笔在途订单被取消（回滚），环才是被"解开"的。
+    monitor 死锁无法从外部解开（cancel 自己也要拿锁，会一起阻塞）。
+    唯一能立刻解环的现场动作是重启/隔离实例——环随旧进程消失。
+    判据：死锁环消失。根因（加锁顺序相反）仍在代码里，必须开跟进单
+    统一锁序，否则下一笔同一订单的并发操作还会成环。
     """
     jvm = _jvm_of(world)
     if not jvm:
         return False, "找不到故障对应的 JVM"
     if jvm.get("deadlock"):
-        return False, "线程栈里仍然存在死锁环（两个线程互相等对方的锁）"
-    order_no = str(jvm.get("order_no") or "")
-    cancelled = list(jvm.get("cancelled_orders") or [])
-    if order_no and order_no not in cancelled:
-        return False, ("死锁环虽然不在了，但订单 %s 没有被回滚，"
-                       "锁顺序冲突的代码还在，下次并发还会重现" % order_no)
-    return True, "死锁环已解开，在途订单 %s 已回滚" % (order_no or "-")
+        return False, ("线程栈里仍然存在死锁环（两个线程互相等对方的锁）；"
+                       "外部 cancel 解不了 monitor 死锁，需重启/隔离实例止血")
+    return True, ("死锁环已随重启消失，接口恢复；加锁顺序缺陷仍在代码里，"
+                  "跟进单统一锁序，并核对补偿旧进程丢失的在途订单")
 
 
 # --------------------------------------------------------------------------
@@ -1485,21 +1723,24 @@ def _apply_conn_fault(jvm: Dict[str, Any], params: Dict[str, Any]) -> None:
     db["idle"] = 0
     db["pending"] = int(params.get("pending") or 187)
     db["max"] = int(params.get("max") or 10)
-    db["db_used"] = int(params.get("db_used") or 12)
+    db["db_used"] = int(params.get("db_used") or 48)
     db["db_max"] = int(params.get("db_max") or 500)
     db["instances"] = int(params.get("instances") or 4)
     stats = jvm.setdefault("thread_stats", {})
     stats["total"] = 512
     stats["active"] = 200
     stats["daemon"] = 508
-    stats["busiest_thread"] = "http-nio-8080-exec-92"
-    stats["busiest_blocked"] = 187
+    stats["busiest_thread"] = ""
+    stats["busiest_blocked"] = 0
     waiting = []
     for i in range(5):
         waiting.append({
             "name": "http-nio-8080-exec-%d" % (88 + i),
             "id": 88 + i, "state": "WAITING",
             "stack": [
+                "jdk.internal.misc.Unsafe.park(Native Method)",
+                "java.util.concurrent.locks.LockSupport.park(LockSupport.java:194)",
+                "com.zaxxer.hikari.util.ConcurrentBag.borrow(ConcurrentBag.java:151)",
                 "com.zaxxer.hikari.pool.HikariPool.getConnection(HikariPool.java:196)",
                 "com.ecommerce.order.dao.OrderDao.select(OrderDao.java:41)",
                 "com.ecommerce.order.OrderService.submit(OrderService.java:118)"]})
@@ -1516,6 +1757,7 @@ def _inject_conn(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
         return
     params = fault.get("params") or {}
     _apply_conn_fault(jvm, params)
+    jvm["uptime"] = "5 小时 29 分"
     _sync_process(world, host, jvm)
 
 
@@ -1549,19 +1791,30 @@ def _resolved_conn(world: Dict[str, Any]) -> Tuple[bool, str]:
 # --------------------------------------------------------------------------
 
 def _apply_cpu_fault(jvm: Dict[str, Any], params: Dict[str, Any]) -> None:
-    """CPU 被一个死循环/正则回溯吃满。"""
-    jvm["cpu_pct"] = float(params.get("cpu_pct") or 99.0)
+    """CPU 被一个死循环/正则回溯吃满。
+
+    口径自洽：6 个 RUNNABLE 重建线程 ≈ 6 个核 = 进程 %CPU 600（top 的
+    进程列按单核 100% 计，6 核就是 600），占 8 核机器的 75%，所以整机
+    %Cpu(s) 的 id ≈ 24%。进程 600% 与整机 75% 是同一件事的两个口径。
+    火焰图：业务方法 SkuMatcher.match 的 inclusive（含子调用）很大，
+    但 self（自身）≈0——真正烧 CPU 的是它调用的正则引擎内部帧
+    Pattern$Loop.match（self 最高）。火焰图宽度是 inclusive，不是 self。
+    """
+    jvm["cpu_pct"] = float(params.get("cpu_pct") or 600.0)
+    jvm["machine_cpu_pct"] = float(params.get("machine_cpu_pct") or 75.0)
     jvm["profiler_frames"] = [
-        {"method": "com.ecommerce.order.sku.SkuMatcher.match(SkuMatcher.java:88)",
-         "self_pct": 42.6},
-        {"method": "java.util.regex.Pattern$Loop.match(Pattern.java:4893)",
-         "self_pct": 17.9},
-        {"method": "java.util.regex.Pattern$GroupCurly.match(Pattern.java:4712)",
-         "self_pct": 9.4},
-        {"method": "com.ecommerce.order.sku.SkuMatcher.isPromotion(SkuMatcher.java:57)",
-         "self_pct": 6.2},
         {"method": "com.ecommerce.order.sku.SkuIndexRebuilder.rebuild(SkuIndexRebuilder.java:133)",
-         "self_pct": 5.1},
+         "incl_pct": 75.0, "self_pct": 0.6},
+        {"method": "com.ecommerce.order.sku.SkuMatcher.match(SkuMatcher.java:88)",
+         "incl_pct": 74.2, "self_pct": 0.4},
+        {"method": "java.util.regex.Pattern$Loop.match(Pattern.java:4893)",
+         "incl_pct": 68.9, "self_pct": 52.3},
+        {"method": "java.util.regex.Pattern$GroupCurly.match(Pattern.java:4712)",
+         "incl_pct": 12.4, "self_pct": 9.4},
+        {"method": "java.util.regex.Pattern$Curly.match(Pattern.java:4666)",
+         "incl_pct": 4.1, "self_pct": 3.2},
+        {"method": "com.ecommerce.order.sku.SkuMatcher.isPromotion(SkuMatcher.java:57)",
+         "incl_pct": 0.9, "self_pct": 0.7},
     ]
     jvm["profiler"] = {"running": False,
                        "frames": copy.deepcopy(jvm["profiler_frames"])}
@@ -1581,9 +1834,9 @@ def _apply_cpu_fault(jvm: Dict[str, Any], params: Dict[str, Any]) -> None:
          "stack": ["java.lang.Thread.run(Thread.java:829)"]}]
     stats = jvm.setdefault("thread_stats", {})
     stats["total"] = 128
-    stats["active"] = 64
+    stats["active"] = 8
     stats["daemon"] = 124
-    stats["busiest_thread"] = "sku-index-rebuild-1"
+    stats["busiest_thread"] = ""
     stats["busiest_blocked"] = 0
     jvm["http"] = {"status": 200, "rt_ms": 900}
 
@@ -1595,7 +1848,8 @@ def _inject_cpu(fault: Dict[str, Any], world: Dict[str, Any]) -> None:
         return
     params = fault.get("params") or {}
     _apply_cpu_fault(jvm, params)
-    host["cpu_used_pct"] = 99
+    jvm["uptime"] = "2 天 6 小时 27 分"
+    host["cpu_used_pct"] = int(jvm.get("machine_cpu_pct") or 75)
     host["load"] = [7.8, 8.1, 7.9]
     _sync_process(world, host, jvm)
 
@@ -1630,21 +1884,27 @@ def _resolved_cpu(world: Dict[str, Any]) -> Tuple[bool, str]:
 # --------------------------------------------------------------------------
 
 def _apply_slow_fault(jvm: Dict[str, Any], params: Dict[str, Any]) -> None:
-    """指标全绿，只有分段耗时能看出问题。"""
+    """指标全绿，只有分段耗时能看出问题。
+
+    count=3 的口径是「最多调用 3 次」（首次 + 2 次重试），不是「重试 3 次」。
+    触发重试的不是失败/超时（错误率 0%、296ms<1000ms 超时），而是
+    order.cache.retry.on-slow-ms=200 的「按慢重试」（hedging）：单次超过
+    200ms 就再发一次。296ms×3 次调用 + 6ms 数据库 = 894ms。
+    """
     jvm["trace"] = [
         {"depth": 1, "text": "com.ecommerce.order.OrderService.submit(OrderService.java:118)",
-         "ms": 806},
+         "ms": 894},
         {"depth": 2, "text": "com.ecommerce.order.cache.CacheClient.get(CacheClient.java:64)",
          "ms": 296},
         {"depth": 2, "text": "com.ecommerce.order.cache.CacheClient.get(CacheClient.java:64) "
-                             "  (第 2 次重试)"},
+                             "  (第 2 次调用，重试 1)", "ms": 296},
         {"depth": 2, "text": "com.ecommerce.order.cache.CacheClient.get(CacheClient.java:64) "
-                             "  (第 3 次重试)"},
+                             "  (第 3 次调用，重试 2)", "ms": 296},
         {"depth": 2, "text": "com.ecommerce.order.dao.OrderDao.select(OrderDao.java:41)",
          "ms": 6},
     ]
-    jvm["trace_total_ms"] = int(params.get("rt_ms") or 806)
-    jvm["http"] = {"status": 200, "rt_ms": int(params.get("rt_ms") or 806)}
+    jvm["trace_total_ms"] = int(params.get("rt_ms") or 894)
+    jvm["http"] = {"status": 200, "rt_ms": int(params.get("rt_ms") or 894)}
 
 
 @faults.register_injector("jvm_slow_api")

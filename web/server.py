@@ -93,6 +93,9 @@ class GameSession:
         self.step_index = 0
         self.history: List[Dict[str, Any]] = []
         self.started_at = time.time()
+        # 计分时钟从玩家第一条处置命令起算（审计 A2）：会话在打开简报时创建，
+        # 读简报的时间不应计入时间奖励；界面计时器从进入处置页起算，两者对齐。
+        self.play_started = False
         self.hints_used: List[int] = []
         self.wrong_choices: List[str] = []
         self.decisions: List[Dict[str, Any]] = []
@@ -191,6 +194,12 @@ class GameSession:
             self.step_index = 1
 
     # -- 执行一个动作 --------------------------------------------------
+    def mark_play_start(self) -> None:
+        """计分时钟从第一条玩家命令起算，读简报的时间不计入（审计 A2）。"""
+        if not self.play_started:
+            self.play_started = True
+            self.started_at = time.time()
+
     def run(self, command: str) -> Dict[str, Any]:
         """执行一条 kubectl 命令，返回它的输出。
 
@@ -706,13 +715,38 @@ class Handler(BaseHTTPRequestHandler):
             if not command:
                 self._send_json({"error": "缺少命令"}, 400)
                 return
+            session.mark_play_start()
             output = session.run(command)
-            session.record(command, output, "free", False)
-            payload = {"output": output, "state": self._session_state(session)}
+            # 自由输入与候选按钮同一套推进口径（审计 A9）：命中当前步的正确
+            # 动作（或决策步任一选择）就推进步骤，否则只作为自由观察记入历史。
+            step = self._current_step(session)
+            chosen = None
+            if step:
+                chosen = next((c for c in step["choices"] if c["command"] == command), None)
+            advanced = False
+            if chosen and (chosen.get("correct") or step["kind"] == "decision"):
+                session.record(command, output, step["id"], True)
+                if step["kind"] == "decision":
+                    session.decisions.append({"step_id": step["id"], "command": command,
+                                              "at": time.time() - session.started_at})
+                session.step_index += 1
+                advanced = True
+                if session.step_index >= len(levels_api.build_steps(session.level, session.id)):
+                    session.finished = True
+            else:
+                session.record(command, output, "free", False)
+            payload = {"output": output, "state": self._session_state(session),
+                       "advanced": advanced}
+            if session.finished:
+                payload["finished"] = True
+                payload["score"] = _score_session(session)
             m = levels_api.reasoning_for_command(session.level, session.id, command)
-            if m and m["read"]:
-                payload["read"] = m["read"]
-                payload["read_step"] = m["step_id"]
+            if m:
+                if m["read"]:
+                    payload["read"] = m["read"]
+                    payload["read_step"] = m["step_id"]
+                if m.get("focus"):
+                    payload["focus"] = m["focus"]
             self._send_json(payload)
             return
 
@@ -806,6 +840,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"error": "这个动作不在当前步骤的候选项里"}, 400)
             return
 
+        session.mark_play_start()
         output = session.run(command)
         session.record(command, output, step["id"], bool(chosen.get("correct")))
 
@@ -822,6 +857,9 @@ class Handler(BaseHTTPRequestHandler):
                 "step_id": step["id"],
                 "kind": "decision",
                 "message": "决策已记录。没有唯一正确解，终态按原则验收。",
+                # 决策步的 read/focus 是决策时刻的指引，任何选择都适用
+                "read": step.get("read", ""),
+                "focus": step.get("focus", ""),
             }
             if session.step_index >= len(steps):
                 session.finished = True
@@ -839,6 +877,12 @@ class Handler(BaseHTTPRequestHandler):
             "kind": step["kind"],
             "message": "",
         }
+        # 注解锚定实际执行的命令（审计 A1）：选对时就是本步 read；
+        # 选错时若该命令是别的步骤的合法观察，给那一步的 read；
+        # 都不是（纯红鲱鱼）则 read 为空，前端隐藏注解、只显示 correction。
+        m = levels_api.reasoning_for_command(session.level, session.id, command)
+        payload["read"] = (m or {}).get("read", "")
+        payload["focus"] = (m or {}).get("focus", "")
 
         if chosen.get("correct"):
             # 选对了：进入下一步

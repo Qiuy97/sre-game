@@ -27,19 +27,19 @@ incident:
   title: "支付回调接口整体变慢，耗时从 15 毫秒涨到 1 秒以上"
   timeline:
     - "T+00m  业务反馈支付回调接口整体变慢，但成功率没有掉"
-    - "T+06m  应用 CPU 只有 5%，内存也富余，不是资源问题"
-    - "T+12m  重启了应用，慢的问题一点没变"
-    - "T+19m  怀疑是缓存，重启了 nscd，还是慢"
-    - "T+25m  写了 hosts 记录把域名钉死，接口快了，但其它服务解析同一个域名开始错"
-    - "T+33m  升级到二线，需要在 SLA 剩余时间内定位到慢在哪一段"
+    - "T+05m  应用 CPU 只有 5%，内存也富余，不是资源问题"
+    - "T+10m  重启了应用，慢的问题一点没变"
+    - "T+15m  怀疑是缓存，重启了 nscd，还是慢"
+    - "T+21m  写了 hosts 记录把域名钉死，本机接口快了，但其它节点照旧慢——hosts 只对本机生效，而且容器重建就丢"
+    - "T+27m  升级到二线，需要在 SLA 剩余时间内定位到慢在哪一段"
   impact: "支付回调接口 P99 从 15 毫秒涨到 1020 毫秒，超时率 6.8%；每分钟约 2400 次回调里有 163 次超时，30 分钟内约 4900 笔支付回调被推入重试队列，用户侧表现为「支付结果要等一会儿才出来」"
   sla_deadline_minutes: 30
   symptoms:
-    - "dig shop.internal 的 ANSWER 段是正确答案 10.20.3.44，但 Query time 是 1003 毫秒"
+    - "dig shop.internal 的 ANSWER 段是正确答案 10.20.3.44，但 Query time 是 5003 毫秒（dig 默认 +timeout=5，第一台不通等满 5 秒）"
+    - "应用 getaddrinfo 按 resolv.conf 的 options timeout:1 只等 1 秒，gateway.log 与 curl 实测约 1003 毫秒 / 1.004 秒"
     - "dig @10.96.0.11 shop.internal 只花 3 毫秒，说明 DNS 服务本身是快的"
     - "dig @10.96.0.10 shop.internal 报 connection timed out，这台 nameserver 根本不通"
     - "/etc/resolv.conf 里排第一的 nameserver 正是 10.96.0.10"
-    - "curl 打到域名上的耗时是 1.004 秒，接口返回的内容本身没有变慢"
     - "应用 CPU 只有 5%，重启应用与重启 nscd 都没有效果"
   red_herrings:
     - what: "应用出问题了，重启一下应用"
@@ -78,12 +78,22 @@ briefing:
         ;; ANSWER SECTION:
         shop.internal.    30  IN  A   10.20.3.44
 
-        ;; Query time: 1003 msec
+        ;; Query time: 5003 msec
 
     status 与 ANSWER 说明**结果**对不对，Query time 说明**这次花了多久**。
-    这次现场是：status NOERROR、答案正确，但 Query time 1003 毫秒。
+    这次现场是：status NOERROR、答案正确，但 Query time 5003 毫秒。
     结果对、延迟高，说明解析器最终是问到了人的，
-    只是前面浪费了将近一秒。
+    只是前面浪费了将近五秒。
+
+    这里有一个必须分清的读数差异：**dig 与应用用的超时参数不一样**。
+    dig 用自己的 +timeout（默认 5 秒），不采纳 resolv.conf 的
+    options timeout:；而应用走 getaddrinfo，按 resolv.conf 的
+    options timeout:1 attempts:2 只等 1 秒。所以同一个死地址，
+    dig 量出来是 5003 毫秒，应用实际经历的是约 1003 毫秒
+    （gateway.log 的 resolver 行与 curl 的 time_total 就是应用读数）。
+    要用 dig 复现应用的 1 秒读数，得显式 dig +timeout=1。
+    两者指向同一个根因，只是等待阈值不同——别把 5003 与 1003
+    当成矛盾。
 
     定位这一秒花在哪，用两条命令：
 
@@ -105,8 +115,8 @@ briefing:
         这一条把「本机配置指向了一台死地址」坐实了。
 
     两条证据对上，结论就是：resolv.conf 里排第一的 nameserver 不可达，
-    解析器每次都要先等它超时（timeout:1 attempts:2，
-    一次超时就是 1 秒），再问下一台。
+    应用解析器（getaddrinfo）每次都要先等它超时（options timeout:1
+    attempts:2，一次超时就是 1 秒），再问下一台。
 
     看一下 resolv.conf 就更清楚了：
 
@@ -119,7 +129,10 @@ briefing:
 
     10.96.0.10 排在第一位，而它是不通的。**顺序在 DNS 里是有语义的**：
     排在前面的先用，不通才退到下一台，于是每一次解析都要先赔上
-    一个 timeout。
+    一个 timeout。options 里 ndots:2 是另一回事：不足 2 个点的名字
+    会先拼 search 域试一遍（shop.internal 只有 1 个点，会先查
+    shop.internal.internal.ecommerce-prod），多一轮往返；但本关
+    耗时的大头是死地址的超时等待，不是 search 域那一轮。
 
     处置就是把那台不通的摘掉，让解析器第一台就问得到人：
 
@@ -233,14 +246,14 @@ fault:
 
 checks:
   - id: diag_query_slow
-    description: "诊断依据：解析结果正确，但 Query time 到了 1003 毫秒——慢在查询路径"
+    description: "诊断依据：解析结果正确，但 dig 的 Query time 到了 5003 毫秒——慢在查询路径"
     category: diagnosis
     command: "dig shop.internal"
-    expect: "contains:Query time: 1003 msec"
+    expect: "contains:Query time: 5003 msec"
     why: |
-      上一步 curl 量出接口端到端 1.004 秒，而应用 CPU 只有 5%、返回内容正常，重启应用与 nscd 都无效。竞争假设：应用处理慢（查线程与 GC）、DNS 服务端慢（扩容 DNS）、本机查询路径上有等待（查 resolv.conf 指向）。dig 的 ANSWER 段与 Query time 是两个独立判据：前者判结果对错，后者判这次解析花了多久。
+      上一步 curl 量出接口端到端 1.004 秒（应用 getaddrinfo 读数），而应用 CPU 只有 5%、返回内容正常，重启应用与 nscd 都无效。竞争假设：应用处理慢（查线程与 GC）、DNS 服务端慢（扩容 DNS）、本机查询路径上有等待（查 resolv.conf 指向）。dig 的 ANSWER 段与 Query time 是两个独立判据：前者判结果对错，后者判这次解析花了多久。
     read: |
-      status: NOERROR，ANSWER 段给出 shop.internal. 30 IN A 10.20.3.44，Query time: 1003 msec——结果正确但解析本身吃掉了一秒，端到端耗时几乎全花在解析上。注意 SERVER 行是 10.96.0.11#53：最终应答的是第二台 nameserver。下一步 +short 复核答案是不是期望地址，把「解析错」彻底排除。
+      status: NOERROR，ANSWER 段给出 shop.internal. 30 IN A 10.20.3.44，Query time: 5003 msec——结果正确但解析吃了 5 秒。这是 dig 的读数：dig 用自己的 +timeout（默认 5 秒），第一台 10.96.0.10 不通就等满 5 秒再问下一台；应用 getaddrinfo 按 resolv.conf 的 timeout:1 只等 1 秒（curl 的 1.004 秒、gateway.log 的 1003ms 是应用读数），两者指向同一根因。SERVER 行是 10.96.0.11#53：最终应答的是第二台。下一步 +short 复核答案是不是期望地址。
     knowledge: [net-dns-resolution-chain]
 
   - id: diag_answer_correct
@@ -273,7 +286,7 @@ checks:
     why: |
       服务端 3 毫秒、本机 1003 毫秒，差值在本机查询路径。竞争假设：第一台 nameserver 不可达、每次先等它超时（摘掉它），或应用解析器自身行为异常（重启应用）。gateway.log 的 resolver 行逐次记录查询超时与回退对象，能直接指出时间赔在哪台地址上——重启无效这条事实也偏向配置性原因。
     read: |
-      WARN 行写着 query shop.internal timed out on nameserver 10.96.0.10 after 1000ms, falling back to 10.96.0.11，INFO 行 answered by 10.96.0.11 in 1003ms——1000 毫秒等死地址超时加 3 毫秒真实应答，正好拼出 1003。下一步 cat /etc/resolv.conf 确认 10.96.0.10 确实排在查询顺序第一位。
+      WARN 行写着 query shop.internal timed out on nameserver 10.96.0.10 after 1000ms, falling back to 10.96.0.11，INFO 行 answered by 10.96.0.11 in 1003ms——这是应用 getaddrinfo 的读数（按 resolv.conf timeout:1）：1000 毫秒等死地址超时加 3 毫秒真实应答，正好拼出 1003，与 dig 的 5003（+timeout=5）是同一根因的不同阈值。下一步 cat /etc/resolv.conf 确认 10.96.0.10 确实排在查询顺序第一位。
     knowledge: [net-dns-resolution-chain, troubleshoot-layered-method]
 
   - id: diag_resolv_order

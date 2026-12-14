@@ -26,9 +26,9 @@ incident:
   red_herrings:
   - command: mech build --mechanism self-healing
     what: 自愈降 MTTR 最猛，全押自愈方向。
-    why_wrong: 自愈维护 4 人时/周最贵，同轴再投边际递减；全押 mttr 轴会挤掉误报与噪音的预算，且维护超容量误报反弹。
+    why_wrong: 自愈单笔是好机制，但全押 mttr 轴（runbook+自愈+培训三笔）会单轴三笔触发 balance FAIL，误报 37 与噪音 70 没人治理双双 FAIL。维护超容量在本关反而到不了——三笔 upkeep 合计 9 低于 12，且同一机制不能重复投。真正的惩罚是平衡与缺口，不是维护反弹。
 briefing:
-  theory: MTTR 与误报是两笔账：自愈降 MTTR 猛但维护贵（4 人时/周），runbook 自动化便宜些（3），培训是慢变量（效果小但维护 2）。误报靠分级路由与账本/规则治理。五笔预算要在三个轴间分配：同轴第二笔效果乘 100/140，单轴超过两笔平衡原则 FAIL；Σupkeep 超 12 误报 +8。目标噪音≤55、MTTR≤25、误报≤20。两条参考路线：自愈路线（runbook+自愈+路由+账本）与培训路线（runbook+培训+路由+账本+规则治理）都全过。
+  theory: MTTR 与误报是两笔账：自愈降 MTTR 猛但维护贵（4 人时/周），runbook 自动化便宜些（3），培训是慢变量（效果小但维护 2）。误报靠分级路由与账本/规则治理。五笔预算要在三个轴间分配：同轴第二笔效果乘 100/140、第三笔乘 100/180 仍保留过半，但单轴超过两笔平衡原则 FAIL；Σupkeep 超 12 误报 +8。目标噪音≤55、MTTR≤25、误报≤20。两条参考路线：自愈路线（runbook+自愈+路由+账本）与培训路线（runbook+培训+路由+账本+规则治理）都全过。
   tools_intro:
   - mech show：读基线/目标/预算/维护容量/目录
   - mech build --mechanism X：投机制（超预算拒绝）
@@ -151,7 +151,7 @@ decisions:
   title: 第三笔：误报轴
   prompt: 误报 40% 侵蚀值班信任；分级路由独立一轴且便宜。
   why: |
-    误报 40 侵蚀值班信任，分级路由 6 万 falsepos -12、upkeep 1，独立一轴全额生效，是最便宜的误报削减；培训 8 万 mttr 轴第三笔，效果乘 100/180 近乎零，单轴三笔又触发 balance FAIL；重看目录不投浪费决策位。本决策判别第三笔是补独立轴的缺口还是继续砸 mttr 触发平衡与折扣双重惩罚。
+    误报 40 侵蚀值班信任，分级路由 6 万 falsepos -12、upkeep 1，独立一轴全额生效，是最便宜的误报削减；培训 8 万 mttr 轴第三笔，效果乘 100/180 仍保留过半（-14 打折后 -8），但单轴三笔触发 balance FAIL——惩罚在平衡不在效果归零；重看目录不投浪费决策位。本决策判别第三笔是补独立轴的缺口还是继续砸 mttr 触发平衡惩罚。
   read: |
     Built tier-routing，Cost 6，Spent 32。falsepos 轴第一笔效果全额 -12；upkeep 累计 8 在 12 容量内。下一步第四笔投 noise 轴：噪音 70 到目标 55 还有 15 点缺口。
   knowledge: [obs-paging-noise, ic-severity]
@@ -160,7 +160,7 @@ decisions:
     label: 分级路由（6 万，falsepos 轴）
     reference: true
   - command: mech build --mechanism training
-    label: 培训（8 万，mttr 第三笔更狠折）
+    label: 培训（8 万，mttr 第三笔触发平衡 FAIL）
   - command: mech show
     label: 先再看目录
 - id: b3
@@ -183,9 +183,9 @@ decisions:
   title: 第五笔：留余量还是补治理
   prompt: 预算还剩：留余量（不投）或补规则治理（noise 第二笔）。
   why: |
-    四笔 Spent 42，预算 45 只剩 3 万。三条路：留余量不投，mech show 确认当前组合，六条目标已全 PASS；规则治理 8 万 noise 第二笔，42 加 8 超 45，build 拒绝 error: 超预算：42 + 8 > 45；大盘美化 12 万，42 加 12 超 45 同样被拒。本决策判别第五笔是必要补充还是会被拒绝的超预算动作。
+    四笔 Spent 42，预算 45 只剩 3 万。三条路：留余量不投，mech show 确认当前组合，六条目标已全 PASS；规则治理 8 万 noise 第二笔，42 加 8 超 45，build 拒绝 error: 超预算：42 + 8 > 45；大盘美化 12 万，42 加 12 超 45 同样被拒；连最便宜的静态阈值 5 万也是 42 加 5 超 45 被拒。本决策判别第五笔是必要补充还是会被拒绝的超预算动作。
   read: |
-    mech show 输出 Spent 42、Budget 45、UpkeepBudget 12，Investments 四项 runbook-auto、self-healing、tier-routing、alert-ledger；Baseline 与 Targets 不变，Catalog 仍列全部机制。3 万余量装不下任何 8 万起的机制，留余量是唯一可执行选项。下一步 mech report 读两季度稳态推演，验证六条目标全 PASS。
+    mech show 输出 Spent 42、Budget 45、UpkeepBudget 12，Investments 四项 runbook-auto、self-healing、tier-routing、alert-ledger；Baseline 与 Targets 不变，Catalog 仍列全部机制。3 万余量连最便宜的静态阈值（5 万）都装不下，留余量是唯一可执行选项。下一步 mech report 读两季度稳态推演，验证六条目标全 PASS。
   knowledge: [obs-capacity-math, obs-slo-error-budget]
   options:
   - command: mech show
@@ -296,7 +296,7 @@ scoring:
     from: mech_balance
 hints:
 - tier: 1
-  text: 自愈路线维护 10、培训路线维护 10 都够；mttr 轴第三笔效果乘 100/180 几乎无效。
+  text: 自愈路线维护 10、培训路线维护 10 都够；mttr 轴第三笔效果乘 100/180 仍保留过半，但单轴三笔 balance FAIL。
 solution:
   fix_command: mech build --mechanism runbook-auto && mech build --mechanism self-healing && mech build
     --mechanism tier-routing && mech build --mechanism alert-ledger && mech show && mech report

@@ -113,12 +113,12 @@ checks:
   description: payment 超时告警已补
   category: fix
   command: dep obs --show
-  expect: contains:payment_timeout
+  expect: 'regex:"Alerts":\s*\[[^\]]*"payment_timeout"'
 - id: d06_c2
   description: 线程池饱和告警已补
   category: fix
   command: dep obs --show
-  expect: contains:pool_saturation
+  expect: 'regex:"Alerts":\s*\[[^\]]*"pool_saturation"'
 fix_reasoning:
   why: |
     告警清单对不上故障模式清单：依赖超时与池满两类故障都没有专项告警。竞争修法：只补 payment_timeout——池满仍是盲区；调宽 error_rate_high 阈值想一网打尽——通用错误率定位不到具体故障模式，还引入漏报；按缺口逐条补 payment_timeout 与 pool_saturation——每个故障模式一条对应告警，坏了立刻知道坏在哪。
@@ -138,8 +138,8 @@ scoring:
     from: fix
 hints:
 - tier: 1
-  text: 先 dep graph / dep simulate 看依赖与放大，再 dep show 看配置，最后 dep set 决策。
+  text: 先 dep obs --show 读告警覆盖，对照故障模式清单找缺口，再 dep obs --add <告警名> --kind alert 逐条补齐，最后 dep obs --show 验证。
 solution:
-  fix_command: dep obs --add --kind alert --add payment_timeout && dep obs --add --kind alert --add pool_saturation
+  fix_command: dep obs --add payment_timeout --kind alert && dep obs --add pool_saturation --kind alert
   explanation: 可观测性不是装监控，是「每个故障模式都有对应指标与告警」。payment 超时要有 payment_timeout 告警、线程池占满要有 pool_saturation 告警；缺一个就是「坏了没人知道」。本关补两条告警覆盖缺口。
   lesson: 可观测性=每个故障模式有对应指标+告警；坏了没人知道等于没监控。

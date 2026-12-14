@@ -141,6 +141,19 @@ environment:
       - 10.0.2.0/24
       connection: rm-bp1order.mysql.rds.aliyuncs.com
       status: Running
+    nats:
+    - id: ngw-bp1out
+      name: prod-out
+      vpc: vpc-bp1prod
+      spec: Middle
+      eip: 47.98.56.78
+      eip_alloc: eip-bp1out
+    eips:
+    - id: eip-bp1out
+      ip: 47.98.56.78
+      status: InUse
+      bound: ngw-bp1out
+    snats: []
 fault:
   type: cloud_nat_snat_missing
   params:

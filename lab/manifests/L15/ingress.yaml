@@ -2,7 +2,8 @@
 #
 # 这个名字看起来很像 promotion-service，但它是一个**不存在的 Service**。
 # 结果是 Ingress 控制器按这个名字去找后端，找不到任何 Endpoints，
-# 对外表现为 404。
+# 后端池为空；/promotion 是已知路由，ingress-nginx 对外表现为 503
+# （404 是路由根本没匹配上时 default backend 的响应，与本场景不同）。
 #
 # 注意：promotion-service-mall 这个 Service 在集群里并不存在，
 # 所以修法有两条——把后端改回 promotion-service，

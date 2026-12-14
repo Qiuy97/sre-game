@@ -25,8 +25,8 @@ incident:
   red_herrings: []
 briefing:
   theory: SRE 要懂系统完整依赖图：谁依赖谁、挂掉波及谁。dep graph 给邻接表与爆炸半径；dep simulate --kill 推演某依赖挂掉的上游症状与重试放大。checkout
-    依赖 payment 与 inventory，payment 挂掉 checkout 直接受影响；若 checkout 无熔断且重试 3 次，压力放大 4 倍打向已坏的 payment，线程池被占满级联到
-    inventory。tory。
+    依赖 payment 与 inventory，payment 挂掉 checkout 直接受影响；若 checkout 无熔断且重试 3 次，压力放大 4 倍打向已坏的 payment，共享线程池被占满后
+    inventory 调用也拿不到线程，级联到 inventory。
   tools_intro:
   - dep graph：读依赖图与每个节点的爆炸半径
   - dep simulate --kill payment：推演 payment 挂掉的上游症状
@@ -124,9 +124,9 @@ checks:
   command: dep show --service checkout
   expect: contains:payment
   why: |
-    推演给出 4 倍放大，源头要在 checkout 的配置里坐实。竞争假设：重试次数过高（RetryMax 大，收敛重试）、超时倒挂干等（TimeoutMs 大于下游，收敛超时）、没有熔断与降级（Circuit off 且 Fallback 空，开熔断配降级）。dep show 的 TimeoutMs/RetryMax/Circuit/Fallback 逐字段对号，决定后续各决策关改哪一项。
+    推演给出 4 倍放大，源头要在 checkout 的配置里坐实。竞争假设：重试次数过高（RetryMax 大，收敛重试）、超时预算失配（单次超时未覆盖下游最坏总耗时、或总预算超出上游预算，收敛超时预算）、没有熔断与降级（Circuit off 且 Fallback 空，开熔断配降级）。dep show 的 TimeoutMs/RetryMax/WorstTotalMs/Circuit/Fallback 逐字段对号，决定后续各决策关改哪一项。
   read: |
-    TimeoutMs 5000、RetryMax 3、Circuit off、Fallback 空、RateLimit 0、Bulkhead off：4 倍放大正是 RetryMax 3 加一次首发，且无任何熔断与隔离兜底。配置缺陷清单齐了，本关到此结算，复盘看 diagnosis 3/3；逐项收敛是 D02 起各决策关的任务。
+    TimeoutMs 5000、RetryMax 3、WorstTotalMs 20000（4 次尝试×5000ms）、Circuit off、Fallback 空、RateLimit 0、Bulkhead off：4 倍放大正是 RetryMax 3 加一次首发，且无任何熔断与隔离兜底。配置缺陷清单齐了，本关到此结算，复盘看 diagnosis 3/3；逐项收敛是 D02 起各决策关的任务。
   knowledge: [dep-retry-budget, dep-circuit-fallback, dep-timeout-strategy]
 scoring:
   diagnosis_correct:
@@ -136,7 +136,7 @@ scoring:
     from: diagnosis
 hints:
 - tier: 1
-  text: 先 dep graph / dep simulate 看依赖与放大，再 dep show 看配置，最后 dep set 决策。
+  text: 先 dep graph 读邻接表与爆炸半径，再 dep simulate --kill payment 推演症状与放大，最后 dep show --service checkout 把配置逐项读出来。
 solution:
   fix_command: ''
   explanation: SRE 要懂系统完整依赖图：谁依赖谁、挂掉波及谁。dep graph 给邻接表与爆炸半径；dep simulate --kill 推演某依赖挂掉的上游症状与重试放大。checkout

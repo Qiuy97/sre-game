@@ -36,7 +36,7 @@ lab:
   - path: lab/manifests/Z01/deployment.yaml
     purpose: 健康基线版本的 checkout-service Deployment，DATABASE_URL 完整存在。
   - path: lab/manifests/Z01/configmap.yaml
-    purpose: 配置源，含 database-url 与 payment-gateway-url 两个 key。
+    purpose: 配置源，含 database-url、payment-gateway-url、feature-flags.yaml、log-level 四个 key。
   - path: lab/manifests/Z01/service.yaml
     purpose: selector 与 Pod 标签完全一致的 Service，端点正常填充。
   - path: lab/manifests/Z01/node-1.yaml
